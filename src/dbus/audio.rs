@@ -462,6 +462,21 @@ pub async fn try_register_dbus_audio_in(
     Ok(handle)
 }
 
+/// Target PulseAudio stream latency in milliseconds (`--latency-msec`).
+///
+/// Paired with `PULSE_PROCESS_TIME_MSEC = 8`, this pins `module-null-sink`
+/// (`sq_audio`) to `configured 4,000 usec` (`4 ms`) with ~0% idle PulseAudio
+/// CPU and `< 20 ms` continuous-PCM onset latency, eliminating PulseAudio
+/// `module-null-sink`'s 2-second `IDLE` lookahead trap.
+pub const PULSE_LATENCY_MSEC: u32 = 24;
+/// PulseAudio request/fragment period in milliseconds (`--process-time-msec`).
+pub const PULSE_PROCESS_TIME_MSEC: u32 = 8;
+/// One 10 ms stereo `s16le` 48 kHz silence prime (480 frames * 4 bytes = 1,920 bytes)
+/// written once after spawning `pacat` so `sq_audio` transitions `IDLE -> RUNNING`
+/// immediately at startup and drains `module-null-sink`'s initial 2 s virtual clock
+/// before any viewer connects.
+pub const PULSE_PRIME_SILENCE_BYTES: usize = (PCM_SAMPLE_RATE as usize / 100) * PCM_FRAME_BYTES;
+
 /// Builds the `parec` argv capturing 48 kHz `s16le` stereo PCM from
 /// `SelkiesVirtualMic` for `org.qemu.Display1.AudioInListener`.
 pub fn parec_mic_args() -> Vec<String> {
@@ -471,7 +486,8 @@ pub fn parec_mic_args() -> Vec<String> {
         format!("--rate={PCM_SAMPLE_RATE}"),
         format!("--channels={PCM_CHANNELS}"),
         format!("--device={VIRTUAL_MIC_SOURCE}"),
-        "--latency-msec=40".to_string(),
+        format!("--latency-msec={PULSE_LATENCY_MSEC}"),
+        format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}"),
         "--client-name=sq-mic".to_string(),
         "--stream-name=browser-mic".to_string(),
     ]
@@ -493,6 +509,8 @@ pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, mut shutdown: watch:
         let mut child = match Command::new("parec")
             .args(parec_mic_args())
             .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
+            .env("MALLOC_ARENA_MAX", "2")
+            .env("MALLOC_TRIM_THRESHOLD_", "131072")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -632,7 +650,8 @@ pub fn pacat_args() -> Vec<String> {
         format!("--rate={PCM_SAMPLE_RATE}"),
         format!("--channels={PCM_CHANNELS}"),
         format!("--device={PULSE_SINK_NAME}"),
-        "--latency-msec=40".to_string(),
+        format!("--latency-msec={PULSE_LATENCY_MSEC}"),
+        format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}"),
         "--client-name=sq-audio".to_string(),
         "--stream-name=guest".to_string(),
     ]
@@ -640,30 +659,30 @@ pub fn pacat_args() -> Vec<String> {
 
 /// Drains aligned PCM chunks from `queue` into `pacat` connected to PulseAudio's
 /// `sq_audio` null-sink, respawning `pacat` cleanly on transient exit.
+///
+/// Spawns `pacat` eagerly as soon as `PULSE_SOCK` is ready and writes a 10 ms
+/// zero-PCM prime so PulseAudio's `module-null-sink` transitions `IDLE -> RUNNING`
+/// immediately at startup, draining its 2-second idle virtual-clock lookahead and
+/// keeping `sq_audio` pinned to `configured 4 ms` (`0%` idle `pacat` CPU, silence
+/// gate closed on zeros).
 pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch::Receiver<bool>) {
+    let prime_silence = [0u8; PULSE_PRIME_SILENCE_BYTES];
+
     while !*shutdown.borrow() {
         // Wait until PulseAudio Unix socket exists before spawning pacat.
         if !Path::new(PULSE_SOCK).exists() {
             tokio::select! {
-                _ = sleep(Duration::from_millis(500)) => {}
+                _ = sleep(Duration::from_millis(200)) => {}
                 _ = shutdown.changed() => return,
             }
             continue;
         }
 
-        // Wait for the first chunk before spawning pacat so idle setups don't
-        // hold an unused playback stream open.
-        let first = tokio::select! {
-            c = queue.pop() => match c {
-                Some(v) => v,
-                None => return,
-            },
-            _ = shutdown.changed() => return,
-        };
-
         let mut child = match Command::new("pacat")
             .args(pacat_args())
             .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
+            .env("MALLOC_ARENA_MAX", "2")
+            .env("MALLOC_TRIM_THRESHOLD_", "131072")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -685,9 +704,16 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch:
             continue;
         };
 
-        if let Err(err) = stdin.write_all(&first).await {
-            warn!(err = %err, "pacat initial write failed — restarting");
+        // Prime sq_audio immediately with 10 ms of silence so module-null-sink
+        // leaves IDLE (2,000 ms virtual lookahead) and locks to 4 ms latency.
+        if let Err(err) = stdin.write_all(&prime_silence).await {
+            warn!(err = %err, "pacat prime write failed — retrying");
             let _ = child.kill().await;
+            let _ = child.wait().await;
+            tokio::select! {
+                _ = sleep(Duration::from_millis(500)) => {}
+                _ = shutdown.changed() => return,
+            }
             continue;
         }
 
@@ -707,6 +733,10 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch:
                             return;
                         }
                     }
+                }
+                status = child.wait() => {
+                    warn!(result = ?status, "pacat exited unexpectedly — restarting");
+                    break;
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
@@ -759,12 +789,18 @@ mod tests {
         assert_eq!(PULSE_SOCK, crate::selkies::PULSE_SOCK);
         assert_eq!(PULSE_SOCK, "/tmp/pulse-native");
         assert_eq!(PULSE_SINK_NAME, crate::selkies::PULSE_SINK_NAME);
+        assert_eq!(PULSE_PRIME_SILENCE_BYTES, 1920);
         let args = pacat_args();
         assert!(args.contains(&"--raw".to_string()));
         assert!(args.contains(&"--format=s16le".to_string()));
         assert!(args.contains(&"--rate=48000".to_string()));
         assert!(args.contains(&"--channels=2".to_string()));
         assert!(args.contains(&"--device=sq_audio".to_string()));
+        assert!(args.contains(&format!("--latency-msec={PULSE_LATENCY_MSEC}")));
+        assert!(args.contains(&format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}")));
+        let mic_args = parec_mic_args();
+        assert!(mic_args.contains(&format!("--latency-msec={PULSE_LATENCY_MSEC}")));
+        assert!(mic_args.contains(&format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}")));
     }
 
     #[tokio::test]

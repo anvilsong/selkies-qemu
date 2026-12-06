@@ -9,12 +9,13 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{Level, debug, error, info, warn};
 
 use crate::config::{Backend, Config};
+use crate::dbus::audio::{PULSE_PRIME_SILENCE_BYTES, pacat_args};
 use crate::types::ViewerCountFn;
 
 pub const DEFAULT_SELKIES_BIN: &str = "/usr/local/bin/selkies";
@@ -160,6 +161,20 @@ pub async fn run_selkies_stack(
         supervise_pulseaudio(enable_mic, pulse_shutdown).await;
     });
 
+    // On Backend::DBus, `run_pacat_sink` keeps `sq_audio` eagerly primed at 4 ms
+    // configured latency. On Backend::Rdp (where `xfreerdp3` opens/closes audio
+    // streams dynamically), keep a zero-CPU idle `pacat` pinner attached to
+    // `sq_audio` so `module-null-sink` never falls back to IDLE's 2-second
+    // virtual-clock lookahead trap.
+    let pinner_task = if cfg.backend == Backend::Rdp {
+        let pinner_shutdown = shutdown.clone();
+        Some(tokio::spawn(async move {
+            supervise_pulse_sink_pinner(pinner_shutdown).await;
+        }))
+    } else {
+        None
+    };
+
     let xvfb_task = if !cfg.uses_wayland() {
         let xvfb_cfg = cfg.clone();
         let xvfb_shutdown = shutdown.clone();
@@ -173,6 +188,9 @@ pub async fn run_selkies_stack(
     supervise_selkies(cfg, shutdown).await;
 
     let _ = pulse_task.await;
+    if let Some(t) = pinner_task {
+        let _ = t.await;
+    }
     if let Some(t) = xvfb_task {
         let _ = t.await;
     }
@@ -328,6 +346,20 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
             "SELKIES_PRINT_SPOOL_PATH".into(),
             PRINT_SPOOL_DIR.to_string(),
         ));
+    }
+
+    // Bound glibc per-thread malloc arenas and thread pools on high-vCPU hosts
+    // so repeated client reconnects (x264/Smithay worker churn) return heap pages
+    // to the OS instead of retaining 64 MiB arenas indefinitely.
+    for (k, v) in [
+        ("MALLOC_ARENA_MAX", "2"),
+        ("MALLOC_TRIM_THRESHOLD_", "131072"),
+        ("TOKIO_WORKER_THREADS", "4"),
+        ("RAYON_NUM_THREADS", "4"),
+    ] {
+        if !has_non_empty_env(base, k) {
+            set.push((k.into(), v.into()));
+        }
     }
 
     if cfg.uses_wayland() {
@@ -686,6 +718,8 @@ async fn supervise_xvfb(cfg: &Config, blank_cursor: bool, mut shutdown: watch::R
                 "0",
                 &format!("{}x24", cfg.size()),
             ])
+            .env("MALLOC_ARENA_MAX", "2")
+            .env("MALLOC_TRIM_THRESHOLD_", "131072")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -785,6 +819,8 @@ async fn supervise_pulseaudio(enable_mic: bool, mut shutdown: watch::Receiver<bo
         let mut cmd = Command::new("pulseaudio");
         cmd.args(&args)
             .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
+            .env("MALLOC_ARENA_MAX", "2")
+            .env("MALLOC_TRIM_THRESHOLD_", "131072")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -831,6 +867,79 @@ async fn supervise_pulseaudio(enable_mic: bool, mut shutdown: watch::Receiver<bo
             warn!(target: "pulse", result = ?res, stderr = %tail, "pulseaudio exited — respawning in 2s");
         }
         if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+            return;
+        }
+    }
+}
+
+/// Keeps PulseAudio's `sq_audio` null-sink pinned at low latency (`4 ms`) for
+/// `BACKEND=rdp`, preventing `module-null-sink` from entering `IDLE` (`2,000 ms`
+/// virtual-clock lookahead) between `xfreerdp3` `rdpsnd` playback streams.
+async fn supervise_pulse_sink_pinner(mut shutdown: watch::Receiver<bool>) {
+    let prime_silence = [0u8; PULSE_PRIME_SILENCE_BYTES];
+
+    while !*shutdown.borrow() {
+        if !Path::new(PULSE_SOCK).exists() {
+            if !sleep_or_shutdown(Duration::from_millis(200), &mut shutdown).await {
+                return;
+            }
+            continue;
+        }
+
+        let mut args = pacat_args();
+        // Identify the idle pinner distinctly in `pactl list sink-inputs`.
+        for arg in &mut args {
+            if arg == "--client-name=sq-audio" {
+                *arg = "--client-name=sq-audio-pinner".to_string();
+            } else if arg == "--stream-name=guest" {
+                *arg = "--stream-name=latency-pinner".to_string();
+            }
+        }
+
+        let mut child = match Command::new("pacat")
+            .args(&args)
+            .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
+            .env("MALLOC_ARENA_MAX", "2")
+            .env("MALLOC_TRIM_THRESHOLD_", "131072")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                debug!(target: "pulse", err = %e, "audio latency pinner spawn failed — retrying");
+                if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            continue;
+        };
+
+        if stdin.write_all(&prime_silence).await.is_ok() {
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = wait_shutdown(&mut shutdown) => {
+                    let _ = stdin.shutdown().await;
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return;
+                }
+            }
+        } else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+
+        drop(stdin);
+        if !sleep_or_shutdown(Duration::from_secs(1), &mut shutdown).await {
             return;
         }
     }
@@ -1195,6 +1304,40 @@ mod tests {
         let base = vec![("CAPTURE_CURSOR".into(), "1".into())];
         let env = env_map(&selkies_env(&cfg, &base));
         assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn sets_malloc_arena_and_thread_pool_bounds_with_caller_override_support() {
+        let cfg = load_cfg(&[("QMP_SOCKET", "/run/shm/qmp.sock")]);
+        let env = env_map(&selkies_env(&cfg, &[]));
+        assert_eq!(env.get("MALLOC_ARENA_MAX").map(String::as_str), Some("2"));
+        assert_eq!(
+            env.get("MALLOC_TRIM_THRESHOLD_").map(String::as_str),
+            Some("131072")
+        );
+        assert_eq!(
+            env.get("TOKIO_WORKER_THREADS").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(env.get("RAYON_NUM_THREADS").map(String::as_str), Some("4"));
+
+        let custom = vec![
+            ("MALLOC_ARENA_MAX".into(), "4".into()),
+            ("TOKIO_WORKER_THREADS".into(), "8".into()),
+        ];
+        let env_custom = env_map(&selkies_env(&cfg, &custom));
+        assert_eq!(
+            env_custom.get("MALLOC_ARENA_MAX").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            env_custom.get("TOKIO_WORKER_THREADS").map(String::as_str),
+            Some("8")
+        );
+        assert_eq!(
+            env_custom.get("MALLOC_TRIM_THRESHOLD_").map(String::as_str),
+            Some("131072")
+        );
     }
 
     #[test]

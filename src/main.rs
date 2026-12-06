@@ -212,8 +212,25 @@ where
     1
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Default Tokio worker thread count for the `selkies-qemu` supervisor.
+///
+/// Capped at 4 instead of `num_cpus` so high-vCPU hosts (e.g., 56-vCPU Proxmox
+/// nodes) do not spawn dozens of idle Tokio worker threads and 64 MiB glibc
+/// per-thread malloc arenas. Overridable via `TOKIO_WORKER_THREADS` (2..=64).
+const DEFAULT_TOKIO_WORKER_THREADS: usize = 4;
+
+fn resolve_tokio_worker_threads<F>(getenv: F) -> usize
+where
+    F: Fn(&str) -> Option<String>,
+{
+    getenv("TOKIO_WORKER_THREADS")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.clamp(2, 64))
+        .unwrap_or(DEFAULT_TOKIO_WORKER_THREADS)
+}
+
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_cli(&args) {
         Ok(c) => c,
@@ -233,6 +250,26 @@ async fn main() -> ExitCode {
         return ExitCode::from(code);
     }
 
+    let workers = resolve_tokio_worker_threads(|k| std::env::var(k).ok());
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "selkies-qemu: failed to initialize tokio runtime: {err}"
+            );
+            return ExitCode::from(1);
+        }
+    };
+
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: CliArgs) -> ExitCode {
     let cfg = match Config::load(|key| {
         if let Some(v) = cli.overrides.get(key) {
             return Some(v.clone());
@@ -544,5 +581,15 @@ mod tests {
         drop(listener);
         let cli = parse_cli(["--healthcheck", "--port", &port.to_string()]).unwrap();
         assert_eq!(run_healthcheck(|_| None, &cli), 1);
+    }
+
+    #[test]
+    fn tokio_worker_threads_defaults_to_four_and_clamps_overrides() {
+        assert_eq!(resolve_tokio_worker_threads(|_| None), 4);
+        assert_eq!(resolve_tokio_worker_threads(|_| Some("".into())), 4);
+        assert_eq!(resolve_tokio_worker_threads(|_| Some("0".into())), 4);
+        assert_eq!(resolve_tokio_worker_threads(|_| Some("1".into())), 2);
+        assert_eq!(resolve_tokio_worker_threads(|_| Some("8".into())), 8);
+        assert_eq!(resolve_tokio_worker_threads(|_| Some("256".into())), 64);
     }
 }

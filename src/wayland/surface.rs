@@ -948,6 +948,22 @@ impl WaylandState {
     }
 }
 
+impl Drop for WaylandState {
+    fn drop(&mut self) {
+        if let Some(old) = self.active_buffer.take() {
+            old.destroy();
+        }
+        if let Some(old) = self.cursor_buffer.take() {
+            old.destroy();
+        }
+        for (_, src) in self.owned_sources.drain() {
+            src.destroy();
+        }
+        self.data_offers.clear();
+        self.owned_texts.clear();
+    }
+}
+
 /// Picks the preferred UTF-8 text MIME type offered by a Wayland clipboard
 /// peer, matching QEMU `org.qemu.Display1.Clipboard`'s UTF-8 text support.
 pub(crate) fn pick_utf8_mime(mimes: &[String]) -> Option<&str> {
@@ -1149,6 +1165,9 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
     ) {
         match event {
             ext_data_control_device_v1::Event::DataOffer { id } => {
+                if state.data_offers.len() >= 64 {
+                    state.data_offers.clear();
+                }
                 state.data_offers.insert(id.id(), Vec::new());
             }
             ext_data_control_device_v1::Event::Selection { id } => {

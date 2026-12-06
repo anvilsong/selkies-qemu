@@ -1,0 +1,189 @@
+diff --git a/qapi/ui.json b/qapi/ui.json
+index 9e3e80a..0c2f39d 100644
+--- a/qapi/ui.json
++++ b/qapi/ui.json
+@@ -1332,13 +1332,19 @@
+ #
+ # @audiodev: Use the specified DBus audiodev to export audio.
+ #
++# @refresh-rate: Target display refresh rate in Hz (clamped to
++#     15..240) for D-Bus display listeners.  When omitted or 0,
++#     listeners use QEMU's default refresh interval (30 ms / ~33 Hz).
++#     (Since 11.2)
++#
+ # Since: 7.0
+ ##
+ { 'struct'  : 'DisplayDBus',
+   'data'    : { '*rendernode' : 'str',
+                 '*addr': 'str',
+                 '*p2p': 'bool',
+-                '*audiodev': 'str' } }
++                '*audiodev': 'str',
++                '*refresh-rate': 'uint32' } }
+ 
+ ##
+ # @DisplayGLMode:
+diff --git a/qemu-options.hx b/qemu-options.hx
+index 5fe9d73..1042a3e 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -2276,6 +2276,7 @@ DEF("display", HAS_ARG, QEMU_OPTION_display,
+ #if defined(CONFIG_DBUS_DISPLAY)
+     "-display dbus[,addr=<dbusaddr>]\n"
+     "             [,gl=on|core|es|off][,rendernode=<file>]\n"
++    "             [,refresh-rate=<hz>]\n"
+ #endif
+     "-display none\n"
+     "                select display backend type\n"
+diff --git a/ui/dbus-console.c b/ui/dbus-console.c
+index 947c3b3..161438a 100644
+--- a/ui/dbus-console.c
++++ b/ui/dbus-console.c
+@@ -623,6 +623,11 @@ dbus_ui_info_apply(DBusDisplayConsole *ddc,
+     return DBUS_METHOD_INVOCATION_HANDLED;
+ }
+ 
++DBusDisplay *dbus_display_console_get_display(DBusDisplayConsole *ddc)
++{
++    return ddc->display;
++}
++
+ int dbus_display_console_get_index(DBusDisplayConsole *ddc)
+ {
+     return qemu_console_get_index(ddc->dcl.con);
+@@ -717,6 +722,7 @@ dbus_display_console_new(DBusDisplay *display, QemuConsole *con)
+         slot->tracking_id = -1;
+     }
+ 
++    ddc->dcl.update_interval = GUI_REFRESH_INTERVAL_IDLE;
+     qemu_console_register_listener(con, &ddc->dcl, &dbus_console_dcl_ops);
+     ddc->mouse_mode_notifier.notify = dbus_mouse_mode_change;
+     qemu_add_mouse_mode_change_notifier(&ddc->mouse_mode_notifier);
+diff --git a/ui/dbus-listener.c b/ui/dbus-listener.c
+index 26ed84d..d690ee5 100644
+--- a/ui/dbus-listener.c
++++ b/ui/dbus-listener.c
+@@ -1278,6 +1278,7 @@ dbus_display_listener_new(const char *bus_name,
+     const DisplayChangeListenerOps *ops = &dbus_dcl_ops;
+     DBusDisplayListener *ddl;
+     QemuConsole *con;
++    uint64_t interval;
+     g_autoptr(GError) err = NULL;
+ 
+     ddl = g_object_new(DBUS_DISPLAY_TYPE_LISTENER, NULL);
+@@ -1314,6 +1315,11 @@ dbus_display_listener_new(const char *bus_name,
+     }
+ #endif
+     qemu_console_register_listener(con, &ddl->dcl, ops);
++    interval = dbus_display_get_refresh_interval(
++        dbus_display_console_get_display(console));
++    if (interval) {
++        qemu_console_listener_set_refresh(&ddl->dcl, interval);
++    }
+ 
+     return ddl;
+ }
+diff --git a/ui/dbus.c b/ui/dbus.c
+index f473a66..b58ed03 100644
+--- a/ui/dbus.c
++++ b/ui/dbus.c
+@@ -44,8 +44,21 @@
+ 
+ #include "dbus.h"
+ 
++#define DBUS_DISPLAY_REFRESH_RATE_MIN 15
++#define DBUS_DISPLAY_REFRESH_RATE_MAX 240
++
+ static DBusDisplay *dbus_display;
+ 
++uint64_t
++dbus_display_get_refresh_interval(DBusDisplay *dd)
++{
++    if (!dd || !dd->refresh_rate) {
++        return 0;
++    }
++
++    return 1000 / dd->refresh_rate;
++}
++
+ #ifdef CONFIG_OPENGL
+ static QEMUGLContext dbus_create_context(DisplayGLCtx *dgc,
+                                          QEMUGLParams *params)
+@@ -265,6 +278,20 @@ dbus_display_complete(UserCreatable *uc, Error **errp)
+         return;
+     }
+ 
++    if (dd->refresh_rate) {
++        uint32_t clamped = MIN(MAX(dd->refresh_rate,
++                                   DBUS_DISPLAY_REFRESH_RATE_MIN),
++                               DBUS_DISPLAY_REFRESH_RATE_MAX);
++        if (clamped != dd->refresh_rate) {
++            warn_report("dbus: refresh-rate=%u clamped to %u Hz "
++                        "(supported range: %u..%u)",
++                        dd->refresh_rate, clamped,
++                        DBUS_DISPLAY_REFRESH_RATE_MIN,
++                        DBUS_DISPLAY_REFRESH_RATE_MAX);
++            dd->refresh_rate = clamped;
++        }
++    }
++
+     if (dd->p2p) {
+         /* wait for dbus_display_add_client() */
+         dbus_display = dd;
+@@ -513,6 +540,9 @@ dbus_display_class_init(ObjectClass *oc, const void *data)
+     object_class_property_add_enum(oc, "gl-mode", "DisplayGLMode",
+                                    &DisplayGLMode_type_info, get_gl_mode,
+                                    set_gl_mode);
++    object_class_property_add_uint32_ptr(oc, "refresh-rate",
++                                         offsetof(DBusDisplay, refresh_rate),
++                                         OBJ_PROP_FLAG_READWRITE);
+ }
+ 
+ #define TYPE_CHARDEV_VC "chardev-vc"
+@@ -647,6 +677,8 @@ static void
+ dbus_init(DisplayState *ds, DisplayOptions *opts)
+ {
+     DisplayGLMode mode = opts->has_gl ? opts->gl : DISPLAY_GL_MODE_OFF;
++    g_autofree char *refresh_rate_str = g_strdup_printf(
++        "%u", opts->u.dbus.has_refresh_rate ? opts->u.dbus.refresh_rate : 0);
+ 
+     if (opts->u.dbus.addr && opts->u.dbus.p2p) {
+         error_report("dbus: can't accept both addr=X and p2p=yes options");
+@@ -660,6 +692,7 @@ dbus_init(DisplayState *ds, DisplayOptions *opts)
+                           "audiodev", opts->u.dbus.audiodev ?: "",
+                           "gl-mode", DisplayGLMode_str(mode),
+                           "p2p", yes_no(opts->u.dbus.p2p),
++                          "refresh-rate", refresh_rate_str,
+                           NULL);
+ }
+ 
+diff --git a/ui/dbus.h b/ui/dbus.h
+index d2cc176..1f09f3f 100644
+--- a/ui/dbus.h
++++ b/ui/dbus.h
+@@ -46,6 +46,7 @@ struct DBusDisplay {
+     bool p2p;
+     char *dbus_addr;
+     char *audiodev;
++    uint32_t refresh_rate;
+     DisplayGLCtx glctx;
+ 
+     GDBusConnection *bus;
+@@ -73,6 +74,7 @@ dbus_win32_import_socket(GDBusMethodInvocation *invocation,
+ OBJECT_DECLARE_SIMPLE_TYPE(DBusDisplay, DBUS_DISPLAY)
+ 
+ void dbus_display_notifier_add(Notifier *notifier);
++uint64_t dbus_display_get_refresh_interval(DBusDisplay *dd);
+ 
+ #define DBUS_DISPLAY_TYPE_CONSOLE dbus_display_console_get_type()
+ G_DECLARE_FINAL_TYPE(DBusDisplayConsole,
+@@ -84,6 +86,9 @@ G_DECLARE_FINAL_TYPE(DBusDisplayConsole,
+ DBusDisplayConsole *
+ dbus_display_console_new(DBusDisplay *display, QemuConsole *con);
+ 
++DBusDisplay *
++dbus_display_console_get_display(DBusDisplayConsole *ddc);
++
+ int
+ dbus_display_console_get_index(DBusDisplayConsole *ddc);
+ 
