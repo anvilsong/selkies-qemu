@@ -163,9 +163,50 @@ impl LogLevel {
     }
 }
 
+/// Selkies streaming transport mode (`SELKIES_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelkiesMode {
+    WebSockets,
+    WebRtc,
+}
+
+impl SelkiesMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WebSockets => "websockets",
+            Self::WebRtc => "webrtc",
+        }
+    }
+}
+
+/// Browser <-> guest file transfer direction (`ENABLE_FILE_TRANSFERS` / `SELKIES_FILE_TRANSFERS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTransferMode {
+    None,
+    Upload,
+    Download,
+    Both,
+}
+
+impl FileTransferMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Upload => "upload",
+            Self::Download => "download",
+            Self::Both => "upload,download",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::None
+    }
+}
+
 /// Validated runtime configuration for `selkies-qemu`.
 ///
-/// `Debug` intentionally redacts `rdp_password` and `selkies_auth_password`.
+/// `Debug` intentionally redacts `rdp_password`, `selkies_auth_password`, and
+/// `viewonly_password`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub backend: Backend,
@@ -181,6 +222,8 @@ pub struct Config {
     pub qemu_audio_mode: QemuAudioMode,
     pub dbus_display_server: DbusDisplayServer,
     pub enable_hw_cursor: bool,
+    pub qemu_dbus_resize: bool,
+    pub qemu_dbus_clipboard: bool,
 
     // FreeRDP backend settings.
     pub rdp_host: String,
@@ -200,13 +243,27 @@ pub struct Config {
     pub wayland_runtime_dir: String,
     pub wayland_socket: String,
 
-    // Selkies 2.3.0 server settings.
+    // Selkies 2.3.0 server, transport & sharing settings.
     pub selkies_port: u16,
     pub selkies_bind_host: String,
     pub selkies_auth_user: String,
     pub selkies_auth_password: String,
     pub selkies_encoder: String,
     pub selkies_bitrate: String,
+    pub selkies_mode: SelkiesMode,
+    pub enable_dual_mode: bool,
+    pub enable_shared: bool,
+    pub enable_collab: bool,
+    pub viewonly_password: String,
+    pub viewonly_password_file: String,
+
+    // Opt-in feature toggles (all default to safe locked-down values).
+    pub file_transfers: FileTransferMode,
+    pub file_transfer_dir: String,
+    pub enable_microphone: bool,
+    pub enable_webcam: bool,
+    pub enable_printing: bool,
+    pub enable_multitouch: bool,
 
     // Logging.
     pub log_level: LogLevel,
@@ -226,6 +283,8 @@ impl fmt::Debug for Config {
             .field("qemu_audio_mode", &self.qemu_audio_mode)
             .field("dbus_display_server", &self.dbus_display_server)
             .field("enable_hw_cursor", &self.enable_hw_cursor)
+            .field("qemu_dbus_resize", &self.qemu_dbus_resize)
+            .field("qemu_dbus_clipboard", &self.qemu_dbus_clipboard)
             .field("rdp_host", &self.rdp_host)
             .field("rdp_port", &self.rdp_port)
             .field("rdp_user", &self.rdp_user)
@@ -260,6 +319,25 @@ impl fmt::Debug for Config {
             )
             .field("selkies_encoder", &self.selkies_encoder)
             .field("selkies_bitrate", &self.selkies_bitrate)
+            .field("selkies_mode", &self.selkies_mode)
+            .field("enable_dual_mode", &self.enable_dual_mode)
+            .field("enable_shared", &self.enable_shared)
+            .field("enable_collab", &self.enable_collab)
+            .field(
+                "viewonly_password",
+                &if self.viewonly_password.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("viewonly_password_file", &self.viewonly_password_file)
+            .field("file_transfers", &self.file_transfers)
+            .field("file_transfer_dir", &self.file_transfer_dir)
+            .field("enable_microphone", &self.enable_microphone)
+            .field("enable_webcam", &self.enable_webcam)
+            .field("enable_printing", &self.enable_printing)
+            .field("enable_multitouch", &self.enable_multitouch)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -372,6 +450,29 @@ impl Config {
             }
         };
 
+        let selkies_mode_raw = env_or(&get, "SELKIES_MODE", "websockets")
+            .trim()
+            .to_ascii_lowercase();
+        let selkies_mode = match selkies_mode_raw.as_str() {
+            "" | "websockets" => SelkiesMode::WebSockets,
+            "webrtc" => SelkiesMode::WebRtc,
+            other => {
+                return Err(format!(
+                    "SELKIES_MODE {other:?} must be websockets or webrtc"
+                ));
+            }
+        };
+
+        let ft_raw = {
+            let primary = get("ENABLE_FILE_TRANSFERS");
+            if !primary.trim().is_empty() {
+                primary
+            } else {
+                get("SELKIES_FILE_TRANSFERS")
+            }
+        };
+        let file_transfers = parse_file_transfer_mode(&ft_raw)?;
+
         let log_level_raw = env_or(&get, "LOG_LEVEL", "info")
             .trim()
             .to_ascii_lowercase();
@@ -407,6 +508,12 @@ impl Config {
             qemu_audio_mode,
             dbus_display_server,
             enable_hw_cursor: parse_bool_env("QEMU_HW_CURSOR", &get("QEMU_HW_CURSOR"), false)?,
+            qemu_dbus_resize: parse_bool_env("QEMU_DBUS_RESIZE", &get("QEMU_DBUS_RESIZE"), false)?,
+            qemu_dbus_clipboard: parse_bool_env(
+                "QEMU_DBUS_CLIPBOARD",
+                &get("QEMU_DBUS_CLIPBOARD"),
+                false,
+            )?,
 
             rdp_host: env_or(&get, "RDP_HOST", "127.0.0.1").trim().to_string(),
             rdp_port: parse_port_env("RDP_PORT", &env_or(&get, "RDP_PORT", "3389"))?,
@@ -446,6 +553,43 @@ impl Config {
                 .trim()
                 .to_string(),
             selkies_bitrate: get("SELKIES_BITRATE").trim().to_string(),
+            selkies_mode,
+            enable_dual_mode: parse_bool_env(
+                "SELKIES_ENABLE_DUAL_MODE",
+                &get("SELKIES_ENABLE_DUAL_MODE"),
+                false,
+            )?,
+            enable_shared: parse_bool_env(
+                "SELKIES_ENABLE_SHARED",
+                &get("SELKIES_ENABLE_SHARED"),
+                false,
+            )?,
+            enable_collab: parse_bool_env(
+                "SELKIES_ENABLE_COLLAB",
+                &get("SELKIES_ENABLE_COLLAB"),
+                false,
+            )?,
+            viewonly_password: get("SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD"),
+            viewonly_password_file: get("SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE")
+                .trim()
+                .to_string(),
+
+            file_transfers,
+            file_transfer_dir: env_or(&get, "FILE_TRANSFER_DIR", "/transfer")
+                .trim()
+                .to_string(),
+            enable_microphone: parse_bool_env(
+                "ENABLE_MICROPHONE",
+                &get("ENABLE_MICROPHONE"),
+                false,
+            )?,
+            enable_webcam: parse_bool_env("ENABLE_WEBCAM", &get("ENABLE_WEBCAM"), false)?,
+            enable_printing: parse_bool_env("ENABLE_PRINTING", &get("ENABLE_PRINTING"), false)?,
+            enable_multitouch: parse_bool_env(
+                "ENABLE_MULTITOUCH",
+                &get("ENABLE_MULTITOUCH"),
+                false,
+            )?,
             log_level,
         };
 
@@ -454,24 +598,38 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Reads secret files referenced by `Config` (`RDP_PASSWORD_FILE`).
-    /// When set, `RDP_PASSWORD_FILE` overrides `RDP_PASSWORD`.
+    /// Reads secret files referenced by `Config` (`RDP_PASSWORD_FILE` and
+    /// `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE`).
     pub fn resolve_secrets<R>(&mut self, read_file: R) -> Result<(), String>
     where
         R: Fn(&str) -> std::io::Result<Vec<u8>>,
     {
-        if self.rdp_password_file.is_empty() {
-            return Ok(());
+        if !self.rdp_password_file.is_empty() {
+            let raw = read_file(&self.rdp_password_file)
+                .map_err(|e| format!("read RDP_PASSWORD_FILE {:?}: {e}", self.rdp_password_file))?;
+            let text = String::from_utf8(raw).map_err(|e| {
+                format!(
+                    "RDP_PASSWORD_FILE {:?} is not valid UTF-8: {e}",
+                    self.rdp_password_file
+                )
+            })?;
+            self.rdp_password = text.trim_end_matches(['\r', '\n']).to_string();
         }
-        let raw = read_file(&self.rdp_password_file)
-            .map_err(|e| format!("read RDP_PASSWORD_FILE {:?}: {e}", self.rdp_password_file))?;
-        let text = String::from_utf8(raw).map_err(|e| {
-            format!(
-                "RDP_PASSWORD_FILE {:?} is not valid UTF-8: {e}",
-                self.rdp_password_file
-            )
-        })?;
-        self.rdp_password = text.trim_end_matches(['\r', '\n']).to_string();
+        if !self.viewonly_password_file.is_empty() {
+            let raw = read_file(&self.viewonly_password_file).map_err(|e| {
+                format!(
+                    "read SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE {:?}: {e}",
+                    self.viewonly_password_file
+                )
+            })?;
+            let text = String::from_utf8(raw).map_err(|e| {
+                format!(
+                    "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE {:?} is not valid UTF-8: {e}",
+                    self.viewonly_password_file
+                )
+            })?;
+            self.viewonly_password = text.trim_end_matches(['\r', '\n']).to_string();
+        }
         Ok(())
     }
 
@@ -533,8 +691,61 @@ impl Config {
         if self.wayland_socket.is_empty() {
             self.wayland_socket = "wayland-0".to_string();
         }
+        validate_file_transfer_dir(&self.file_transfer_dir)?;
         Ok(())
     }
+}
+
+fn parse_file_transfer_mode(raw: &str) -> Result<FileTransferMode, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" | "none" | "0" | "false" | "no" | "off" => Ok(FileTransferMode::None),
+        "upload" => Ok(FileTransferMode::Upload),
+        "download" => Ok(FileTransferMode::Download),
+        "upload,download" | "download,upload" | "both" | "all" | "1" | "true" | "yes" => {
+            Ok(FileTransferMode::Both)
+        }
+        other => Err(format!(
+            "ENABLE_FILE_TRANSFERS {other:?} must be none, upload, download, upload,download, or both"
+        )),
+    }
+}
+
+/// Strictly validates `FILE_TRANSFER_DIR` so FreeRDP `/drive:Selkies,...` and
+/// Selkies `SELKIES_FILE_MANAGER_PATH` can never expose `/` or escape via `..`.
+pub fn validate_file_transfer_dir(dir: &str) -> Result<(), String> {
+    if dir.is_empty() {
+        return Err("FILE_TRANSFER_DIR must not be empty".to_string());
+    }
+    if !dir.starts_with('/') {
+        return Err(format!(
+            "FILE_TRANSFER_DIR {dir:?} must be an absolute path"
+        ));
+    }
+    if dir.contains('\0') || dir.contains(',') {
+        return Err(format!(
+            "FILE_TRANSFER_DIR {dir:?} contains forbidden characters"
+        ));
+    }
+    let path = Path::new(dir);
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => {}
+            std::path::Component::ParentDir => {
+                return Err(format!("FILE_TRANSFER_DIR {dir:?} must not contain '..'"));
+            }
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::Prefix(_) => {
+                return Err(format!("FILE_TRANSFER_DIR {dir:?} has invalid prefix"));
+            }
+        }
+    }
+    if !has_normal {
+        return Err("FILE_TRANSFER_DIR must not be root '/'".to_string());
+    }
+    Ok(())
 }
 
 fn env_or<F: Fn(&str) -> String>(get: &F, key: &str, fallback: &str) -> String {
@@ -713,5 +924,92 @@ mod tests {
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("super-secret-value"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn stage2_feature_defaults_are_fail_closed_and_opt_ins_validate() {
+        let def =
+            Config::load_with_reader(map_env(&[("QMP_SOCKET", "/tmp/qmp.sock")]), |_| Ok(vec![]))
+                .unwrap();
+        assert_eq!(def.selkies_mode, SelkiesMode::WebSockets);
+        assert!(!def.enable_dual_mode);
+        assert!(!def.enable_shared);
+        assert!(!def.enable_collab);
+        assert!(def.viewonly_password.is_empty());
+        assert_eq!(def.file_transfers, FileTransferMode::None);
+        assert_eq!(def.file_transfer_dir, "/transfer");
+        assert!(!def.enable_microphone);
+        assert!(!def.enable_webcam);
+        assert!(!def.enable_printing);
+        assert!(!def.enable_multitouch);
+        assert!(!def.qemu_dbus_resize);
+        assert!(!def.qemu_dbus_clipboard);
+
+        // Opt-ins + viewonly password file redaction.
+        let enabled = Config::load_with_reader(
+            map_env(&[
+                ("BACKEND", "rdp"),
+                ("RDP_HOST", "vm-win"),
+                ("SELKIES_MODE", "webrtc"),
+                ("SELKIES_ENABLE_DUAL_MODE", "true"),
+                ("SELKIES_ENABLE_SHARED", "1"),
+                ("SELKIES_ENABLE_COLLAB", "yes"),
+                (
+                    "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE",
+                    "/run/secrets/vo",
+                ),
+                ("ENABLE_FILE_TRANSFERS", "upload,download"),
+                ("FILE_TRANSFER_DIR", "/transfer/win"),
+                ("ENABLE_MICROPHONE", "1"),
+                ("ENABLE_WEBCAM", "true"),
+                ("ENABLE_PRINTING", "1"),
+                ("ENABLE_MULTITOUCH", "1"),
+                ("QEMU_DBUS_RESIZE", "1"),
+                ("QEMU_DBUS_CLIPBOARD", "true"),
+            ]),
+            |p| {
+                assert_eq!(p, "/run/secrets/vo");
+                Ok(b"viewonly-secret-pw\n".to_vec())
+            },
+        )
+        .unwrap();
+        assert_eq!(enabled.selkies_mode, SelkiesMode::WebRtc);
+        assert!(enabled.enable_dual_mode);
+        assert!(enabled.enable_shared);
+        assert!(enabled.enable_collab);
+        assert_eq!(enabled.viewonly_password, "viewonly-secret-pw");
+        assert_eq!(enabled.file_transfers, FileTransferMode::Both);
+        assert_eq!(enabled.file_transfers.as_str(), "upload,download");
+        assert_eq!(enabled.file_transfer_dir, "/transfer/win");
+        assert!(enabled.enable_microphone);
+        assert!(enabled.enable_webcam);
+        assert!(enabled.enable_printing);
+        assert!(enabled.enable_multitouch);
+        assert!(enabled.qemu_dbus_resize);
+        assert!(enabled.qemu_dbus_clipboard);
+        let dbg = format!("{enabled:?}");
+        assert!(
+            !dbg.contains("viewonly-secret-pw"),
+            "Debug must redact viewonly_password"
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_file_transfer_dir() {
+        for bad in [
+            "/",
+            "///",
+            "/.",
+            "relative/path",
+            "/transfer/../etc",
+            "/a,b",
+        ] {
+            assert!(
+                validate_file_transfer_dir(bad).is_err(),
+                "expected FILE_TRANSFER_DIR {bad:?} to be rejected"
+            );
+        }
+        assert!(validate_file_transfer_dir("/transfer").is_ok());
+        assert!(validate_file_transfer_dir("/var/lib/selkies/transfer").is_ok());
     }
 }

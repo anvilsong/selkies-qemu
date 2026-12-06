@@ -28,13 +28,14 @@ use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 use crate::dbus::wire::{
-    DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_METHOD_CALL, DBusConn, DBusVal,
-    encode_get_all_interfaces_reply, unix_socketpair_handover,
+    DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_METHOD_CALL, DBusConn, DBusVal, DBusWriter,
+    enc_byte_array, encode_get_all_interfaces_reply, unix_socketpair_handover,
 };
 use crate::selkies::{PULSE_SINK_NAME, PULSE_SOCK};
 
 pub const DBUS_AUDIO_OBJ: &str = "/org/qemu/Display1/Audio";
 pub const DBUS_AUDIO_IFACE: &str = "org.qemu.Display1.Audio";
+pub const VIRTUAL_MIC_SOURCE: &str = "SelkiesVirtualMic";
 
 pub const PCM_SAMPLE_RATE: u32 = 48_000;
 pub const PCM_CHANNELS: u32 = 2;
@@ -42,6 +43,9 @@ pub const PCM_CHANNELS: u32 = 2;
 pub const PCM_FRAME_BYTES: usize = 4;
 /// Bounded queue depth between audio producer and `pacat`; drops oldest on overflow.
 pub const PCM_QUEUE_CAPACITY: usize = 8;
+/// Maximum buffered microphone bytes (~500 ms @ 48 kHz s16le stereo) in the
+/// non-blocking `AudioInListener` ring buffer.
+pub const MIC_RING_CAPACITY: usize = 48_000 * PCM_FRAME_BYTES / 2;
 
 /// Accumulates arbitrary PCM byte chunks and emits strictly 4-byte-aligned
 /// stereo `s16le` chunks.
@@ -146,6 +150,73 @@ impl PcmDropOldestQueue {
     }
 }
 
+/// Strictly non-blocking bounded byte ring buffer for `org.qemu.Display1.AudioInListener.Read`.
+///
+/// QEMU invokes `AudioInListener.Read(id, size)` synchronously inside its audio
+/// timer (`call_read_sync` in `audio/dbusaudio.c`). `drain_up_to` NEVER blocks:
+/// it immediately returns up to `max_bytes` currently queued PCM bytes (or an
+/// empty `Vec` on underrun).
+pub struct MicRingBuffer {
+    cap: usize,
+    buf: Mutex<VecDeque<u8>>,
+}
+
+impl MicRingBuffer {
+    pub fn new(cap: usize) -> Arc<Self> {
+        let aligned_cap = (cap.max(PCM_FRAME_BYTES) / PCM_FRAME_BYTES) * PCM_FRAME_BYTES;
+        Arc::new(Self {
+            cap: aligned_cap,
+            buf: Mutex::new(VecDeque::with_capacity(aligned_cap)),
+        })
+    }
+
+    /// Appends aligned PCM bytes, dropping the oldest bytes on overflow while
+    /// preserving `PCM_FRAME_BYTES` alignment.
+    pub fn push(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut g = self.buf.lock().unwrap();
+        if bytes.len() >= self.cap {
+            g.clear();
+            let keep_from = bytes.len() - self.cap;
+            let aligned_from =
+                keep_from + ((PCM_FRAME_BYTES - (keep_from % PCM_FRAME_BYTES)) % PCM_FRAME_BYTES);
+            g.extend(&bytes[aligned_from..]);
+            return;
+        }
+        let overflow = (g.len() + bytes.len()).saturating_sub(self.cap);
+        if overflow > 0 {
+            let drop_bytes = overflow.div_ceil(PCM_FRAME_BYTES) * PCM_FRAME_BYTES;
+            let drop_bytes = drop_bytes.min(g.len());
+            g.drain(..drop_bytes);
+        }
+        g.extend(bytes);
+    }
+
+    /// Immediately drains up to `max_bytes` from the ring buffer without blocking.
+    pub fn drain_up_to(&self, max_bytes: usize) -> Vec<u8> {
+        if max_bytes == 0 {
+            return Vec::new();
+        }
+        let mut g = self.buf.lock().unwrap();
+        let take = g.len().min(max_bytes);
+        g.drain(..take).collect()
+    }
+
+    pub fn clear(&self) {
+        self.buf.lock().unwrap().clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.lock().unwrap().is_empty()
+    }
+}
+
 /// Registers an `org.qemu.Display1.AudioOutListener` over the active QEMU D-Bus
 /// client connection and spawns its reader task feeding `queue`.
 ///
@@ -153,7 +224,7 @@ impl PcmDropOldestQueue {
 /// handed-over audio listener socket (use a short probe timeout like 500 ms in
 /// `QemuAudioMode::Auto` so VMs without `-audiodev dbus` fail fast).
 pub async fn try_register_dbus_audio(
-    client: Arc<AsyncMutex<DBusConn>>,
+    client: Arc<AsyncMutex<DBusWriter>>,
     keyring_dir: String,
     queue: Arc<PcmDropOldestQueue>,
     auth_timeout: Duration,
@@ -260,6 +331,222 @@ pub async fn try_register_dbus_audio(
     });
 
     Ok(handle)
+}
+
+/// Registers an `org.qemu.Display1.AudioInListener` over the active QEMU D-Bus
+/// client connection and spawns its non-blocking `Read(id, size) -> ay` server.
+pub async fn try_register_dbus_audio_in(
+    client: Arc<AsyncMutex<DBusWriter>>,
+    keyring_dir: String,
+    ring: Arc<MicRingBuffer>,
+    auth_timeout: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<JoinHandle<()>, String> {
+    let (our_audio_in, qemu_audio_in) = unix_socketpair_handover()?;
+    {
+        let mut c = client.lock().await;
+        c.call(
+            DBUS_AUDIO_OBJ,
+            DBUS_AUDIO_IFACE,
+            "RegisterInListener",
+            "h",
+            &[DBusVal::UnixFd(0)],
+            Some(qemu_audio_in.as_fd()),
+        )
+        .await?;
+    }
+
+    let mut listener = DBusConn::connect_with_timeouts(
+        our_audio_in,
+        false,
+        &keyring_dir,
+        auth_timeout,
+        crate::dbus::wire::DEFAULT_KEYRING_WAIT.min(auth_timeout),
+        crate::dbus::wire::DEFAULT_KEYRING_POLL,
+    )
+    .await?;
+    drop(qemu_audio_in);
+    info!("mic feeder: connected (org.qemu.Display1.AudioInListener)");
+
+    let handle = tokio::spawn(async move {
+        let mut enabled = true;
+        loop {
+            tokio::select! {
+                msg_res = listener.read_message() => {
+                    match msg_res {
+                        Ok(msg) => {
+                            if msg.msg_type != DBUS_TYPE_METHOD_CALL {
+                                continue;
+                            }
+                            match msg.member.as_str() {
+                                "GetAll" => {
+                                    if listener
+                                        .reply_method_return(
+                                            msg.serial,
+                                            "a{sv}",
+                                            &encode_get_all_interfaces_reply(&[]),
+                                        )
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                "Read" => {
+                                    // Read(id: t [0..8], size: t [8..16]) -> (data: ay)
+                                    // MUST NEVER BLOCK (QEMU calls call_read_sync on its audio timer).
+                                    let req_size = if msg.body.len() >= 16 {
+                                        u64::from_le_bytes(msg.body[8..16].try_into().unwrap())
+                                            .min(65_536) as usize
+                                    } else {
+                                        0
+                                    };
+                                    let pcm = if enabled {
+                                        ring.drain_up_to(req_size)
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let mut reply_body = Vec::with_capacity(4 + pcm.len());
+                                    enc_byte_array(&mut reply_body, &pcm, 0);
+                                    if listener
+                                        .reply_method_return(msg.serial, "ay", &reply_body)
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                "SetEnabled" => {
+                                    if msg.body.len() >= 12 {
+                                        enabled = u32::from_le_bytes(
+                                            msg.body[8..12].try_into().unwrap(),
+                                        ) != 0;
+                                        if !enabled {
+                                            ring.clear();
+                                        }
+                                    }
+                                    if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                                        let _ = listener.reply_method_return(msg.serial, "", &[]).await;
+                                    }
+                                }
+                                "Init" | "Fini" | "SetVolume" => {
+                                    if msg.member == "Fini" {
+                                        ring.clear();
+                                    }
+                                    if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                                        let _ = listener.reply_method_return(msg.serial, "", &[]).await;
+                                    }
+                                }
+                                _ => {
+                                    if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                                        let _ = listener.reply_method_return(msg.serial, "", &[]).await;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            debug!(err = %err, "dbus audio-in listener closed");
+                            return;
+                        }
+                    }
+                }
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(handle)
+}
+
+/// Builds the `parec` argv capturing 48 kHz `s16le` stereo PCM from
+/// `SelkiesVirtualMic` for `org.qemu.Display1.AudioInListener`.
+pub fn parec_mic_args() -> Vec<String> {
+    vec![
+        "--raw".to_string(),
+        "--format=s16le".to_string(),
+        format!("--rate={PCM_SAMPLE_RATE}"),
+        format!("--channels={PCM_CHANNELS}"),
+        format!("--device={VIRTUAL_MIC_SOURCE}"),
+        "--latency-msec=40".to_string(),
+        "--client-name=sq-mic".to_string(),
+        "--stream-name=browser-mic".to_string(),
+    ]
+}
+
+/// Captures microphone PCM from PulseAudio's `SelkiesVirtualMic` into `ring`
+/// for QEMU `AudioInListener.Read`.
+pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, mut shutdown: watch::Receiver<bool>) {
+    let mut buf = vec![0u8; 4096];
+    while !*shutdown.borrow() {
+        if !Path::new(PULSE_SOCK).exists() {
+            tokio::select! {
+                _ = sleep(Duration::from_millis(500)) => {}
+                _ = shutdown.changed() => return,
+            }
+            continue;
+        }
+
+        let mut child = match Command::new("parec")
+            .args(parec_mic_args())
+            .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                warn!(err = %err, "parec spawn failed — retrying");
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(2)) => {}
+                    _ = shutdown.changed() => return,
+                }
+                continue;
+            }
+        };
+
+        let Some(mut stdout) = child.stdout.take() else {
+            continue;
+        };
+
+        let mut aligner = FrameAligner::default();
+        loop {
+            tokio::select! {
+                res = stdout.read(&mut buf) => {
+                    match res {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Some(aligned) = aligner.push(&buf[..n]) {
+                                ring.push(&aligned);
+                            }
+                        }
+                        Err(err) => {
+                            warn!(err = %err, "parec read error — restarting");
+                            break;
+                        }
+                    }
+                }
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        let _ = child.kill().await;
+                        return;
+                    }
+                }
+            }
+        }
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(1)) => {}
+            _ = shutdown.changed() => return,
+        }
+    }
 }
 
 /// Reads raw 48 kHz `s16le` stereo PCM from `audio_socket` (e.g.
@@ -486,9 +773,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (client_end, server_end) = unix_socketpair().unwrap();
-        let client = Arc::new(AsyncMutex::new(DBusConn::from_authenticated_stream(
-            client_end,
-        )));
+        let (_client_reader, client_writer) =
+            DBusConn::from_authenticated_stream(client_end).into_split();
+        let client = Arc::new(AsyncMutex::new(client_writer));
         let mut qemu_display = DBusConn::from_authenticated_stream(server_end);
 
         let queue = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
@@ -569,5 +856,120 @@ mod tests {
 
         let _ = stop_tx.send(true);
         audio_handle.abort();
+    }
+
+    #[test]
+    fn mic_ring_buffer_is_non_blocking_and_preserves_alignment() {
+        let ring = MicRingBuffer::new(16);
+        assert_eq!(ring.drain_up_to(8), Vec::<u8>::new());
+        ring.push(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(ring.len(), 8);
+        assert_eq!(ring.drain_up_to(4), vec![1, 2, 3, 4]);
+        // Overflow drops oldest aligned frames so newest audio survives.
+        ring.push(&[
+            10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        ]);
+        assert_eq!(ring.len(), 16);
+        assert_eq!(
+            ring.drain_up_to(64),
+            vec![
+                10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25
+            ]
+        );
+        assert!(ring.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dbus_audio_in_listener_answers_read_synchronously_without_blocking() {
+        use crate::dbus::wire::{
+            DBUS_TYPE_METHOD_RETURN, enc_basic, parse_dbus_byte_array, unix_socketpair,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client_end, server_end) = unix_socketpair().unwrap();
+        let (_client_reader, client_writer) =
+            DBusConn::from_authenticated_stream(client_end).into_split();
+        let client = Arc::new(AsyncMutex::new(client_writer));
+        let mut qemu_display = DBusConn::from_authenticated_stream(server_end);
+
+        let ring = MicRingBuffer::new(MIC_RING_CAPACITY);
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let ring_c = Arc::clone(&ring);
+        let reg_task = tokio::spawn(async move {
+            try_register_dbus_audio_in(
+                client,
+                String::new(),
+                ring_c,
+                Duration::from_secs(5),
+                stop_rx,
+            )
+            .await
+        });
+
+        let reg_msg = qemu_display.read_message().await.unwrap();
+        assert_eq!(reg_msg.path, DBUS_AUDIO_OBJ);
+        assert_eq!(reg_msg.iface, DBUS_AUDIO_IFACE);
+        assert_eq!(reg_msg.member, "RegisterInListener");
+        assert_eq!(reg_msg.fds.len(), 1);
+
+        let std_audio =
+            std::os::unix::net::UnixStream::from(reg_msg.fds.into_iter().next().unwrap());
+        std_audio.set_nonblocking(true).unwrap();
+        let mut qemu_audio_raw = UnixStream::from_std(std_audio).unwrap();
+        let mut buf = vec![0u8; 128];
+        let n1 = qemu_audio_raw.read(&mut buf).await.unwrap();
+        assert!(n1 > 0 && buf[..n1].ends_with(b"\r\n"));
+        qemu_audio_raw
+            .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
+            .await
+            .unwrap();
+        let n2 = qemu_audio_raw.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n2], b"BEGIN\r\n");
+
+        let audio_in_handle = reg_task.await.unwrap().expect("audio-in registered");
+        let mut qemu_in = DBusConn::from_authenticated_stream(qemu_audio_raw);
+
+        // 1. Underrun Read(id=1, size=64) MUST return immediately with empty ay (never block!).
+        let mut body = Vec::new();
+        enc_basic(&mut body, &DBusVal::Uint64(1), 0);
+        enc_basic(&mut body, &DBusVal::Uint64(64), 0);
+        qemu_in
+            .call_raw(
+                "/org/qemu/Display1/AudioInListener",
+                "org.qemu.Display1.AudioInListener",
+                "Read",
+                "tt",
+                &body,
+                None,
+            )
+            .await
+            .unwrap();
+        let empty_reply = qemu_in.read_message().await.unwrap();
+        assert_eq!(empty_reply.msg_type, DBUS_TYPE_METHOD_RETURN);
+        assert_eq!(empty_reply.signature, "ay");
+        let (bytes, _) = parse_dbus_byte_array(&empty_reply.body, 0).unwrap();
+        assert!(bytes.is_empty());
+
+        // 2. Push 8 bytes into ring -> Read(id=1, size=64) returns exact 8 PCM bytes.
+        let sample = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        ring.push(&sample);
+        qemu_in
+            .call_raw(
+                "/org/qemu/Display1/AudioInListener",
+                "org.qemu.Display1.AudioInListener",
+                "Read",
+                "tt",
+                &body,
+                None,
+            )
+            .await
+            .unwrap();
+        let pcm_reply = qemu_in.read_message().await.unwrap();
+        let (got, _) = parse_dbus_byte_array(&pcm_reply.body, 0).unwrap();
+        assert_eq!(got, &sample);
+
+        let _ = stop_tx.send(true);
+        audio_in_handle.abort();
     }
 }

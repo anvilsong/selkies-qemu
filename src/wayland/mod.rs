@@ -2,9 +2,10 @@
 //! embedded Smithay compositor (zero `Xvfb`, zero X11, zero `libwayland-dev`).
 //!
 //! Bridges `DisplayEvent` (QEMU `ScanoutMap` zero-copy `memfd`, inline fallback,
-//! DMA-BUF, hardware cursor) to `wl_surface` / `xdg_toplevel`, and relays
+//! DMA-BUF, hardware cursor) to `wl_surface` / `xdg_toplevel`, relays
 //! `wl_seat` keyboard (raw Linux evdev keycodes, no X11 `+8` offset), pointer,
-//! scroll, and resize events back as `InputEvent`.
+//! scroll, multi-touch (`wl_touch`), and resize events back as `InputEvent`,
+//! and optionally bridges UTF-8 text clipboard via `ext_data_control_manager_v1`.
 
 pub mod seat;
 pub mod surface;
@@ -24,16 +25,18 @@ use wayland_client::backend::WaylandError;
 
 use crate::config::Config;
 use crate::selkies::{sleep_or_shutdown, wayland_socket_path};
-use crate::types::{DisplayEvent, InputEvent};
+use crate::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, InputEvent};
 use crate::wayland::surface::WaylandState;
 
 /// Connects to Selkies' embedded Smithay Wayland socket and runs the
-/// bidirectional display/input loop until `shutdown` triggers or `display_rx`
-/// closes. Automatically reconnects if the compositor restarts.
+/// bidirectional display, input, and optional clipboard loop until `shutdown`
+/// triggers or `display_rx` closes. Automatically reconnects if the compositor
+/// restarts.
 pub async fn run_wayland_client(
     cfg: &Config,
     mut display_rx: mpsc::Receiver<DisplayEvent>,
     input_tx: mpsc::Sender<InputEvent>,
+    mut clipboard: Option<ClipboardEndpoints>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let sock_path = wayland_socket_path(cfg);
@@ -59,7 +62,16 @@ pub async fn run_wayland_client(
         let conn = Connection::from_socket(stream)
             .map_err(|e| format!("wayland Connection::from_socket: {e}"))?;
 
-        match run_session(cfg, conn, &mut display_rx, &input_tx, &mut shutdown).await {
+        match run_session(
+            cfg,
+            conn,
+            &mut display_rx,
+            &input_tx,
+            &mut clipboard,
+            &mut shutdown,
+        )
+        .await
+        {
             Ok(SessionExit::Shutdown) => return Ok(()),
             Ok(SessionExit::ChannelClosed) => {
                 let _ = input_tx.try_send(InputEvent::ReleaseAll);
@@ -128,21 +140,33 @@ async fn wait_and_connect(
     }
 }
 
+async fn recv_guest_clipboard(
+    clipboard: &mut Option<ClipboardEndpoints>,
+) -> Option<ClipboardEvent> {
+    match clipboard {
+        Some(ep) => ep.from_guest.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_session(
     cfg: &Config,
     conn: Connection,
     display_rx: &mut mpsc::Receiver<DisplayEvent>,
     input_tx: &mpsc::Sender<InputEvent>,
+    clipboard: &mut Option<ClipboardEndpoints>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<SessionExit, String> {
     let mut event_queue = conn.new_event_queue::<WaylandState>();
     let qh = event_queue.handle();
 
+    let clip_tx = clipboard.as_ref().map(|ep| ep.to_guest.clone());
     let mut state = WaylandState::new(
         cfg.display_width,
         cfg.display_height,
         cfg.enable_hw_cursor,
         input_tx.clone(),
+        clip_tx,
     );
 
     let display = conn.display();
@@ -160,8 +184,7 @@ async fn run_session(
         .roundtrip(&mut state)
         .map_err(|e| format!("wayland toplevel configure roundtrip: {e}"))?;
 
-    // If seat was bound on roundtrip 1 and capabilities arrived on roundtrip 2,
-    // flush any newly created pointer/keyboard objects cleanly.
+    // Flush any newly created pointer/keyboard/touch/data-control objects cleanly.
     conn.flush()
         .map_err(|e| format!("wayland flush after init: {e}"))?;
 
@@ -173,6 +196,7 @@ async fn run_session(
         configured = state.configured,
         dmabuf = state.has_dmabuf(),
         fractional_scale = state.has_fractional_scale(),
+        data_control = state.has_data_control(),
         hw_cursor = cfg.enable_hw_cursor,
         "wayland smithay connected"
     );
@@ -235,6 +259,19 @@ async fn run_session(
                     }
                     None => {
                         return Ok(SessionExit::ChannelClosed);
+                    }
+                }
+            }
+            maybe_clip = recv_guest_clipboard(clipboard) => {
+                drop(read_guard);
+                match maybe_clip {
+                    Some(clip_ev) => {
+                        state.handle_guest_clipboard_event(clip_ev, &qh);
+                        conn.flush().map_err(|e| format!("wayland flush after clipboard event: {e}"))?;
+                    }
+                    None => {
+                        // Guest clipboard sender closed; stop polling it.
+                        *clipboard = None;
                     }
                 }
             }

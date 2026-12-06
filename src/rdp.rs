@@ -1,20 +1,24 @@
 //! FreeRDP 3.x backend (`BACKEND=rdp`): supervises `xfreerdp3` (XLibre `Xvfb`,
 //! default) or `wlfreerdp3` (`selkies --wayland` Smithay compositor) with
-//! `/from-stdin` password piping, dynamic resolution, clipboard, and PulseAudio
-//! `rdpsnd` audio forwarding.
+//! `/from-stdin` password piping, dynamic resolution, clipboard, PulseAudio
+//! `rdpsnd` audio forwarding, and opt-in Files (`/drive:`), Microphone
+//! (`/microphone:`), Webcam (`/dvc:rdpecam` + `selkies_v4l2_interposer.so`),
+//! Printing (`/printer:Selkies` + bundled CUPS), and Multi-Touch (`+multitouch`).
 //!
 //! Security & FreeRDP 3.x invariants:
 //! - Passwords are ALWAYS piped over child stdin via `/from-stdin`, NEVER
 //!   passed via `/p:` in argv, and the FreeRDP command line is never logged.
 //! - FreeRDP 3.x trap switches without `+/-` semantics (`-microphone`, `-usb`,
-//!   `-printer`, `-drives`, `-home-drive`) are omitted so those channels remain
-//!   disabled.
+//!   `-printer`, `-drives`, `-home-drive`) are omitted so disabled channels stay
+//!   strictly disabled.
+//! - `+drives` and `+home-drive` are NEVER passed; file redirection uses only
+//!   `/drive:Selkies,<file_transfer_dir>` confined to a validated directory.
 //! - `+async-update` and `+async-channels` are omitted to avoid FreeRDP 3.x
 //!   update-loop deadlocks.
 
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -23,13 +27,15 @@ use tracing::{info, warn};
 
 use crate::config::{Config, RdpCertMode, RdpDisplayServer, RdpGfxMode};
 use crate::selkies::{
-    PULSE_SINK_NAME, PULSE_SOCK, display_unix_socket, read_tail_ring, sleep_or_shutdown,
-    wait_pulse_ready, wait_shutdown, wayland_socket_path,
+    PULSE_MIC_SOURCE_NAME, PULSE_SINK_NAME, PULSE_SOCK, SELKIES_V4L2_INTERPOSER, cups_socket_path,
+    display_unix_socket, read_tail_ring, sleep_or_shutdown, wait_pulse_ready, wait_shutdown,
+    wayland_socket_path,
 };
 
 /// Supervises `xfreerdp3` or `wlfreerdp3` for the lifetime of `shutdown`,
-/// waiting for the display server socket and PulseAudio readiness before the
-/// initial spawn, then respawning with a 2 s backoff on exit.
+/// waiting for the display server socket, PulseAudio readiness, and optional
+/// bundled CUPS socket before the initial spawn, then respawning with a 2 s
+/// backoff on exit.
 pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> Result<(), String> {
     let display_sock = match cfg.rdp_display_server {
         RdpDisplayServer::X11 => display_unix_socket(&cfg.display_num),
@@ -49,31 +55,54 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
         warn!(
             target: "rdp",
             err = %e,
-            "pulseaudio not ready before FreeRDP; sound channel may fail"
+            "pulseaudio not ready before FreeRDP; sound/mic channels may fail"
         );
     }
 
+    if cfg.enable_printing {
+        let cups_sock = cups_socket_path(cfg);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cups_sock.exists() && Instant::now() < deadline {
+            if !sleep_or_shutdown(Duration::from_millis(200), &mut shutdown).await {
+                return Ok(());
+            }
+        }
+        if !cups_sock.exists() {
+            warn!(
+                target: "rdp",
+                sock = %cups_sock.display(),
+                "bundled Selkies CUPS socket not yet ready before FreeRDP; printer redirection may retry"
+            );
+        }
+    }
+
     let bin = resolve_freerdp_bin(cfg.rdp_display_server);
+    let interposer_exists = cfg.enable_webcam && Path::new(SELKIES_V4L2_INTERPOSER).is_file();
+    if cfg.enable_webcam && !interposer_exists {
+        warn!(
+            target: "rdp",
+            path = SELKIES_V4L2_INTERPOSER,
+            "ENABLE_WEBCAM set but selkies_v4l2_interposer.so not found; skipping LD_PRELOAD"
+        );
+    }
 
     while !*shutdown.borrow() {
         let args = rdp_full_args(cfg);
+        let existing_preload = std::env::var("LD_PRELOAD").ok();
+        let extra_env = rdp_extra_env(cfg, existing_preload.as_deref(), interposer_exists);
+
         let mut cmd = Command::new(&bin);
         cmd.args(&args)
-            .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        match cfg.rdp_display_server {
-            RdpDisplayServer::X11 => {
-                cmd.env("DISPLAY", &cfg.display_num);
-            }
-            RdpDisplayServer::Wayland => {
-                cmd.env_remove("DISPLAY")
-                    .env("XDG_RUNTIME_DIR", &cfg.wayland_runtime_dir)
-                    .env("WAYLAND_DISPLAY", &cfg.wayland_socket);
-            }
+        if cfg.rdp_display_server == RdpDisplayServer::Wayland {
+            cmd.env_remove("DISPLAY");
+        }
+        for (k, v) in &extra_env {
+            cmd.env(k, v);
         }
 
         info!(
@@ -85,6 +114,12 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
             size = %cfg.size(),
             gfx = cfg.rdp_gfx_mode.as_str(),
             cert = cfg.rdp_cert_mode.as_str(),
+            files = cfg.file_transfers.is_enabled(),
+            mic = cfg.enable_microphone,
+            webcam = cfg.enable_webcam,
+            v4l2_preload = interposer_exists,
+            printing = cfg.enable_printing,
+            multitouch = cfg.enable_multitouch,
             "freerdp spawn"
         );
 
@@ -147,6 +182,57 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
     Ok(())
 }
 
+/// Builds the additional environment variables applied to the FreeRDP child.
+pub(crate) fn rdp_extra_env(
+    cfg: &Config,
+    existing_ld_preload: Option<&str>,
+    interposer_exists: bool,
+) -> Vec<(String, String)> {
+    let mut env = vec![("PULSE_SERVER".to_string(), format!("unix:{PULSE_SOCK}"))];
+
+    match cfg.rdp_display_server {
+        RdpDisplayServer::X11 => {
+            env.push(("DISPLAY".to_string(), cfg.display_num.clone()));
+            if cfg.enable_printing || cfg.enable_webcam {
+                env.push((
+                    "XDG_RUNTIME_DIR".to_string(),
+                    cfg.wayland_runtime_dir.clone(),
+                ));
+            }
+        }
+        RdpDisplayServer::Wayland => {
+            env.push((
+                "XDG_RUNTIME_DIR".to_string(),
+                cfg.wayland_runtime_dir.clone(),
+            ));
+            env.push(("WAYLAND_DISPLAY".to_string(), cfg.wayland_socket.clone()));
+        }
+    }
+
+    if cfg.enable_printing {
+        env.push((
+            "CUPS_SERVER".to_string(),
+            cups_socket_path(cfg).to_string_lossy().into_owned(),
+        ));
+    }
+
+    if cfg.enable_webcam && interposer_exists {
+        let preload = match existing_ld_preload.map(str::trim) {
+            Some(existing) if !existing.is_empty() => {
+                if existing.split(':').any(|p| p == SELKIES_V4L2_INTERPOSER) {
+                    existing.to_string()
+                } else {
+                    format!("{SELKIES_V4L2_INTERPOSER}:{existing}")
+                }
+            }
+            _ => SELKIES_V4L2_INTERPOSER.to_string(),
+        };
+        env.push(("LD_PRELOAD".to_string(), preload));
+    }
+
+    env
+}
+
 pub(crate) fn resolve_freerdp_bin(display_server: RdpDisplayServer) -> String {
     let candidates: &[&str] = match display_server {
         RdpDisplayServer::X11 => &["xfreerdp3", "xfreerdp"],
@@ -183,6 +269,7 @@ pub(crate) fn rdp_full_args(cfg: &Config) -> Vec<String> {
     let mut args = rdp_base_args(cfg);
     args.extend(rdp_gfx_args(cfg.rdp_gfx_mode));
     args.extend(rdp_sound_args());
+    args.extend(rdp_feature_args(cfg));
     args
 }
 
@@ -226,6 +313,31 @@ pub(crate) fn rdp_sound_args() -> Vec<String> {
         format!("/sound:sys:pulse,dev:{PULSE_SINK_NAME},format:1,quality:high,latency:30"),
         "/log-filters:com.freerdp.channels.rdpsnd:DEBUG".to_string(),
     ]
+}
+
+pub(crate) fn rdp_feature_args(cfg: &Config) -> Vec<String> {
+    let mut args = Vec::new();
+    if cfg.file_transfers.is_enabled() {
+        args.push(format!("/drive:Selkies,{}", cfg.file_transfer_dir));
+    }
+    if cfg.enable_microphone {
+        args.push(format!(
+            "/microphone:sys:pulse,dev:{PULSE_MIC_SOURCE_NAME},format:1,rate:24000,channel:1"
+        ));
+    }
+    if cfg.enable_webcam {
+        args.push("/dvc:rdpecam".to_string());
+    }
+    if cfg.enable_printing {
+        // Use Windows' in-box "Microsoft IPP Class Driver" so Windows emits
+        // native application/pdf over RDP directly into Selkies' bundled CUPS
+        // PDF queue with zero Save-As prompt and zero extra PostScript filters.
+        args.push("/printer:Selkies,Microsoft IPP Class Driver".to_string());
+    }
+    if cfg.enable_multitouch {
+        args.push("+multitouch".to_string());
+    }
+    args
 }
 
 #[cfg(test)]
@@ -278,14 +390,72 @@ mod tests {
             "-printer",
             "-drives",
             "-home-drive",
+            "+drives",
+            "+home-drive",
             "+async-update",
             "+async-channels",
+            "/drive:",
+            "/microphone:",
+            "/dvc:rdpecam",
+            "/printer:",
+            "+multitouch",
         ] {
             assert!(
                 !args.iter().any(|a| a.contains(forbidden)),
                 "forbidden arg {forbidden:?} found in {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn rdp_opt_in_features_and_env_wiring() {
+        let cfg = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("RDP_PASSWORD", "hidden-secret"),
+            ("ENABLE_FILE_TRANSFERS", "upload,download"),
+            ("FILE_TRANSFER_DIR", "/transfer"),
+            ("ENABLE_MICROPHONE", "1"),
+            ("ENABLE_WEBCAM", "1"),
+            ("ENABLE_PRINTING", "1"),
+            ("ENABLE_MULTITOUCH", "1"),
+        ]);
+        let args = rdp_full_args(&cfg);
+        assert!(args.iter().any(|a| a == "/drive:Selkies,/transfer"));
+        assert!(args.iter().any(|a| {
+            a == "/microphone:sys:pulse,dev:SelkiesVirtualMic,format:1,rate:24000,channel:1"
+        }));
+        assert!(args.iter().any(|a| a == "/dvc:rdpecam"));
+        assert!(
+            args.iter()
+                .any(|a| a == "/printer:Selkies,Microsoft IPP Class Driver")
+        );
+        assert!(args.iter().any(|a| a == "+multitouch"));
+        assert!(!args.iter().any(|a| a.contains("/p:")));
+        assert!(!args.iter().any(|a| a.contains("hidden-secret")));
+        assert!(!args.iter().any(|a| a == "+drives" || a == "+home-drive"));
+
+        // When interposer exists and LD_PRELOAD already has another library, prepend cleanly.
+        let env_with: HashMap<String, String> = rdp_extra_env(&cfg, Some("/lib/other.so"), true)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            env_with.get("CUPS_SERVER").map(String::as_str),
+            Some("/tmp/selkies-runtime/selkies-cups/cups.sock")
+        );
+        assert_eq!(
+            env_with.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some("/tmp/selkies-runtime")
+        );
+        assert_eq!(
+            env_with.get("LD_PRELOAD").map(String::as_str),
+            Some("/opt/selkies/lib/selkies/preload/selkies_v4l2_interposer.so:/lib/other.so")
+        );
+
+        // When interposer is missing, LD_PRELOAD must NOT be set.
+        let env_without: HashMap<String, String> =
+            rdp_extra_env(&cfg, None, false).into_iter().collect();
+        assert!(!env_without.contains_key("LD_PRELOAD"));
     }
 
     #[test]

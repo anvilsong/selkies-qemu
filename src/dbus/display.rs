@@ -20,10 +20,13 @@ use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, QemuAudioMode};
-use crate::dbus::audio::{PcmDropOldestQueue, try_register_dbus_audio};
+use crate::dbus::audio::{
+    MicRingBuffer, PcmDropOldestQueue, try_register_dbus_audio, try_register_dbus_audio_in,
+};
+use crate::dbus::clipboard::DBusClipboard;
 use crate::dbus::wire::{
     DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_ERROR, DBUS_TYPE_METHOD_CALL, DBusConn, DBusMessage,
-    DBusVal, align, encode_get_all_interfaces_reply, encode_ui_info_dict,
+    DBusVal, DBusWriter, align, encode_get_all_interfaces_reply, encode_ui_info_dict,
     encode_variant_string_array, parse_dbus_string, unix_socketpair_handover,
 };
 use crate::keymap::{
@@ -34,16 +37,25 @@ use crate::qmp::{
     DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP, DEFAULT_BQL_BREATHING_GAP, QmpClient,
     RefreshPumpGate, run_audio_safe_pump,
 };
-use crate::types::{DisplayEvent, InputEvent, ViewerCountFn, is_native_xrgb_pixman};
+use crate::types::{
+    ClipboardEvent, DisplayEvent, InputEvent, TouchKind, ViewerCountFn, is_native_xrgb_pixman,
+};
 
 pub const DBUS_CONSOLE_OBJ: &str = "/org/qemu/Display1/Console_0";
 pub const DBUS_CONSOLE_IFACE: &str = "org.qemu.Display1.Console";
 pub const DBUS_KEYBOARD_IFACE: &str = "org.qemu.Display1.Keyboard";
 pub const DBUS_MOUSE_IFACE: &str = "org.qemu.Display1.Mouse";
+pub const DBUS_MULTITOUCH_IFACE: &str = "org.qemu.Display1.MultiTouch";
 pub const DBUS_UIINFO_IFACE: &str = "org.qemu.Display1.UIInfo";
 pub const DBUS_LISTENER_IFACE: &str = "org.qemu.Display1.Listener";
 pub const DBUS_LISTENER_UNIX_MAP_IFACE: &str = "org.qemu.Display1.Listener.Unix.Map";
 pub const DBUS_LISTENER_DMABUF2_IFACE: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
+
+/// Optional bidirectional clipboard channels owned by the D-Bus side of the bridge.
+pub struct DbusClipboardChannels {
+    pub from_wayland: mpsc::Receiver<ClipboardEvent>,
+    pub to_wayland: mpsc::Sender<ClipboardEvent>,
+}
 
 /// Minimum spacing between HID keyboard events to avoid overflowing QEMU's
 /// 16-entry USB HID keyboard queue.
@@ -52,7 +64,7 @@ pub const HID_KEY_GAP: Duration = Duration::from_millis(2);
 /// Tracks active keyboard/pointer state for `ReleaseAll` on disconnect and
 /// scales Wayland surface coordinates into QEMU guest scanout dimensions.
 pub struct DBusInputState {
-    client: Arc<Mutex<DBusConn>>,
+    client: Arc<Mutex<DBusWriter>>,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<u32>,
     last_key_at: Option<Instant>,
@@ -65,7 +77,7 @@ pub struct DBusInputState {
 
 impl DBusInputState {
     pub fn new(
-        client: Arc<Mutex<DBusConn>>,
+        client: Arc<Mutex<DBusWriter>>,
         guest_w: Arc<AtomicU32>,
         guest_h: Arc<AtomicU32>,
     ) -> Self {
@@ -215,6 +227,31 @@ impl DBusInputState {
                 }
                 Ok(kicked)
             }
+            InputEvent::Touch {
+                kind,
+                slot,
+                x,
+                y,
+                surface_w,
+                surface_h,
+            } => {
+                let (gx, gy) = self.scale_pointer_f64(x, y, surface_w, surface_h);
+                let mut c = self.client.lock().await;
+                c.call_no_reply(
+                    DBUS_CONSOLE_OBJ,
+                    DBUS_MULTITOUCH_IFACE,
+                    "SendEvent",
+                    "utdd",
+                    &[
+                        DBusVal::Uint32(kind.as_u32()),
+                        DBusVal::Uint64(slot),
+                        DBusVal::Double(gx),
+                        DBusVal::Double(gy),
+                    ],
+                )
+                .await?;
+                Ok(!matches!(kind, TouchKind::End | TouchKind::Cancel))
+            }
             InputEvent::Resize {
                 width,
                 height,
@@ -256,11 +293,11 @@ impl DBusInputState {
         }
     }
 
-    fn scale_pointer(&self, x: f64, y: f64, surface_w: u32, surface_h: u32) -> (u32, u32) {
+    fn scale_pointer_f64(&self, x: f64, y: f64, surface_w: u32, surface_h: u32) -> (f64, f64) {
         let gw = self.guest_w.load(Ordering::Relaxed);
         let gh = self.guest_h.load(Ordering::Relaxed);
         if gw == 0 || gh == 0 {
-            return (x.max(0.0).round() as u32, y.max(0.0).round() as u32);
+            return (x.max(0.0), y.max(0.0));
         }
         let sx = if surface_w > 0 && surface_w != gw {
             x * (gw as f64) / (surface_w as f64)
@@ -272,9 +309,15 @@ impl DBusInputState {
         } else {
             y
         };
-        let cx = sx.clamp(0.0, (gw.saturating_sub(1)) as f64).round() as u32;
-        let cy = sy.clamp(0.0, (gh.saturating_sub(1)) as f64).round() as u32;
-        (cx, cy)
+        (
+            sx.clamp(0.0, (gw.saturating_sub(1)) as f64),
+            sy.clamp(0.0, (gh.saturating_sub(1)) as f64),
+        )
+    }
+
+    fn scale_pointer(&self, x: f64, y: f64, surface_w: u32, surface_h: u32) -> (u32, u32) {
+        let (sx, sy) = self.scale_pointer_f64(x, y, surface_w, surface_h);
+        (sx.round() as u32, sy.round() as u32)
     }
 
     /// Releases every tracked held key and mouse button so a viewer/Wayland
@@ -325,11 +368,14 @@ impl DBusInputState {
 }
 
 /// Runs the resilient QEMU D-Bus display capture + input loop until `shutdown`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_dbus_display_loop(
     cfg: Config,
     display_tx: mpsc::Sender<DisplayEvent>,
     mut input_rx: mpsc::Receiver<InputEvent>,
     audio_queue: Option<Arc<PcmDropOldestQueue>>,
+    mic_ring: Option<Arc<MicRingBuffer>>,
+    mut clipboard: Option<DbusClipboardChannels>,
     viewers: ViewerCountFn,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -341,6 +387,8 @@ pub async fn run_dbus_display_loop(
             &display_tx,
             &mut input_rx,
             audio_queue.as_ref(),
+            mic_ring.as_ref(),
+            clipboard.as_mut(),
             Arc::clone(&viewers),
             shutdown.clone(),
         )
@@ -373,11 +421,14 @@ pub async fn run_dbus_display_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_dbus_session(
     cfg: &Config,
     display_tx: &mpsc::Sender<DisplayEvent>,
     input_rx: &mut mpsc::Receiver<InputEvent>,
     audio_queue: Option<&Arc<PcmDropOldestQueue>>,
+    mic_ring: Option<&Arc<MicRingBuffer>>,
+    mut clipboard: Option<&mut DbusClipboardChannels>,
     viewers: ViewerCountFn,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -414,19 +465,22 @@ async fn run_dbus_session(
         qmp.ensure_xhci_tablet().await;
     }
 
-    let client = Arc::new(Mutex::new(client));
+    let (mut client_reader, client_writer) = client.into_split();
+    let client = Arc::new(Mutex::new(client_writer));
 
     info!(qmp = %cfg.qmp_socket, "dbus capture connected");
 
-    // 4. Optional native QEMU D-Bus audio listener (-audiodev dbus).
+    // 4. Optional native QEMU D-Bus audio listeners (-audiodev dbus).
     // Probed asynchronously AFTER `dbus capture connected` with a short 500 ms
     // timeout in Auto mode so VMs without `-audiodev dbus` add 0 ms to startup.
     let (session_stop_tx, session_stop_rx) = watch::channel(false);
-    let audio_task = if let Some(q) = audio_queue
+    let mut bg_tasks = Vec::new();
+    if let Some(q) = audio_queue
         && matches!(
             cfg.qemu_audio_mode,
             QemuAudioMode::Auto | QemuAudioMode::Dbus
-        ) {
+        )
+    {
         let client_a = Arc::clone(&client);
         let keyring_a = cfg.dbus_keyring_dir.clone();
         let q_a = Arc::clone(q);
@@ -437,7 +491,7 @@ async fn run_dbus_session(
         } else {
             Duration::from_secs(5)
         };
-        Some(tokio::spawn(async move {
+        bg_tasks.push(tokio::spawn(async move {
             match try_register_dbus_audio(client_a, keyring_a, q_a, probe_timeout, stop_a).await {
                 Ok(inner) => {
                     let _ = inner.await;
@@ -450,7 +504,49 @@ async fn run_dbus_session(
                     }
                 }
             }
-        }))
+        }));
+    }
+
+    if cfg.enable_microphone
+        && let Some(ring) = mic_ring
+        && matches!(
+            cfg.qemu_audio_mode,
+            QemuAudioMode::Auto | QemuAudioMode::Dbus
+        )
+    {
+        let client_m = Arc::clone(&client);
+        let keyring_m = cfg.dbus_keyring_dir.clone();
+        let ring_m = Arc::clone(ring);
+        let mode_m = cfg.qemu_audio_mode;
+        let stop_m = session_stop_rx.clone();
+        let probe_timeout = if mode_m == QemuAudioMode::Auto {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(5)
+        };
+        bg_tasks.push(tokio::spawn(async move {
+            match try_register_dbus_audio_in(client_m, keyring_m, ring_m, probe_timeout, stop_m)
+                .await
+            {
+                Ok(inner) => {
+                    let _ = inner.await;
+                }
+                Err(err) => {
+                    debug!(err = %err, "qemu -audiodev dbus AudioInListener not exported");
+                }
+            }
+        }));
+    }
+
+    // Optional QEMU D-Bus clipboard state machine (zero overhead when disabled).
+    let mut clip_state = if cfg.qemu_dbus_clipboard
+        && let Some(ch) = clipboard.as_ref()
+    {
+        let mut st = DBusClipboard::new(Arc::clone(&client), ch.to_wayland.clone());
+        if let Err(err) = st.register().await {
+            debug!(err = %err, "qemu dbus clipboard register failed");
+        }
+        Some(st)
     } else {
         None
     };
@@ -510,6 +606,31 @@ async fn run_dbus_session(
                     None => break Ok(()),
                 }
             }
+            clip_msg = client_reader.read_message(), if clip_state.is_some() => {
+                match clip_msg {
+                    Ok(msg) => {
+                        if let Some(ref mut st) = clip_state
+                            && let Err(err) = st.handle_dbus_message(msg).await
+                        {
+                            debug!(err = %err, "dbus clipboard dispatch failed");
+                        }
+                    }
+                    Err(err) => break Err(format!("dbus client read: {err}")),
+                }
+            }
+            wl_clip = async {
+                match clipboard.as_mut() {
+                    Some(ch) => ch.from_wayland.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if clip_state.is_some() => {
+                if let Some(ev) = wl_clip
+                    && let Some(ref mut st) = clip_state
+                    && let Err(err) = st.handle_wayland_event(ev).await
+                {
+                    debug!(err = %err, "dbus clipboard wayland->qemu failed");
+                }
+            }
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     break Ok(());
@@ -522,7 +643,7 @@ async fn run_dbus_session(
     gate.stop();
     let _ = session_stop_tx.send(true);
     pump_task.abort();
-    if let Some(h) = audio_task {
+    for h in bg_tasks {
         h.abort();
     }
     res
@@ -1216,9 +1337,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn input_state_handles_key_wheel_resize_and_release_all() {
+    async fn input_state_handles_key_wheel_touch_resize_and_release_all() {
         let (a, b) = unix_socketpair().unwrap();
-        let client = Arc::new(Mutex::new(DBusConn::from_authenticated_stream(a)));
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let client = Arc::new(Mutex::new(writer));
         let mut qemu = DBusConn::from_authenticated_stream(b);
 
         let gw = Arc::new(AtomicU32::new(1920));
@@ -1261,6 +1383,37 @@ mod tests {
                 QEMU_BTN_WHEEL_UP
             );
         }
+
+        // Touch Begin at half-size surface -> scaled to 1920x1080 guest pixels!
+        assert!(
+            state
+                .handle_event(InputEvent::Touch {
+                    kind: TouchKind::Begin,
+                    slot: 3,
+                    x: 480.0,
+                    y: 270.0,
+                    surface_w: 960,
+                    surface_h: 540,
+                })
+                .await
+                .unwrap()
+        );
+        let mt = qemu.read_message().await.unwrap();
+        assert_eq!(mt.iface, DBUS_MULTITOUCH_IFACE);
+        assert_eq!(mt.member, "SendEvent");
+        assert_eq!(mt.signature, "utdd");
+        // u32 kind at [0..4], 4-byte align pad [4..8], u64 slot [8..16], f64 x [16..24], f64 y [24..32]
+        assert_eq!(mt.body.len(), 32);
+        assert_eq!(u32::from_le_bytes(mt.body[0..4].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(mt.body[8..16].try_into().unwrap()), 3);
+        assert_eq!(
+            f64::from_le_bytes(mt.body[16..24].try_into().unwrap()),
+            960.0
+        );
+        assert_eq!(
+            f64::from_le_bytes(mt.body[24..32].try_into().unwrap()),
+            540.0
+        );
 
         // Resize -> sends SetUIInfo + UIInfo.Apply
         assert!(

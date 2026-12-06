@@ -16,6 +16,7 @@ use std::io::{IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustix::net::{
@@ -57,6 +58,7 @@ pub enum DBusVal<'a> {
     Int32(i32),
     Uint32(u32),
     Uint64(u64),
+    Double(f64),
     UnixFd(u32),
     Str(&'a str),
     ObjPath(&'a str),
@@ -72,6 +74,7 @@ impl DBusVal<'_> {
             Self::Int32(_) => b'i',
             Self::Uint32(_) => b'u',
             Self::Uint64(_) => b't',
+            Self::Double(_) => b'd',
             Self::UnixFd(_) => b'h',
             Self::Str(_) => b's',
             Self::ObjPath(_) => b'o',
@@ -105,7 +108,7 @@ pub struct DBusMessage {
 
 /// One authenticated peer-to-peer D-Bus connection over a Unix stream.
 pub struct DBusConn {
-    stream: UnixStream,
+    stream: Arc<UnixStream>,
     serial: u32,
     buf: Vec<u8>,
     read_off: usize,
@@ -113,7 +116,38 @@ pub struct DBusConn {
     fds: VecDeque<OwnedFd>,
 }
 
+/// Read half of a split `DBusConn`, enabling concurrent reads (e.g. incoming
+/// `org.qemu.Display1.Clipboard` calls) without holding the write mutex.
+pub struct DBusReader {
+    stream: Arc<UnixStream>,
+    buf: Vec<u8>,
+    read_off: usize,
+    rbuf: Vec<u8>,
+    fds: VecDeque<OwnedFd>,
+}
+
+/// Write half of a split `DBusConn`.
+pub struct DBusWriter {
+    stream: Arc<UnixStream>,
+    serial: u32,
+}
+
 impl DBusConn {
+    /// Splits this connection into independent async read and write halves.
+    pub fn into_split(self) -> (DBusReader, DBusWriter) {
+        let reader = DBusReader {
+            stream: Arc::clone(&self.stream),
+            buf: self.buf,
+            read_off: self.read_off,
+            rbuf: self.rbuf,
+            fds: self.fds,
+        };
+        let writer = DBusWriter {
+            stream: self.stream,
+            serial: self.serial,
+        };
+        (reader, writer)
+    }
     /// Runs the client SASL handshake (`EXTERNAL` -> `DBUS_COOKIE_SHA1` fallback),
     /// optional `NEGOTIATE_UNIX_FD`, and `BEGIN` within `DEFAULT_AUTH_TIMEOUT`.
     pub async fn connect(
@@ -157,7 +191,7 @@ impl DBusConn {
         .map_err(|_| "dbus auth handshake timed out".to_string())??;
 
         Ok(Self {
-            stream,
+            stream: Arc::new(stream),
             serial: 0,
             buf: Vec::with_capacity(64 * 1024),
             read_off: 0,
@@ -171,7 +205,7 @@ impl DBusConn {
     #[cfg(test)]
     pub(crate) fn from_authenticated_stream(stream: UnixStream) -> Self {
         Self {
-            stream,
+            stream: Arc::new(stream),
             serial: 0,
             buf: Vec::with_capacity(16 * 1024),
             read_off: 0,
@@ -185,6 +219,21 @@ impl DBusConn {
         self.serial
     }
 
+    /// Sends a D-Bus `METHOD_CALL` with a pre-encoded body.
+    pub async fn call_raw(
+        &mut self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        sig: &str,
+        body: &[u8],
+        fd: Option<BorrowedFd<'_>>,
+    ) -> Result<u32, String> {
+        let serial = self.next_serial();
+        send_call_raw(&self.stream, serial, 0, path, iface, member, sig, body, fd).await?;
+        Ok(serial)
+    }
+
     /// Sends a D-Bus `METHOD_CALL`. If `fd` is `Some`, attaches it via `SCM_RIGHTS`
     /// and sets `UNIX_FDS = 1`.
     pub async fn call(
@@ -196,40 +245,11 @@ impl DBusConn {
         args: &[DBusVal<'_>],
         fd: Option<BorrowedFd<'_>>,
     ) -> Result<u32, String> {
-        let serial = self.next_serial();
         let mut body = Vec::new();
         for a in args {
             enc_basic(&mut body, a, 0);
         }
-        let mut fields = vec![
-            HeaderField {
-                code: DBUS_FIELD_PATH,
-                val: DBusVal::ObjPath(path),
-            },
-            HeaderField {
-                code: DBUS_FIELD_INTERFACE,
-                val: DBusVal::Str(iface),
-            },
-            HeaderField {
-                code: DBUS_FIELD_MEMBER,
-                val: DBusVal::Str(member),
-            },
-        ];
-        if !sig.is_empty() {
-            fields.push(HeaderField {
-                code: DBUS_FIELD_SIGNATURE,
-                val: DBusVal::Sig(sig),
-            });
-        }
-        if fd.is_some() {
-            fields.push(HeaderField {
-                code: DBUS_FIELD_UNIX_FDS,
-                val: DBusVal::Uint32(1),
-            });
-        }
-        let msg = marshal_message(DBUS_TYPE_METHOD_CALL, 0, serial, &mut fields, &body);
-        write_all_unix(&self.stream, &msg, fd).await?;
-        Ok(serial)
+        self.call_raw(path, iface, member, sig, &body, fd).await
     }
 
     /// Sends a D-Bus `METHOD_CALL` with a pre-encoded body and `NO_REPLY_EXPECTED`
@@ -343,75 +363,270 @@ impl DBusConn {
     /// Reads one complete D-Bus message, attaching any `SCM_RIGHTS` FDs declared
     /// by its `UNIX_FDS` header field.
     pub async fn read_message(&mut self) -> Result<DBusMessage, String> {
-        loop {
-            let avail = self.buf.len() - self.read_off;
-            if avail >= 16 {
-                let slice = &self.buf[self.read_off..];
-                let blen = u32::from_le_bytes(slice[4..8].try_into().unwrap()) as usize;
-                let hlen = u32::from_le_bytes(slice[12..16].try_into().unwrap()) as usize;
-                let hdr_end = align(16usize.saturating_add(hlen), 8);
-                let total = hdr_end.saturating_add(blen);
-                if total > 128 * 1024 * 1024 {
-                    return Err(format!("dbus message too large ({total} bytes)"));
-                }
-                if avail >= total {
-                    let raw = &self.buf[self.read_off..self.read_off + total];
-                    let mut msg = parse_message(raw)?;
-                    self.read_off += total;
-                    if self.read_off == self.buf.len() {
-                        self.buf.clear();
-                        self.read_off = 0;
-                    } else if self.read_off >= 256 * 1024 {
-                        self.buf.drain(..self.read_off);
-                        self.read_off = 0;
-                    }
-                    let want = msg.unix_fds as usize;
-                    for _ in 0..want {
-                        if let Some(fd) = self.fds.pop_front() {
-                            msg.fds.push(fd);
-                        } else {
-                            break;
-                        }
-                    }
-                    return Ok(msg);
-                }
-            }
+        read_message_parts(
+            &self.stream,
+            &mut self.buf,
+            &mut self.read_off,
+            &mut self.rbuf,
+            &mut self.fds,
+        )
+        .await
+    }
+}
 
-            self.stream
-                .readable()
-                .await
-                .map_err(|e| format!("dbus read wait: {e}"))?;
+impl DBusReader {
+    /// Reads one complete D-Bus message from the split read half.
+    pub async fn read_message(&mut self) -> Result<DBusMessage, String> {
+        read_message_parts(
+            &self.stream,
+            &mut self.buf,
+            &mut self.read_off,
+            &mut self.rbuf,
+            &mut self.fds,
+        )
+        .await
+    }
+}
 
-            #[cfg(target_os = "linux")]
-            let recv_flags = RecvFlags::CMSG_CLOEXEC;
-            #[cfg(not(target_os = "linux"))]
-            let recv_flags = RecvFlags::empty();
+impl DBusWriter {
+    fn next_serial(&mut self) -> u32 {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.serial
+    }
 
-            let res = self.stream.try_io(Interest::READABLE, || {
-                let mut iov = [IoSliceMut::new(&mut self.rbuf)];
-                let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(16))];
-                let mut anc = RecvAncillaryBuffer::new(&mut cmsg_space);
-                let m = recvmsg(self.stream.as_fd(), &mut iov, &mut anc, recv_flags)
-                    .map_err(std::io::Error::from)?;
-                let mut got_fds = Vec::new();
-                for c in anc.drain() {
-                    if let RecvAncillaryMessage::ScmRights(iter) = c {
-                        got_fds.extend(iter);
-                    }
-                }
-                Ok((m.bytes, got_fds))
+    pub async fn call_raw(
+        &mut self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        sig: &str,
+        body: &[u8],
+        fd: Option<BorrowedFd<'_>>,
+    ) -> Result<u32, String> {
+        let serial = self.next_serial();
+        send_call_raw(&self.stream, serial, 0, path, iface, member, sig, body, fd).await?;
+        Ok(serial)
+    }
+
+    pub async fn call(
+        &mut self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        sig: &str,
+        args: &[DBusVal<'_>],
+        fd: Option<BorrowedFd<'_>>,
+    ) -> Result<u32, String> {
+        let mut body = Vec::new();
+        for a in args {
+            enc_basic(&mut body, a, 0);
+        }
+        self.call_raw(path, iface, member, sig, &body, fd).await
+    }
+
+    pub async fn call_no_reply_raw(
+        &mut self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        sig: &str,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let serial = self.next_serial();
+        send_call_raw(
+            &self.stream,
+            serial,
+            DBUS_FLAG_NO_REPLY_EXPECTED,
+            path,
+            iface,
+            member,
+            sig,
+            body,
+            None,
+        )
+        .await
+    }
+
+    pub async fn call_no_reply(
+        &mut self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        sig: &str,
+        args: &[DBusVal<'_>],
+    ) -> Result<(), String> {
+        let mut body = Vec::new();
+        for a in args {
+            enc_basic(&mut body, a, 0);
+        }
+        self.call_no_reply_raw(path, iface, member, sig, &body)
+            .await
+    }
+
+    pub async fn reply_method_return(
+        &mut self,
+        reply_to: u32,
+        sig: &str,
+        body: &[u8],
+    ) -> Result<(), String> {
+        let serial = self.next_serial();
+        let mut fields = vec![HeaderField {
+            code: DBUS_FIELD_REPLY_SERIAL,
+            val: DBusVal::Uint32(reply_to),
+        }];
+        if !sig.is_empty() {
+            fields.push(HeaderField {
+                code: DBUS_FIELD_SIGNATURE,
+                val: DBusVal::Sig(sig),
             });
-            match res {
-                Ok((0, _)) => {
-                    return Err("dbus read: EOF".to_string());
-                }
-                Ok((n, got_fds)) => {
-                    self.fds.extend(got_fds);
-                    self.buf.extend_from_slice(&self.rbuf[..n]);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(format!("dbus read: {e}")),
+        }
+        let msg = marshal_message(DBUS_TYPE_METHOD_RETURN, 0, serial, &mut fields, body);
+        write_all_unix(&self.stream, &msg, None).await
+    }
+
+    pub async fn reply_error(
+        &mut self,
+        reply_to: u32,
+        err_name: &str,
+        err_msg: &str,
+    ) -> Result<(), String> {
+        let serial = self.next_serial();
+        let mut body = Vec::new();
+        enc_basic(&mut body, &DBusVal::Str(err_msg), 0);
+        let mut fields = vec![
+            HeaderField {
+                code: DBUS_FIELD_ERROR_NAME,
+                val: DBusVal::Str(err_name),
+            },
+            HeaderField {
+                code: DBUS_FIELD_REPLY_SERIAL,
+                val: DBusVal::Uint32(reply_to),
+            },
+            HeaderField {
+                code: DBUS_FIELD_SIGNATURE,
+                val: DBusVal::Sig("s"),
+            },
+        ];
+        let msg = marshal_message(DBUS_TYPE_ERROR, 0, serial, &mut fields, body.as_slice());
+        write_all_unix(&self.stream, &msg, None).await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_call_raw(
+    stream: &UnixStream,
+    serial: u32,
+    flags: u8,
+    path: &str,
+    iface: &str,
+    member: &str,
+    sig: &str,
+    body: &[u8],
+    fd: Option<BorrowedFd<'_>>,
+) -> Result<(), String> {
+    let mut fields = vec![
+        HeaderField {
+            code: DBUS_FIELD_PATH,
+            val: DBusVal::ObjPath(path),
+        },
+        HeaderField {
+            code: DBUS_FIELD_INTERFACE,
+            val: DBusVal::Str(iface),
+        },
+        HeaderField {
+            code: DBUS_FIELD_MEMBER,
+            val: DBusVal::Str(member),
+        },
+    ];
+    if !sig.is_empty() {
+        fields.push(HeaderField {
+            code: DBUS_FIELD_SIGNATURE,
+            val: DBusVal::Sig(sig),
+        });
+    }
+    if fd.is_some() {
+        fields.push(HeaderField {
+            code: DBUS_FIELD_UNIX_FDS,
+            val: DBusVal::Uint32(1),
+        });
+    }
+    let msg = marshal_message(DBUS_TYPE_METHOD_CALL, flags, serial, &mut fields, body);
+    write_all_unix(stream, &msg, fd).await
+}
+
+async fn read_message_parts(
+    stream: &UnixStream,
+    buf: &mut Vec<u8>,
+    read_off: &mut usize,
+    rbuf: &mut [u8],
+    fds: &mut VecDeque<OwnedFd>,
+) -> Result<DBusMessage, String> {
+    loop {
+        let avail = buf.len() - *read_off;
+        if avail >= 16 {
+            let slice = &buf[*read_off..];
+            let blen = u32::from_le_bytes(slice[4..8].try_into().unwrap()) as usize;
+            let hlen = u32::from_le_bytes(slice[12..16].try_into().unwrap()) as usize;
+            let hdr_end = align(16usize.saturating_add(hlen), 8);
+            let total = hdr_end.saturating_add(blen);
+            if total > 128 * 1024 * 1024 {
+                return Err(format!("dbus message too large ({total} bytes)"));
             }
+            if avail >= total {
+                let raw = &buf[*read_off..*read_off + total];
+                let mut msg = parse_message(raw)?;
+                *read_off += total;
+                if *read_off == buf.len() {
+                    buf.clear();
+                    *read_off = 0;
+                } else if *read_off >= 256 * 1024 {
+                    buf.drain(..*read_off);
+                    *read_off = 0;
+                }
+                let want = msg.unix_fds as usize;
+                for _ in 0..want {
+                    if let Some(fd) = fds.pop_front() {
+                        msg.fds.push(fd);
+                    } else {
+                        break;
+                    }
+                }
+                return Ok(msg);
+            }
+        }
+
+        stream
+            .readable()
+            .await
+            .map_err(|e| format!("dbus read wait: {e}"))?;
+
+        #[cfg(target_os = "linux")]
+        let recv_flags = RecvFlags::CMSG_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let recv_flags = RecvFlags::empty();
+
+        let res = stream.try_io(Interest::READABLE, || {
+            let mut iov = [IoSliceMut::new(rbuf)];
+            let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(16))];
+            let mut anc = RecvAncillaryBuffer::new(&mut cmsg_space);
+            let m = recvmsg(stream.as_fd(), &mut iov, &mut anc, recv_flags)
+                .map_err(std::io::Error::from)?;
+            let mut got_fds = Vec::new();
+            for c in anc.drain() {
+                if let RecvAncillaryMessage::ScmRights(iter) = c {
+                    got_fds.extend(iter);
+                }
+            }
+            Ok((m.bytes, got_fds))
+        });
+        match res {
+            Ok((0, _)) => return Err("dbus read: EOF".to_string()),
+            Ok((n, got_fds)) => {
+                fds.extend(got_fds);
+                buf.extend_from_slice(&rbuf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(format!("dbus read: {e}")),
         }
     }
 }
@@ -724,6 +939,7 @@ pub fn enc_basic(buf: &mut Vec<u8>, val: &DBusVal<'_>, base_off: usize) {
         DBusVal::Int32(v) => buf.extend_from_slice(&v.to_le_bytes()),
         DBusVal::Uint32(v) | DBusVal::UnixFd(v) => buf.extend_from_slice(&v.to_le_bytes()),
         DBusVal::Uint64(v) => buf.extend_from_slice(&v.to_le_bytes()),
+        DBusVal::Double(v) => buf.extend_from_slice(&v.to_le_bytes()),
         DBusVal::Str(s) | DBusVal::ObjPath(s) => {
             buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
             buf.extend_from_slice(s.as_bytes());
@@ -841,6 +1057,62 @@ pub fn encode_ui_info_dict(width: u32, height: u32) -> Vec<u8> {
     out[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
     out[8..].copy_from_slice(&entries);
     out
+}
+
+/// Appends a D-Bus `ay` (byte array) at `base_off`.
+pub fn enc_byte_array(buf: &mut Vec<u8>, bytes: &[u8], base_off: usize) {
+    enc_basic(buf, &DBusVal::Uint32(bytes.len() as u32), base_off);
+    buf.extend_from_slice(bytes);
+}
+
+/// Appends a D-Bus `as` (string array) at `base_off`.
+pub fn enc_string_array(buf: &mut Vec<u8>, items: &[&str], base_off: usize) {
+    let mut arr = Vec::new();
+    for s in items {
+        enc_basic(&mut arr, &DBusVal::Str(s), 0);
+    }
+    enc_basic(buf, &DBusVal::Uint32(arr.len() as u32), base_off);
+    buf.extend_from_slice(&arr);
+}
+
+/// Decodes a D-Bus `as` (string array) starting at aligned `off`.
+pub fn parse_dbus_string_array(body: &[u8], off: usize) -> Option<(Vec<String>, usize)> {
+    let off = align(off, 4);
+    if off.checked_add(4)? > body.len() {
+        return None;
+    }
+    let byte_len = u32::from_le_bytes(body[off..off + 4].try_into().ok()?) as usize;
+    let start = off.checked_add(4)?;
+    let end = start.checked_add(byte_len)?;
+    if end > body.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut cur = start;
+    while cur < end {
+        let (s, next) = parse_dbus_string(body, cur)?;
+        if next > end {
+            return None;
+        }
+        out.push(s);
+        cur = next;
+    }
+    Some((out, end))
+}
+
+/// Decodes a D-Bus `ay` (byte array) starting at aligned `off`.
+pub fn parse_dbus_byte_array(body: &[u8], off: usize) -> Option<(&[u8], usize)> {
+    let off = align(off, 4);
+    if off.checked_add(4)? > body.len() {
+        return None;
+    }
+    let byte_len = u32::from_le_bytes(body[off..off + 4].try_into().ok()?) as usize;
+    let start = off.checked_add(4)?;
+    let end = start.checked_add(byte_len)?;
+    if end > body.len() {
+        return None;
+    }
+    Some((&body[start..end], end))
 }
 
 /// Decodes one little-endian D-Bus string starting at aligned `off`.
@@ -1226,5 +1498,27 @@ mod tests {
         assert_eq!(&var[0..4], &[2, b'a', b's', 0]);
         let (iface, _) = parse_dbus_string(&var, 8).unwrap();
         assert_eq!(iface, "org.qemu.Display1.Listener.Unix.Map");
+    }
+
+    #[test]
+    fn encodes_double_8_byte_aligned_and_roundtrips_arrays() {
+        let mut buf = Vec::new();
+        enc_basic(&mut buf, &DBusVal::Uint32(7), 0);
+        enc_basic(&mut buf, &DBusVal::Double(123.5), 0);
+        assert_eq!(buf.len(), 16);
+        assert_eq!(&buf[4..8], &[0, 0, 0, 0]);
+        assert_eq!(f64::from_le_bytes(buf[8..16].try_into().unwrap()), 123.5);
+
+        let mut arr = Vec::new();
+        enc_string_array(&mut arr, &["text/plain;charset=utf-8", "UTF8_STRING"], 0);
+        let (items, next) = parse_dbus_string_array(&arr, 0).unwrap();
+        assert_eq!(items, vec!["text/plain;charset=utf-8", "UTF8_STRING"]);
+        assert_eq!(next, arr.len());
+
+        let mut raw = Vec::new();
+        enc_byte_array(&mut raw, b"hello", 0);
+        let (got, end) = parse_dbus_byte_array(&raw, 0).unwrap();
+        assert_eq!(got, b"hello");
+        assert_eq!(end, raw.len());
     }
 }

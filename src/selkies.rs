@@ -20,6 +20,11 @@ use crate::types::ViewerCountFn;
 pub const DEFAULT_SELKIES_BIN: &str = "/usr/local/bin/selkies";
 pub const PULSE_SOCK: &str = "/tmp/pulse-native";
 pub const PULSE_SINK_NAME: &str = "sq_audio";
+pub const PULSE_MIC_SINK_NAME: &str = "input";
+pub const PULSE_MIC_SOURCE_NAME: &str = "SelkiesVirtualMic";
+pub const PRINT_SPOOL_DIR: &str = "/tmp/selkies-print";
+pub const SELKIES_V4L2_INTERPOSER: &str =
+    "/opt/selkies/lib/selkies/preload/selkies_v4l2_interposer.so";
 
 /// Xlib-valid 1x1 transparent cursor bitmap installed on the Xvfb root window
 /// in X11 fallback mode so no static X cursor overlays the guest pointer.
@@ -131,13 +136,28 @@ pub async fn run_selkies_stack(
     cfg: &Config,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    if cfg.uses_wayland() {
-        ensure_wayland_runtime_dir(&cfg.wayland_runtime_dir)?;
+    if cfg.uses_wayland() || cfg.enable_printing || cfg.enable_webcam {
+        // Bundled cupsd drops privileges to user `lp` to execute
+        // `$XDG_RUNTIME_DIR/selkies-cups/bin/backend/selkies`, requiring
+        // traverse (+x, 0711) on XDG_RUNTIME_DIR when printing is enabled.
+        let mode = if cfg.enable_printing { 0o711 } else { 0o700 };
+        ensure_runtime_dir(&cfg.wayland_runtime_dir, mode)?;
+    }
+    if cfg.enable_printing {
+        fs::create_dir_all(PRINT_SPOOL_DIR)
+            .map_err(|e| format!("create PRINT_SPOOL_DIR {PRINT_SPOOL_DIR:?}: {e}"))?;
+        fs::set_permissions(PRINT_SPOOL_DIR, fs::Permissions::from_mode(0o1777))
+            .map_err(|e| format!("chmod 1777 PRINT_SPOOL_DIR {PRINT_SPOOL_DIR:?}: {e}"))?;
+    }
+    if cfg.file_transfers.is_enabled() {
+        fs::create_dir_all(&cfg.file_transfer_dir)
+            .map_err(|e| format!("create FILE_TRANSFER_DIR {:?}: {e}", cfg.file_transfer_dir))?;
     }
 
+    let enable_mic = cfg.enable_microphone;
     let pulse_shutdown = shutdown.clone();
     let pulse_task = tokio::spawn(async move {
-        supervise_pulseaudio(pulse_shutdown).await;
+        supervise_pulseaudio(enable_mic, pulse_shutdown).await;
     });
 
     let xvfb_task = if !cfg.uses_wayland() {
@@ -159,11 +179,11 @@ pub async fn run_selkies_stack(
     Ok(())
 }
 
-fn ensure_wayland_runtime_dir(dir: &str) -> Result<(), String> {
+fn ensure_runtime_dir(dir: &str, mode: u32) -> Result<(), String> {
     let path = Path::new(dir);
     fs::create_dir_all(path).map_err(|e| format!("create XDG_RUNTIME_DIR {dir:?}: {e}"))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("chmod 0700 XDG_RUNTIME_DIR {dir:?}: {e}"))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod {mode:04o} XDG_RUNTIME_DIR {dir:?}: {e}"))?;
     Ok(())
 }
 
@@ -175,6 +195,12 @@ pub(crate) fn display_unix_socket(display: &str) -> PathBuf {
 
 pub(crate) fn wayland_socket_path(cfg: &Config) -> PathBuf {
     Path::new(&cfg.wayland_runtime_dir).join(&cfg.wayland_socket)
+}
+
+pub(crate) fn cups_socket_path(cfg: &Config) -> PathBuf {
+    Path::new(&cfg.wayland_runtime_dir)
+        .join("selkies-cups")
+        .join("cups.sock")
 }
 
 pub(crate) fn wayland_socket_index(socket_name: &str) -> String {
@@ -208,12 +234,22 @@ pub(crate) fn selkies_args(cfg: &Config) -> Vec<String> {
     args
 }
 
+fn opt_in_bool_env(enabled: bool) -> String {
+    if enabled {
+        "true".to_string()
+    } else {
+        "false|locked".to_string()
+    }
+}
+
 /// Constructs the sanitized environment for the supervised Selkies 2.3.0 child.
 ///
 /// Any inherited key owned here, plus all auth-bypass keys (`SELKIES_MASTER_TOKEN`,
-/// `SELKIES_BASIC_AUTH_*`) and RDP manual-resolution keys (`SELKIES_MANUAL_WIDTH`,
-/// `SELKIES_MANUAL_HEIGHT`), are stripped from `base` so inherited environment
-/// variables cannot weaken security lockdown or break dynamic RDP resize.
+/// `SELKIES_BASIC_AUTH_*`) and dynamic-resize manual dimension keys
+/// (`SELKIES_MANUAL_WIDTH`, `SELKIES_MANUAL_HEIGHT`), are stripped from `base`
+/// so inherited environment variables cannot weaken security lockdown or break
+/// dynamic resize. Caller-supplied `SELKIES_WEBRTC_*`, `SELKIES_STUN_*`,
+/// `SELKIES_TURN_*`, and `SELKIES_ENABLE_CLOUDFLARE_TURN` pass through cleanly.
 pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(String, String)> {
     let w = if cfg.display_width == 0 {
         1920
@@ -239,14 +275,38 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
 
     let mut set: Vec<(String, String)> = vec![
         ("PULSE_SERVER".into(), format!("unix:{PULSE_SOCK}")),
-        ("SELKIES_FILE_TRANSFERS".into(), "none".into()),
-        ("SELKIES_MODE".into(), "websockets".into()),
-        ("SELKIES_ENABLE_DUAL_MODE".into(), "false|locked".into()),
+        (
+            "SELKIES_FILE_TRANSFERS".into(),
+            cfg.file_transfers.as_str().into(),
+        ),
+        ("SELKIES_MODE".into(), cfg.selkies_mode.as_str().into()),
+        (
+            "SELKIES_ENABLE_DUAL_MODE".into(),
+            opt_in_bool_env(cfg.enable_dual_mode),
+        ),
+        (
+            "SELKIES_ENABLE_SHARED".into(),
+            opt_in_bool_env(cfg.enable_shared),
+        ),
+        (
+            "SELKIES_ENABLE_COLLAB".into(),
+            opt_in_bool_env(cfg.enable_collab),
+        ),
+        // Gamepads and shell command execution remain strictly locked off.
         ("SELKIES_GAMEPAD_ENABLED".into(), "false|locked".into()),
-        ("SELKIES_MICROPHONE_ENABLED".into(), "false|locked".into()),
-        ("SELKIES_WEBCAM_ENABLED".into(), "false|locked".into()),
-        ("SELKIES_PRINTING_ENABLED".into(), "false|locked".into()),
         ("SELKIES_COMMAND_ENABLED".into(), "false|locked".into()),
+        (
+            "SELKIES_MICROPHONE_ENABLED".into(),
+            opt_in_bool_env(cfg.enable_microphone),
+        ),
+        (
+            "SELKIES_WEBCAM_ENABLED".into(),
+            opt_in_bool_env(cfg.enable_webcam),
+        ),
+        (
+            "SELKIES_PRINTING_ENABLED".into(),
+            opt_in_bool_env(cfg.enable_printing),
+        ),
         (
             "SELKIES_AUDIO_DEVICE_NAME".into(),
             format!("{PULSE_SINK_NAME}.monitor"),
@@ -255,6 +315,20 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
         ("SELKIES_FRAMERATE".into(), fps.to_string()),
         ("SELKIES_BIND_HOST".into(), bind_host.into()),
     ];
+
+    if cfg.file_transfers.is_enabled() {
+        set.push((
+            "SELKIES_FILE_MANAGER_PATH".into(),
+            cfg.file_transfer_dir.clone(),
+        ));
+    }
+
+    if cfg.enable_printing && !has_non_empty_env(base, "SELKIES_PRINT_SPOOL_PATH") {
+        set.push((
+            "SELKIES_PRINT_SPOOL_PATH".into(),
+            PRINT_SPOOL_DIR.to_string(),
+        ));
+    }
 
     if cfg.uses_wayland() {
         set.push(("XDG_RUNTIME_DIR".into(), cfg.wayland_runtime_dir.clone()));
@@ -266,36 +340,48 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
         set.push(("WAYLAND_DISPLAY".into(), cfg.wayland_socket.clone()));
     } else {
         set.push(("DISPLAY".into(), cfg.display_num.clone()));
+        if cfg.enable_printing || cfg.enable_webcam {
+            set.push(("XDG_RUNTIME_DIR".into(), cfg.wayland_runtime_dir.clone()));
+        }
     }
 
     if !cfg.selkies_bitrate.is_empty() {
         set.push(("SELKIES_VIDEO_BITRATE".into(), cfg.selkies_bitrate.clone()));
     }
 
-    match cfg.backend {
-        Backend::Rdp => {
-            // Pair browser dynamic resize with xfreerdp3/wlfreerdp3 +dynamic-resolution.
-            // Omit AND strip SELKIES_MANUAL_{WIDTH,HEIGHT} because Selkies 2.3.0 treats
-            // any non-zero manual dimension as an override that locks resize off.
-            set.push(("SELKIES_ENABLE_RESIZE".into(), "true".into()));
-            set.push(("SELKIES_MANUAL_RESOLUTION".into(), "false".into()));
-        }
-        Backend::DBus => {
-            set.push(("SELKIES_ENABLE_RESIZE".into(), "false|locked".into()));
-            set.push(("SELKIES_MANUAL_RESOLUTION".into(), "true|locked".into()));
-            set.push(("SELKIES_MANUAL_WIDTH".into(), w.to_string()));
-            set.push(("SELKIES_MANUAL_HEIGHT".into(), h.to_string()));
+    let dynamic_resize = match cfg.backend {
+        Backend::Rdp => true,
+        Backend::DBus => cfg.qemu_dbus_resize,
+    };
+
+    if dynamic_resize {
+        // Omit AND strip SELKIES_MANUAL_{WIDTH,HEIGHT} because Selkies 2.3.0 treats
+        // any non-zero manual dimension as an override that locks resize off.
+        set.push(("SELKIES_ENABLE_RESIZE".into(), "true".into()));
+        set.push(("SELKIES_MANUAL_RESOLUTION".into(), "false".into()));
+    } else {
+        set.push(("SELKIES_ENABLE_RESIZE".into(), "false|locked".into()));
+        set.push(("SELKIES_MANUAL_RESOLUTION".into(), "true|locked".into()));
+        set.push(("SELKIES_MANUAL_WIDTH".into(), w.to_string()));
+        set.push(("SELKIES_MANUAL_HEIGHT".into(), h.to_string()));
+    }
+
+    if cfg.backend == Backend::DBus {
+        if cfg.qemu_dbus_clipboard {
+            set.push(("SELKIES_ENABLE_CLIPBOARD".into(), "true".into()));
+            set.push(("SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD".into(), "true".into()));
+        } else {
             set.push(("SELKIES_ENABLE_CLIPBOARD".into(), "false".into()));
             set.push((
                 "SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD".into(),
                 "false|locked".into(),
             ));
-            if !has_non_empty_env(base, "CAPTURE_CURSOR") {
-                set.push(("CAPTURE_CURSOR".into(), "0".into()));
-            }
-            if cfg.heal_xhci_tablet {
-                set.push(("SELKIES_MAC_CMD_AS_CTRL".into(), "false|locked".into()));
-            }
+        }
+        if !has_non_empty_env(base, "CAPTURE_CURSOR") {
+            set.push(("CAPTURE_CURSOR".into(), "0".into()));
+        }
+        if cfg.heal_xhci_tablet {
+            set.push(("SELKIES_MAC_CMD_AS_CTRL".into(), "false|locked".into()));
         }
     }
 
@@ -309,6 +395,10 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     .map(String::from)
     .collect();
 
+    if !cfg.file_transfers.is_enabled() {
+        strip.insert("SELKIES_FILE_MANAGER_PATH".to_string());
+    }
+
     if cfg.uses_wayland() {
         strip.insert("DISPLAY".to_string());
     } else {
@@ -317,7 +407,7 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
         strip.insert("WAYLAND_DISPLAY".to_string());
     }
 
-    if cfg.backend == Backend::Rdp {
+    if dynamic_resize {
         strip.insert("SELKIES_MANUAL_WIDTH".to_string());
         strip.insert("SELKIES_MANUAL_HEIGHT".to_string());
     }
@@ -332,7 +422,12 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
             "SELKIES_BASIC_AUTH_PASSWORD".into(),
             cfg.selkies_auth_password.clone(),
         ));
-        set.push(("SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD".into(), String::new()));
+        // Pin view-only password to the validated Config value (empty "" when unset)
+        // and keep SELKIES_MASTER_TOKEN strictly empty so inherited env cannot bypass auth.
+        set.push((
+            "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD".into(),
+            cfg.viewonly_password.clone(),
+        ));
         set.push(("SELKIES_MASTER_TOKEN".into(), String::new()));
     } else {
         set.push(("SELKIES_ENABLE_BASIC_AUTH".into(), "false|locked".into()));
@@ -356,8 +451,8 @@ fn has_non_empty_env(env: &[(String, String)], key: &str) -> bool {
     env.iter().any(|(k, v)| k == key && !v.trim().is_empty())
 }
 
-pub(crate) fn pulse_args_for_uid(euid: u32) -> Vec<String> {
-    let mut args = Vec::with_capacity(10);
+pub(crate) fn pulse_args_for_uid(euid: u32, enable_mic: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(14);
     if euid == 0 {
         args.push("--system".to_string());
     }
@@ -373,6 +468,21 @@ pub(crate) fn pulse_args_for_uid(euid: u32) -> Vec<String> {
         "-L".to_string(),
         format!("module-native-protocol-unix socket={PULSE_SOCK} auth-anonymous=1"),
     ]);
+    if enable_mic {
+        // Pre-load Selkies' virtual microphone sink + virtual source so
+        // `pulseaudio --system` (which blocks runtime module loading) works
+        // seamlessly with Selkies `MicrophoneUplink` and FreeRDP `audin` / QEMU `AudioIn`.
+        args.extend([
+            "-L".to_string(),
+            format!(
+                "module-null-sink sink_name={PULSE_MIC_SINK_NAME} sink_properties=device.description=SelkiesMicInput"
+            ),
+            "-L".to_string(),
+            format!(
+                "module-virtual-source source_name={PULSE_MIC_SOURCE_NAME} master={PULSE_MIC_SINK_NAME}.monitor source_properties=device.description={PULSE_MIC_SOURCE_NAME}"
+            ),
+        ]);
+    }
     args
 }
 
@@ -463,6 +573,8 @@ async fn supervise_selkies(cfg: &Config, mut shutdown: watch::Receiver<bool>) {
                 bind = %cfg.selkies_bind_host,
                 mode = "wayland",
                 socket = %cfg.wayland_socket,
+                transport = cfg.selkies_mode.as_str(),
+                dual_mode = cfg.enable_dual_mode,
                 "selkies spawn"
             );
         } else {
@@ -471,6 +583,8 @@ async fn supervise_selkies(cfg: &Config, mut shutdown: watch::Receiver<bool>) {
                 bind = %cfg.selkies_bind_host,
                 mode = "x11",
                 display = %cfg.display_num,
+                transport = cfg.selkies_mode.as_str(),
+                dual_mode = cfg.enable_dual_mode,
                 "selkies spawn"
             );
         }
@@ -663,9 +777,9 @@ async fn supervise_xvfb(cfg: &Config, blank_cursor: bool, mut shutdown: watch::R
     }
 }
 
-async fn supervise_pulseaudio(mut shutdown: watch::Receiver<bool>) {
+async fn supervise_pulseaudio(enable_mic: bool, mut shutdown: watch::Receiver<bool>) {
     let euid = rustix::process::geteuid().as_raw();
-    let args = pulse_args_for_uid(euid);
+    let args = pulse_args_for_uid(euid, enable_mic);
 
     while !*shutdown.borrow() {
         let mut cmd = Command::new("pulseaudio");
@@ -780,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn dbus_wayland_env_and_args() {
+    fn dbus_wayland_env_and_args_default_fail_closed() {
         let cfg = load_cfg(&[
             ("QMP_SOCKET", "/run/shm/qmp.sock"),
             ("QEMU_HEAL_XHCI_TABLET", "1"),
@@ -797,11 +911,13 @@ mod tests {
             ("SELKIES_MASTER_TOKEN".into(), "leaked-token".into()),
             (
                 "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD".into(),
-                "view-pw".into(),
+                "inherited-view-pw".into(),
             ),
+            ("SELKIES_FILE_MANAGER_PATH".into(), "/".into()),
         ];
         let env = env_map(&selkies_env(&cfg, &base));
         assert!(!env.contains_key("DISPLAY"));
+        assert!(!env.contains_key("SELKIES_FILE_MANAGER_PATH"));
         assert_eq!(
             env.get("XDG_RUNTIME_DIR").map(String::as_str),
             Some("/tmp/selkies-runtime")
@@ -814,6 +930,46 @@ mod tests {
         assert_eq!(
             env.get("WAYLAND_DISPLAY").map(String::as_str),
             Some("wayland-0")
+        );
+        assert_eq!(
+            env.get("SELKIES_MODE").map(String::as_str),
+            Some("websockets")
+        );
+        assert_eq!(
+            env.get("SELKIES_ENABLE_DUAL_MODE").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_ENABLE_SHARED").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_ENABLE_COLLAB").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_FILE_TRANSFERS").map(String::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            env.get("SELKIES_MICROPHONE_ENABLED").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_WEBCAM_ENABLED").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_PRINTING_ENABLED").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_GAMEPAD_ENABLED").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_COMMAND_ENABLED").map(String::as_str),
+            Some("false|locked")
         );
         assert_eq!(
             env.get("SELKIES_ENABLE_RESIZE").map(String::as_str),
@@ -856,6 +1012,142 @@ mod tests {
             env.get("SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD")
                 .map(String::as_str),
             Some("")
+        );
+    }
+
+    #[test]
+    fn opt_in_features_webrtc_sharing_and_x11_runtime_dir() {
+        let cfg = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("SELKIES_AUTH_USER", "alice"),
+            ("SELKIES_AUTH_PASSWORD", "secret-pw"),
+            ("SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD", "watch-only"),
+            ("SELKIES_MODE", "webrtc"),
+            ("SELKIES_ENABLE_DUAL_MODE", "1"),
+            ("SELKIES_ENABLE_SHARED", "1"),
+            ("SELKIES_ENABLE_COLLAB", "1"),
+            ("ENABLE_FILE_TRANSFERS", "upload,download"),
+            ("FILE_TRANSFER_DIR", "/transfer"),
+            ("ENABLE_MICROPHONE", "1"),
+            ("ENABLE_WEBCAM", "1"),
+            ("ENABLE_PRINTING", "1"),
+        ]);
+
+        let base = vec![
+            ("SELKIES_WEBRTC_PUBLIC_IP".into(), "203.0.113.10".into()),
+            ("SELKIES_TURN_HOST".into(), "turn.example.com".into()),
+            ("SELKIES_STUN_HOST".into(), "stun.example.com".into()),
+            ("SELKIES_ENABLE_CLOUDFLARE_TURN".into(), "true".into()),
+        ];
+        let env = env_map(&selkies_env(&cfg, &base));
+
+        assert_eq!(env.get("DISPLAY").map(String::as_str), Some(":99"));
+        // XDG_RUNTIME_DIR MUST be passed in X11 mode when printing or webcam is enabled.
+        assert_eq!(
+            env.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some("/tmp/selkies-runtime")
+        );
+        assert_eq!(env.get("SELKIES_MODE").map(String::as_str), Some("webrtc"));
+        assert_eq!(
+            env.get("SELKIES_ENABLE_DUAL_MODE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_ENABLE_SHARED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_ENABLE_COLLAB").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD")
+                .map(String::as_str),
+            Some("watch-only")
+        );
+        assert_eq!(
+            env.get("SELKIES_MASTER_TOKEN").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            env.get("SELKIES_FILE_TRANSFERS").map(String::as_str),
+            Some("upload,download")
+        );
+        assert_eq!(
+            env.get("SELKIES_FILE_MANAGER_PATH").map(String::as_str),
+            Some("/transfer")
+        );
+        assert_eq!(
+            env.get("SELKIES_MICROPHONE_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_WEBCAM_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_PRINTING_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_PRINT_SPOOL_PATH").map(String::as_str),
+            Some("/tmp/selkies-print")
+        );
+        assert_eq!(
+            env.get("SELKIES_GAMEPAD_ENABLED").map(String::as_str),
+            Some("false|locked")
+        );
+        // Caller WebRTC / STUN / TURN variables pass through untouched.
+        assert_eq!(
+            env.get("SELKIES_WEBRTC_PUBLIC_IP").map(String::as_str),
+            Some("203.0.113.10")
+        );
+        assert_eq!(
+            env.get("SELKIES_TURN_HOST").map(String::as_str),
+            Some("turn.example.com")
+        );
+        assert_eq!(
+            env.get("SELKIES_STUN_HOST").map(String::as_str),
+            Some("stun.example.com")
+        );
+        assert_eq!(
+            env.get("SELKIES_ENABLE_CLOUDFLARE_TURN")
+                .map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn dbus_resize_and_clipboard_opt_ins_unlock_cleanly() {
+        let cfg = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("QEMU_DBUS_RESIZE", "1"),
+            ("QEMU_DBUS_CLIPBOARD", "1"),
+        ]);
+        let base = vec![
+            ("SELKIES_MANUAL_WIDTH".into(), "1920".into()),
+            ("SELKIES_MANUAL_HEIGHT".into(), "1080".into()),
+        ];
+        let env = env_map(&selkies_env(&cfg, &base));
+        assert_eq!(
+            env.get("SELKIES_ENABLE_RESIZE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_MANUAL_RESOLUTION").map(String::as_str),
+            Some("false")
+        );
+        assert!(!env.contains_key("SELKIES_MANUAL_WIDTH"));
+        assert!(!env.contains_key("SELKIES_MANUAL_HEIGHT"));
+        assert_eq!(
+            env.get("SELKIES_ENABLE_CLIPBOARD").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD")
+                .map(String::as_str),
+            Some("true")
         );
     }
 
@@ -921,15 +1213,25 @@ mod tests {
     }
 
     #[test]
-    fn pulse_args_include_system_only_for_root() {
-        assert_eq!(
-            pulse_args_for_uid(0).first().map(String::as_str),
-            Some("--system")
+    fn pulse_args_include_system_for_root_and_mic_modules_when_enabled() {
+        let root_no_mic = pulse_args_for_uid(0, false);
+        assert_eq!(root_no_mic.first().map(String::as_str), Some("--system"));
+        assert!(!root_no_mic.iter().any(|a| a.contains("SelkiesVirtualMic")));
+
+        let root_mic = pulse_args_for_uid(0, true);
+        assert_eq!(root_mic.first().map(String::as_str), Some("--system"));
+        assert!(
+            root_mic
+                .iter()
+                .any(|a| a.contains("module-null-sink sink_name=input"))
         );
-        assert_ne!(
-            pulse_args_for_uid(1000).first().map(String::as_str),
-            Some("--system")
-        );
+        assert!(root_mic.iter().any(|a| {
+            a.contains("module-virtual-source source_name=SelkiesVirtualMic master=input.monitor")
+        }));
+
+        let user_mic = pulse_args_for_uid(1000, true);
+        assert_ne!(user_mic.first().map(String::as_str), Some("--system"));
+        assert!(user_mic.iter().any(|a| a.contains("SelkiesVirtualMic")));
     }
 
     #[test]

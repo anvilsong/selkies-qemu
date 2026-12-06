@@ -142,6 +142,8 @@ All configuration is environment-first for container deployments.
 | `AUDIO_SOCKET` | _(empty)_ | No | Optional Unix socket streaming raw 48 kHz s16le stereo PCM audio from QEMU (e.g. `/run/shm/audio.sock`). |
 | `QEMU_HEAL_XHCI_TABLET` | `0` | No | Set `1` to hot-add `usb-tablet` on `xhci.0` (`port=4`) via QMP if missing (detects existing named `/machine/peripheral/*` tablets like `mac-tab0`). |
 | `QEMU_HW_CURSOR` | `0` | No | Set `1` to forward QEMU `CursorDefine`/`MouseSet` sprites to `wl_pointer::set_cursor` (ideal for `virtio-gpu` guests; keep `0` on macOS EFI GOP). |
+| `QEMU_DBUS_RESIZE` | `0` | No | Set `1` to unlock `SELKIES_ENABLE_RESIZE=true` on `BACKEND=dbus` (forwards browser viewport resizes to QEMU `Console.SetUIInfo` / `UIInfo.Apply`; keep `0` on stock macOS EFI GOP). |
+| `QEMU_DBUS_CLIPBOARD` | `0` | No | Set `1` to bridge Selkies Wayland clipboard (`ext_data_control` / `zwlr_data_control`) to QEMU `org.qemu.Display1.Clipboard` (`qemu-vdagent` UTF-8 text; requires `qemu-vdagent` in guest). |
 | `G_DBUS_COOKIE_SHA1_KEYRING_DIR` | _(auto)_ | No | Keyring directory override for cross-container `DBUS_COOKIE_SHA1` authentication (e.g. `/run/vmshare/dbus-keyrings`, mode `0700`, on a shared IPC volume mounted at both `/run/vmshare` and `/run/shm`). |
 | `RDP_HOST` | `127.0.0.1` | When `BACKEND=rdp` | Hostname or IP of the target RDP server. |
 | `RDP_PORT` | `3389` | No | TCP port of the target RDP server. |
@@ -151,18 +153,52 @@ All configuration is environment-first for container deployments.
 | `RDP_GFX_MODE` | `rfx` | No | FreeRDP GFX pipeline mode: `rfx` (default), `avc444` (crisp 4:4:4 text), `progressive`, or `avc420`. |
 | `RDP_DISPLAY_SERVER` | `x11` | No | Display server for `BACKEND=rdp`: `x11` (`xfreerdp3` + XLibre `SELKIES-FRAMEBUFFER`, default per live A/B benchmark) or `wayland` (`wlfreerdp3`, opt-in). |
 | `RDP_CERT_MODE` | `tofu` | No | FreeRDP TLS certificate verification policy: `tofu` (`/cert:tofu`, default) or `ignore` (`/cert:ignore`, useful across Windows OOBE hostname renames). |
+| `ENABLE_FILE_TRANSFERS` | `none` | No | Confined browser file transfer directions (`none`, `upload`, `download`, or `upload,download`; also reads `SELKIES_FILE_TRANSFERS`). On RDP, maps `/drive:Selkies,<FILE_TRANSFER_DIR>`. |
+| `FILE_TRANSFER_DIR` | `/transfer` | No | Strictly confined transfer directory (must be absolute, never `/` or containing `..`). Shared with Selkies `SELKIES_FILE_MANAGER_PATH` and FreeRDP `/drive:Selkies`. |
+| `ENABLE_MICROPHONE` | `0` | No | Set `1` to enable browser microphone uplink (`SelkiesVirtualMic` PulseAudio source -> FreeRDP `/microphone:sys:pulse` or QEMU `AudioInListener`). |
+| `ENABLE_WEBCAM` | `0` | No | Set `1` to enable browser webcam uplink via `selkies_v4l2_interposer.so` (`LD_PRELOAD`, zero kernel `v4l2loopback` required) + FreeRDP `/dvc:rdpecam` (`BACKEND=rdp`). |
+| `ENABLE_PRINTING` | `0` | No | Set `1` to enable bundled Selkies CUPS PDF print-to-browser (`SELKIES_PRINTING_ENABLED=true`) + FreeRDP `/printer:Selkies` (`BACKEND=rdp`). |
+| `ENABLE_MULTITOUCH` | `0` | No | Set `1` to enable multi-touch input (`+multitouch` on FreeRDP, `wl_touch` -> `org.qemu.Display1.MultiTouch` on QEMU D-Bus with `virtio-multitouch-pci`). |
 | `DISPLAY_NUM` | `:99` | No | XLibre `Xvfb` display number when running in X11 mode (must start with `:`). |
 | `DISPLAY_WIDTH` | `1920` | No | Virtual display width in pixels (`1`–`16384`). |
 | `DISPLAY_HEIGHT` | `1080` | No | Virtual display height in pixels (`1`–`16384`). |
 | `FPS` | `60` | No | Target stream framerate (`1`–`240`). |
-| `XDG_RUNTIME_DIR` | `/tmp/selkies-runtime` | No | Runtime directory (`0700`) hosting Selkies' embedded Wayland socket (`wayland-0`). |
+| `XDG_RUNTIME_DIR` | `/tmp/selkies-runtime` | No | Runtime directory (`0700`) hosting Selkies' embedded Wayland socket (`wayland-0`), CUPS socket, and webcam interposer socket. |
 | `SELKIES_PORT` | `8080` | No | TCP port Selkies 2.3.0 listens on. |
 | `SELKIES_BIND_HOST` | `0.0.0.0` | No | Bind host for Selkies (`0.0.0.0` passes `--public`; `127.0.0.1`/`localhost` omits `--public` so Selkies binds loopback). |
+| `SELKIES_MODE` | `websockets` | No | Primary Selkies transport: `websockets` (default) or `webrtc`. (`SELKIES_WEBRTC_*`, `SELKIES_STUN_*`, `SELKIES_TURN_*` pass through untouched.) |
+| `SELKIES_ENABLE_DUAL_MODE` | `0` | No | Set `1` to allow live browser switching between WebSockets and WebRTC in the Selkies UI. |
+| `SELKIES_ENABLE_SHARED` | `0` | No | Set `1` to enable view-only sharing links in Selkies. |
+| `SELKIES_ENABLE_COLLAB` | `0` | No | Set `1` to enable collaborative read-write viewers (requires secure token mode). |
 | `SELKIES_AUTH_USER` | _(empty)_ | Paired with password | Basic auth username for Selkies. Must be set together with `SELKIES_AUTH_PASSWORD`. |
 | `SELKIES_AUTH_PASSWORD` | _(empty)_ | Paired with user | Basic auth password for Selkies. Forces `SELKIES_MASTER_TOKEN=""` to prevent WS auth bypass. |
+| `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD` | _(empty)_ | No | Optional second Basic-auth password granting view-only access (also supports `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE`; fail-closed empty by default). |
 | `SELKIES_ENCODER` | `h264enc` | No | Video encoder passed to Selkies (`h264enc`, `h265enc`, `vp8enc`, `vp9enc`, `av1enc`, `jpeg`; legacy `x264enc` aliases to `h264enc`). |
 | `SELKIES_BITRATE` | _(empty)_ | No | Optional encoder bitrate cap in kbps. |
 | `LOG_LEVEL` | `info` | No | Log verbosity: `debug`, `info`, `warn`, or `error`. |
+
+---
+
+## Feature Matrix
+
+All optional guest capabilities default to **fail-closed (`0` / `none`)** so existing deployments remain locked down unless explicitly opted in.
+
+| Feature | Windows (`BACKEND=rdp`, FreeRDP 3.15) | Linux / Windows QEMU D-Bus (`BACKEND=dbus`, `virtio-gpu` + `qemu-vdagent` + `hda-duplex`) | Stock `dockurr/macos` (`BACKEND=dbus`) |
+| --- | --- | --- | --- |
+| **Video (60 fps)** | **Supported** (`xfreerdp3` + XLibre `SELKIES-FRAMEBUFFER`, `rfx`/`avc444`/`progressive`/`avc420`) | **Supported** (Wayland Smithay 0-copy `ScanoutMap` / `ScanoutDMABUF2`, 0 `Xvfb`) | **Supported** (Wayland Smithay 0-copy, 0 `Xvfb`, audio-safe BQL pump) |
+| **Audio Output** | **Supported** (`rdpsnd latency:30` → `sq_audio.monitor`) | **Supported** (`org.qemu.Display1.Audio` `-audiodev dbus` or `/run/shm/audio.sock`) | **Supported** (`/run/shm/audio.sock` lossless 48 kHz s16le stereo) |
+| **Dynamic Resize** | **Supported** (`+dynamic-resolution` + `SELKIES_ENABLE_RESIZE=true`) | **Opt-in** (`QEMU_DBUS_RESIZE=1` → `Console.SetUIInfo` / `UIInfo.Apply`) | Fixed (`QEMU_DBUS_RESIZE=0`; EFI GOP / `vmware_vga` fixed at boot) |
+| **Clipboard** | **Supported** (bidirectional `CLIPRDR`, `/clipboard:direction-to:all,files-to:off`) | **Opt-in** (`QEMU_DBUS_CLIPBOARD=1` → `org.qemu.Display1.Clipboard` UTF-8 via `qemu-vdagent`) | Not built-in (macOS has no `qemu-vdagent`; requires an out-of-band guest helper) |
+| **Files (`ENABLE_FILE_TRANSFERS`)** | **Opt-in** (`/transfer` ↔ `\\tsclient\Selkies` via `/drive:Selkies,/transfer`, strictly confined) | **Opt-in** (bind-mount `/transfer` to guest shared folder / `virtiofs` / Samba) | **Opt-in** (bind-mount `/transfer` to `/storage/shared` exposed via Samba `\\host.lan\Data`) |
+| **Microphone (`ENABLE_MICROPHONE`)** | **Opt-in** (`SelkiesVirtualMic` → `/microphone:sys:pulse,dev:SelkiesVirtualMic,format:1,rate:24000,channel:1`) | **Opt-in** (`SelkiesVirtualMic` → non-blocking `AudioInListener::Read` with `-device hda-duplex`) | Not supported (QEMU's `usb-audio` is output-only; stock macOS lacks virtual `AppleHDA`) |
+| **Webcam (`ENABLE_WEBCAM`)** | **Opt-in** (`/dvc:rdpecam` + `LD_PRELOAD` `selkies_v4l2_interposer.so`; **no host `v4l2loopback` needed**) | **Disabled** (QEMU 11.1 has no emulated USB UVC webcam device) | **Disabled** (QEMU 11.1 has no emulated USB UVC webcam device) |
+| **Printing (`ENABLE_PRINTING`)** | **Opt-in** (bundled Selkies CUPS PDF spool + `/printer:Selkies` → opens PDF in browser) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) |
+| **Multi-Touch (`ENABLE_MULTITOUCH`)** | **Opt-in** (`+multitouch` / MS-RDPEI) | **Opt-in** (`wl_touch` → `org.qemu.Display1.MultiTouch` with `-device virtio-multitouch-pci`) | N/A (macOS has no touchscreen HID stack) |
+| **WebRTC & Dual-Mode** | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) |
+| **Sharing & View-Only** | **Opt-in** (`SELKIES_ENABLE_SHARED=1`, `SELKIES_ENABLE_COLLAB=1`, `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD`) | **Opt-in** (`SELKIES_ENABLE_SHARED=1`, `SELKIES_ENABLE_COLLAB=1`, `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD`) | **Opt-in** (`SELKIES_ENABLE_SHARED=1`, `SELKIES_ENABLE_COLLAB=1`, `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD`) |
+| **Gamepads** | **Locked Off** (no standard RDP gamepad redirection channel) | **Locked Off** (QEMU 11.1 has no virtual USB HID gamepad device) | **Locked Off** (QEMU 11.1 has no virtual USB HID gamepad device) |
+
+> **Why Gamepads & QEMU UVC Webcams stay disabled:** `selkies-qemu` never exposes fake UI toggles that silently drop data. Standard RDP lacks a gamepad channel, and QEMU 11.1 does not ship an emulated USB HID gamepad or USB UVC webcam device — so `SELKIES_GAMEPAD_ENABLED=false|locked` remains enforced everywhere, and webcam redirection is wired exclusively through FreeRDP's native `MS-RDPECAM` (`/dvc:rdpecam`) backed by Selkies' userspace `selkies_v4l2_interposer.so`.
 
 ---
 

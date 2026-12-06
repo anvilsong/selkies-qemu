@@ -76,13 +76,14 @@ RUN curl -fsSL -o /tmp/selkies.tar.gz \
  && ln -sf /opt/selkies/libexec/selkies/Xvfb /usr/local/bin/Xvfb
 
 # Install the pure-Rust selkies-qemu binary, symlink FreeRDP 3.x wrappers, and
-# create runtime directories (/tmp/selkies-runtime 0700 for Wayland sockets,
-# /var/lib/xkb 1777 for XLibre Xvfb compiled keymaps).
+# create runtime directories (/tmp/selkies-runtime 0700 for Wayland/CUPS/webcam
+# sockets, /var/lib/xkb 1777 for XLibre Xvfb compiled keymaps, /transfer 0755
+# for confined Selkies file transfers / FreeRDP /drive:Selkies,/transfer).
 COPY --from=rust-builder /out/selkies-qemu /usr/local/bin/selkies-qemu
 RUN ln -sf /usr/bin/xfreerdp3 /usr/local/bin/xfreerdp \
  && ln -sf /usr/bin/wlfreerdp3 /usr/local/bin/wlfreerdp \
- && mkdir -p /var/run/pulse /run/qemu /var/lib/xkb /tmp/selkies-runtime \
- && chmod 0755 /usr/local/bin/selkies-qemu /var/run/pulse /run/qemu \
+ && mkdir -p /var/run/pulse /run/qemu /var/lib/xkb /tmp/selkies-runtime /transfer \
+ && chmod 0755 /usr/local/bin/selkies-qemu /var/run/pulse /run/qemu /transfer \
  && chmod 1777 /var/lib/xkb \
  && chmod 0700 /tmp/selkies-runtime
 
@@ -101,15 +102,19 @@ ENV BACKEND=dbus \
     LOG_LEVEL=info
 
 # Build-time runtime verification: confirm Selkies 2.3.0 runs, Xvfb is the
-# bundled XLibre build (with -glamor / SELKIES-FRAMEBUFFER), bundled XKB data
-# is intact, Wayland runtime dir exists, and all supervised binaries resolve.
+# bundled XLibre build (with -glamor / SELKIES-FRAMEBUFFER), bundled XKB/CUPS/
+# V4L2 interposer assets are intact, runtime dirs exist, and all supervised
+# binaries resolve.
 RUN ldconfig \
  && selkies --version \
  && test "$(command -v Xvfb)" = "/usr/local/bin/Xvfb" \
  && (Xvfb -help 2>&1 || true) | grep -q -- '-glamor' \
  && test -x /opt/selkies/libexec/selkies/xkbcomp \
  && test -f /opt/selkies/share/selkies/xkb/rules/evdev \
+ && test -f /opt/selkies/lib/selkies/preload/selkies_v4l2_interposer.so \
+ && test -x /opt/selkies/libexec/selkies/cups/sbin/cupsd \
  && test -d /tmp/selkies-runtime \
+ && test -d /transfer \
  && for b in Xvfb xfreerdp3 xfreerdp wlfreerdp3 wlfreerdp pulseaudio pactl pacat xsetroot xclip selkies selkies-qemu; do \
       command -v "$b" >/dev/null || { echo "missing binary: $b" >&2; exit 1; }; \
     done

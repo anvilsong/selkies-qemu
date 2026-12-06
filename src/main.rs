@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use selkies_qemu::config::{Backend, Config, DbusDisplayServer, QemuAudioMode};
 use selkies_qemu::dbus::audio::{
-    PCM_QUEUE_CAPACITY, PcmDropOldestQueue, run_pacat_sink, run_socket_audio_feeder,
+    MIC_RING_CAPACITY, MicRingBuffer, PCM_QUEUE_CAPACITY, PcmDropOldestQueue, run_pacat_sink,
+    run_parec_mic_source, run_socket_audio_feeder,
 };
-use selkies_qemu::dbus::display::run_dbus_display_loop;
+use selkies_qemu::dbus::display::{DbusClipboardChannels, run_dbus_display_loop};
 use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
-use selkies_qemu::types::{DisplayEvent, InputEvent};
+use selkies_qemu::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, InputEvent};
 use selkies_qemu::wayland::run_wayland_client;
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
@@ -343,6 +344,35 @@ async fn run_dbus_backend(
         }
     }
 
+    let mic_ring = if cfg.enable_microphone && cfg.qemu_audio_mode != QemuAudioMode::Socket {
+        let ring = MicRingBuffer::new(MIC_RING_CAPACITY);
+        let mic_r = Arc::clone(&ring);
+        let mic_sd = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            run_parec_mic_source(mic_r, mic_sd).await;
+        }));
+        Some(ring)
+    } else {
+        None
+    };
+
+    let (dbus_clip, wl_clip) = if cfg.qemu_dbus_clipboard {
+        let (to_guest_tx, from_wl_rx) = mpsc::channel::<ClipboardEvent>(16);
+        let (to_wl_tx, from_guest_rx) = mpsc::channel::<ClipboardEvent>(16);
+        (
+            Some(DbusClipboardChannels {
+                from_wayland: from_wl_rx,
+                to_wayland: to_wl_tx,
+            }),
+            Some(ClipboardEndpoints {
+                to_guest: to_guest_tx,
+                from_guest: from_guest_rx,
+            }),
+        )
+    } else {
+        (None, None)
+    };
+
     let cfg_dbus = cfg.clone();
     let sd_dbus = shutdown_rx.clone();
     let audio_q_dbus = audio_queue.clone();
@@ -352,6 +382,8 @@ async fn run_dbus_backend(
             display_tx,
             input_rx,
             audio_q_dbus,
+            mic_ring,
+            dbus_clip,
             viewers,
             sd_dbus,
         )
@@ -360,8 +392,9 @@ async fn run_dbus_backend(
 
     let cfg_wl = cfg.clone();
     let sd_wl = shutdown_rx.clone();
-    let wl_task =
-        tokio::spawn(async move { run_wayland_client(&cfg_wl, display_rx, input_tx, sd_wl).await });
+    let wl_task = tokio::spawn(async move {
+        run_wayland_client(&cfg_wl, display_rx, input_tx, wl_clip, sd_wl).await
+    });
 
     let cfg_selkies = cfg.clone();
     let sd_selkies = shutdown_rx.clone();

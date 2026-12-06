@@ -1,13 +1,18 @@
 //! Wayland surface, SHM/DMA-BUF buffer management, `xdg_toplevel` lifecycle,
-//! fractional scale negotiation, and hardware cursor rendering.
+//! fractional scale negotiation, hardware cursor rendering, and optional
+//! `ext_data_control_manager_v1` UTF-8 clipboard bridge.
 
+use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::ptr::NonNull;
+use std::time::Duration;
 
 use rustix::fs::ftruncate;
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
@@ -18,7 +23,20 @@ use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_client::protocol::wl_touch::WlTouch;
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
+    self, ExtDataControlDeviceV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_manager_v1::ExtDataControlManagerV1;
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::{
+    self, ExtDataControlOfferV1,
+};
+use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{
+    self, ExtDataControlSourceV1,
+};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
@@ -33,11 +51,16 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
+use crate::dbus::wire::unix_socketpair_handover;
 use crate::types::{
-    DisplayEvent, InputEvent, PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8,
-    PIXMAN_R8G8B8X8, PIXMAN_X8R8G8B8, is_native_xrgb_pixman,
+    CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, CLIPBOARD_SELECTION_PRIMARY,
+    ClipboardEvent, DisplayEvent, InputEvent, PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8,
+    PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8, PIXMAN_X8R8G8B8, is_native_xrgb_pixman,
 };
 use crate::wayland::seat::SeatInputState;
+
+const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Owned read-write shared-memory mapping backed by `memfd_create` (Linux) or
 /// an unlinked temporary file (macOS/other Unix) for inline scanout & cursor
@@ -197,6 +220,7 @@ pub(crate) struct WaylandState {
     // Optional Wayland globals.
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
     pub(crate) fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
+    pub(crate) data_control_mgr: Option<ExtDataControlManagerV1>,
 
     // Primary toplevel surface & shell objects.
     pub(crate) surface: Option<WlSurface>,
@@ -229,8 +253,16 @@ pub(crate) struct WaylandState {
     // Seat input devices & channel (dispatched in seat.rs).
     pub(crate) pointer: Option<WlPointer>,
     pub(crate) keyboard: Option<WlKeyboard>,
+    pub(crate) touch: Option<WlTouch>,
     pub(crate) input_tx: mpsc::Sender<InputEvent>,
     pub(crate) seat_state: SeatInputState,
+
+    // Optional ext_data_control_v1 clipboard bridge (zero overhead when None).
+    clipboard_tx: Option<mpsc::Sender<ClipboardEvent>>,
+    data_control_device: Option<ExtDataControlDeviceV1>,
+    data_offers: HashMap<ObjectId, Vec<String>>,
+    owned_sources: HashMap<u32, ExtDataControlSourceV1>,
+    owned_texts: HashMap<u32, String>,
 }
 
 impl WaylandState {
@@ -239,6 +271,7 @@ impl WaylandState {
         initial_height: u32,
         enable_hw_cursor: bool,
         input_tx: mpsc::Sender<InputEvent>,
+        clipboard_tx: Option<mpsc::Sender<ClipboardEvent>>,
     ) -> Self {
         Self {
             compositor: None,
@@ -248,6 +281,7 @@ impl WaylandState {
             output: None,
             dmabuf: None,
             fractional_scale_mgr: None,
+            data_control_mgr: None,
             surface: None,
             xdg_surface: None,
             xdg_toplevel: None,
@@ -270,8 +304,14 @@ impl WaylandState {
             pointer_enter_serial: None,
             pointer: None,
             keyboard: None,
+            touch: None,
             input_tx,
             seat_state: SeatInputState::default(),
+            clipboard_tx,
+            data_control_device: None,
+            data_offers: HashMap::new(),
+            owned_sources: HashMap::new(),
+            owned_texts: HashMap::new(),
         }
     }
 
@@ -281,6 +321,10 @@ impl WaylandState {
 
     pub(crate) fn has_fractional_scale(&self) -> bool {
         self.fractional_scale_mgr.is_some()
+    }
+
+    pub(crate) fn has_data_control(&self) -> bool {
+        self.data_control_device.is_some()
     }
 
     pub(crate) fn init_toplevel(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
@@ -306,6 +350,12 @@ impl WaylandState {
             self.fractional_scale = Some(mgr.get_fractional_scale(&surface, qh, ()));
         }
 
+        if self.clipboard_tx.is_some()
+            && let (Some(mgr), Some(seat)) = (self.data_control_mgr.as_ref(), self.seat.as_ref())
+        {
+            self.data_control_device = Some(mgr.get_data_device(seat, qh, ()));
+        }
+
         // Initial bufferless commit triggers the compositor's xdg_surface::configure.
         surface.commit();
 
@@ -319,6 +369,108 @@ impl WaylandState {
         if let Err(e) = self.input_tx.try_send(ev) {
             debug!(target: "wayland", err = %e, "dropping input event (channel full or closed)");
         }
+    }
+
+    pub(crate) fn handle_guest_clipboard_event(
+        &mut self,
+        ev: ClipboardEvent,
+        qh: &QueueHandle<Self>,
+    ) {
+        let (Some(mgr), Some(dev)) = (
+            self.data_control_mgr.as_ref(),
+            self.data_control_device.as_ref(),
+        ) else {
+            return;
+        };
+
+        match ev {
+            ClipboardEvent::Grab { selection, text } => {
+                if selection != CLIPBOARD_SELECTION_CLIPBOARD
+                    && selection != CLIPBOARD_SELECTION_PRIMARY
+                {
+                    return;
+                }
+                self.owned_texts.insert(selection, text);
+                let source = mgr.create_data_source(qh, selection);
+                source.offer(CLIPBOARD_MIME_UTF8.to_string());
+                source.offer("UTF8_STRING".to_string());
+                source.offer("text/plain".to_string());
+                if selection == CLIPBOARD_SELECTION_CLIPBOARD {
+                    dev.set_selection(Some(&source));
+                } else {
+                    dev.set_primary_selection(Some(&source));
+                }
+                if let Some(old) = self.owned_sources.insert(selection, source) {
+                    old.destroy();
+                }
+            }
+            ClipboardEvent::Release { selection } => {
+                self.owned_texts.remove(&selection);
+                if let Some(old) = self.owned_sources.remove(&selection) {
+                    old.destroy();
+                }
+                if selection == CLIPBOARD_SELECTION_CLIPBOARD {
+                    dev.set_selection(None);
+                } else if selection == CLIPBOARD_SELECTION_PRIMARY {
+                    dev.set_primary_selection(None);
+                }
+            }
+        }
+    }
+
+    fn handle_wayland_selection(&mut self, selection: u32, offer: Option<ExtDataControlOfferV1>) {
+        let Some(ref clip_tx) = self.clipboard_tx else {
+            if let Some(o) = offer {
+                o.destroy();
+            }
+            return;
+        };
+
+        let Some(offer) = offer else {
+            if !self.owned_sources.contains_key(&selection) {
+                let _ = clip_tx.try_send(ClipboardEvent::Release { selection });
+            }
+            return;
+        };
+
+        let mimes = self.data_offers.remove(&offer.id()).unwrap_or_default();
+        let Some(mime) = pick_utf8_mime(&mimes) else {
+            offer.destroy();
+            return;
+        };
+
+        let Ok((mut read_stream, write_fd)) = unix_socketpair_handover() else {
+            offer.destroy();
+            return;
+        };
+        offer.receive(mime.to_string(), write_fd.as_fd());
+        drop(write_fd);
+        offer.destroy();
+
+        let tx = clip_tx.clone();
+        let suppress_echo = self.owned_texts.get(&selection).cloned();
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let read_fut = async {
+                while buf.len() < MAX_CLIPBOARD_BYTES {
+                    match read_stream.read(&mut tmp).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let take = n.min(MAX_CLIPBOARD_BYTES - buf.len());
+                            buf.extend_from_slice(&tmp[..take]);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, read_fut).await;
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            if suppress_echo.as_deref() == Some(text.as_str()) {
+                return;
+            }
+            let _ = tx.send(ClipboardEvent::Grab { selection, text }).await;
+        });
     }
 
     pub(crate) fn apply_cursor(&self) {
@@ -796,6 +948,17 @@ impl WaylandState {
     }
 }
 
+/// Picks the preferred UTF-8 text MIME type offered by a Wayland clipboard
+/// peer, matching QEMU `org.qemu.Display1.Clipboard`'s UTF-8 text support.
+pub(crate) fn pick_utf8_mime(mimes: &[String]) -> Option<&str> {
+    for preferred in [CLIPBOARD_MIME_UTF8, "UTF8_STRING", "text/plain"] {
+        if let Some(found) = mimes.iter().find(|m| m.eq_ignore_ascii_case(preferred)) {
+            return Some(found.as_str());
+        }
+    }
+    None
+}
+
 /// Maps QEMU pixman formats that match Wayland `wl_shm` byte-for-byte with
 /// zero pixel swizzling.
 pub(crate) fn pixman_to_native_wl_shm_format(pixman_format: u32) -> Option<wl_shm::Format> {
@@ -904,7 +1067,7 @@ fn swizzle_row_to_xrgb(pixman_format: u32, src: &[u8], dst: &mut [u8]) {
     }
 }
 
-// --- Wayland Dispatch implementations for registry, shell, and surface objects ---
+// --- Wayland Dispatch implementations for registry, shell, surface, and clipboard ---
 
 impl Dispatch<WlRegistry, ()> for WaylandState {
     fn event(
@@ -958,8 +1121,107 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                             (),
                         ));
                 }
+                "ext_data_control_manager_v1" => {
+                    if state.clipboard_tx.is_some() && state.data_control_mgr.is_none() {
+                        state.data_control_mgr =
+                            Some(registry.bind::<ExtDataControlManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _device: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                state.data_offers.insert(id.id(), Vec::new());
+            }
+            ext_data_control_device_v1::Event::Selection { id } => {
+                state.handle_wayland_selection(CLIPBOARD_SELECTION_CLIPBOARD, id);
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                state.handle_wayland_selection(CLIPBOARD_SELECTION_PRIMARY, id);
+            }
+            ext_data_control_device_v1::Event::Finished => {
+                state.data_control_device = None;
+                state.data_offers.clear();
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(WaylandState, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        offer: &ExtDataControlOfferV1,
+        event: ext_data_control_offer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state
+                .data_offers
+                .entry(offer.id())
+                .or_default()
+                .push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, u32> for WaylandState {
+    fn event(
+        state: &mut Self,
+        source: &ExtDataControlSourceV1,
+        event: ext_data_control_source_v1::Event,
+        selection: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_source_v1::Event::Send { fd, .. } => {
+                let bytes = state
+                    .owned_texts
+                    .get(selection)
+                    .map(|s| s.as_bytes().to_vec())
+                    .unwrap_or_default();
+                tokio::spawn(async move {
+                    let mut file = tokio::fs::File::from_std(std::fs::File::from(fd));
+                    let _ =
+                        tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, file.write_all(&bytes)).await;
+                });
+            }
+            ext_data_control_source_v1::Event::Cancelled => {
+                if state
+                    .owned_sources
+                    .get(selection)
+                    .is_some_and(|cur| cur.id() == source.id())
+                {
+                    state.owned_sources.remove(selection);
+                }
+                source.destroy();
+            }
+            _ => {}
         }
     }
 }
@@ -1125,6 +1387,7 @@ delegate_noop!(WaylandState: ignore WlSurface);
 delegate_noop!(WaylandState: ignore WlShmPool);
 delegate_noop!(WaylandState: ignore WlOutput);
 delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
+delegate_noop!(WaylandState: ignore ExtDataControlManagerV1);
 
 #[cfg(test)]
 mod tests {
@@ -1142,6 +1405,23 @@ mod tests {
         );
         assert_eq!(pixman_to_native_wl_shm_format(PIXMAN_B8G8R8X8), None);
         assert_eq!(pixman_to_native_wl_shm_format(0), None);
+    }
+
+    #[test]
+    fn picks_preferred_utf8_clipboard_mime() {
+        assert_eq!(
+            pick_utf8_mime(&[
+                "image/png".into(),
+                "text/plain".into(),
+                "text/plain;charset=utf-8".into(),
+            ]),
+            Some("text/plain;charset=utf-8")
+        );
+        assert_eq!(
+            pick_utf8_mime(&["image/png".into(), "UTF8_STRING".into()]),
+            Some("UTF8_STRING")
+        );
+        assert_eq!(pick_utf8_mime(&["image/png".into()]), None);
     }
 
     #[test]

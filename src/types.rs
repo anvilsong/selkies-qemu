@@ -4,6 +4,8 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
+use tokio::sync::mpsc;
+
 /// Pixman format codes emitted by QEMU `org.qemu.Display1.Listener` (`Scanout`
 /// and `ScanoutMap`). On little-endian hosts, `PIXMAN_X8R8G8B8` and
 /// `PIXMAN_A8R8G8B8` match Wayland `wl_shm::Format::Xrgb8888` / `Argb8888`
@@ -15,9 +17,52 @@ pub const PIXMAN_B8G8R8A8: u32 = 0x2003_8888;
 pub const PIXMAN_R8G8B8X8: u32 = 0x2005_0888;
 pub const PIXMAN_R8G8B8A8: u32 = 0x2005_8888;
 
+/// QEMU `org.qemu.Display1.Clipboard` selection constants.
+pub const CLIPBOARD_SELECTION_CLIPBOARD: u32 = 0;
+pub const CLIPBOARD_SELECTION_PRIMARY: u32 = 1;
+pub const CLIPBOARD_SELECTION_SECONDARY: u32 = 2;
+
+/// Only MIME type supported by QEMU `ui/dbus-clipboard.c`.
+pub const CLIPBOARD_MIME_UTF8: &str = "text/plain;charset=utf-8";
+
 /// Callback returning the number of active Selkies viewers (e.g. established
 /// TCP connections on `SELKIES_PORT`), used to gate the QMP refresh pump.
 pub type ViewerCountFn = Arc<dyn Fn() -> usize + Send + Sync>;
+
+/// Multi-touch event kind matching QEMU `org.qemu.Display1.MultiTouch.SendEvent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TouchKind {
+    Begin = 0,
+    Update = 1,
+    End = 2,
+    Cancel = 3,
+}
+
+impl TouchKind {
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// UTF-8 clipboard event exchanged between Wayland (`ext_data_control_manager_v1`
+/// / `zwlr_data_control_manager_v1`) and QEMU (`org.qemu.Display1.Clipboard`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardEvent {
+    /// Peer claims clipboard ownership with UTF-8 text payload.
+    Grab { selection: u32, text: String },
+    /// Peer releases clipboard ownership.
+    Release { selection: u32 },
+}
+
+/// Bidirectional clipboard channel pair handed to the Wayland client when
+/// `QEMU_DBUS_CLIPBOARD=1` is active.
+pub struct ClipboardEndpoints {
+    /// Outgoing clipboard updates from Wayland -> QEMU D-Bus guest.
+    pub to_guest: mpsc::Sender<ClipboardEvent>,
+    /// Incoming clipboard updates from QEMU D-Bus guest -> Wayland.
+    pub from_guest: mpsc::Receiver<ClipboardEvent>,
+}
 
 /// Display events produced by `src/dbus/display.rs` and consumed by
 /// `src/wayland/surface.rs`.
@@ -111,6 +156,15 @@ pub enum InputEvent {
     PointerAxis {
         vertical_steps: i32,
         horizontal_steps: i32,
+    },
+    /// Multi-touch gesture event from `wl_touch` forwarded to `org.qemu.Display1.MultiTouch.SendEvent`.
+    Touch {
+        kind: TouchKind,
+        slot: u64,
+        x: f64,
+        y: f64,
+        surface_w: u32,
+        surface_h: u32,
     },
     /// Wayland surface resize (`xdg_toplevel::configure`) forwarded to QEMU `UIInfo.Apply`.
     /// `scale_120` is fractional scale in 1/120th units (`120` = 1.0x).

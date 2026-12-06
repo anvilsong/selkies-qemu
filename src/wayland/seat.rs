@@ -1,21 +1,25 @@
-//! Wayland `wl_seat` keyboard & pointer input handling.
+//! Wayland `wl_seat` keyboard, pointer, and multi-touch input handling.
 //!
 //! Translates Wayland `wl_keyboard` (raw Linux evdev keycodes — NO X11 `+8`
-//! offset!) and `wl_pointer` (motion, buttons, high-res `axis_value120`,
-//! `axis_discrete`, continuous `axis`, leave) events directly into
-//! [`crate::types::InputEvent`].
+//! offset!), `wl_pointer` (motion, buttons, high-res `axis_value120`,
+//! `axis_discrete`, continuous `axis`, leave), and `wl_touch` (`Down`,
+//! `Motion`, `Up`, `Cancel`) events directly into [`crate::types::InputEvent`].
+
+use std::collections::HashMap;
 
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 
-use crate::types::InputEvent;
+use crate::types::{InputEvent, TouchKind};
 use crate::wayland::surface::WaylandState;
 
-/// Per-connection scroll accumulator so high-resolution `axis_value120`,
+/// Per-connection scroll & multi-touch state so high-resolution `axis_value120`,
 /// legacy `axis_discrete`, and continuous `axis` events coalesce cleanly per
-/// `wl_pointer::Event::Frame` without double-counting.
+/// `wl_pointer::Event::Frame` without double-counting, and `wl_touch::Up` /
+/// `Cancel` preserve the last known coordinates for each active slot.
 #[derive(Debug, Default)]
 pub(crate) struct SeatInputState {
     v120_accum: i32,
@@ -27,6 +31,7 @@ pub(crate) struct SeatInputState {
     frame_cont_v: f64,
     frame_cont_h: f64,
     frame_has_discrete: bool,
+    touch_slots: HashMap<i32, (f64, f64)>,
 }
 
 impl SeatInputState {
@@ -111,8 +116,82 @@ impl SeatInputState {
         }
     }
 
-    pub(crate) fn reset(&mut self) {
-        *self = Self::default();
+    pub(crate) fn on_touch_down(
+        &mut self,
+        id: i32,
+        x: f64,
+        y: f64,
+        surface_w: u32,
+        surface_h: u32,
+    ) -> InputEvent {
+        self.touch_slots.insert(id, (x, y));
+        InputEvent::Touch {
+            kind: TouchKind::Begin,
+            slot: id.max(0) as u64,
+            x,
+            y,
+            surface_w,
+            surface_h,
+        }
+    }
+
+    pub(crate) fn on_touch_motion(
+        &mut self,
+        id: i32,
+        x: f64,
+        y: f64,
+        surface_w: u32,
+        surface_h: u32,
+    ) -> InputEvent {
+        self.touch_slots.insert(id, (x, y));
+        InputEvent::Touch {
+            kind: TouchKind::Update,
+            slot: id.max(0) as u64,
+            x,
+            y,
+            surface_w,
+            surface_h,
+        }
+    }
+
+    pub(crate) fn on_touch_up(&mut self, id: i32, surface_w: u32, surface_h: u32) -> InputEvent {
+        let (x, y) = self.touch_slots.remove(&id).unwrap_or((0.0, 0.0));
+        InputEvent::Touch {
+            kind: TouchKind::End,
+            slot: id.max(0) as u64,
+            x,
+            y,
+            surface_w,
+            surface_h,
+        }
+    }
+
+    pub(crate) fn on_touch_cancel(&mut self, surface_w: u32, surface_h: u32) -> Vec<InputEvent> {
+        let mut slots: Vec<(i32, (f64, f64))> = self.touch_slots.drain().collect();
+        slots.sort_by_key(|(id, _)| *id);
+        slots
+            .into_iter()
+            .map(|(id, (x, y))| InputEvent::Touch {
+                kind: TouchKind::Cancel,
+                slot: id.max(0) as u64,
+                x,
+                y,
+                surface_w,
+                surface_h,
+            })
+            .collect()
+    }
+
+    pub(crate) fn reset_pointer(&mut self) {
+        self.v120_accum = 0;
+        self.h120_accum = 0;
+        self.cont_v_accum = 0.0;
+        self.cont_h_accum = 0.0;
+        self.frame_v_steps = 0;
+        self.frame_h_steps = 0;
+        self.frame_cont_v = 0.0;
+        self.frame_cont_h = 0.0;
+        self.frame_has_discrete = false;
     }
 }
 
@@ -142,6 +221,19 @@ impl Dispatch<WlSeat, ()> for WaylandState {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));
             } else if !has_keyboard && let Some(kbd) = state.keyboard.take() {
                 kbd.release();
+            }
+
+            let has_touch = caps.contains(wl_seat::Capability::Touch);
+            if has_touch && state.touch.is_none() {
+                state.touch = Some(seat.get_touch(qh, ()));
+            } else if !has_touch && let Some(touch) = state.touch.take() {
+                for ev in state
+                    .seat_state
+                    .on_touch_cancel(state.surface_width, state.surface_height)
+                {
+                    state.emit_input(ev);
+                }
+                touch.release();
             }
         }
     }
@@ -264,8 +356,58 @@ impl Dispatch<WlPointer, ()> for WaylandState {
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_enter_serial = None;
-                state.seat_state.reset();
+                state.seat_state.reset_pointer();
                 state.emit_input(InputEvent::ReleaseAll);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlTouch, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _touch: &WlTouch,
+        event: wl_touch::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_touch::Event::Down { id, x, y, .. } => {
+                let ev = state.seat_state.on_touch_down(
+                    id,
+                    x,
+                    y,
+                    state.surface_width,
+                    state.surface_height,
+                );
+                state.emit_input(ev);
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let ev = state.seat_state.on_touch_motion(
+                    id,
+                    x,
+                    y,
+                    state.surface_width,
+                    state.surface_height,
+                );
+                state.emit_input(ev);
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let ev =
+                    state
+                        .seat_state
+                        .on_touch_up(id, state.surface_width, state.surface_height);
+                state.emit_input(ev);
+            }
+            wl_touch::Event::Cancel => {
+                for ev in state
+                    .seat_state
+                    .on_touch_cancel(state.surface_width, state.surface_height)
+                {
+                    state.emit_input(ev);
+                }
             }
             _ => {}
         }
@@ -328,6 +470,68 @@ mod tests {
                 vertical_steps: -1,
                 horizontal_steps: 1,
             })
+        );
+    }
+
+    #[test]
+    fn touch_tracks_per_slot_coords_for_up_and_cancel() {
+        let mut s = SeatInputState::default();
+        assert_eq!(
+            s.on_touch_down(0, 100.5, 200.5, 1920, 1080),
+            InputEvent::Touch {
+                kind: TouchKind::Begin,
+                slot: 0,
+                x: 100.5,
+                y: 200.5,
+                surface_w: 1920,
+                surface_h: 1080,
+            }
+        );
+        assert_eq!(
+            s.on_touch_motion(0, 150.0, 250.0, 1920, 1080),
+            InputEvent::Touch {
+                kind: TouchKind::Update,
+                slot: 0,
+                x: 150.0,
+                y: 250.0,
+                surface_w: 1920,
+                surface_h: 1080,
+            }
+        );
+        assert_eq!(
+            s.on_touch_down(1, 500.0, 600.0, 1920, 1080),
+            InputEvent::Touch {
+                kind: TouchKind::Begin,
+                slot: 1,
+                x: 500.0,
+                y: 600.0,
+                surface_w: 1920,
+                surface_h: 1080,
+            }
+        );
+        // Up remembers last Motion coordinates for slot 0.
+        assert_eq!(
+            s.on_touch_up(0, 1920, 1080),
+            InputEvent::Touch {
+                kind: TouchKind::End,
+                slot: 0,
+                x: 150.0,
+                y: 250.0,
+                surface_w: 1920,
+                surface_h: 1080,
+            }
+        );
+        // Cancel drains remaining active slot 1.
+        assert_eq!(
+            s.on_touch_cancel(1920, 1080),
+            vec![InputEvent::Touch {
+                kind: TouchKind::Cancel,
+                slot: 1,
+                x: 500.0,
+                y: 600.0,
+                surface_w: 1920,
+                surface_h: 1080,
+            }]
         );
     }
 }
