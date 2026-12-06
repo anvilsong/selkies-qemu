@@ -1,51 +1,59 @@
 # syntax=docker/dockerfile:1.7
 
-# selkies-qemu — Standalone zero-CGO Go sidecar bridging QEMU (-display dbus + QMP)
-# and FreeRDP 3.x into Selkies 2.3.0 (pure-Rust server + XLibre Xvfb).
+# selkies-qemu — Pure-Rust sidecar bridging QEMU (-display dbus + QMP) and
+# FreeRDP 3.x (xfreerdp3 / wlfreerdp3) into Selkies 2.3.0 (pure-Rust server +
+# embedded Smithay Wayland compositor + patched XLibre Xvfb).
 #
 # License hygiene:
-#   - selkies-qemu Go binary: Apache-2.0
-#   - Selkies 2.3.0 / pixelflux / pcmflux: MPL-2.0
+#   - selkies-qemu Rust binary: Apache-2.0 (separate process from upstream Selkies)
+#   - Selkies 2.3.0 / pixelflux / pcmflux: MPL-2.0 (official SHA-256-verified bundle)
 #   - FreeRDP 3.x: Apache-2.0
-#   - Base images: official public Docker Hub Go & Debian images only (zero Python runtime).
+#   - Base images: official public Docker Hub Rust & Debian images only (zero Python runtime).
 #
 # Platform note: the sha256-pinned Selkies 2.3.0 glibc bundle targets linux/amd64 (x86_64).
 
-# ---- Stage 1: build the zero-dependency Go binary ----------------------------
-FROM golang:1.26-bookworm AS go-builder
+# ---- Stage 1: build the pure-Rust selkies-qemu binary ------------------------
+# Built on Debian bookworm (glibc 2.36) for full forward compatibility with
+# debian:trixie-slim (glibc 2.41); supports Rust edition 2024 / MSRV 1.89+.
+FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
 
-COPY go.mod ./
-COPY cmd ./cmd
-COPY internal ./internal
+COPY Cargo.toml Cargo.lock* ./
+COPY src ./src
 
-ENV CGO_ENABLED=0
-RUN go vet ./... \
- && go test -count=1 ./... \
- && GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/selkies-qemu ./cmd/selkies-qemu
+RUN if [ -f Cargo.lock ]; then \
+      cargo test --locked && cargo build --release --locked --bin selkies-qemu; \
+    else \
+      cargo test && cargo build --release --bin selkies-qemu; \
+    fi \
+ && mkdir -p /out \
+ && cp /src/target/release/selkies-qemu /out/selkies-qemu \
+ && strip /out/selkies-qemu
 
-# ---- Stage 2: runtime (Debian trixie + Selkies 2.3.0 Rust bundle + XLibre Xvfb)
+# ---- Stage 2: runtime (Debian trixie + Selkies 2.3.0 Rust bundle) ------------
 # Selkies 2.3.0 ships a self-contained glibc (>=2.17) bundle containing the pure-Rust
-# `selkies` server (with linked pixelflux 2.3.0, pcmflux 2.3.0, and embedded web UI)
-# plus the patched XLibre Xvfb exposing the `SELKIES-FRAMEBUFFER` zero-copy memfd
-# extension (with relative xkbcomp + xkeyboard-config 2.44 via /proc/self/exe).
+# `selkies` server (with linked pixelflux 2.3.0, pcmflux 2.3.0, embedded Smithay
+# Wayland compositor, and embedded web UI) plus the patched XLibre Xvfb exposing
+# the `SELKIES-FRAMEBUFFER` zero-copy memfd extension.
 FROM debian:trixie-slim
 
 ARG SELKIES_VERSION=2.3.0
 ARG SELKIES_BUNDLE_SHA256=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
 
 LABEL org.opencontainers.image.title="selkies-qemu" \
-      org.opencontainers.image.description="Headless QEMU D-Bus/QMP and FreeRDP 3.x sidecar for Selkies 2.3.0" \
+      org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP (Wayland 0-copy) and FreeRDP 3.x sidecar for Selkies 2.3.0" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="https://github.com/selkies-qemu/selkies-qemu"
 
-# Debian trixie provides FreeRDP 3.x (freerdp3-x11), PulseAudio 17.0 (daemon +
-# pactl/pacat for the container-local null-sink relay), xsetroot, and xclip.
+# Debian trixie provides FreeRDP 3.x for both X11 (freerdp3-x11) and Wayland
+# (freerdp3-wayland / wlfreerdp3), PulseAudio 17.0 (daemon + pactl/pacat for the
+# container-local null-sink relay), xsetroot, and xclip.
 # Debian's stock `xvfb` package is intentionally omitted so `/usr/local/bin/Xvfb`
-# resolves unambiguously to the bundled patched XLibre Xvfb.
+# resolves unambiguously to the bundled patched XLibre Xvfb when X11 mode is used.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       freerdp3-x11 \
+      freerdp3-wayland \
       pulseaudio \
       pulseaudio-utils \
       x11-xserver-utils \
@@ -67,15 +75,20 @@ RUN curl -fsSL -o /tmp/selkies.tar.gz \
  && ln -sf /opt/selkies/bin/selkies /usr/local/bin/selkies \
  && ln -sf /opt/selkies/libexec/selkies/Xvfb /usr/local/bin/Xvfb
 
-# Install the selkies-qemu Go binary, symlink xfreerdp -> xfreerdp3, and create
-# runtime directories (/var/lib/xkb is XLibre Xvfb's compiled-keymap output dir).
-COPY --from=go-builder /out/selkies-qemu /usr/local/bin/selkies-qemu
+# Install the pure-Rust selkies-qemu binary, symlink FreeRDP 3.x wrappers, and
+# create runtime directories (/tmp/selkies-runtime 0700 for Wayland sockets,
+# /var/lib/xkb 1777 for XLibre Xvfb compiled keymaps).
+COPY --from=rust-builder /out/selkies-qemu /usr/local/bin/selkies-qemu
 RUN ln -sf /usr/bin/xfreerdp3 /usr/local/bin/xfreerdp \
- && mkdir -p /var/run/pulse /run/qemu /var/lib/xkb \
+ && ln -sf /usr/bin/wlfreerdp3 /usr/local/bin/wlfreerdp \
+ && mkdir -p /var/run/pulse /run/qemu /var/lib/xkb /tmp/selkies-runtime \
  && chmod 0755 /usr/local/bin/selkies-qemu /var/run/pulse /run/qemu \
- && chmod 1777 /var/lib/xkb
+ && chmod 1777 /var/lib/xkb \
+ && chmod 0700 /tmp/selkies-runtime
 
 ENV BACKEND=dbus \
+    DBUS_DISPLAY_SERVER=wayland \
+    RDP_DISPLAY_SERVER=x11 \
     DISPLAY_NUM=:99 \
     DISPLAY_WIDTH=1920 \
     DISPLAY_HEIGHT=1080 \
@@ -84,18 +97,20 @@ ENV BACKEND=dbus \
     SELKIES_BIND_HOST=0.0.0.0 \
     SELKIES_ENCODER=h264enc \
     XKB_CONFIG_ROOT=/opt/selkies/share/selkies/xkb \
+    XDG_RUNTIME_DIR=/tmp/selkies-runtime \
     LOG_LEVEL=info
 
 # Build-time runtime verification: confirm Selkies 2.3.0 runs, Xvfb is the
 # bundled XLibre build (with -glamor / SELKIES-FRAMEBUFFER), bundled XKB data
-# is intact, and all supervised runtime binaries resolve cleanly on PATH.
+# is intact, Wayland runtime dir exists, and all supervised binaries resolve.
 RUN ldconfig \
  && selkies --version \
  && test "$(command -v Xvfb)" = "/usr/local/bin/Xvfb" \
  && (Xvfb -help 2>&1 || true) | grep -q -- '-glamor' \
  && test -x /opt/selkies/libexec/selkies/xkbcomp \
  && test -f /opt/selkies/share/selkies/xkb/rules/evdev \
- && for b in Xvfb xfreerdp3 xfreerdp pulseaudio pactl pacat xsetroot xclip selkies selkies-qemu; do \
+ && test -d /tmp/selkies-runtime \
+ && for b in Xvfb xfreerdp3 xfreerdp wlfreerdp3 wlfreerdp pulseaudio pactl pacat xsetroot xclip selkies selkies-qemu; do \
       command -v "$b" >/dev/null || { echo "missing binary: $b" >&2; exit 1; }; \
     done
 

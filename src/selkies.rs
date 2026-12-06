@@ -1,0 +1,941 @@
+//! Supervision for PulseAudio, Selkies 2.3.0 (embedded Smithay Wayland or X11),
+//! optional XLibre `Xvfb`, and the `/proc/net/tcp{,6}` active viewer counter.
+
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::watch;
+use tracing::{Level, debug, error, info, warn};
+
+use crate::config::{Backend, Config};
+use crate::types::ViewerCountFn;
+
+pub const DEFAULT_SELKIES_BIN: &str = "/usr/local/bin/selkies";
+pub const PULSE_SOCK: &str = "/tmp/pulse-native";
+pub const PULSE_SINK_NAME: &str = "sq_audio";
+
+/// Xlib-valid 1x1 transparent cursor bitmap installed on the Xvfb root window
+/// in X11 fallback mode so no static X cursor overlays the guest pointer.
+const EMPTY_CURSOR_XBM: &str = "#define e_width 1\n\
+#define e_height 1\n\
+#define e_x_hot 0\n\
+#define e_y_hot 0\n\
+static unsigned char e_bits[] = {\n\
+   0x00 };\n";
+
+/// Returns a cached active-viewer counter reading `/proc/net/tcp` and
+/// `/proc/net/tcp6` (500 ms TTL) to count `ESTABLISHED` connections on `port`.
+pub fn active_viewers_fn(port: u16) -> ViewerCountFn {
+    let counter = Arc::new(Mutex::new(TcpPeerCounter::new(port)));
+    Arc::new(move || counter.lock().map(|mut c| c.count()).unwrap_or_default())
+}
+
+struct TcpPeerCounter {
+    port: u16,
+    ttl: Duration,
+    last_checked: Option<Instant>,
+    cached: usize,
+}
+
+impl TcpPeerCounter {
+    fn new(port: u16) -> Self {
+        Self {
+            port,
+            ttl: Duration::from_millis(500),
+            last_checked: None,
+            cached: 0,
+        }
+    }
+
+    fn count(&mut self) -> usize {
+        let now = Instant::now();
+        if let Some(at) = self.last_checked
+            && now.duration_since(at) < self.ttl
+        {
+            return self.cached;
+        }
+        let mut total = 0usize;
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(content) = fs::read_to_string(path) {
+                total += count_established(&content, self.port);
+            }
+        }
+        self.last_checked = Some(now);
+        self.cached = total;
+        total
+    }
+}
+
+/// Parses a Linux `/proc/net/tcp{,6}` table and counts entries whose local port
+/// matches `port` and whose TCP state is `01` (`TCP_ESTABLISHED`).
+pub(crate) fn count_established(table: &str, port: u16) -> usize {
+    let want = format!("{port:04X}");
+    let mut n = 0usize;
+    for line in table.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(_sl) = fields.next() else { continue };
+        let Some(local) = fields.next() else { continue };
+        let Some(_rem) = fields.next() else { continue };
+        let Some(state) = fields.next() else { continue };
+        if state != "01" {
+            continue;
+        }
+        if let Some((_, hex_port)) = local.split_once(':')
+            && hex_port.eq_ignore_ascii_case(&want)
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Blocks until the anonymous PulseAudio Unix socket answers `pactl info` (up
+/// to 10 s), or until `shutdown` triggers.
+pub async fn wait_pulse_ready(shutdown: &mut watch::Receiver<bool>) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if *shutdown.borrow() {
+            return Err("shutdown requested".to_string());
+        }
+        let ok = Command::new("pactl")
+            .args(["-s", &format!("unix:{PULSE_SOCK}"), "info"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("pulseaudio did not become ready at {PULSE_SOCK}"));
+        }
+        if !sleep_or_shutdown(Duration::from_millis(200), shutdown).await {
+            return Err("shutdown requested".to_string());
+        }
+    }
+}
+
+/// Supervises PulseAudio, optional XLibre `Xvfb` (only when `!cfg.uses_wayland()`),
+/// and Selkies 2.3.0 until `shutdown` becomes `true`.
+pub async fn run_selkies_stack(
+    cfg: &Config,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    if cfg.uses_wayland() {
+        ensure_wayland_runtime_dir(&cfg.wayland_runtime_dir)?;
+    }
+
+    let pulse_shutdown = shutdown.clone();
+    let pulse_task = tokio::spawn(async move {
+        supervise_pulseaudio(pulse_shutdown).await;
+    });
+
+    let xvfb_task = if !cfg.uses_wayland() {
+        let xvfb_cfg = cfg.clone();
+        let xvfb_shutdown = shutdown.clone();
+        Some(tokio::spawn(async move {
+            supervise_xvfb(&xvfb_cfg, true, xvfb_shutdown).await;
+        }))
+    } else {
+        None
+    };
+
+    supervise_selkies(cfg, shutdown).await;
+
+    let _ = pulse_task.await;
+    if let Some(t) = xvfb_task {
+        let _ = t.await;
+    }
+    Ok(())
+}
+
+fn ensure_wayland_runtime_dir(dir: &str) -> Result<(), String> {
+    let path = Path::new(dir);
+    fs::create_dir_all(path).map_err(|e| format!("create XDG_RUNTIME_DIR {dir:?}: {e}"))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod 0700 XDG_RUNTIME_DIR {dir:?}: {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn display_unix_socket(display: &str) -> PathBuf {
+    let num = display.strip_prefix(':').unwrap_or(display);
+    let num = num.split('.').next().unwrap_or(num);
+    PathBuf::from(format!("/tmp/.X11-unix/X{num}"))
+}
+
+pub(crate) fn wayland_socket_path(cfg: &Config) -> PathBuf {
+    Path::new(&cfg.wayland_runtime_dir).join(&cfg.wayland_socket)
+}
+
+pub(crate) fn wayland_socket_index(socket_name: &str) -> String {
+    if let Some(rest) = socket_name.strip_prefix("wayland-")
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+    {
+        return rest.to_string();
+    }
+    "0".to_string()
+}
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1"
+    )
+}
+
+/// Builds CLI arguments for Selkies 2.3.0.
+pub(crate) fn selkies_args(cfg: &Config) -> Vec<String> {
+    let mut args = Vec::with_capacity(4);
+    if cfg.uses_wayland() {
+        args.push("--wayland".to_string());
+    }
+    if !is_loopback_host(&cfg.selkies_bind_host) {
+        args.push("--public".to_string());
+    }
+    args.push("--port".to_string());
+    args.push(cfg.selkies_port.to_string());
+    args
+}
+
+/// Constructs the sanitized environment for the supervised Selkies 2.3.0 child.
+///
+/// Any inherited key owned here, plus all auth-bypass keys (`SELKIES_MASTER_TOKEN`,
+/// `SELKIES_BASIC_AUTH_*`) and RDP manual-resolution keys (`SELKIES_MANUAL_WIDTH`,
+/// `SELKIES_MANUAL_HEIGHT`), are stripped from `base` so inherited environment
+/// variables cannot weaken security lockdown or break dynamic RDP resize.
+pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(String, String)> {
+    let w = if cfg.display_width == 0 {
+        1920
+    } else {
+        cfg.display_width
+    };
+    let h = if cfg.display_height == 0 {
+        1080
+    } else {
+        cfg.display_height
+    };
+    let fps = if cfg.fps == 0 { 60 } else { cfg.fps };
+    let encoder = if cfg.selkies_encoder.is_empty() {
+        "x264enc"
+    } else {
+        cfg.selkies_encoder.as_str()
+    };
+    let bind_host = if cfg.selkies_bind_host.is_empty() {
+        "0.0.0.0"
+    } else {
+        cfg.selkies_bind_host.as_str()
+    };
+
+    let mut set: Vec<(String, String)> = vec![
+        ("PULSE_SERVER".into(), format!("unix:{PULSE_SOCK}")),
+        ("SELKIES_FILE_TRANSFERS".into(), "none".into()),
+        ("SELKIES_MODE".into(), "websockets".into()),
+        ("SELKIES_ENABLE_DUAL_MODE".into(), "false|locked".into()),
+        ("SELKIES_GAMEPAD_ENABLED".into(), "false|locked".into()),
+        ("SELKIES_MICROPHONE_ENABLED".into(), "false|locked".into()),
+        ("SELKIES_WEBCAM_ENABLED".into(), "false|locked".into()),
+        ("SELKIES_PRINTING_ENABLED".into(), "false|locked".into()),
+        ("SELKIES_COMMAND_ENABLED".into(), "false|locked".into()),
+        (
+            "SELKIES_AUDIO_DEVICE_NAME".into(),
+            format!("{PULSE_SINK_NAME}.monitor"),
+        ),
+        ("SELKIES_ENCODER".into(), encoder.into()),
+        ("SELKIES_FRAMERATE".into(), fps.to_string()),
+        ("SELKIES_BIND_HOST".into(), bind_host.into()),
+    ];
+
+    if cfg.uses_wayland() {
+        set.push(("XDG_RUNTIME_DIR".into(), cfg.wayland_runtime_dir.clone()));
+        set.push(("SELKIES_WAYLAND".into(), "true".into()));
+        set.push((
+            "SELKIES_WAYLAND_SOCKET_INDEX".into(),
+            wayland_socket_index(&cfg.wayland_socket),
+        ));
+        set.push(("WAYLAND_DISPLAY".into(), cfg.wayland_socket.clone()));
+    } else {
+        set.push(("DISPLAY".into(), cfg.display_num.clone()));
+    }
+
+    if !cfg.selkies_bitrate.is_empty() {
+        set.push(("SELKIES_VIDEO_BITRATE".into(), cfg.selkies_bitrate.clone()));
+    }
+
+    match cfg.backend {
+        Backend::Rdp => {
+            // Pair browser dynamic resize with xfreerdp3/wlfreerdp3 +dynamic-resolution.
+            // Omit AND strip SELKIES_MANUAL_{WIDTH,HEIGHT} because Selkies 2.3.0 treats
+            // any non-zero manual dimension as an override that locks resize off.
+            set.push(("SELKIES_ENABLE_RESIZE".into(), "true".into()));
+            set.push(("SELKIES_MANUAL_RESOLUTION".into(), "false".into()));
+        }
+        Backend::DBus => {
+            set.push(("SELKIES_ENABLE_RESIZE".into(), "false|locked".into()));
+            set.push(("SELKIES_MANUAL_RESOLUTION".into(), "true|locked".into()));
+            set.push(("SELKIES_MANUAL_WIDTH".into(), w.to_string()));
+            set.push(("SELKIES_MANUAL_HEIGHT".into(), h.to_string()));
+            set.push(("SELKIES_ENABLE_CLIPBOARD".into(), "false".into()));
+            set.push((
+                "SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD".into(),
+                "false|locked".into(),
+            ));
+            if !has_non_empty_env(base, "CAPTURE_CURSOR") {
+                set.push(("CAPTURE_CURSOR".into(), "0".into()));
+            }
+            if cfg.heal_xhci_tablet {
+                set.push(("SELKIES_MAC_CMD_AS_CTRL".into(), "false|locked".into()));
+            }
+        }
+    }
+
+    let mut strip: HashSet<String> = [
+        "SELKIES_BASIC_AUTH_USER",
+        "SELKIES_BASIC_AUTH_PASSWORD",
+        "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD",
+        "SELKIES_MASTER_TOKEN",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    if cfg.uses_wayland() {
+        strip.insert("DISPLAY".to_string());
+    } else {
+        strip.insert("SELKIES_WAYLAND".to_string());
+        strip.insert("SELKIES_WAYLAND_SOCKET_INDEX".to_string());
+        strip.insert("WAYLAND_DISPLAY".to_string());
+    }
+
+    if cfg.backend == Backend::Rdp {
+        strip.insert("SELKIES_MANUAL_WIDTH".to_string());
+        strip.insert("SELKIES_MANUAL_HEIGHT".to_string());
+    }
+
+    if cfg.auth_enabled() {
+        set.push(("SELKIES_ENABLE_BASIC_AUTH".into(), "true|locked".into()));
+        set.push((
+            "SELKIES_BASIC_AUTH_USER".into(),
+            cfg.selkies_auth_user.clone(),
+        ));
+        set.push((
+            "SELKIES_BASIC_AUTH_PASSWORD".into(),
+            cfg.selkies_auth_password.clone(),
+        ));
+        set.push(("SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD".into(), String::new()));
+        set.push(("SELKIES_MASTER_TOKEN".into(), String::new()));
+    } else {
+        set.push(("SELKIES_ENABLE_BASIC_AUTH".into(), "false|locked".into()));
+    }
+
+    for (k, _) in &set {
+        strip.insert(k.clone());
+    }
+
+    let mut out = Vec::with_capacity(base.len() + set.len());
+    for (k, v) in base {
+        if !strip.contains(k) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out.extend(set);
+    out
+}
+
+fn has_non_empty_env(env: &[(String, String)], key: &str) -> bool {
+    env.iter().any(|(k, v)| k == key && !v.trim().is_empty())
+}
+
+pub(crate) fn pulse_args_for_uid(euid: u32) -> Vec<String> {
+    let mut args = Vec::with_capacity(10);
+    if euid == 0 {
+        args.push("--system".to_string());
+    }
+    args.extend([
+        "--disallow-exit".to_string(),
+        "--disable-shm".to_string(),
+        "--exit-idle-time=-1".to_string(),
+        "--log-target=stderr".to_string(),
+        "-L".to_string(),
+        format!(
+            "module-null-sink sink_name={PULSE_SINK_NAME} sink_properties=device.description={PULSE_SINK_NAME}"
+        ),
+        "-L".to_string(),
+        format!("module-native-protocol-unix socket={PULSE_SOCK} auth-anonymous=1"),
+    ]);
+    args
+}
+
+fn resolve_selkies_bin() -> String {
+    if Path::new(DEFAULT_SELKIES_BIN).exists() {
+        return DEFAULT_SELKIES_BIN.to_string();
+    }
+    "selkies".to_string()
+}
+
+pub(crate) fn selkies_line_level(line: &str) -> Level {
+    if line.contains("CRITICAL")
+        || line.contains("ERROR")
+        || line.contains("Traceback (most recent call last)")
+    {
+        Level::ERROR
+    } else if line.contains("WARNING") {
+        Level::WARN
+    } else if line.contains("DEBUG") {
+        Level::DEBUG
+    } else {
+        Level::INFO
+    }
+}
+
+async fn stream_selkies_output<R: AsyncRead + Unpin>(reader: R) {
+    let mut br = BufReader::with_capacity(64 * 1024, reader);
+    let mut buf = Vec::with_capacity(1024);
+    const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+    loop {
+        buf.clear();
+        match br.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                if buf.len() > MAX_LINE_BYTES {
+                    buf.truncate(MAX_LINE_BYTES);
+                }
+                let line = String::from_utf8_lossy(&buf);
+                let line = line.trim_end_matches(['\r', '\n']);
+                if line.is_empty() {
+                    continue;
+                }
+                match selkies_line_level(line) {
+                    Level::ERROR => error!(target: "selkies", "{line}"),
+                    Level::WARN => warn!(target: "selkies", "{line}"),
+                    Level::DEBUG => debug!(target: "selkies", "{line}"),
+                    _ => info!(target: "selkies", "{line}"),
+                }
+            }
+            Err(e) => {
+                warn!(target: "selkies", err = %e, "selkies output stream ended early");
+                break;
+            }
+        }
+    }
+}
+
+async fn supervise_selkies(cfg: &Config, mut shutdown: watch::Receiver<bool>) {
+    let bin = resolve_selkies_bin();
+    let x11_sock = display_unix_socket(&cfg.display_num);
+
+    while !*shutdown.borrow() {
+        if !cfg.uses_wayland() {
+            while !x11_sock.exists() {
+                if !sleep_or_shutdown(Duration::from_millis(200), &mut shutdown).await {
+                    return;
+                }
+            }
+        }
+
+        let base_env: Vec<(String, String)> = std::env::vars().collect();
+        let child_env = selkies_env(cfg, &base_env);
+        let args = selkies_args(cfg);
+
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
+            .env_clear()
+            .envs(child_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if cfg.uses_wayland() {
+            info!(
+                port = cfg.selkies_port,
+                bind = %cfg.selkies_bind_host,
+                mode = "wayland",
+                socket = %cfg.wayland_socket,
+                "selkies spawn"
+            );
+        } else {
+            info!(
+                port = cfg.selkies_port,
+                bind = %cfg.selkies_bind_host,
+                mode = "x11",
+                display = %cfg.display_num,
+                "selkies spawn"
+            );
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(err = %e, "selkies start failed — respawning in 2s");
+                if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        // In X11 D-Bus fallback mode, re-apply the transparent 1x1 root cursor
+        // after Selkies initializes its default X-shaped root cursor.
+        if !cfg.uses_wayland() && cfg.backend == Backend::DBus {
+            let display_num = cfg.display_num.clone();
+            let mut cursor_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                if sleep_or_shutdown(Duration::from_millis(1500), &mut cursor_shutdown).await {
+                    blank_root_cursor(&display_num).await;
+                }
+            });
+        }
+
+        let stdout_task = child
+            .stdout
+            .take()
+            .map(|r| tokio::spawn(stream_selkies_output(r)));
+        let stderr_task = child
+            .stderr
+            .take()
+            .map(|r| tokio::spawn(stream_selkies_output(r)));
+
+        let exit_res = tokio::select! {
+            res = child.wait() => Some(res),
+            _ = wait_shutdown(&mut shutdown) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                None
+            }
+        };
+
+        if let Some(t) = stdout_task {
+            let _ = t.await;
+        }
+        if let Some(t) = stderr_task {
+            let _ = t.await;
+        }
+
+        let Some(res) = exit_res else {
+            return;
+        };
+        match res {
+            Ok(status) => warn!(%status, "selkies exited — respawning in 2s"),
+            Err(e) => warn!(err = %e, "selkies wait error — respawning in 2s"),
+        }
+        if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+            return;
+        }
+    }
+}
+
+async fn blank_root_cursor(display: &str) {
+    let xbm_path = std::env::temp_dir().join("sq-empty-cursor.xbm");
+    if let Err(e) = fs::write(&xbm_path, EMPTY_CURSOR_XBM) {
+        warn!(err = %e, "cursor blank: xbm write failed");
+        return;
+    }
+    let Some(xbm_str) = xbm_path.to_str() else {
+        return;
+    };
+    let fut = Command::new("xsetroot")
+        .args(["-cursor", xbm_str, xbm_str])
+        .env("DISPLAY", display)
+        .stdin(Stdio::null())
+        .output();
+    match tokio::time::timeout(Duration::from_secs(5), fut).await {
+        Ok(Ok(out)) if out.status.success() => {}
+        Ok(Ok(out)) => {
+            let msg = String::from_utf8_lossy(&out.stderr);
+            warn!(status = %out.status, out = %msg.trim(), "cursor blank: xsetroot failed");
+        }
+        Ok(Err(e)) => warn!(err = %e, "cursor blank: xsetroot failed"),
+        Err(_) => warn!("cursor blank: xsetroot timed out"),
+    }
+}
+
+async fn supervise_xvfb(cfg: &Config, blank_cursor: bool, mut shutdown: watch::Receiver<bool>) {
+    let sock = display_unix_socket(&cfg.display_num);
+
+    while !*shutdown.borrow() {
+        let mut child = match Command::new("Xvfb")
+            .args([
+                &cfg.display_num,
+                "-screen",
+                "0",
+                &format!("{}x24", cfg.size()),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(target: "xvfb", err = %e, "Xvfb startup failed — retrying in 2s");
+                if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let stderr_ring = child
+            .stderr
+            .take()
+            .map(|r| tokio::spawn(read_tail_ring(r, 4096)));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if sock.exists() {
+                ready = true;
+                break;
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            if !sleep_or_shutdown(Duration::from_millis(100), &mut shutdown).await {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return;
+            }
+        }
+
+        if !ready {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let tail = match stderr_ring {
+                Some(t) => t.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            warn!(
+                target: "xvfb",
+                sock = %sock.display(),
+                stderr = %tail.trim(),
+                "Xvfb socket never appeared — retrying in 2s"
+            );
+            if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+                return;
+            }
+            continue;
+        }
+
+        info!(target: "xvfb", display = %cfg.display_num, size = %cfg.size(), "Xvfb up");
+        if blank_cursor {
+            blank_root_cursor(&cfg.display_num).await;
+        }
+
+        let exited = tokio::select! {
+            res = child.wait() => Some(res),
+            _ = wait_shutdown(&mut shutdown) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                None
+            }
+        };
+        let tail = match stderr_ring {
+            Some(t) => t.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        let Some(res) = exited else {
+            return;
+        };
+        match res {
+            Ok(status) => {
+                warn!(target: "xvfb", %status, stderr = %tail.trim(), "Xvfb died — restarting in 2s")
+            }
+            Err(e) => {
+                warn!(target: "xvfb", err = %e, stderr = %tail.trim(), "Xvfb wait error — restarting in 2s")
+            }
+        }
+        if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+            return;
+        }
+    }
+}
+
+async fn supervise_pulseaudio(mut shutdown: watch::Receiver<bool>) {
+    let euid = rustix::process::geteuid().as_raw();
+    let args = pulse_args_for_uid(euid);
+
+    while !*shutdown.borrow() {
+        let mut cmd = Command::new("pulseaudio");
+        cmd.args(&args)
+            .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if euid == 0 {
+            cmd.env("XDG_RUNTIME_DIR", "/var/run/pulse");
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(target: "pulse", err = %e, "pulseaudio start failed — respawning in 2s");
+                if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let stderr_ring = child
+            .stderr
+            .take()
+            .map(|r| tokio::spawn(read_tail_ring(r, 4096)));
+
+        let exited = tokio::select! {
+            res = child.wait() => Some(res),
+            _ = wait_shutdown(&mut shutdown) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                None
+            }
+        };
+        let tail = match stderr_ring {
+            Some(t) => t.await.unwrap_or_default(),
+            None => String::new(),
+        };
+        let Some(res) = exited else {
+            return;
+        };
+        let tail = tail.trim();
+        if tail.is_empty() {
+            warn!(target: "pulse", result = ?res, "pulseaudio exited — respawning in 2s");
+        } else {
+            warn!(target: "pulse", result = ?res, stderr = %tail, "pulseaudio exited — respawning in 2s");
+        }
+        if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+            return;
+        }
+    }
+}
+
+pub(crate) async fn read_tail_ring<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > max_bytes {
+                    let drop_n = buf.len() - max_bytes;
+                    buf.drain(..drop_n);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+pub(crate) async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+pub(crate) async fn sleep_or_shutdown(dur: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    if *shutdown.borrow() {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => !*shutdown.borrow(),
+        _ = wait_shutdown(shutdown) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn load_cfg(pairs: &[(&str, &str)]) -> Config {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        Config::load_with_reader(|k| map.get(k).cloned(), |_| Ok(Vec::new()))
+            .expect("valid test config")
+    }
+
+    fn env_map(env: &[(String, String)]) -> HashMap<String, String> {
+        env.iter().cloned().collect()
+    }
+
+    #[test]
+    fn dbus_wayland_env_and_args() {
+        let cfg = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("QEMU_HEAL_XHCI_TABLET", "1"),
+            ("SELKIES_AUTH_USER", "alice"),
+            ("SELKIES_AUTH_PASSWORD", "secret-pw"),
+        ]);
+        assert_eq!(
+            selkies_args(&cfg),
+            vec!["--wayland", "--public", "--port", "8080"]
+        );
+
+        let base = vec![
+            ("DISPLAY".into(), ":99".into()),
+            ("SELKIES_MASTER_TOKEN".into(), "leaked-token".into()),
+            (
+                "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD".into(),
+                "view-pw".into(),
+            ),
+        ];
+        let env = env_map(&selkies_env(&cfg, &base));
+        assert!(!env.contains_key("DISPLAY"));
+        assert_eq!(
+            env.get("XDG_RUNTIME_DIR").map(String::as_str),
+            Some("/tmp/selkies-runtime")
+        );
+        assert_eq!(env.get("SELKIES_WAYLAND").map(String::as_str), Some("true"));
+        assert_eq!(
+            env.get("SELKIES_WAYLAND_SOCKET_INDEX").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("WAYLAND_DISPLAY").map(String::as_str),
+            Some("wayland-0")
+        );
+        assert_eq!(
+            env.get("SELKIES_ENABLE_RESIZE").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_MANUAL_RESOLUTION").map(String::as_str),
+            Some("true|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_MANUAL_WIDTH").map(String::as_str),
+            Some("1920")
+        );
+        assert_eq!(
+            env.get("SELKIES_MANUAL_HEIGHT").map(String::as_str),
+            Some("1080")
+        );
+        assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("SELKIES_MAC_CMD_AS_CTRL").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_ENABLE_BASIC_AUTH").map(String::as_str),
+            Some("true|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_BASIC_AUTH_USER").map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(
+            env.get("SELKIES_BASIC_AUTH_PASSWORD").map(String::as_str),
+            Some("secret-pw")
+        );
+        assert_eq!(
+            env.get("SELKIES_MASTER_TOKEN").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            env.get("SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD")
+                .map(String::as_str),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn rdp_strips_manual_dimensions_and_auth_when_disabled() {
+        let cfg = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("SELKIES_BIND_HOST", "127.0.0.1"),
+            ("SELKIES_PORT", "18080"),
+        ]);
+        assert_eq!(selkies_args(&cfg), vec!["--port", "18080"]);
+
+        let base = vec![
+            ("SELKIES_MANUAL_WIDTH".into(), "1920".into()),
+            ("SELKIES_MANUAL_HEIGHT".into(), "1080".into()),
+            ("SELKIES_MASTER_TOKEN".into(), "bad-token".into()),
+            ("SELKIES_BASIC_AUTH_PASSWORD".into(), "old-pw".into()),
+            ("WAYLAND_DISPLAY".into(), "wayland-0".into()),
+        ];
+        let env = env_map(&selkies_env(&cfg, &base));
+        assert_eq!(env.get("DISPLAY").map(String::as_str), Some(":99"));
+        assert!(!env.contains_key("WAYLAND_DISPLAY"));
+        assert_eq!(
+            env.get("SELKIES_ENABLE_RESIZE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_MANUAL_RESOLUTION").map(String::as_str),
+            Some("false")
+        );
+        assert!(!env.contains_key("SELKIES_MANUAL_WIDTH"));
+        assert!(!env.contains_key("SELKIES_MANUAL_HEIGHT"));
+        assert!(!env.contains_key("SELKIES_MASTER_TOKEN"));
+        assert!(!env.contains_key("SELKIES_BASIC_AUTH_PASSWORD"));
+        assert_eq!(
+            env.get("SELKIES_ENABLE_BASIC_AUTH").map(String::as_str),
+            Some("false|locked")
+        );
+    }
+
+    #[test]
+    fn respects_caller_capture_cursor_override() {
+        let cfg = load_cfg(&[("QMP_SOCKET", "/run/shm/qmp.sock")]);
+        let base = vec![("CAPTURE_CURSOR".into(), "1".into())];
+        let env = env_map(&selkies_env(&cfg, &base));
+        assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn counts_established_tcp_peers_on_target_port() {
+        let table = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345
+   1: 0100007F:1F90 0100007F:C001 01 00000000:00000000 00:00000000 00000000     0        0 12346
+   2: 0100007F:1f90 0100007F:C002 01 00000000:00000000 00:00000000 00000000     0        0 12347
+   3: 0100007F:1F90 0100007F:C003 06 00000000:00000000 00:00000000 00000000     0        0 12348
+   4: 0100007F:0050 0100007F:C004 01 00000000:00000000 00:00000000 00000000     0        0 12349
+";
+        assert_eq!(count_established(table, 8080), 2);
+        assert_eq!(count_established(table, 80), 1);
+        assert_eq!(count_established(table, 443), 0);
+    }
+
+    #[test]
+    fn pulse_args_include_system_only_for_root() {
+        assert_eq!(
+            pulse_args_for_uid(0).first().map(String::as_str),
+            Some("--system")
+        );
+        assert_ne!(
+            pulse_args_for_uid(1000).first().map(String::as_str),
+            Some("--system")
+        );
+    }
+
+    #[test]
+    fn parses_wayland_socket_index() {
+        assert_eq!(wayland_socket_index("wayland-0"), "0");
+        assert_eq!(wayland_socket_index("wayland-2"), "2");
+        assert_eq!(wayland_socket_index("custom"), "0");
+    }
+}

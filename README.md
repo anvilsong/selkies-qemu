@@ -1,18 +1,18 @@
 # selkies-qemu
 
 [![CI](https://github.com/selkies-qemu/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/selkies-qemu/selkies-qemu/actions/workflows/ci.yml)
-[![Go 1.24+ | Zero Dependencies](https://img.shields.io/badge/Go-1.24%2B%20%7C%200%20deps-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.0](https://img.shields.io/badge/Selkies-2.3.0-6E56CF)](https://github.com/selkies-project/selkies)
 
-**High-framerate (60 fps) HTML5 browser streaming for QEMU virtual machines powered by [Selkies 2.3.0](https://github.com/selkies-project/selkies) (pure-Rust server + XLibre `Xvfb`).**
+**High-framerate (60 fps) HTML5 browser streaming for QEMU virtual machines powered by a pure-Rust sidecar and [Selkies 2.3.0](https://github.com/selkies-project/selkies) (pure-Rust server + embedded Smithay Wayland compositor + patched XLibre `Xvfb`).**
 
-`selkies-qemu` is a standalone, **zero-CGO, zero-dependency Go sidecar** that bridges either:
+`selkies-qemu` is a standalone, **pure-Rust (Apache-2.0, zero C-FFI)** sidecar that bridges either:
 
-- **QEMU's native D-Bus display + QMP (`BACKEND=dbus`)** — works with Linux, macOS, BSD, and Windows guests with **no in-guest display agent**, **zero-copy `ScanoutMap` (`Unix.Map` `memfd`) reads**, and **no VNC 33 Hz polling ramp**, or
-- **FreeRDP 3.x (`BACKEND=rdp`)** — a drop-in 60 fps video + low-latency audio + clipboard + dynamic-resize replacement for noVNC alongside Windows QEMU containers (such as [`dockurr/windows`](https://hub.docker.com/r/dockurr/windows))
+- **QEMU's native D-Bus display + QMP (`BACKEND=dbus`)** — feeds QEMU's `ScanoutMap` (`Unix.Map` `memfd`) and `ScanoutDMABUF2` straight into Selkies 2.3.0's embedded **Smithay Wayland compositor** (`wl_shm` / `zwp_linux_dmabuf_v1`) with **zero `Xvfb`**, **zero pixel copies**, **audio-safe BQL-paced refresh**, native **`org.qemu.Display1.Audio`** + `/run/shm/audio.sock` fallback, **`CursorDefine` hardware cursor plane**, and **`UIInfo.Apply` dynamic resize**, or
+- **FreeRDP 3.x (`BACKEND=rdp`)** — a drop-in 60 fps video + low-latency audio (`rdpsnd latency:30`) + bidirectional `CLIPRDR` clipboard + dynamic browser resize replacement for noVNC alongside Windows QEMU containers (such as [`dockurr/windows`](https://hub.docker.com/r/dockurr/windows)), supporting both `xfreerdp3` (on XLibre `Xvfb` `SELKIES-FRAMEBUFFER`, default) and `wlfreerdp3` (opt-in Wayland)
 
-into an embedded headless **XLibre `Xvfb` (`SELKIES-FRAMEBUFFER`) + PulseAudio + Selkies 2.3.0** (`pixelflux` + `pcmflux`) stack — with **zero Python runtime** in the container image.
+into an embedded headless **Selkies 2.3.0** (`pixelflux` + `pcmflux` + embedded web client) + PulseAudio stack — with **zero Python runtime** in the container image.
 
 ---
 
@@ -22,32 +22,35 @@ into an embedded headless **XLibre `Xvfb` (`SELKIES-FRAMEBUFFER`) + PulseAudio +
 flowchart LR
   subgraph Guests["VM Backends"]
     direction TB
-    QEMU["QEMU VM<br/>-display dbus,p2p=yes<br/>-qmp unix:/run/qemu/qmp.sock<br/>(optional raw PCM audio sock)"]
-    WIN["Windows / RDP VM<br/>TCP :3389 (RDP + RFX/AVC444 + Audio)"]
+    QEMU["QEMU VM<br/>-display dbus,p2p=yes<br/>-qmp unix:/run/vmshare/qmp.sock<br/>(-audiodev dbus or /run/shm/audio.sock)"]
+    WIN["Windows / RDP VM<br/>TCP :3389 (RDP + AVC444/RFX + Audio)"]
   end
 
-  subgraph Sidecar["selkies-qemu Container (Zero Python Runtime)"]
+  subgraph Sidecar["selkies-qemu Container (Pure Rust, Zero Python)"]
     direction TB
-    GO["selkies-qemu<br/>(Go stdlib, CGO_ENABLED=0)"]
-    XVFB["XLibre Xvfb (:99)<br/>SELKIES-FRAMEBUFFER memfd"]
+    RS["selkies-qemu<br/>(Pure Rust, Tokio + wayland-client)"]
+    WL["Selkies 2.3.0 --wayland<br/>(Smithay Compositor, 0 Xvfb)<br/>wl_shm / dmabuf / wl_seat"]
+    XVFB["XLibre Xvfb (:99)<br/>SELKIES-FRAMEBUFFER memfd<br/>(RDP default)"]
     PA["PulseAudio 17.0<br/>Null Sink (sq_audio.monitor)"]
-    RDP["xfreerdp3<br/>(/from-stdin, RFX/AVC444,<br/>+dynamic-resolution, latency:30)"]
+    RDP["xfreerdp3 / wlfreerdp3<br/>(/from-stdin, AVC444/RFX,<br/>+dynamic-resolution, latency:30)"]
     SELKIES["Selkies 2.3.0 (Rust)<br/>pixelflux + pcmflux + embedded UI<br/>:8080"]
 
-    GO -- "X11 PutImage (BIG-REQUESTS)<br/>& InputOnly XTEST relay" --> XVFB
-    GO -- "pacat PCM feeder<br/>(drop-oldest queue)" --> PA
-    GO -- "supervises" --> RDP
+    RS -- "wl_shm memfd / dmabuf<br/>+ wl_seat input / CursorDefine" --> WL
+    RS -- "pacat PCM feeder<br/>(drop-oldest ring)" --> PA
+    RS -- "supervises" --> RDP
     RDP -- "renders frames" --> XVFB
     RDP -- "plays RDP audio" --> PA
-    GO -- "supervises + locks env" --> SELKIES
+    RS -- "supervises + locks env" --> SELKIES
     XVFB -- "SELKIES-FRAMEBUFFER memfd<br/>+ XTEST input" --> SELKIES
+    PA -- "sq_audio.monitor" --> WL
     PA -- "sq_audio.monitor" --> SELKIES
   end
 
   BROWSER["Browser<br/>WebSocket / WebRTC HTML5 Client"]
 
-  QEMU <-- "QMP + p2p D-Bus<br/>(SCM_RIGHTS + ScanoutMap memfd)" --> GO
-  WIN <-- "RDP + CLIPRDR + RDPSND" --> RDP
+  QEMU <-- "QMP + p2p D-Bus<br/>(SCM_RIGHTS + ScanoutMap / DMABUF2 / Audio)" --> RS
+  WIN <-- "RDP + CLIPRDR + RDPSND + DISP" --> RDP
+  WL <-- "HTTP / WS / WebRTC<br/>(Basic Auth)" --> BROWSER
   SELKIES <-- "HTTP / WS / WebRTC<br/>(Basic Auth)" --> BROWSER
 ```
 
@@ -55,19 +58,19 @@ flowchart LR
 
 ## Why `selkies-qemu` Exists
 
-Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies) is intentionally focused on Linux-native desktop and container streaming. Bundling QEMU/libvirt into core Selkies was explicitly declined upstream ([`selkies-project/selkies#178`](https://github.com/selkies-project/selkies/issues/178)), while users running QEMU VMs and containerized Windows desktops (e.g., [`dockur/windows#2262`](https://github.com/dockur/windows/issues/2262)) remain stuck on legacy noVNC consoles with 30–33 Hz caps, idle poll ramps, no audio, and flaky clipboard sync.
+Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies) is intentionally focused on Linux-native desktop and container streaming. Bundling QEMU/libvirt into core Selkies was explicitly declined upstream ([`selkies-project/selkies#178`](https://github.com/selkies-project/selkies/issues/178)), while users running QEMU VMs and containerized Windows/macOS desktops remain stuck on legacy noVNC consoles with 30–33 Hz caps, idle poll ramps, no audio, and flaky clipboard sync.
 
-`selkies-qemu` solves this as a **clean, out-of-process companion sidecar**:
+`selkies-qemu` solves this as a **clean, out-of-process Rust companion sidecar (Model C)**:
 
-- Keeps core Selkies untouched and uncoupled from virtualization.
-- Ships as a single static Go binary (`CGO_ENABLED=0`, zero third-party Go modules) alongside the SHA-256-pinned **Selkies 2.3.0 pure-Rust bundle** on `debian:trixie-slim` with clean **Apache-2.0 / MPL-2.0** licensing (no GPL-3.0 base images, no Python runtime).
-- Speaks QEMU's `org.qemu.Display1` D-Bus protocol (including `Unix.Map` `ScanoutMap` / `UpdateMap` `memfd` zero-copy reads), QMP, and X11 wire protocol directly from pure Go stdlib.
+- Keeps core Selkies untouched and uncoupled from virtualization — consumes the unmodified, SHA-256-verified **Selkies 2.3.0** release tarball directly (keeping all upstream patched `x264`/`x265`/`libvpx`/`SVT-AV1` codecs and <90 s Docker builds).
+- Ships as a lean ~2.5 MiB pure-Rust binary (`Apache-2.0`, zero C-FFI, compiles on Linux & macOS without `libwayland-dev`) paired with `debian:trixie-slim` — clean **Apache-2.0 / MPL-2.0** license boundary with no GPL linking into `selkies-qemu` and zero Python runtime.
+- Speaks QEMU's `org.qemu.Display1` D-Bus protocol (custom Tokio wire codec with `DBUS_COOKIE_SHA1`, `SCM_RIGHTS`, `Unix.Map` `ScanoutMap`/`UpdateMap`, `ScanoutDMABUF2`, `CursorDefine`, `UIInfo.Apply`, `org.qemu.Display1.Audio`), QMP, and Wayland (`wayland-client` pure-Rust backend) directly.
 
 ---
 
 ## Quick Start
 
-### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`)
+### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
 
 1. Start QEMU with `-display dbus,p2p=yes`, a QMP Unix socket, and an absolute USB tablet (see [`examples/qemu-launch.sh`](examples/qemu-launch.sh)):
 
@@ -93,15 +96,15 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
    docker compose -f examples/docker-compose.qemu-dbus.yml up --build
    ```
 
-3. Open `http://127.0.0.1:8080` in your browser and authenticate with your credentials.
+3. Open `http://127.0.0.1:8080` in your browser and authenticate with your credentials. No `Xvfb` process runs — `selkies-qemu` attaches directly to `selkies --wayland`'s Smithay compositor (`wayland-0`).
 
-> **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. Selkies 2.3.0 keeps `capture_cursor` off by default (`SELKIES_USE_BROWSER_CURSORS=true`) while `selkies-qemu` blanks the Xvfb root cursor with `xsetroot` so no ghost cursor overlays macOS's composited pointer. See [`examples/test-harness/`](examples/test-harness/README.md) for the complete golden-image `dockurr/macos` and `dockurr/windows` test harness.
+> **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. Leave `QEMU_HW_CURSOR=0` (default) for macOS EFI GOP guests so the Wayland client hides the host cursor (`wl_pointer::set_cursor(None)`) and macOS's composited cursor renders cleanly without duplicates. See [`examples/test-harness/`](examples/test-harness/README.md) for the complete golden-image `dockurr/macos` and `dockurr/windows` test harness.
 
 ---
 
 ### Mode 2: Windows / FreeRDP 3.x (`BACKEND=rdp`)
 
-Replace noVNC on a Windows QEMU container (`dockurr/windows`) with 60 fps Selkies video, low-latency PulseAudio sound, dynamic browser resize, and clipboard sync ([`examples/docker-compose.rdp-windows.yml`](examples/docker-compose.rdp-windows.yml)):
+Replace noVNC on a Windows QEMU container (`dockurr/windows`) with 60 fps Selkies video, low-latency PulseAudio sound, dynamic browser resize, and bidirectional clipboard sync ([`examples/docker-compose.rdp-windows.yml`](examples/docker-compose.rdp-windows.yml)):
 
 1. Store the Windows RDP password in a secret file (never passed in process `argv`):
 
@@ -133,20 +136,26 @@ All configuration is environment-first for container deployments.
 | Variable | Default | Required | Description |
 | --- | --- | --- | --- |
 | `BACKEND` | `dbus` | No | Capture/render backend: `dbus` (QEMU D-Bus + QMP) or `rdp` (FreeRDP 3.x). |
-| `QMP_SOCKET` | _(empty)_ | When `BACKEND=dbus` | Path to QEMU's QMP Unix socket (e.g. `/run/qemu/qmp.sock`). |
-| `AUDIO_SOCKET` | _(empty)_ | No | Optional Unix socket streaming raw 48 kHz s16le stereo PCM audio from QEMU (`BACKEND=dbus`). |
-| `QEMU_HEAL_XHCI_TABLET` | `0` | No | Set `1` to hot-add `usb-tablet` on `xhci.0` (`port=4`) via QMP if missing (useful for macOS guests without an explicit tablet). |
+| `DBUS_DISPLAY_SERVER` | `wayland` | No | Display server for `BACKEND=dbus`: `wayland` (embedded Smithay 0-copy, 0 `Xvfb`, default) or `x11`. |
+| `QMP_SOCKET` | _(empty)_ | When `BACKEND=dbus` | Path to QEMU's QMP Unix socket (e.g. `/run/vmshare/qmp.sock`). |
+| `QEMU_AUDIO_MODE` | `auto` | No | Guest audio mode for `BACKEND=dbus`: `auto` (probes `org.qemu.Display1.Audio` asynchronously with 500 ms timeout, falls back to `AUDIO_SOCKET`), `socket`, or `dbus`. |
+| `AUDIO_SOCKET` | _(empty)_ | No | Optional Unix socket streaming raw 48 kHz s16le stereo PCM audio from QEMU (e.g. `/run/shm/audio.sock`). |
+| `QEMU_HEAL_XHCI_TABLET` | `0` | No | Set `1` to hot-add `usb-tablet` on `xhci.0` (`port=4`) via QMP if missing (detects existing named `/machine/peripheral/*` tablets like `mac-tab0`). |
+| `QEMU_HW_CURSOR` | `0` | No | Set `1` to forward QEMU `CursorDefine`/`MouseSet` sprites to `wl_pointer::set_cursor` (ideal for `virtio-gpu` guests; keep `0` on macOS EFI GOP). |
 | `G_DBUS_COOKIE_SHA1_KEYRING_DIR` | _(auto)_ | No | Keyring directory override for cross-container `DBUS_COOKIE_SHA1` authentication (e.g. `/run/vmshare/dbus-keyrings`, mode `0700`, on a shared IPC volume mounted at both `/run/vmshare` and `/run/shm`). |
 | `RDP_HOST` | `127.0.0.1` | When `BACKEND=rdp` | Hostname or IP of the target RDP server. |
 | `RDP_PORT` | `3389` | No | TCP port of the target RDP server. |
-| `RDP_USER` | _(empty)_ | No | RDP username passed to `xfreerdp3`. |
+| `RDP_USER` | _(empty)_ | No | RDP username passed to FreeRDP 3.x. |
 | `RDP_PASSWORD` | _(empty)_ | No | RDP password (piped via `/from-stdin`, never placed in `argv`). |
 | `RDP_PASSWORD_FILE` | _(empty)_ | No | Path to a file containing the RDP password (overrides `RDP_PASSWORD`; trailing CR/LF stripped). |
 | `RDP_GFX_MODE` | `rfx` | No | FreeRDP GFX pipeline mode: `rfx` (default), `avc444` (crisp 4:4:4 text), `progressive`, or `avc420`. |
-| `DISPLAY_NUM` | `:99` | No | XLibre `Xvfb` display number (must start with `:`). |
+| `RDP_DISPLAY_SERVER` | `x11` | No | Display server for `BACKEND=rdp`: `x11` (`xfreerdp3` + XLibre `SELKIES-FRAMEBUFFER`, default per live A/B benchmark) or `wayland` (`wlfreerdp3`, opt-in). |
+| `RDP_CERT_MODE` | `tofu` | No | FreeRDP TLS certificate verification policy: `tofu` (`/cert:tofu`, default) or `ignore` (`/cert:ignore`, useful across Windows OOBE hostname renames). |
+| `DISPLAY_NUM` | `:99` | No | XLibre `Xvfb` display number when running in X11 mode (must start with `:`). |
 | `DISPLAY_WIDTH` | `1920` | No | Virtual display width in pixels (`1`–`16384`). |
 | `DISPLAY_HEIGHT` | `1080` | No | Virtual display height in pixels (`1`–`16384`). |
 | `FPS` | `60` | No | Target stream framerate (`1`–`240`). |
+| `XDG_RUNTIME_DIR` | `/tmp/selkies-runtime` | No | Runtime directory (`0700`) hosting Selkies' embedded Wayland socket (`wayland-0`). |
 | `SELKIES_PORT` | `8080` | No | TCP port Selkies 2.3.0 listens on. |
 | `SELKIES_BIND_HOST` | `0.0.0.0` | No | Bind host for Selkies (`0.0.0.0` passes `--public`; `127.0.0.1`/`localhost` omits `--public` so Selkies binds loopback). |
 | `SELKIES_AUTH_USER` | _(empty)_ | Paired with password | Basic auth username for Selkies. Must be set together with `SELKIES_AUTH_PASSWORD`. |
@@ -159,56 +168,43 @@ All configuration is environment-first for container deployments.
 
 ## Technical Deep-Dive
 
-### 1. Selkies 2.3.0 Pure-Rust Stack & XLibre `SELKIES-FRAMEBUFFER`
+### 1. Zero-Copy Wayland Smithay Pipeline (`BACKEND=dbus`, 0 `Xvfb`)
 
-The container installs the official SHA-256-verified **Selkies 2.3.0** glibc bundle (`/opt/selkies`) with zero Python runtime:
+On `BACKEND=dbus` (`DBUS_DISPLAY_SERVER=wayland`, default), `selkies-qemu` launches `selkies 2.3.0 --wayland` (pinning `SELKIES_WAYLAND_SOCKET_INDEX=0` under `/tmp/selkies-runtime`) and connects as a pure-Rust Wayland client (`src/wayland/`):
 
-- **Zero-copy X11 capture (`SELKIES-FRAMEBUFFER`):** `/usr/local/bin/Xvfb` resolves to the bundled patched **XLibre `Xvfb`** (started without `-shmem` or `-fbdir`), which keeps the virtual framebuffer in a sealed `memfd` paired with a 16×16 tile dirty-bitmap and `eventfd`. `pixelflux` 2.3.0 reads only changed tiles straight into the encoder's 4:2:0 planes — eliminating `XShmGetImage` copies and `XDamage` round trips (dropping draw-to-grab latency from ~4.7 ms to ~0.2 ms median).
-- **16×16 stillness block ledger & congestion control:** Static UI text beside moving video is progressively refined (+9–13 dB PSNR on x264/NVENC), while CBR + congestion control (`TCP_NOTSENT_LOWAT` + 200 ms WS audio drop cap) keep streams responsive and audio live under bandwidth drops.
-- **Native upstream clipboard & loopback:** Selkies 2.3.0 embeds the TypeScript web client directly in the Rust binary, implements one-gesture `Ctrl/Cmd+V` paste ordering natively across browsers, and defaults to `--addr=localhost` unless `--public` is passed — retiring legacy JS bundle and Selkies 1.x bind-host patches.
+- **Zero `Xvfb` & zero pixel copies:** QEMU's `org.qemu.Display1.Listener.Unix.Map` (`ScanoutMap`) `memfd` is handed directly to `wl_shm::create_pool(fd)` (matching QEMU's `PIXMAN_x8r8g8b8` / `0x20020888` 1:1 to Wayland `XRGB8888`) and updated via `wl_surface::damage_buffer` + `commit`. On GPU-accelerated hosts exposing `zwp_linux_dmabuf_v1`, `ScanoutDMABUF2` imports multi-plane DMA-BUF FDs directly; on VRAM-backed guests where QEMU omits `memfd`, it seamlessly falls back to inline `Scanout`/`Update` into a double-buffered `memfd` pool.
+- **Native Wayland input, cursor & dynamic resize:** `wl_seat` delivers raw Linux evdev keycodes (no X11 `+8` offset), absolute pointer motion, clicks, and scroll detents straight to QEMU D-Bus `Keyboard`/`Mouse` (with 2 ms HID pacing and `ReleaseAll` on disconnect). `QEMU_HW_CURSOR=1` forwards `CursorDefine`/`MouseSet` to `wl_pointer::set_cursor` (while `QEMU_HW_CURSOR=0` hides the host cursor for macOS EFI GOP). `xdg_toplevel::configure` + `wp_fractional_scale_v1` bridge viewport resizes to QEMU `UIInfo.Apply`.
+- **Measured footprint (live macOS 14 E2E):** `selkies-mac-test` connects in **15 ms**, runs **0 `Xvfb` processes**, uses **36.6 MiB RAM idle** (-55% vs X11/Go) and **101 MiB RAM streaming** (-23%).
 
-### 2. Zero-Copy `ScanoutMap` (`Unix.Map` `memfd`) & 60 Hz QMP Pump
+### 2. Audio-Safe Synchronous QMP Pump & `org.qemu.Display1.Audio`
 
-Unlike QEMU's VNC backend (which polls on a 30 ms timer and ramps down to 3 s when idle), QEMU's `-display dbus,p2p=yes` pushes frames through `org.qemu.Display1.Listener`:
+Continuous blind 60 Hz QMP `screendump /dev/null` calls can contend on QEMU's Big QEMU Lock (BQL) and starve guest `usb-audio` DMA. `selkies-qemu` solves this in `src/qmp.rs` and `src/dbus/audio.rs`:
 
-- **Zero-copy `Unix.Map` (`ScanoutMap` / `UpdateMap`):** `selkies-qemu` advertises the `org.qemu.Display1.Listener.Unix.Map` interface during `RegisterListener`, allowing QEMU to share its framebuffer `memfd` via `SCM_RIGHTS` and send lightweight dirty-rect `UpdateMap` notifications instead of serializing ~8.3 MB/frame byte arrays over D-Bus (automatically falling back to inline `Scanout`/`Update` on older QEMU builds).
-- **Viewer-gated 60 Hz QMP `screendump /dev/null` pump:** On guests whose virtual GPU does not continuously emit scanout ticks while compositing (notably macOS), the pump runs only while at least one `ESTABLISHED` TCP connection is active on `SELKIES_PORT` (via `/proc/net/tcp{,6}`) and idles completely when nobody is watching.
-- **Leading-edge `KickPump`:** Pointer moves, clicks, wheel detents, and key presses immediately wake the pump so interactive latency is not bounded by idle backoff.
-- **Non-blocking 3-goroutine display pipeline:** Socket reads, latest-frame coalescing, and X11 flushes are decoupled so a slow Xvfb write never stalls the D-Bus reader or input dispatch.
+- **Synchronous in-flight=1 + BQL breathing gap + activity gate:** Each `screendump /dev/null` waits synchronously for its QMP JSON response, sleeps a `>= 60 ms` BQL breathing gap afterward, and runs only during a `400 ms` activity window armed by input events or initial `Scanout*` mode switches (never self-re-arming on dirty rects) — yielding **0% BQL overhead** during idle/audio playback and **>75% free BQL headroom** during active mouse motion (verified lossless `peak=6412` / `peak=6137` PCM during simultaneous WebSocket streaming + macOS `afplay`).
+- **Dual audio ingestion (`QEMU_AUDIO_MODE=auto`):** Asynchronously probes QEMU's native `org.qemu.Display1.Audio` (`-audiodev dbus`, 500 ms timeout with 0 ms startup delay when absent) and seamlessly falls back to `/run/shm/audio.sock` (4-byte frame-aligned 48 kHz s16le stereo PCM through a bounded drop-oldest ring into `pacat` → `sq_audio.monitor`).
 
 ### 3. `DBUS_COOKIE_SHA1` Cross-PID-Namespace Handshake
 
-To attach to QEMU's peer-to-peer D-Bus display without running a `dbus-daemon`, `selkies-qemu` creates a Unix socket pair, passes one end to QEMU over QMP (`getfd` + `add_client("@dbus-display")`), and speaks the D-Bus wire protocol directly over the other end:
+`src/dbus/wire.rs` implements a custom async Tokio D-Bus wire codec over a Unix socket pair handed to QEMU via QMP (`getfd` + `add_client("@dbus-display")`):
 
-- Tries `EXTERNAL` SASL authentication first.
-- Automatically falls back to **`DBUS_COOKIE_SHA1`** when QEMU and `selkies-qemu` live in separate container PID namespaces (where peer credentials cannot always match cleanly), while negotiating `NEGOTIATE_UNIX_FD` (`SCM_RIGHTS`) for shared-memory/DMA-BUF descriptor passing.
+- Tries `EXTERNAL` SASL first, then automatically falls back to **`DBUS_COOKIE_SHA1`** with `G_DBUS_COOKIE_SHA1_KEYRING_DIR` (`0700`) and a 2-second retry on cold-start `ENOENT`/cookie races across container PID namespaces.
+- Negotiates `NEGOTIATE_UNIX_FD` (`SCM_RIGHTS`) for zero-copy `ScanoutMap` `memfd` and `ScanoutDMABUF2` descriptor passing.
 
-### 4. Zero-CGO X11 `BIG-REQUESTS` Writer & `InputOnly` XTEST Relay
+### 4. FreeRDP 3.x (`BACKEND=rdp`): Security, Tuning & `xfreerdp3` vs `wlfreerdp3` A/B
 
-Because Selkies captures Xvfb and injects browser input via XTEST:
+When running in `BACKEND=rdp` mode (`src/rdp.rs`):
 
-- **Display path (`xframe.go`):** A pure-Go X11 client enables the `BIG-REQUESTS` extension and blits incoming QEMU dirty rects directly into the XLibre `Xvfb` root window with `PutImage` (draining unsolicited X11 events such as `MappingNotify` cleanly) — no `libX11`, no CGO, and no intermediate VNC viewer window. The Xvfb root cursor is blanked with a valid 1×1 transparent XBM bitmap (`xsetroot`) so the browser never renders a frozen ghost cursor over a guest-drawn pointer.
-- **Input path (`xinput.go` + `keymap.go`):** A pure-Go X11 client creates a full-screen, override-redirect `InputOnly` window (invisible to screen capture) that receives Selkies' XTEST keyboard, pointer, and wheel events:
-  - Queries the live X server keyboard mapping (`GetKeyboardMapping`) to resolve modifiers accurately (including macOS Option/Command keys).
-  - Maps physical keycodes (`evdev + 8`) → DOM `KeyboardEvent.code` → QEMU AT set-1 scancodes.
-  - Disables Xvfb key autorepeat (so the guest handles repeat cleanly) and paces HID writes (≥2 ms apart) so QEMU's 16-entry HID queue never silently drops modifier bursts.
-  - Releases all held keys/buttons automatically on display disconnect.
-
-### 5. FreeRDP 3.x Security, Low-Latency Audio, Dynamic Resize & GFX Tuning
-
-When running in `BACKEND=rdp` mode:
-
-- **Zero credentials in `argv`:** `xfreerdp3` is always invoked with `/from-stdin` and the password written over an anonymous pipe, never via `/p:` on the command line (invisible in `ps` / `/proc/<pid>/cmdline`).
-- **Low-latency audio & deterministic PulseAudio startup:** `selkies-qemu` starts `pulseaudio --system` with a container-local anonymous Unix socket (`/tmp/pulse-native`) and null sink (`sq_audio`), gates `xfreerdp3` startup on `pactl info` readiness, and configures `rdpsnd` with `latency:30` (~70 ms lower audio lag than the default `100` ms).
-- **Dynamic resize, GFX codecs & hardened clipboard:** `BACKEND=rdp` enables `SELKIES_ENABLE_RESIZE=true` alongside `+dynamic-resolution`, supports `RDP_GFX_MODE=rfx|avc444|progressive|avc420`, and pins `/clipboard:direction-to:all,files-to:off` so text/image clipboard flows bidirectionally without exposing RDP file-copy redirection.
+- **Zero credentials in `argv`:** FreeRDP is always invoked with `/from-stdin` and the password written over an anonymous pipe, never via `/p:` on the command line (invisible in `ps` / `/proc/<pid>/cmdline`).
+- **Low-latency audio, dynamic resize, GFX codecs & hardened clipboard:** Configures `rdpsnd` with `latency:30`, enables `SELKIES_ENABLE_RESIZE=true` alongside `+dynamic-resolution` (omitting `SELKIES_MANUAL_{WIDTH,HEIGHT}` so Selkies 2.3.0 resizes dynamically across `1024x768 ↔ 1600x900 ↔ 1920x1080`), supports `RDP_GFX_MODE=rfx|avc444|progressive|avc420`, and pins `/clipboard:direction-to:all,files-to:off`.
+- **Why `RDP_DISPLAY_SERVER=x11` is the default (live A/B benchmark on Windows 11 Pro):** On CPU-only KVM hosts, `xfreerdp3` on bundled XLibre `Xvfb` (`SELKIES-FRAMEBUFFER` in-place tile capture) streams at **7.39% CPU / 328 MiB RAM** with clean dynamic resize and bidirectional `CLIPRDR`, whereas `wlfreerdp3 3.15` on software Pixman hit **64.77% CPU** (8.7x higher) and exhibited multi-resolution surface artifacts after resize. `RDP_DISPLAY_SERVER=wayland` remains available as an opt-in knob for GPU/Wayland testing.
 - **Selkies auth hardening:** When `SELKIES_AUTH_USER` and `SELKIES_AUTH_PASSWORD` are set, `selkies-qemu` locks `SELKIES_ENABLE_BASIC_AUTH=true|locked`, pins `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD=""`, and pins `SELKIES_MASTER_TOKEN=""` so WebSocket handshakes cannot bypass Basic authentication.
 
 ---
 
 ## Container Runtime & Security Notes
 
-- **PulseAudio runtime directory:** The image pre-creates `/var/run/pulse` (`0755`) and supervises `pulseaudio --system --disable-shm` with a container-local Unix socket at `/tmp/pulse-native` (`XDG_RUNTIME_DIR=/var/run/pulse`). Do **not** bind-mount `/tmp` from the host into the container.
-- **Shared memory:** Allocate at least `shm_size: "512m"` in Docker Compose so XLibre `Xvfb`, `pixelflux`, and FreeRDP have ample shared memory at 1080p/1440p 60 fps.
+- **PulseAudio & Wayland runtime directories:** The image pre-creates `/var/run/pulse` (`0755`), `/var/lib/xkb` (`1777`), and `/tmp/selkies-runtime` (`0700`, `XDG_RUNTIME_DIR`). Do **not** bind-mount `/tmp` from the host into the container.
+- **Shared memory:** Allocate at least `shm_size: "512m"` in Docker Compose so Smithay/XLibre `Xvfb`, `pixelflux`, and FreeRDP have ample shared memory at 1080p/1440p 60 fps.
 - **Network exposure:** Bind port `8080` to `127.0.0.1` (`127.0.0.1:8080:8080`) and place a TLS reverse proxy in front of `selkies-qemu` for remote access (or configure Selkies' `--https-port` directly). Always set `SELKIES_AUTH_USER` and `SELKIES_AUTH_PASSWORD` on shared networks.
 - **Healthcheck:** The Dockerfile probes `http://127.0.0.1:${SELKIES_PORT:-8080}/api/health`, which Selkies 2.3.0 serves unauthenticated even when Basic auth is enabled.
 - **Platform:** The SHA-256-pinned Selkies 2.3.0 glibc bundle targets `linux/amd64` (`x86_64`).
@@ -218,10 +214,11 @@ When running in `BACKEND=rdp` mode:
 ## Building Locally
 
 ```bash
-# Run Go checks and unit tests (zero external dependencies)
-CGO_ENABLED=0 go vet ./...
-go test -race -count=1 ./...
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ./selkies-qemu ./cmd/selkies-qemu
+# Format, lint, test, and build the pure-Rust binary (compiles on macOS & Linux)
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked --bin selkies-qemu
 
 # Build the container image (linux/amd64)
 docker build --platform linux/amd64 -t selkies-qemu:local .
@@ -237,19 +234,18 @@ Component license boundaries in the container image:
 
 | Component | License | Relationship |
 | --- | --- | --- |
-| `selkies-qemu` (Go binary & harness scripts) | **Apache-2.0** | Original code in this repository |
-| [`selkies`](https://github.com/selkies-project/selkies) 2.3.0, `pixelflux`, `pcmflux` | **MPL-2.0** | Official SHA-256-verified release bundle (weak file-level copyleft, compatible with Apache-2.0) |
-| [`FreeRDP`](https://github.com/FreeRDP/FreeRDP) 3.x (`freerdp3-x11`) | **Apache-2.0** | Installed from Debian `trixie` packages |
+| `selkies-qemu` (Rust binary & harness scripts) | **Apache-2.0** | Original code in this repository; runs as a separate process |
+| [`selkies`](https://github.com/selkies-project/selkies) 2.3.0, `pixelflux`, `pcmflux` | **MPL-2.0** (+ upstream bundle codecs) | Official SHA-256-verified release bundle invoked out-of-process |
+| [`FreeRDP`](https://github.com/FreeRDP/FreeRDP) 3.x (`freerdp3-x11`, `freerdp3-wayland`) | **Apache-2.0** | Installed from Debian `trixie` packages |
 | QEMU (`org.qemu.Display1` D-Bus / QMP) | Out-of-process IPC | Communicates strictly over Unix sockets; no QEMU source or GPL code is linked or bundled |
 
-Official Go and Debian base images are used exclusively — no GPL-3.0 desktop base images and no Python runtime are included.
+Official Rust and Debian base images are used exclusively — no GPL-3.0 desktop base images and no Python runtime are included.
 
 ---
 
 ## Roadmap
 
 - [ ] Multi-arch (`linux/arm64`) Selkies 2.3.0 bundle selection and Docker manifest support
-- [ ] Pure-Go Wayland client feeding QEMU `ScanoutMap` `memfd` directly into `pixelflux`'s embedded Smithay compositor (eliminating Xvfb + X11 `PutImage` entirely)
-- [ ] Hardware cursor plane (`org.qemu.Display1.Listener.CursorDefine` / `MouseSet`) + dynamic QEMU `UIInfo.Apply` resolution scaling
-- [ ] Optional QEMU `org.qemu.Display1.Audio` & `org.qemu.Display1.Clipboard` (`qemu-vdagent`) integration for D-Bus guests
-- [ ] GPU zero-copy path (`ScanoutDMABUF2` → `zwp_linux_dmabuf_v1` → VA-API / NVENC) for GPU-equipped KVM hosts
+- [ ] Optional QEMU `org.qemu.Display1.Clipboard` (`qemu-vdagent`) integration for Linux/Windows D-Bus guests
+- [ ] Hardware encoder passthrough verification (`ScanoutDMABUF2` → `zwp_linux_dmabuf_v1` → VA-API / NVENC) on GPU-equipped KVM hosts
+- [ ] Direct `ironrdp-egfx` `AVC420` NALU passthrough exploration for zero-re-encode Windows streaming

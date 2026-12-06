@@ -1,0 +1,801 @@
+//! Async QEMU Machine Protocol (QMP) client over Unix domain sockets.
+//!
+//! Implements the exact QMP subset required by the D-Bus display bridge:
+//! - Capabilities handshake (`qmp_capabilities`)
+//! - `SCM_RIGHTS` FD handover (`getfd` + `add_client` for `@dbus-display`)
+//! - Named xHCI USB tablet detection (`/machine/peripheral` only, ignoring
+//!   `/machine/peripheral-anon`) and `port=4` hot-add (`ensure_xhci_tablet`)
+//! - **Audio-safe synchronous in-flight-1 `screendump /dev/null`** with a
+//!   mandatory BQL breathing gap (`>= 8 ms` after return) and activity gate
+//!   (`400 ms` idle timeout re-armed on input or dirty-rect updates) so QEMU's
+//!   BQL never starves `usb-audio` under multi-VM load.
+
+use std::io::IoSlice;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Interest};
+use tokio::net::UnixStream;
+use tokio::sync::{Mutex, Notify, watch};
+use tokio::time::{sleep, timeout};
+use tracing::{debug, info, warn};
+
+use crate::types::ViewerCountFn;
+
+pub const XHCI_TABLET_DEVICE_ID: &str = "sq-tab0";
+pub const XHCI_TABLET_BUS: &str = "xhci.0";
+pub const XHCI_TABLET_PORT: &str = "4";
+pub const MAC_TABLET_DEVICE_ID: &str = "mac-tab0";
+
+/// Default handshake timeout for QMP greeting + `qmp_capabilities`.
+pub const QMP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Minimum BQL breathing gap slept *after* each synchronous `screendump`
+/// completes so QEMU's `usb-audio` 10 ms timer always has >75% BQL headroom
+/// even when a `1920x1080` PPM dump holds the BQL for 15–20 ms.
+pub const DEFAULT_BQL_BREATHING_GAP: Duration = Duration::from_millis(60);
+
+/// How long the refresh pump stays active after the most recent input event or
+/// dirty-rect update before going idle (0% BQL overhead while idle / audio-only).
+pub const DEFAULT_ACTIVITY_WINDOW: Duration = Duration::from_millis(400);
+
+/// Minimum interval between leading-edge boost wakes (dedup).
+pub const DEFAULT_BOOST_DEDUP: Duration = Duration::from_millis(3);
+
+struct QmpInner {
+    reader: BufReader<UnixStream>,
+    next_id: u64,
+}
+
+/// Async QMP client guarding a single-client QEMU QMP Unix socket.
+pub struct QmpClient {
+    inner: Mutex<QmpInner>,
+}
+
+impl QmpClient {
+    /// Connects to the QMP Unix socket at `path`, consumes the greeting banner,
+    /// and completes `qmp_capabilities` within `QMP_HANDSHAKE_TIMEOUT`.
+    pub async fn connect<P: AsRef<Path>>(path: P) -> Result<Self, String> {
+        let path_ref = path.as_ref();
+        let stream = timeout(QMP_HANDSHAKE_TIMEOUT, UnixStream::connect(path_ref))
+            .await
+            .map_err(|_| format!("qmp connect {:?}: timeout", path_ref))?
+            .map_err(|e| format!("qmp connect {:?}: {e}", path_ref))?;
+        Self::from_stream(stream).await
+    }
+
+    /// Runs the QMP greeting + `qmp_capabilities` handshake on an already
+    /// connected Unix stream (also used by unit tests over `socketpair`).
+    pub async fn from_stream(stream: UnixStream) -> Result<Self, String> {
+        let client = Self {
+            inner: Mutex::new(QmpInner {
+                reader: BufReader::new(stream),
+                next_id: 0,
+            }),
+        };
+        timeout(QMP_HANDSHAKE_TIMEOUT, async {
+            {
+                let mut g = client.inner.lock().await;
+                read_non_event_line(&mut g.reader)
+                    .await
+                    .map_err(|e| format!("qmp greeting: {e}"))?;
+            }
+            client.cmd("qmp_capabilities", None).await?;
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|_| "qmp handshake timed out".to_string())??;
+        Ok(client)
+    }
+
+    /// Executes one QMP command synchronously (strictly in-flight-1 via mutex)
+    /// and returns its `"return"` JSON value.
+    pub async fn cmd(
+        &self,
+        execute: &str,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<Value, String> {
+        let mut g = self.inner.lock().await;
+        g.next_id += 1;
+        let id = g.next_id;
+        let mut req = Map::new();
+        req.insert("execute".to_string(), Value::String(execute.to_string()));
+        req.insert("id".to_string(), Value::from(id));
+        if let Some(args) = arguments {
+            req.insert("arguments".to_string(), Value::Object(args));
+        }
+        let mut line =
+            serde_json::to_vec(&Value::Object(req)).map_err(|e| format!("qmp encode: {e}"))?;
+        line.push(b'\n');
+
+        g.reader
+            .get_mut()
+            .write_all(&line)
+            .await
+            .map_err(|e| format!("qmp write {execute}: {e}"))?;
+
+        loop {
+            let msg = read_non_event_line(&mut g.reader).await?;
+            if msg.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(err_obj) = msg.get("error").and_then(Value::as_object) {
+                let desc = err_obj
+                    .get("desc")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                return Err(format!("qmp {execute}: {desc}"));
+            }
+            return Ok(msg.get("return").cloned().unwrap_or(Value::Null));
+        }
+    }
+
+    /// Transfers one file descriptor to QEMU via `SCM_RIGHTS` (`getfd`) for a
+    /// subsequent `add_client` call.
+    pub async fn getfd(&self, name: &str, fd: BorrowedFd<'_>) -> Result<(), String> {
+        let mut g = self.inner.lock().await;
+        g.next_id += 1;
+        let id = g.next_id;
+        let mut payload = serde_json::to_vec(&json!({
+            "execute": "getfd",
+            "id": id,
+            "arguments": { "fdname": name },
+        }))
+        .map_err(|e| format!("qmp getfd encode: {e}"))?;
+        payload.push(b'\n');
+
+        send_with_fd(g.reader.get_ref(), &payload, fd).await?;
+
+        loop {
+            let msg = read_non_event_line(&mut g.reader).await?;
+            if let Some(resp_id) = msg.get("id").and_then(Value::as_u64)
+                && resp_id != id
+            {
+                continue;
+            }
+            if let Some(err_obj) = msg.get("error").and_then(Value::as_object) {
+                let desc = err_obj
+                    .get("desc")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error");
+                return Err(format!("qmp getfd: {desc}"));
+            }
+            return Ok(());
+        }
+    }
+
+    /// Attaches a previously transferred `getfd` handle as a p2p `@dbus-display`
+    /// client connection.
+    pub async fn add_dbus_display(&self, fdname: &str) -> Result<(), String> {
+        let mut args = Map::new();
+        args.insert(
+            "protocol".to_string(),
+            Value::String("@dbus-display".to_string()),
+        );
+        args.insert("fdname".to_string(), Value::String(fdname.to_string()));
+        self.cmd("add_client", Some(args)).await?;
+        Ok(())
+    }
+
+    /// Executes a single **synchronous** `screendump` to `filename` (typically
+    /// `"/dev/null"`), returning only after QEMU finishes and releases the BQL.
+    pub async fn screendump_sync(&self, filename: &str) -> Result<(), String> {
+        let mut args = Map::new();
+        args.insert("filename".to_string(), Value::String(filename.to_string()));
+        self.cmd("screendump", Some(args)).await?;
+        Ok(())
+    }
+
+    /// Inspects `/machine/peripheral` via QOM (`qom-list` + `qom-get parent_bus`)
+    /// to detect whether a named `usb-tablet` (such as `mac-tab0` or `sq-tab0`)
+    /// is already attached to `xhci.0`.
+    ///
+    /// Deliberately ignores `/machine/peripheral-anon` so a dead anonymous
+    /// default-bus `usb-tablet` never suppresses healing.
+    pub async fn has_xhci_tablet(&self) -> Option<String> {
+        let mut list_args = Map::new();
+        list_args.insert(
+            "path".to_string(),
+            Value::String("/machine/peripheral".to_string()),
+        );
+        let raw = self.cmd("qom-list", Some(list_args)).await.ok()?;
+        let items = raw.as_array()?;
+        for item in items {
+            let Some(entry) = item.as_object() else {
+                continue;
+            };
+            let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
+            let typ = entry.get("type").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() || typ != "child<usb-tablet>" {
+                continue;
+            }
+            let mut get_args = Map::new();
+            get_args.insert(
+                "path".to_string(),
+                Value::String(format!("/machine/peripheral/{name}")),
+            );
+            get_args.insert(
+                "property".to_string(),
+                Value::String("parent_bus".to_string()),
+            );
+            match self.cmd("qom-get", Some(get_args)).await {
+                Ok(Value::String(bus_path)) => {
+                    if bus_path == XHCI_TABLET_BUS
+                        || bus_path.ends_with(&format!("/{XHCI_TABLET_BUS}"))
+                    {
+                        return Some(name.to_string());
+                    }
+                    continue;
+                }
+                Ok(_) | Err(_) => {
+                    if name == MAC_TABLET_DEVICE_ID || name == XHCI_TABLET_DEVICE_ID {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Hot-adds a `usb-tablet` pinned to `port=4` on `xhci.0` if no named
+    /// `usb-tablet` is already attached to `xhci.0`.
+    ///
+    /// Pinning `port=4` keeps the HID tablet on a USB2 port even when `AUDIO=Y`
+    /// attaches an unpinned `usb-audio` device on port 3.
+    pub async fn ensure_xhci_tablet(&self) {
+        if let Some(id) = self.has_xhci_tablet().await {
+            info!(
+                id = %id,
+                bus = XHCI_TABLET_BUS,
+                "xhci usb-tablet already present — skipping hot-add"
+            );
+            return;
+        }
+        let mut last_err = String::new();
+        for attempt in 1..=3 {
+            let mut args = Map::new();
+            args.insert(
+                "driver".to_string(),
+                Value::String("usb-tablet".to_string()),
+            );
+            args.insert(
+                "bus".to_string(),
+                Value::String(XHCI_TABLET_BUS.to_string()),
+            );
+            args.insert(
+                "port".to_string(),
+                Value::String(XHCI_TABLET_PORT.to_string()),
+            );
+            args.insert(
+                "id".to_string(),
+                Value::String(XHCI_TABLET_DEVICE_ID.to_string()),
+            );
+            match self.cmd("device_add", Some(args)).await {
+                Ok(_) => {
+                    info!(
+                        id = XHCI_TABLET_DEVICE_ID,
+                        bus = XHCI_TABLET_BUS,
+                        port = XHCI_TABLET_PORT,
+                        "hot-added xhci usb-tablet"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    if tablet_already_present(&err) {
+                        return;
+                    }
+                    let retryable = err.to_ascii_lowercase().contains("timeout");
+                    last_err = err;
+                    if attempt < 3 && retryable {
+                        sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        warn!(
+            err = %last_err,
+            "xhci usb-tablet heal failed — pointer input may not bind on this boot"
+        );
+    }
+}
+
+fn tablet_already_present(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("already exist") || lower.contains("duplicate") || lower.contains("conflict")
+}
+
+async fn read_non_event_line(reader: &mut BufReader<UnixStream>) -> Result<Value, String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| format!("qmp read: {e}"))?;
+        if n == 0 {
+            return Err("qmp read: EOF".to_string());
+        }
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if val.get("event").is_some() {
+            continue;
+        }
+        return Ok(val);
+    }
+}
+
+async fn send_with_fd(
+    stream: &UnixStream,
+    payload: &[u8],
+    fd: BorrowedFd<'_>,
+) -> Result<(), String> {
+    let mut sent = 0usize;
+    let mut fd_sent = false;
+    while sent < payload.len() {
+        stream
+            .writable()
+            .await
+            .map_err(|e| format!("qmp getfd writable: {e}"))?;
+        let chunk = &payload[sent..];
+        let res = stream.try_io(Interest::WRITABLE, || {
+            let iov = [IoSlice::new(chunk)];
+            if !fd_sent {
+                let fds = [fd];
+                let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                let mut anc = SendAncillaryBuffer::new(&mut space);
+                let pushed = anc.push(SendAncillaryMessage::ScmRights(&fds));
+                debug_assert!(pushed);
+                sendmsg(stream.as_fd(), &iov, &mut anc, SendFlags::empty())
+                    .map_err(std::io::Error::from)
+            } else {
+                let mut anc = SendAncillaryBuffer::new(&mut []);
+                sendmsg(stream.as_fd(), &iov, &mut anc, SendFlags::empty())
+                    .map_err(std::io::Error::from)
+            }
+        });
+        match res {
+            Ok(0) => return Err("qmp getfd write: EOF".to_string()),
+            Ok(n) => {
+                sent += n;
+                fd_sent = true;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(format!("qmp getfd write: {e}")),
+        }
+    }
+    Ok(())
+}
+
+/// Coordinates activity-gated, audio-safe synchronous `screendump` refreshes.
+///
+/// Any input event (`notify_input`) or display dirty-rect (`notify_dirty`)
+/// extends the active window (`activity_window`, default `400 ms`). When the
+/// window expires, the pump stops issuing `screendump` calls completely (0%
+/// QEMU BQL overhead during idle or audio-only playback) and lets QEMU's
+/// zero-contention 30 ms `dbus_refresh` timer detect spontaneous animations
+/// and re-arm the pump.
+pub struct RefreshPumpGate {
+    epoch: Instant,
+    active_until_ms: AtomicU64,
+    last_boost_ms: AtomicU64,
+    stopped: AtomicBool,
+    wake: Notify,
+    activity_window: Duration,
+    boost_dedup: Duration,
+}
+
+impl RefreshPumpGate {
+    pub fn new(activity_window: Duration, boost_dedup: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            epoch: Instant::now(),
+            active_until_ms: AtomicU64::new(0),
+            last_boost_ms: AtomicU64::new(0),
+            stopped: AtomicBool::new(false),
+            wake: Notify::new(),
+            activity_window,
+            boost_dedup,
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Re-arms the activity window on guest display damage (`Update`/`UpdateMap`).
+    pub fn notify_dirty(&self) {
+        let now = self.now_ms();
+        let target = now.saturating_add(self.activity_window.as_millis() as u64);
+        self.active_until_ms.fetch_max(target, Ordering::Relaxed);
+        self.wake.notify_one();
+    }
+
+    /// Re-arms the activity window and triggers a leading-edge boost wake on
+    /// user input (with `boost_dedup` minimum spacing).
+    pub fn notify_input(&self) {
+        let now = self.now_ms();
+        let target = now.saturating_add(self.activity_window.as_millis() as u64);
+        self.active_until_ms.fetch_max(target, Ordering::Relaxed);
+        let prev = self.last_boost_ms.load(Ordering::Relaxed);
+        let dedup = self.boost_dedup.as_millis() as u64;
+        if now.saturating_sub(prev) >= dedup
+            && self
+                .last_boost_ms
+                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Returns whether the activity window is currently armed.
+    pub fn is_active(&self) -> bool {
+        let until = self.active_until_ms.load(Ordering::Relaxed);
+        until > 0 && self.now_ms() < until
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.wake.notify_waiters();
+    }
+}
+
+/// Runs the audio-safe synchronous in-flight-1 `screendump` refresh loop.
+///
+/// Design invariants (proven against live macOS 15 `usb-audio` BQL contention):
+/// 1. Strictly `<= 1` in-flight `screendump` (`cmd` waits for QMP reply).
+/// 2. Always sleeps at least `breathing_gap` (`>= 8 ms`) *after* `screendump`
+///    returns, guaranteeing QEMU BQL slices for `usb-audio` even if a single
+///    dump took > 16 ms under heavy multi-VM host load.
+/// 3. Activity-gated: when neither input nor dirty rects occurred within
+///    `activity_window` (`400 ms`), sleeps until woken — **0% BQL overhead**
+///    on idle or audio-only screens.
+/// 4. Viewer-gated: skips pumping when `viewers() == 0`.
+pub async fn run_audio_safe_pump(
+    qmp: Arc<QmpClient>,
+    pump_file: String,
+    fps: u32,
+    breathing_gap: Duration,
+    viewers: ViewerCountFn,
+    gate: Arc<RefreshPumpGate>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let target_period = Duration::from_secs_f64(1.0 / (fps.clamp(1, 240) as f64));
+    let idle_poll = Duration::from_millis(250);
+
+    loop {
+        if *shutdown.borrow() || gate.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+
+        if viewers() == 0 || !gate.is_active() {
+            tokio::select! {
+                _ = gate.wake.notified() => {}
+                _ = sleep(idle_poll) => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let started = Instant::now();
+        let res = timeout(Duration::from_secs(2), qmp.screendump_sync(&pump_file)).await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                debug!(err = %e, "qmp sync screendump failed — stopping pump");
+                return;
+            }
+            Err(_) => {
+                warn!("qmp sync screendump timed out (>2s) — backing off");
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(250)) => {}
+                    _ = shutdown.changed() => return,
+                }
+                continue;
+            }
+        }
+
+        // Enforce BOTH the frame period AND the mandatory post-return BQL
+        // breathing gap so slow screendumps can never pile up back-to-back.
+        let elapsed = started.elapsed();
+        let wait_for = target_period.saturating_sub(elapsed).max(breathing_gap);
+
+        tokio::select! {
+            _ = sleep(wait_for) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    async fn mock_qmp_pair() -> (UnixStream, UnixStream) {
+        UnixStream::pair().expect("unix stream pair")
+    }
+
+    #[tokio::test]
+    async fn qmp_handshake_skips_events_and_checks_tablet() {
+        let (client_end, server_end) = mock_qmp_pair().await;
+        let server = tokio::spawn(async move {
+            let mut r = BufReader::new(server_end);
+            r.get_mut()
+                .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":9}}}}\n")
+                .await
+                .unwrap();
+
+            let mut line = String::new();
+            // qmp_capabilities
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["execute"], "qmp_capabilities");
+            let id = req["id"].as_u64().unwrap();
+            // Interleave an async event before the return!
+            r.get_mut()
+                .write_all(
+                    format!("{{\"event\":\"STOP\"}}\n{{\"return\":{{}},\"id\":{id}}}\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // qom-list /machine/peripheral -> mac-tab0 present on xhci.0
+            line.clear();
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["execute"], "qom-list");
+            assert_eq!(req["arguments"]["path"], "/machine/peripheral");
+            let id = req["id"].as_u64().unwrap();
+            r.get_mut()
+                .write_all(
+                    format!(
+                        "{{\"return\":[{{\"name\":\"mac-tab0\",\"type\":\"child<usb-tablet>\"}}],\"id\":{id}}}\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // qom-get parent_bus
+            line.clear();
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["execute"], "qom-get");
+            assert_eq!(req["arguments"]["path"], "/machine/peripheral/mac-tab0");
+            let id = req["id"].as_u64().unwrap();
+            r.get_mut()
+                .write_all(
+                    format!("{{\"return\":\"/machine/peripheral/xhci/xhci.0\",\"id\":{id}}}\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let qmp = QmpClient::from_stream(client_end).await.expect("handshake");
+        assert_eq!(qmp.has_xhci_tablet().await.as_deref(), Some("mac-tab0"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ensure_xhci_tablet_pins_port_4_when_absent() {
+        let (client_end, server_end) = mock_qmp_pair().await;
+        let server = tokio::spawn(async move {
+            let mut r = BufReader::new(server_end);
+            r.get_mut().write_all(b"{\"QMP\":{}}\n").await.unwrap();
+            let mut line = String::new();
+            for step in 0..3 {
+                line.clear();
+                r.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                match step {
+                    0 => {
+                        assert_eq!(req["execute"], "qmp_capabilities");
+                        r.get_mut()
+                            .write_all(format!("{{\"return\":{{}},\"id\":{id}}}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    1 => {
+                        assert_eq!(req["execute"], "qom-list");
+                        r.get_mut()
+                            .write_all(format!("{{\"return\":[],\"id\":{id}}}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    2 => {
+                        assert_eq!(req["execute"], "device_add");
+                        assert_eq!(req["arguments"]["driver"], "usb-tablet");
+                        assert_eq!(req["arguments"]["bus"], "xhci.0");
+                        assert_eq!(req["arguments"]["port"], "4");
+                        assert_eq!(req["arguments"]["id"], "sq-tab0");
+                        r.get_mut()
+                            .write_all(format!("{{\"return\":{{}},\"id\":{id}}}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let qmp = QmpClient::from_stream(client_end).await.unwrap();
+        qmp.ensure_xhci_tablet().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn getfd_transfers_scm_rights_fd() {
+        let (client_end, server_end) = mock_qmp_pair().await;
+        let (pass_a, pass_b) = mock_qmp_pair().await;
+        let server = tokio::spawn(async move {
+            server_end.writable().await.unwrap();
+            // Write greeting via raw write_all by splitting.
+            let mut s = server_end;
+            s.write_all(b"{\"QMP\":{}}\n").await.unwrap();
+            let mut buf = vec![0u8; 512];
+            // Read qmp_capabilities
+            let mut r = BufReader::new(s);
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            r.get_mut()
+                .write_all(format!("{{\"return\":{{}},\"id\":{id}}}\n").as_bytes())
+                .await
+                .unwrap();
+
+            // Receive getfd + SCM_RIGHTS fd
+            let s = r.into_inner();
+            s.readable().await.unwrap();
+            let (n, got_fds) = loop {
+                let res = s.try_io(Interest::READABLE, || {
+                    let mut iov = [std::io::IoSliceMut::new(&mut buf)];
+                    let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+                    let mut anc = rustix::net::RecvAncillaryBuffer::new(&mut cmsg_space);
+                    let msg = rustix::net::recvmsg(
+                        s.as_fd(),
+                        &mut iov,
+                        &mut anc,
+                        rustix::net::RecvFlags::empty(),
+                    )
+                    .map_err(std::io::Error::from)?;
+                    let mut fds = Vec::new();
+                    for c in anc.drain() {
+                        if let rustix::net::RecvAncillaryMessage::ScmRights(iter) = c {
+                            fds.extend(iter);
+                        }
+                    }
+                    Ok((msg.bytes, fds))
+                });
+                match res {
+                    Ok(v) => break v,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        s.readable().await.unwrap();
+                    }
+                    Err(e) => panic!("recvmsg failed: {e}"),
+                }
+            };
+            let req: Value = serde_json::from_slice(&buf[..n]).unwrap();
+            assert_eq!(req["execute"], "getfd");
+            assert_eq!(req["arguments"]["fdname"], "display");
+            assert_eq!(got_fds.len(), 1);
+            assert!(got_fds[0].as_raw_fd() >= 0);
+            let id = req["id"].as_u64().unwrap();
+            let mut s = s;
+            s.write_all(format!("{{\"return\":{{}},\"id\":{id}}}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+
+        let qmp = QmpClient::from_stream(client_end).await.unwrap();
+        qmp.getfd("display", pass_a.as_fd()).await.unwrap();
+        drop(pass_a);
+        drop(pass_b);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn audio_safe_pump_respects_activity_gate_and_breathing_gap() {
+        let (client_end, server_end) = mock_qmp_pair().await;
+        let dump_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+        let dump_times_srv = Arc::clone(&dump_times);
+
+        let server = tokio::spawn(async move {
+            let mut r = BufReader::new(server_end);
+            r.get_mut().write_all(b"{\"QMP\":{}}\n").await.unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = r.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                if req["execute"] == "screendump" {
+                    dump_times_srv.lock().await.push(Instant::now());
+                    // Simulate a slow 12ms screendump!
+                    sleep(Duration::from_millis(12)).await;
+                }
+                if r.get_mut()
+                    .write_all(format!("{{\"return\":{{}},\"id\":{id}}}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let qmp = Arc::new(QmpClient::from_stream(client_end).await.unwrap());
+        let gate = RefreshPumpGate::new(Duration::from_millis(90), Duration::from_millis(3));
+        let (tx, rx) = watch::channel(false);
+        let viewers: ViewerCountFn = Arc::new(|| 1);
+
+        let pump_task = tokio::spawn(run_audio_safe_pump(
+            Arc::clone(&qmp),
+            "/dev/null".to_string(),
+            60,
+            Duration::from_millis(10),
+            viewers,
+            Arc::clone(&gate),
+            rx,
+        ));
+
+        // 1. While idle, zero screendumps should be sent.
+        sleep(Duration::from_millis(45)).await;
+        assert_eq!(dump_times.lock().await.len(), 0);
+
+        // 2. Wake via input -> screendumps fire with >= (12ms dump + 10ms breathing gap) spacing.
+        gate.notify_input();
+        sleep(Duration::from_millis(110)).await;
+        let count_after_burst = dump_times.lock().await.len();
+        assert!(
+            count_after_burst >= 2,
+            "expected >= 2 screendumps during active window, got {count_after_burst}"
+        );
+
+        // 3. After activity window expires (90ms), pump goes silent again (0% BQL overhead).
+        sleep(Duration::from_millis(120)).await;
+        let count_after_idle = dump_times.lock().await.len();
+        assert_eq!(
+            count_after_idle, count_after_burst,
+            "pump must stop completely after activity window expires"
+        );
+
+        // Verify consecutive starts are spaced by >= dump_time + breathing_gap (~20ms).
+        let times = dump_times.lock().await.clone();
+        for win in times.windows(2) {
+            let delta = win[1].duration_since(win[0]);
+            assert!(
+                delta >= Duration::from_millis(18),
+                "BQL breathing gap violated: delta={delta:?}"
+            );
+        }
+
+        let _ = tx.send(true);
+        pump_task.await.unwrap();
+        drop(qmp);
+        server.await.unwrap();
+    }
+}

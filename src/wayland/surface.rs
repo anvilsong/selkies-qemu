@@ -1,0 +1,1190 @@
+//! Wayland surface, SHM/DMA-BUF buffer management, `xdg_toplevel` lifecycle,
+//! fractional scale negotiation, and hardware cursor rendering.
+
+use std::os::fd::{AsFd, OwnedFd};
+use std::ptr::NonNull;
+
+use rustix::fs::ftruncate;
+use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+use wayland_client::protocol::wl_buffer::{self, WlBuffer};
+use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_keyboard::WlKeyboard;
+use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_pointer::WlPointer;
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::{
+    self, ZwpLinuxBufferParamsV1,
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
+    self, ZwpLinuxDmabufV1,
+};
+use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
+use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+
+use crate::types::{
+    DisplayEvent, InputEvent, PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8,
+    PIXMAN_R8G8B8X8, PIXMAN_X8R8G8B8, is_native_xrgb_pixman,
+};
+use crate::wayland::seat::SeatInputState;
+
+/// Owned read-write shared-memory mapping backed by `memfd_create` (Linux) or
+/// an unlinked temporary file (macOS/other Unix) for inline scanout & cursor
+/// uploads.
+pub(crate) struct ShmMapping {
+    fd: OwnedFd,
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: `ShmMapping` owns its mmap region exclusively and is only mutated
+// through `&mut self`.
+unsafe impl Send for ShmMapping {}
+
+impl ShmMapping {
+    pub(crate) fn new(len: usize) -> Result<Self, String> {
+        if len == 0 {
+            return Err("SHM mapping length must be non-zero".to_string());
+        }
+        let fd = create_shm_fd()?;
+        ftruncate(&fd, len as u64).map_err(|e| format!("ftruncate shm ({len} bytes): {e}"))?;
+
+        // SAFETY: `fd` is a valid, freshly sized shared-memory file descriptor,
+        // `len > 0`, and the resulting pointer is exclusively owned by `Self`
+        // and unmapped in `Drop`.
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                &fd,
+                0,
+            )
+        }
+        .map_err(|e| format!("mmap shm ({len} bytes): {e}"))?;
+
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| "mmap returned null pointer".to_string())?;
+        Ok(Self { fd, ptr, len })
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` points to a valid writable mapping of `len` bytes
+        // owned exclusively by `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    pub(crate) fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl Drop for ShmMapping {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` and `len` came directly from `rustix::mm::mmap`.
+        let _ = unsafe { munmap(self.ptr.as_ptr().cast(), self.len) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn create_shm_fd() -> Result<OwnedFd, String> {
+    use rustix::fs::{MemfdFlags, memfd_create};
+    memfd_create("selkies-qemu-shm", MemfdFlags::CLOEXEC).map_err(|e| format!("memfd_create: {e}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_shm_fd() -> Result<OwnedFd, String> {
+    use std::fs::OpenOptions;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("selkies-qemu-shm-{pid}-{seq}"));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("create temp shm file {}: {e}", path.display()))?;
+    let _ = std::fs::remove_file(&path);
+    Ok(file.into())
+}
+
+pub(crate) struct InlineShmBuffer {
+    mapping: ShmMapping,
+    pool: WlShmPool,
+    buffer: WlBuffer,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+impl InlineShmBuffer {
+    fn destroy(self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
+enum ActiveBuffer {
+    ScanoutMap {
+        _fd: OwnedFd,
+        pool: WlShmPool,
+        buffer: WlBuffer,
+        width: u32,
+        height: u32,
+    },
+    Inline(InlineShmBuffer),
+    Dmabuf {
+        _fds: Vec<OwnedFd>,
+        buffer: WlBuffer,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl ActiveBuffer {
+    fn wl_buffer(&self) -> &WlBuffer {
+        match self {
+            Self::ScanoutMap { buffer, .. } => buffer,
+            Self::Inline(buf) => &buf.buffer,
+            Self::Dmabuf { buffer, .. } => buffer,
+        }
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::ScanoutMap { width, height, .. } => (*width, *height),
+            Self::Inline(buf) => (buf.width, buf.height),
+            Self::Dmabuf { width, height, .. } => (*width, *height),
+        }
+    }
+
+    fn destroy(self) {
+        match self {
+            Self::ScanoutMap { pool, buffer, .. } => {
+                buffer.destroy();
+                pool.destroy();
+            }
+            Self::Inline(buf) => buf.destroy(),
+            Self::Dmabuf { buffer, .. } => buffer.destroy(),
+        }
+    }
+}
+
+/// Complete client state for a single Wayland connection to Selkies Smithay.
+pub(crate) struct WaylandState {
+    // Required Wayland globals.
+    pub(crate) compositor: Option<WlCompositor>,
+    pub(crate) shm: Option<WlShm>,
+    pub(crate) wm_base: Option<XdgWmBase>,
+    pub(crate) seat: Option<WlSeat>,
+    pub(crate) output: Option<WlOutput>,
+
+    // Optional Wayland globals.
+    pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub(crate) fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
+
+    // Primary toplevel surface & shell objects.
+    pub(crate) surface: Option<WlSurface>,
+    pub(crate) xdg_surface: Option<XdgSurface>,
+    pub(crate) xdg_toplevel: Option<XdgToplevel>,
+    pub(crate) fractional_scale: Option<WpFractionalScaleV1>,
+
+    // Geometry & configure state.
+    pub(crate) configured: bool,
+    pub(crate) closed: bool,
+    pub(crate) surface_width: u32,
+    pub(crate) surface_height: u32,
+    pub(crate) pending_width: u32,
+    pub(crate) pending_height: u32,
+    pub(crate) scale_120: u32,
+    needs_commit_on_configure: bool,
+
+    // Active framebuffer.
+    active_buffer: Option<ActiveBuffer>,
+    dmabuf_warned: bool,
+
+    // Hardware cursor state.
+    pub(crate) enable_hw_cursor: bool,
+    cursor_surface: Option<WlSurface>,
+    cursor_buffer: Option<InlineShmBuffer>,
+    cursor_hotspot: (i32, i32),
+    cursor_visible: bool,
+    pub(crate) pointer_enter_serial: Option<u32>,
+
+    // Seat input devices & channel (dispatched in seat.rs).
+    pub(crate) pointer: Option<WlPointer>,
+    pub(crate) keyboard: Option<WlKeyboard>,
+    pub(crate) input_tx: mpsc::Sender<InputEvent>,
+    pub(crate) seat_state: SeatInputState,
+}
+
+impl WaylandState {
+    pub(crate) fn new(
+        initial_width: u32,
+        initial_height: u32,
+        enable_hw_cursor: bool,
+        input_tx: mpsc::Sender<InputEvent>,
+    ) -> Self {
+        Self {
+            compositor: None,
+            shm: None,
+            wm_base: None,
+            seat: None,
+            output: None,
+            dmabuf: None,
+            fractional_scale_mgr: None,
+            surface: None,
+            xdg_surface: None,
+            xdg_toplevel: None,
+            fractional_scale: None,
+            configured: false,
+            closed: false,
+            surface_width: initial_width,
+            surface_height: initial_height,
+            pending_width: initial_width,
+            pending_height: initial_height,
+            scale_120: 120,
+            needs_commit_on_configure: false,
+            active_buffer: None,
+            dmabuf_warned: false,
+            enable_hw_cursor,
+            cursor_surface: None,
+            cursor_buffer: None,
+            cursor_hotspot: (0, 0),
+            cursor_visible: false,
+            pointer_enter_serial: None,
+            pointer: None,
+            keyboard: None,
+            input_tx,
+            seat_state: SeatInputState::default(),
+        }
+    }
+
+    pub(crate) fn has_dmabuf(&self) -> bool {
+        self.dmabuf.is_some()
+    }
+
+    pub(crate) fn has_fractional_scale(&self) -> bool {
+        self.fractional_scale_mgr.is_some()
+    }
+
+    pub(crate) fn init_toplevel(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
+        let compositor = self
+            .compositor
+            .as_ref()
+            .ok_or_else(|| "wayland compositor did not advertise wl_compositor".to_string())?;
+        if self.shm.is_none() {
+            return Err("wayland compositor did not advertise wl_shm".to_string());
+        }
+        let wm_base = self
+            .wm_base
+            .as_ref()
+            .ok_or_else(|| "wayland compositor did not advertise xdg_wm_base".to_string())?;
+
+        let surface = compositor.create_surface(qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, ());
+        let xdg_toplevel = xdg_surface.get_toplevel(qh, ());
+        xdg_toplevel.set_title("selkies-qemu".to_string());
+        xdg_toplevel.set_app_id("selkies-qemu".to_string());
+
+        if let Some(ref mgr) = self.fractional_scale_mgr {
+            self.fractional_scale = Some(mgr.get_fractional_scale(&surface, qh, ()));
+        }
+
+        // Initial bufferless commit triggers the compositor's xdg_surface::configure.
+        surface.commit();
+
+        self.surface = Some(surface);
+        self.xdg_surface = Some(xdg_surface);
+        self.xdg_toplevel = Some(xdg_toplevel);
+        Ok(())
+    }
+
+    pub(crate) fn emit_input(&self, ev: InputEvent) {
+        if let Err(e) = self.input_tx.try_send(ev) {
+            debug!(target: "wayland", err = %e, "dropping input event (channel full or closed)");
+        }
+    }
+
+    pub(crate) fn apply_cursor(&self) {
+        let (Some(pointer), Some(serial)) = (self.pointer.as_ref(), self.pointer_enter_serial)
+        else {
+            return;
+        };
+        if !self.enable_hw_cursor || !self.cursor_visible || self.cursor_buffer.is_none() {
+            pointer.set_cursor(serial, None, 0, 0);
+            return;
+        }
+        if let Some(ref surf) = self.cursor_surface {
+            let (hot_x, hot_y) = self.cursor_hotspot;
+            pointer.set_cursor(serial, Some(surf), hot_x, hot_y);
+        }
+    }
+
+    pub(crate) fn handle_display_event(&mut self, ev: DisplayEvent, qh: &QueueHandle<Self>) {
+        match ev {
+            DisplayEvent::ScanoutMap {
+                fd,
+                offset,
+                width,
+                height,
+                stride,
+                pixman_format,
+            } => self.handle_scanout_map(fd, offset, width, height, stride, pixman_format, qh),
+            DisplayEvent::UpdateMap {
+                x,
+                y,
+                width,
+                height,
+            } => self.handle_update_active(x, y, width, height, "scanout_map"),
+            DisplayEvent::ScanoutInline {
+                width,
+                height,
+                stride,
+                pixman_format,
+                data,
+            } => self.handle_scanout_inline(width, height, stride, pixman_format, &data, qh),
+            DisplayEvent::UpdateInline {
+                x,
+                y,
+                width,
+                height,
+                stride,
+                pixman_format,
+                data,
+            } => self.handle_update_inline(x, y, width, height, stride, pixman_format, &data),
+            DisplayEvent::ScanoutDmabuf {
+                fds,
+                offsets,
+                strides,
+                width,
+                height,
+                fourcc,
+                modifier,
+                y0_top,
+            } => self.handle_scanout_dmabuf(
+                fds, offsets, strides, width, height, fourcc, modifier, y0_top, qh,
+            ),
+            DisplayEvent::UpdateDmabuf {
+                x,
+                y,
+                width,
+                height,
+            } => self.handle_update_active(x, y, width, height, "dmabuf"),
+            DisplayEvent::CursorDefine {
+                width,
+                height,
+                hot_x,
+                hot_y,
+                data,
+            } => self.handle_cursor_define(width, height, hot_x, hot_y, &data, qh),
+            DisplayEvent::CursorPos { on, .. } => {
+                self.cursor_visible = on;
+                if self.enable_hw_cursor {
+                    self.apply_cursor();
+                }
+            }
+            DisplayEvent::Disable => {
+                if let Some(old) = self.active_buffer.take() {
+                    old.destroy();
+                }
+                if self.configured
+                    && let Some(ref surface) = self.surface
+                {
+                    surface.attach(None, 0, 0);
+                    surface.commit();
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_scanout_map(
+        &mut self,
+        fd: OwnedFd,
+        offset: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixman_format: u32,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(wl_fmt) = pixman_to_native_wl_shm_format(pixman_format) else {
+            warn!(
+                target: "wayland",
+                pixman_format = format_args!("{pixman_format:#x}"),
+                "unsupported pixman format for zero-copy ScanoutMap"
+            );
+            return;
+        };
+        let Some(pool_size) = compute_pool_size(offset, height, stride) else {
+            warn!(
+                target: "wayland",
+                offset,
+                width,
+                height,
+                stride,
+                "invalid ScanoutMap geometry (overflow or exceeds i32::MAX)"
+            );
+            return;
+        };
+        let (Ok(offset_i32), Ok(width_i32), Ok(height_i32), Ok(stride_i32)) = (
+            i32::try_from(offset),
+            i32::try_from(width),
+            i32::try_from(height),
+            i32::try_from(stride),
+        ) else {
+            warn!(target: "wayland", "ScanoutMap dimensions exceed i32::MAX");
+            return;
+        };
+        let Some(ref shm) = self.shm else {
+            return;
+        };
+
+        let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
+        let buffer = pool.create_buffer(
+            offset_i32,
+            width_i32,
+            height_i32,
+            stride_i32,
+            wl_fmt,
+            qh,
+            (),
+        );
+
+        if let Some(old) = self.active_buffer.replace(ActiveBuffer::ScanoutMap {
+            _fd: fd,
+            pool,
+            buffer,
+            width,
+            height,
+        }) {
+            old.destroy();
+        }
+
+        self.surface_width = width;
+        self.surface_height = height;
+        self.commit_active_buffer(0, 0, width_i32, height_i32);
+
+        info!(
+            target: "wayland",
+            width,
+            height,
+            stride,
+            offset,
+            pixman_format = format_args!("{pixman_format:#x}"),
+            "wayland scanout_map zero-copy attached"
+        );
+    }
+
+    fn handle_update_active(&mut self, x: i32, y: i32, width: i32, height: i32, kind: &str) {
+        let Some(ref active) = self.active_buffer else {
+            debug!(target: "wayland", kind, "ignoring update before active scanout");
+            return;
+        };
+        let (buf_w, buf_h) = active.dimensions();
+        let Some((cx, cy, cw, ch)) = clamp_damage_rect(x, y, width, height, buf_w, buf_h) else {
+            return;
+        };
+        self.commit_active_buffer(cx, cy, cw, ch);
+    }
+
+    fn handle_scanout_inline(
+        &mut self,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixman_format: u32,
+        data: &[u8],
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(dst_stride) = width.checked_mul(4) else {
+            return;
+        };
+        let Some(total_bytes) = (dst_stride as usize).checked_mul(height as usize) else {
+            return;
+        };
+        if total_bytes == 0 || i32::try_from(total_bytes).is_err() {
+            return;
+        }
+        let wl_fmt = if pixman_format == PIXMAN_A8R8G8B8 {
+            wl_shm::Format::Argb8888
+        } else {
+            wl_shm::Format::Xrgb8888
+        };
+
+        let mut mapping = match ShmMapping::new(total_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(target: "wayland", err = %e, "failed to allocate inline SHM buffer");
+                return;
+            }
+        };
+
+        blit_rows_to_xrgb(
+            pixman_format,
+            data,
+            stride as usize,
+            mapping.as_mut_slice(),
+            dst_stride as usize,
+            0,
+            0,
+            width as usize,
+            height as usize,
+        );
+
+        let Some(ref shm) = self.shm else {
+            return;
+        };
+        let pool = shm.create_pool(mapping.as_fd(), total_bytes as i32, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            dst_stride as i32,
+            wl_fmt,
+            qh,
+            (),
+        );
+
+        if let Some(old) = self
+            .active_buffer
+            .replace(ActiveBuffer::Inline(InlineShmBuffer {
+                mapping,
+                pool,
+                buffer,
+                width,
+                height,
+                stride: dst_stride,
+            }))
+        {
+            old.destroy();
+        }
+
+        self.surface_width = width;
+        self.surface_height = height;
+        self.commit_active_buffer(0, 0, width as i32, height as i32);
+        info!(target: "wayland", width, height, "wayland inline scanout attached");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_update_inline(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        src_stride: u32,
+        pixman_format: u32,
+        data: &[u8],
+    ) {
+        let Some(ActiveBuffer::Inline(ref mut buf)) = self.active_buffer else {
+            return;
+        };
+        let Some((cx, cy, cw, ch)) = clamp_damage_rect(x, y, width, height, buf.width, buf.height)
+        else {
+            return;
+        };
+        let src_x_off = (cx - x).max(0) as usize * 4;
+        let src_y_off = (cy - y).max(0) as usize;
+        let src_stride_usize = src_stride as usize;
+        let start_src = src_y_off
+            .saturating_mul(src_stride_usize)
+            .saturating_add(src_x_off);
+        if start_src >= data.len() {
+            return;
+        }
+        blit_rows_to_xrgb(
+            pixman_format,
+            &data[start_src..],
+            src_stride_usize,
+            buf.mapping.as_mut_slice(),
+            buf.stride as usize,
+            cx as usize,
+            cy as usize,
+            cw as usize,
+            ch as usize,
+        );
+        self.commit_active_buffer(cx, cy, cw, ch);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_scanout_dmabuf(
+        &mut self,
+        fds: Vec<OwnedFd>,
+        offsets: Vec<u32>,
+        strides: Vec<u32>,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        modifier: u64,
+        y0_top: bool,
+        qh: &QueueHandle<Self>,
+    ) {
+        let Some(ref dmabuf) = self.dmabuf else {
+            if !self.dmabuf_warned {
+                self.dmabuf_warned = true;
+                warn!(
+                    target: "wayland",
+                    "compositor does not advertise zwp_linux_dmabuf_v1 (CPU Pixman renderer); ignoring DMA-BUF scanout"
+                );
+            }
+            return;
+        };
+        if dmabuf.version() < 2 {
+            if !self.dmabuf_warned {
+                self.dmabuf_warned = true;
+                warn!(
+                    target: "wayland",
+                    version = dmabuf.version(),
+                    "zwp_linux_dmabuf_v1 < v2 lacks create_immed; ignoring DMA-BUF scanout"
+                );
+            }
+            return;
+        }
+        let (Ok(width_i32), Ok(height_i32)) = (i32::try_from(width), i32::try_from(height)) else {
+            return;
+        };
+        if fds.is_empty() {
+            return;
+        }
+
+        let params = dmabuf.create_params(qh, ());
+        let mod_hi = (modifier >> 32) as u32;
+        let mod_lo = modifier as u32;
+        for (i, fd) in fds.iter().enumerate() {
+            let offset = offsets.get(i).copied().unwrap_or(0);
+            let stride = strides.get(i).copied().unwrap_or(0);
+            params.add(fd.as_fd(), i as u32, offset, stride, mod_hi, mod_lo);
+        }
+        let flags = if y0_top {
+            zwp_linux_buffer_params_v1::Flags::empty()
+        } else {
+            zwp_linux_buffer_params_v1::Flags::YInvert
+        };
+        let buffer = params.create_immed(width_i32, height_i32, fourcc, flags, qh, ());
+        params.destroy();
+
+        if let Some(old) = self.active_buffer.replace(ActiveBuffer::Dmabuf {
+            _fds: fds,
+            buffer,
+            width,
+            height,
+        }) {
+            old.destroy();
+        }
+
+        self.surface_width = width;
+        self.surface_height = height;
+        self.commit_active_buffer(0, 0, width_i32, height_i32);
+
+        info!(
+            target: "wayland",
+            width,
+            height,
+            fourcc = format_args!("{fourcc:#x}"),
+            modifier = format_args!("{modifier:#x}"),
+            "wayland dmabuf zero-copy attached"
+        );
+    }
+
+    fn handle_cursor_define(
+        &mut self,
+        width: i32,
+        height: i32,
+        hot_x: i32,
+        hot_y: i32,
+        data: &[u8],
+        qh: &QueueHandle<Self>,
+    ) {
+        if !self.enable_hw_cursor {
+            return;
+        }
+        if width <= 0 || height <= 0 {
+            if let Some(old) = self.cursor_buffer.take() {
+                old.destroy();
+            }
+            self.cursor_visible = false;
+            self.apply_cursor();
+            return;
+        }
+        let w = width as u32;
+        let h = height as u32;
+        let Some(stride) = w.checked_mul(4) else {
+            return;
+        };
+        let Some(total) = (stride as usize).checked_mul(h as usize) else {
+            return;
+        };
+        if data.len() < total || i32::try_from(total).is_err() {
+            return;
+        }
+        let (Some(compositor), Some(shm)) = (self.compositor.as_ref(), self.shm.as_ref()) else {
+            return;
+        };
+
+        let mut mapping = match ShmMapping::new(total) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(target: "wayland", err = %e, "cursor SHM allocation failed");
+                return;
+            }
+        };
+        mapping.as_mut_slice().copy_from_slice(&data[..total]);
+
+        let pool = shm.create_pool(mapping.as_fd(), total as i32, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width,
+            height,
+            stride as i32,
+            wl_shm::Format::Argb8888,
+            qh,
+            (),
+        );
+
+        let cursor_surf = self
+            .cursor_surface
+            .get_or_insert_with(|| compositor.create_surface(qh, ()));
+        cursor_surf.attach(Some(&buffer), 0, 0);
+        cursor_surf.damage_buffer(0, 0, width, height);
+        cursor_surf.commit();
+
+        if let Some(old) = self.cursor_buffer.replace(InlineShmBuffer {
+            mapping,
+            pool,
+            buffer,
+            width: w,
+            height: h,
+            stride,
+        }) {
+            old.destroy();
+        }
+
+        self.cursor_hotspot = (hot_x.clamp(0, width - 1), hot_y.clamp(0, height - 1));
+        self.cursor_visible = true;
+        self.apply_cursor();
+    }
+
+    fn commit_active_buffer(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        if !self.configured {
+            self.needs_commit_on_configure = true;
+            return;
+        }
+        let (Some(surface), Some(active)) = (self.surface.as_ref(), self.active_buffer.as_ref())
+        else {
+            return;
+        };
+        surface.attach(Some(active.wl_buffer()), 0, 0);
+        surface.damage_buffer(x, y, width, height);
+        surface.commit();
+    }
+}
+
+/// Maps QEMU pixman formats that match Wayland `wl_shm` byte-for-byte with
+/// zero pixel swizzling.
+pub(crate) fn pixman_to_native_wl_shm_format(pixman_format: u32) -> Option<wl_shm::Format> {
+    if !is_native_xrgb_pixman(pixman_format) {
+        return None;
+    }
+    match pixman_format {
+        PIXMAN_X8R8G8B8 => Some(wl_shm::Format::Xrgb8888),
+        PIXMAN_A8R8G8B8 => Some(wl_shm::Format::Argb8888),
+        _ => None,
+    }
+}
+
+pub(crate) fn compute_pool_size(offset: u32, height: u32, stride: u32) -> Option<i32> {
+    if height == 0 || stride == 0 {
+        return None;
+    }
+    let body = height.checked_mul(stride)?;
+    let total = offset.checked_add(body)?;
+    i32::try_from(total).ok()
+}
+
+pub(crate) fn clamp_damage_rect(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    buf_w: u32,
+    buf_h: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    if w <= 0 || h <= 0 || buf_w == 0 || buf_h == 0 {
+        return None;
+    }
+    let max_x = i32::try_from(buf_w).ok()?;
+    let max_y = i32::try_from(buf_h).ok()?;
+    let x0 = x.clamp(0, max_x);
+    let y0 = y.clamp(0, max_y);
+    let x1 = x.saturating_add(w).clamp(0, max_x);
+    let y1 = y.saturating_add(h).clamp(0, max_y);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    Some((x0, y0, cw, ch))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blit_rows_to_xrgb(
+    pixman_format: u32,
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    width: usize,
+    height: usize,
+) {
+    let row_bytes = width.saturating_mul(4);
+    if row_bytes == 0 {
+        return;
+    }
+    let native = is_native_xrgb_pixman(pixman_format);
+    for row in 0..height {
+        let s_off = row.saturating_mul(src_stride);
+        let d_off = dst_y
+            .saturating_add(row)
+            .saturating_mul(dst_stride)
+            .saturating_add(dst_x.saturating_mul(4));
+        if s_off + row_bytes > src.len() || d_off + row_bytes > dst.len() {
+            break;
+        }
+        let s_row = &src[s_off..s_off + row_bytes];
+        let d_row = &mut dst[d_off..d_off + row_bytes];
+        if native {
+            d_row.copy_from_slice(s_row);
+        } else {
+            swizzle_row_to_xrgb(pixman_format, s_row, d_row);
+        }
+    }
+}
+
+fn swizzle_row_to_xrgb(pixman_format: u32, src: &[u8], dst: &mut [u8]) {
+    for (sp, dp) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        // Target little-endian Xrgb8888 memory order: [B, G, R, A/X].
+        match pixman_format {
+            PIXMAN_B8G8R8X8 | PIXMAN_B8G8R8A8 => {
+                // Memory: [X/A, R, G, B]
+                dp[0] = sp[3];
+                dp[1] = sp[2];
+                dp[2] = sp[1];
+                dp[3] = 0xFF;
+            }
+            PIXMAN_R8G8B8X8 | PIXMAN_R8G8B8A8 => {
+                // Memory: [X/A, B, G, R]
+                dp[0] = sp[1];
+                dp[1] = sp[2];
+                dp[2] = sp[3];
+                dp[3] = 0xFF;
+            }
+            _ => {
+                dp.copy_from_slice(sp);
+            }
+        }
+    }
+}
+
+// --- Wayland Dispatch implementations for registry, shell, and surface objects ---
+
+impl Dispatch<WlRegistry, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor =
+                        Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind::<WlShm, _, _>(name, version.min(2), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base =
+                        Some(registry.bind::<XdgWmBase, _, _>(name, version.min(7), qh, ()));
+                }
+                "wl_seat" => {
+                    if state.seat.is_none() {
+                        state.seat =
+                            Some(registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
+                    }
+                }
+                "wl_output" => {
+                    if state.output.is_none() {
+                        state.output =
+                            Some(registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ()));
+                    }
+                }
+                "zwp_linux_dmabuf_v1" => {
+                    state.dmabuf =
+                        Some(registry.bind::<ZwpLinuxDmabufV1, _, _>(name, version.min(4), qh, ()));
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_scale_mgr =
+                        Some(registry.bind::<WpFractionalScaleManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        wm_base: &XdgWmBase,
+        event: xdg_wm_base::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            let was_configured = state.configured;
+            state.configured = true;
+
+            let resized = state.pending_width != state.surface_width
+                || state.pending_height != state.surface_height;
+            if resized {
+                state.surface_width = state.pending_width;
+                state.surface_height = state.pending_height;
+                state.emit_input(InputEvent::Resize {
+                    width: state.surface_width,
+                    height: state.surface_height,
+                    scale_120: state.scale_120,
+                });
+            }
+
+            if (!was_configured || state.needs_commit_on_configure)
+                && let Some((w, h)) = state.active_buffer.as_ref().map(ActiveBuffer::dimensions)
+            {
+                state.needs_commit_on_configure = false;
+                state.commit_active_buffer(0, 0, w as i32, h as i32);
+            }
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _toplevel: &XdgToplevel,
+        event: xdg_toplevel::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                if width > 0 {
+                    state.pending_width = width as u32;
+                }
+                if height > 0 {
+                    state.pending_height = height as u32;
+                }
+            }
+            xdg_toplevel::Event::Close => {
+                state.closed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && scale > 0
+            && scale != state.scale_120
+        {
+            state.scale_120 = scale;
+            if state.configured {
+                state.emit_input(InputEvent::Resize {
+                    width: state.surface_width,
+                    height: state.surface_height,
+                    scale_120: state.scale_120,
+                });
+            }
+        }
+    }
+}
+
+impl Dispatch<WlShm, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _shm: &WlShm,
+        event: wl_shm::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_shm::Event::Format { format } = event {
+            debug!(target: "wayland", ?format, "wl_shm advertised format");
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _buffer: &WlBuffer,
+        event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            // Buffer ownership returned by compositor; active buffer remains reusable.
+        }
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLinuxDmabufV1,
+        _event: zwp_linux_dmabuf_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpLinuxBufferParamsV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ZwpLinuxBufferParamsV1,
+        _event: zwp_linux_buffer_params_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+delegate_noop!(WaylandState: ignore WlCompositor);
+delegate_noop!(WaylandState: ignore WlSurface);
+delegate_noop!(WaylandState: ignore WlShmPool);
+delegate_noop!(WaylandState: ignore WlOutput);
+delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_native_pixman_formats_zero_copy() {
+        assert_eq!(
+            pixman_to_native_wl_shm_format(PIXMAN_X8R8G8B8),
+            Some(wl_shm::Format::Xrgb8888)
+        );
+        assert_eq!(
+            pixman_to_native_wl_shm_format(PIXMAN_A8R8G8B8),
+            Some(wl_shm::Format::Argb8888)
+        );
+        assert_eq!(pixman_to_native_wl_shm_format(PIXMAN_B8G8R8X8), None);
+        assert_eq!(pixman_to_native_wl_shm_format(0), None);
+    }
+
+    #[test]
+    fn computes_pool_size_safely() {
+        assert_eq!(compute_pool_size(0, 1080, 1920 * 4), Some(1920 * 1080 * 4));
+        assert_eq!(
+            compute_pool_size(4096, 1080, 1920 * 4),
+            Some(4096 + 1920 * 1080 * 4)
+        );
+        assert_eq!(compute_pool_size(0, 0, 1920 * 4), None);
+        assert_eq!(compute_pool_size(u32::MAX, 10, 10), None);
+    }
+
+    #[test]
+    fn clamps_damage_rectangles_within_buffer() {
+        assert_eq!(
+            clamp_damage_rect(-10, -5, 100, 50, 1920, 1080),
+            Some((0, 0, 90, 45))
+        );
+        assert_eq!(
+            clamp_damage_rect(1900, 1070, 50, 50, 1920, 1080),
+            Some((1900, 1070, 20, 10))
+        );
+        assert_eq!(clamp_damage_rect(2000, 0, 10, 10, 1920, 1080), None);
+        assert_eq!(clamp_damage_rect(0, 0, 0, 10, 1920, 1080), None);
+    }
+
+    #[test]
+    fn shm_mapping_roundtrips_and_swizzles_pixels() {
+        let mut shm = ShmMapping::new(16).expect("shm allocation");
+        let src_bgrx = [0x00, 0x11, 0x22, 0x33]; // [X, R, G, B]
+        blit_rows_to_xrgb(
+            PIXMAN_B8G8R8X8,
+            &src_bgrx,
+            4,
+            shm.as_mut_slice(),
+            8,
+            1,
+            1,
+            1,
+            1,
+        );
+        // Written at (x=1, y=1) -> byte offset 8 + 4 = 12 as [B, G, R, 0xFF].
+        assert_eq!(&shm.as_mut_slice()[12..16], &[0x33, 0x22, 0x11, 0xFF]);
+    }
+}

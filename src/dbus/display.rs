@@ -1,0 +1,1382 @@
+//! QEMU D-Bus display (`-display dbus`) capture & input driver.
+//!
+//! Implements:
+//! - `org.qemu.Display1.Console` (`RegisterListener`, `SetUIInfo`)
+//! - `org.qemu.Display1.UIInfo` (`Apply`)
+//! - `org.qemu.Display1.Keyboard` (`Press`, `Release` with 2 ms HID pacing + `ReleaseAll` + `ReleaseMeta`)
+//! - `org.qemu.Display1.Mouse` (`SetAbsPosition`, `Press`, `Release`, wheel press-only)
+//! - `org.qemu.Display1.Listener` (`Scanout`, `Update`, `Disable`, `MouseSet`, `CursorDefine`, `ScanoutDMABUF`, `UpdateDMABUF`)
+//! - `org.qemu.Display1.Listener.Unix.Map` (`ScanoutMap` zero-copy `memfd` validation + sync `METHOD_RETURN`/`ERROR` fallback, `UpdateMap`)
+//! - `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2` (`ScanoutDMABUF2` zero-copy DMA-BUF)
+
+use std::collections::HashSet;
+use std::os::fd::AsFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Mutex, mpsc, watch};
+use tokio::time::sleep;
+use tracing::{debug, info, warn};
+
+use crate::config::{Config, QemuAudioMode};
+use crate::dbus::audio::{PcmDropOldestQueue, try_register_dbus_audio};
+use crate::dbus::wire::{
+    DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_ERROR, DBUS_TYPE_METHOD_CALL, DBusConn, DBusMessage,
+    DBusVal, align, encode_get_all_interfaces_reply, encode_ui_info_dict,
+    encode_variant_string_array, parse_dbus_string, unix_socketpair_handover,
+};
+use crate::keymap::{
+    QEMU_BTN_WHEEL_DOWN, QEMU_BTN_WHEEL_LEFT, QEMU_BTN_WHEEL_RIGHT, QEMU_BTN_WHEEL_UP,
+    QEMU_KEY_META_LEFT, QEMU_KEY_META_RIGHT, evdev_to_qemu_key_number, linux_button_to_qemu,
+};
+use crate::qmp::{
+    DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP, DEFAULT_BQL_BREATHING_GAP, QmpClient,
+    RefreshPumpGate, run_audio_safe_pump,
+};
+use crate::types::{DisplayEvent, InputEvent, ViewerCountFn, is_native_xrgb_pixman};
+
+pub const DBUS_CONSOLE_OBJ: &str = "/org/qemu/Display1/Console_0";
+pub const DBUS_CONSOLE_IFACE: &str = "org.qemu.Display1.Console";
+pub const DBUS_KEYBOARD_IFACE: &str = "org.qemu.Display1.Keyboard";
+pub const DBUS_MOUSE_IFACE: &str = "org.qemu.Display1.Mouse";
+pub const DBUS_UIINFO_IFACE: &str = "org.qemu.Display1.UIInfo";
+pub const DBUS_LISTENER_IFACE: &str = "org.qemu.Display1.Listener";
+pub const DBUS_LISTENER_UNIX_MAP_IFACE: &str = "org.qemu.Display1.Listener.Unix.Map";
+pub const DBUS_LISTENER_DMABUF2_IFACE: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
+
+/// Minimum spacing between HID keyboard events to avoid overflowing QEMU's
+/// 16-entry USB HID keyboard queue.
+pub const HID_KEY_GAP: Duration = Duration::from_millis(2);
+
+/// Tracks active keyboard/pointer state for `ReleaseAll` on disconnect and
+/// scales Wayland surface coordinates into QEMU guest scanout dimensions.
+pub struct DBusInputState {
+    client: Arc<Mutex<DBusConn>>,
+    pressed_keys: HashSet<u32>,
+    pressed_buttons: HashSet<u32>,
+    last_key_at: Option<Instant>,
+    last_abs_x: u32,
+    last_abs_y: u32,
+    guest_w: Arc<AtomicU32>,
+    guest_h: Arc<AtomicU32>,
+    key_gap: Duration,
+}
+
+impl DBusInputState {
+    pub fn new(
+        client: Arc<Mutex<DBusConn>>,
+        guest_w: Arc<AtomicU32>,
+        guest_h: Arc<AtomicU32>,
+    ) -> Self {
+        Self {
+            client,
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
+            last_key_at: None,
+            last_abs_x: 0,
+            last_abs_y: 0,
+            guest_w,
+            guest_h,
+            key_gap: HID_KEY_GAP,
+        }
+    }
+
+    pub async fn handle_event(&mut self, ev: InputEvent) -> Result<bool, String> {
+        match ev {
+            InputEvent::Key {
+                evdev_code,
+                pressed,
+            } => {
+                let Some(qemu_key) = evdev_to_qemu_key_number(evdev_code) else {
+                    return Ok(false);
+                };
+                if let Some(prev) = self.last_key_at {
+                    let elapsed = prev.elapsed();
+                    if elapsed < self.key_gap {
+                        sleep(self.key_gap - elapsed).await;
+                    }
+                }
+                let member = if pressed { "Press" } else { "Release" };
+                {
+                    let mut c = self.client.lock().await;
+                    c.call_no_reply(
+                        DBUS_CONSOLE_OBJ,
+                        DBUS_KEYBOARD_IFACE,
+                        member,
+                        "u",
+                        &[DBusVal::Uint32(qemu_key)],
+                    )
+                    .await?;
+                }
+                self.last_key_at = Some(Instant::now());
+                if pressed {
+                    self.pressed_keys.insert(qemu_key);
+                } else {
+                    self.pressed_keys.remove(&qemu_key);
+                }
+                // Kick pump on key-down, not key-up (matches Go xinput.go:192).
+                Ok(pressed)
+            }
+            InputEvent::PointerMotionAbs {
+                x,
+                y,
+                surface_w,
+                surface_h,
+            } => {
+                let (gx, gy) = self.scale_pointer(x, y, surface_w, surface_h);
+                self.last_abs_x = gx;
+                self.last_abs_y = gy;
+                let mut c = self.client.lock().await;
+                c.call_no_reply(
+                    DBUS_CONSOLE_OBJ,
+                    DBUS_MOUSE_IFACE,
+                    "SetAbsPosition",
+                    "uu",
+                    &[DBusVal::Uint32(gx), DBusVal::Uint32(gy)],
+                )
+                .await?;
+                Ok(true)
+            }
+            InputEvent::PointerButton {
+                linux_button,
+                pressed,
+            } => {
+                let Some(btn) = linux_button_to_qemu(linux_button) else {
+                    return Ok(false);
+                };
+                if pressed == self.pressed_buttons.contains(&btn) {
+                    return Ok(false);
+                }
+                let member = if pressed { "Press" } else { "Release" };
+                {
+                    let mut c = self.client.lock().await;
+                    c.call_no_reply(
+                        DBUS_CONSOLE_OBJ,
+                        DBUS_MOUSE_IFACE,
+                        member,
+                        "u",
+                        &[DBusVal::Uint32(btn)],
+                    )
+                    .await?;
+                }
+                if pressed {
+                    self.pressed_buttons.insert(btn);
+                } else {
+                    self.pressed_buttons.remove(&btn);
+                }
+                Ok(true)
+            }
+            InputEvent::PointerAxis {
+                vertical_steps,
+                horizontal_steps,
+            } => {
+                // Wheel presses ONLY (no Release: QEMU HID tablet wheel has no button-map bit).
+                let mut kicked = false;
+                if vertical_steps != 0 {
+                    let btn = if vertical_steps > 0 {
+                        QEMU_BTN_WHEEL_UP
+                    } else {
+                        QEMU_BTN_WHEEL_DOWN
+                    };
+                    let count = vertical_steps.unsigned_abs().min(32);
+                    let mut c = self.client.lock().await;
+                    for _ in 0..count {
+                        c.call_no_reply(
+                            DBUS_CONSOLE_OBJ,
+                            DBUS_MOUSE_IFACE,
+                            "Press",
+                            "u",
+                            &[DBusVal::Uint32(btn)],
+                        )
+                        .await?;
+                    }
+                    kicked = true;
+                }
+                if horizontal_steps != 0 {
+                    let btn = if horizontal_steps > 0 {
+                        QEMU_BTN_WHEEL_RIGHT
+                    } else {
+                        QEMU_BTN_WHEEL_LEFT
+                    };
+                    let count = horizontal_steps.unsigned_abs().min(32);
+                    let mut c = self.client.lock().await;
+                    for _ in 0..count {
+                        c.call_no_reply(
+                            DBUS_CONSOLE_OBJ,
+                            DBUS_MOUSE_IFACE,
+                            "Press",
+                            "u",
+                            &[DBusVal::Uint32(btn)],
+                        )
+                        .await?;
+                    }
+                    kicked = true;
+                }
+                Ok(kicked)
+            }
+            InputEvent::Resize {
+                width,
+                height,
+                scale_120: _,
+            } => {
+                if width == 0 || height == 0 || width > 16384 || height > 16384 {
+                    return Ok(false);
+                }
+                // Send both Console.SetUIInfo (QEMU >= 7.0) and UIInfo.Apply (QEMU >= 9.x)
+                // with NO_REPLY_EXPECTED so devices without guest resize (e.g. vmware_vga)
+                // never stall or produce unhandled errors.
+                let mut c = self.client.lock().await;
+                let _ = c
+                    .call_no_reply(
+                        DBUS_CONSOLE_OBJ,
+                        DBUS_CONSOLE_IFACE,
+                        "SetUIInfo",
+                        "qqiiuu",
+                        &[
+                            DBusVal::Uint16(0),
+                            DBusVal::Uint16(0),
+                            DBusVal::Int32(0),
+                            DBusVal::Int32(0),
+                            DBusVal::Uint32(width),
+                            DBusVal::Uint32(height),
+                        ],
+                    )
+                    .await;
+                let dict = encode_ui_info_dict(width, height);
+                let _ = c
+                    .call_no_reply_raw(DBUS_CONSOLE_OBJ, DBUS_UIINFO_IFACE, "Apply", "a{sv}", &dict)
+                    .await;
+                Ok(true)
+            }
+            InputEvent::ReleaseAll => {
+                self.release_all().await;
+                Ok(false)
+            }
+        }
+    }
+
+    fn scale_pointer(&self, x: f64, y: f64, surface_w: u32, surface_h: u32) -> (u32, u32) {
+        let gw = self.guest_w.load(Ordering::Relaxed);
+        let gh = self.guest_h.load(Ordering::Relaxed);
+        if gw == 0 || gh == 0 {
+            return (x.max(0.0).round() as u32, y.max(0.0).round() as u32);
+        }
+        let sx = if surface_w > 0 && surface_w != gw {
+            x * (gw as f64) / (surface_w as f64)
+        } else {
+            x
+        };
+        let sy = if surface_h > 0 && surface_h != gh {
+            y * (gh as f64) / (surface_h as f64)
+        } else {
+            y
+        };
+        let cx = sx.clamp(0.0, (gw.saturating_sub(1)) as f64).round() as u32;
+        let cy = sy.clamp(0.0, (gh.saturating_sub(1)) as f64).round() as u32;
+        (cx, cy)
+    }
+
+    /// Releases every tracked held key and mouse button so a viewer/Wayland
+    /// disconnect never leaves stuck modifiers or dragged buttons in the guest.
+    pub async fn release_all(&mut self) {
+        let keys: Vec<u32> = self.pressed_keys.drain().collect();
+        let btns: Vec<u32> = self.pressed_buttons.drain().collect();
+        let mut c = self.client.lock().await;
+        for k in keys {
+            let _ = c
+                .call_no_reply(
+                    DBUS_CONSOLE_OBJ,
+                    DBUS_KEYBOARD_IFACE,
+                    "Release",
+                    "u",
+                    &[DBusVal::Uint32(k)],
+                )
+                .await;
+        }
+        for b in btns {
+            let _ = c
+                .call_no_reply(
+                    DBUS_CONSOLE_OBJ,
+                    DBUS_MOUSE_IFACE,
+                    "Release",
+                    "u",
+                    &[DBusVal::Uint32(b)],
+                )
+                .await;
+        }
+    }
+
+    /// Releases both Meta/Super keys regardless of tracked state on connect.
+    pub async fn release_meta(&mut self) {
+        let mut c = self.client.lock().await;
+        for k in [QEMU_KEY_META_LEFT, QEMU_KEY_META_RIGHT] {
+            let _ = c
+                .call_no_reply(
+                    DBUS_CONSOLE_OBJ,
+                    DBUS_KEYBOARD_IFACE,
+                    "Release",
+                    "u",
+                    &[DBusVal::Uint32(k)],
+                )
+                .await;
+        }
+    }
+}
+
+/// Runs the resilient QEMU D-Bus display capture + input loop until `shutdown`.
+pub async fn run_dbus_display_loop(
+    cfg: Config,
+    display_tx: mpsc::Sender<DisplayEvent>,
+    mut input_rx: mpsc::Receiver<InputEvent>,
+    audio_queue: Option<Arc<PcmDropOldestQueue>>,
+    viewers: ViewerCountFn,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut backoff = Duration::from_secs(1);
+    while !*shutdown.borrow() {
+        let started = Instant::now();
+        match run_dbus_session(
+            &cfg,
+            &display_tx,
+            &mut input_rx,
+            audio_queue.as_ref(),
+            Arc::clone(&viewers),
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(()) => return,
+            Err(err) => {
+                if *shutdown.borrow() {
+                    return;
+                }
+                if started.elapsed() > Duration::from_secs(10) {
+                    backoff = Duration::from_secs(1);
+                }
+                warn!(
+                    err = %err,
+                    retry_in_secs = backoff.as_secs(),
+                    "dbus display session ended — reconnecting"
+                );
+                tokio::select! {
+                    _ = sleep(backoff) => {}
+                    _ = shutdown.changed() => {
+                        if *shutdown.borrow() {
+                            return;
+                        }
+                    }
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(10));
+            }
+        }
+    }
+}
+
+async fn run_dbus_session(
+    cfg: &Config,
+    display_tx: &mpsc::Sender<DisplayEvent>,
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+    audio_queue: Option<&Arc<PcmDropOldestQueue>>,
+    viewers: ViewerCountFn,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let qmp = Arc::new(QmpClient::connect(&cfg.qmp_socket).await?);
+
+    // 1. Hand over display p2p socketpair via QMP getfd + add_client @dbus-display.
+    let (our_display, qemu_display) = unix_socketpair_handover()?;
+    qmp.getfd("display", qemu_display.as_fd()).await?;
+    drop(qemu_display);
+    qmp.add_dbus_display("display").await?;
+
+    let mut client = DBusConn::connect(our_display, true, &cfg.dbus_keyring_dir).await?;
+
+    // 2. Register display listener via SCM_RIGHTS. Keep `qemu_listener` alive
+    // until `DBusConn::connect` succeeds (proving QEMU already `recvmsg`'d it)
+    // so an in-flight FD is never collected early, then drop immediately.
+    let (our_listener, qemu_listener) = unix_socketpair_handover()?;
+    client
+        .call(
+            DBUS_CONSOLE_OBJ,
+            DBUS_CONSOLE_IFACE,
+            "RegisterListener",
+            "h",
+            &[DBusVal::UnixFd(0)],
+            Some(qemu_listener.as_fd()),
+        )
+        .await?;
+
+    let mut listener = DBusConn::connect(our_listener, true, &cfg.dbus_keyring_dir).await?;
+    drop(qemu_listener);
+
+    // 3. Optional xHCI USB tablet heal (skips if mac-tab0 / sq-tab0 already on xhci.0).
+    if cfg.heal_xhci_tablet {
+        qmp.ensure_xhci_tablet().await;
+    }
+
+    let client = Arc::new(Mutex::new(client));
+
+    info!(qmp = %cfg.qmp_socket, "dbus capture connected");
+
+    // 4. Optional native QEMU D-Bus audio listener (-audiodev dbus).
+    // Probed asynchronously AFTER `dbus capture connected` with a short 500 ms
+    // timeout in Auto mode so VMs without `-audiodev dbus` add 0 ms to startup.
+    let (session_stop_tx, session_stop_rx) = watch::channel(false);
+    let audio_task = if let Some(q) = audio_queue
+        && matches!(
+            cfg.qemu_audio_mode,
+            QemuAudioMode::Auto | QemuAudioMode::Dbus
+        ) {
+        let client_a = Arc::clone(&client);
+        let keyring_a = cfg.dbus_keyring_dir.clone();
+        let q_a = Arc::clone(q);
+        let mode_a = cfg.qemu_audio_mode;
+        let stop_a = session_stop_rx.clone();
+        let probe_timeout = if mode_a == QemuAudioMode::Auto {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(5)
+        };
+        Some(tokio::spawn(async move {
+            match try_register_dbus_audio(client_a, keyring_a, q_a, probe_timeout, stop_a).await {
+                Ok(inner) => {
+                    let _ = inner.await;
+                }
+                Err(err) => {
+                    if mode_a == QemuAudioMode::Dbus {
+                        warn!(err = %err, "dbus audio listener registration failed");
+                    } else {
+                        debug!(err = %err, "qemu -audiodev dbus not exported; falling back to AUDIO_SOCKET");
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let guest_w = Arc::new(AtomicU32::new(cfg.display_width));
+    let guest_h = Arc::new(AtomicU32::new(cfg.display_height));
+    let mut input_state = DBusInputState::new(
+        Arc::clone(&client),
+        Arc::clone(&guest_w),
+        Arc::clone(&guest_h),
+    );
+    input_state.release_meta().await;
+
+    // 5. Launch audio-safe sync in-flight-1 screendump pump.
+    let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
+    // Arm initial window on connect so initial frame flushes promptly.
+    gate.notify_dirty();
+    let pump_task = tokio::spawn(run_audio_safe_pump(
+        Arc::clone(&qmp),
+        cfg.pump_file.clone(),
+        cfg.fps,
+        DEFAULT_BQL_BREATHING_GAP,
+        viewers,
+        Arc::clone(&gate),
+        session_stop_rx.clone(),
+    ));
+
+    let res = loop {
+        tokio::select! {
+            msg_res = listener.read_message() => {
+                match msg_res {
+                    Ok(msg) => {
+                        if let Err(err) = dispatch_listener_msg(
+                            cfg,
+                            &mut listener,
+                            msg,
+                            display_tx,
+                            &guest_w,
+                            &guest_h,
+                            &gate,
+                        ).await {
+                            break Err(err);
+                        }
+                    }
+                    Err(err) => break Err(err),
+                }
+            }
+            maybe_input = input_rx.recv() => {
+                match maybe_input {
+                    Some(ev) => {
+                        match input_state.handle_event(ev).await {
+                            Ok(true) => gate.notify_input(),
+                            Ok(false) => {}
+                            Err(err) => break Err(format!("dbus input: {err}")),
+                        }
+                    }
+                    None => break Ok(()),
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break Ok(());
+                }
+            }
+        }
+    };
+
+    input_state.release_all().await;
+    gate.stop();
+    let _ = session_stop_tx.send(true);
+    pump_task.abort();
+    if let Some(h) = audio_task {
+        h.abort();
+    }
+    res
+}
+
+/// Advertised extension interfaces for `org.qemu.Display1.Listener`.
+pub fn advertised_listener_interfaces(cfg: &Config) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if cfg.dbus_shared_map {
+        out.push(DBUS_LISTENER_UNIX_MAP_IFACE);
+    }
+    if cfg.dbus_dmabuf {
+        out.push(DBUS_LISTENER_DMABUF2_IFACE);
+    }
+    out
+}
+
+/// Dispatches one incoming `org.qemu.Display1.Listener` (or extension) message.
+pub async fn dispatch_listener_msg(
+    cfg: &Config,
+    listener: &mut DBusConn,
+    mut msg: DBusMessage,
+    display_tx: &mpsc::Sender<DisplayEvent>,
+    guest_w: &AtomicU32,
+    guest_h: &AtomicU32,
+    gate: &RefreshPumpGate,
+) -> Result<(), String> {
+    if msg.msg_type == DBUS_TYPE_ERROR {
+        warn!(
+            error_name = %msg.error_name,
+            body = %String::from_utf8_lossy(&msg.body),
+            "dbus error from qemu"
+        );
+        return Ok(());
+    }
+    if msg.msg_type != DBUS_TYPE_METHOD_CALL {
+        return Ok(());
+    }
+
+    match msg.member.as_str() {
+        "GetAll" => {
+            let iface = parse_dbus_string(&msg.body, 0)
+                .map(|(s, _)| s)
+                .unwrap_or_default();
+            let ifaces = if iface.is_empty() || iface == DBUS_LISTENER_IFACE {
+                advertised_listener_interfaces(cfg)
+            } else {
+                Vec::new()
+            };
+            listener
+                .reply_method_return(
+                    msg.serial,
+                    "a{sv}",
+                    &encode_get_all_interfaces_reply(&ifaces),
+                )
+                .await?;
+        }
+        "Get" => {
+            if let Some((iface, next)) = parse_dbus_string(&msg.body, 0)
+                && let Some((prop, _)) = parse_dbus_string(&msg.body, next)
+                && iface == DBUS_LISTENER_IFACE
+                && prop == "Interfaces"
+            {
+                let ifaces = advertised_listener_interfaces(cfg);
+                listener
+                    .reply_method_return(msg.serial, "v", &encode_variant_string_array(&ifaces))
+                    .await?;
+                return Ok(());
+            }
+            listener
+                .reply_error(
+                    msg.serial,
+                    "org.freedesktop.DBus.Error.UnknownProperty",
+                    "unknown property",
+                )
+                .await?;
+        }
+        "ScanoutMap" => match parse_and_validate_scanout_map(&mut msg) {
+            Ok(ev) => {
+                if let DisplayEvent::ScanoutMap {
+                    width,
+                    height,
+                    stride,
+                    offset,
+                    pixman_format,
+                    ..
+                } = &ev
+                {
+                    guest_w.store(*width, Ordering::Relaxed);
+                    guest_h.store(*height, Ordering::Relaxed);
+                    info!(
+                        width = *width,
+                        height = *height,
+                        stride = *stride,
+                        offset = *offset,
+                        format = %format!("0x{pixman_format:x}"),
+                        "dbus capture scanout_map"
+                    );
+                }
+                gate.notify_dirty();
+                let _ = display_tx.send(ev).await;
+                // QEMU invokes ScanoutMap synchronously (`call_scanout_map_sync`).
+                listener.reply_method_return(msg.serial, "", &[]).await?;
+            }
+            Err(err) => {
+                warn!(err = %err, "dbus capture scanout_map rejected — falling back to inline");
+                listener
+                    .reply_error(msg.serial, "org.qemu.Display1.Error.Failed", &err)
+                    .await?;
+            }
+        },
+        "UpdateMap" => {
+            if msg.body.len() >= 16 {
+                let x = i32::from_le_bytes(msg.body[0..4].try_into().unwrap());
+                let y = i32::from_le_bytes(msg.body[4..8].try_into().unwrap());
+                let width = i32::from_le_bytes(msg.body[8..12].try_into().unwrap());
+                let height = i32::from_le_bytes(msg.body[12..16].try_into().unwrap());
+                // Do NOT re-arm `gate` on dirty rects: screendump itself (and
+                // cursor blinks) emit UpdateMap, which would keep the pump
+                // spinning forever and starve QEMU usb-audio BQL slices.
+                let _ = display_tx
+                    .send(DisplayEvent::UpdateMap {
+                        x,
+                        y,
+                        width,
+                        height,
+                    })
+                    .await;
+            }
+        }
+        "Scanout" => {
+            if let Some(ev) = parse_scanout_inline(&msg.body) {
+                if let DisplayEvent::ScanoutInline { width, height, .. } = &ev {
+                    guest_w.store(*width, Ordering::Relaxed);
+                    guest_h.store(*height, Ordering::Relaxed);
+                }
+                gate.notify_dirty();
+                let _ = display_tx.send(ev).await;
+            }
+        }
+        "Update" => {
+            if let Some(ev) = parse_update_inline(&msg.body) {
+                let _ = display_tx.send(ev).await;
+            }
+        }
+        "ScanoutDMABUF2" => match parse_scanout_dmabuf2(&mut msg) {
+            Ok(ev) => {
+                if let DisplayEvent::ScanoutDmabuf { width, height, .. } = &ev {
+                    guest_w.store(*width, Ordering::Relaxed);
+                    guest_h.store(*height, Ordering::Relaxed);
+                }
+                gate.notify_dirty();
+                let _ = display_tx.send(ev).await;
+                if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                    listener.reply_method_return(msg.serial, "", &[]).await?;
+                }
+            }
+            Err(err) => {
+                warn!(err = %err, "dbus scanout_dmabuf2 rejected");
+                if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                    listener
+                        .reply_error(msg.serial, "org.qemu.Display1.Error.Failed", &err)
+                        .await?;
+                }
+            }
+        },
+        "ScanoutDMABUF" => match parse_scanout_dmabuf_v1(&mut msg) {
+            Ok(ev) => {
+                if let DisplayEvent::ScanoutDmabuf { width, height, .. } = &ev {
+                    guest_w.store(*width, Ordering::Relaxed);
+                    guest_h.store(*height, Ordering::Relaxed);
+                }
+                gate.notify_dirty();
+                let _ = display_tx.send(ev).await;
+                if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                    listener.reply_method_return(msg.serial, "", &[]).await?;
+                }
+            }
+            Err(err) => {
+                warn!(err = %err, "dbus scanout_dmabuf rejected");
+                if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                    listener
+                        .reply_error(msg.serial, "org.qemu.Display1.Error.Failed", &err)
+                        .await?;
+                }
+            }
+        },
+        "UpdateDMABUF" => {
+            if msg.body.len() >= 16 {
+                let x = i32::from_le_bytes(msg.body[0..4].try_into().unwrap());
+                let y = i32::from_le_bytes(msg.body[4..8].try_into().unwrap());
+                let width = i32::from_le_bytes(msg.body[8..12].try_into().unwrap());
+                let height = i32::from_le_bytes(msg.body[12..16].try_into().unwrap());
+                let _ = display_tx
+                    .send(DisplayEvent::UpdateDmabuf {
+                        x,
+                        y,
+                        width,
+                        height,
+                    })
+                    .await;
+            }
+        }
+        "CursorDefine" => {
+            if let Some(ev) = parse_cursor_define(&msg.body) {
+                let _ = display_tx.send(ev).await;
+            }
+        }
+        "MouseSet" => {
+            if msg.body.len() >= 12 {
+                let x = i32::from_le_bytes(msg.body[0..4].try_into().unwrap());
+                let y = i32::from_le_bytes(msg.body[4..8].try_into().unwrap());
+                let on = i32::from_le_bytes(msg.body[8..12].try_into().unwrap()) != 0;
+                let _ = display_tx.send(DisplayEvent::CursorPos { x, y, on }).await;
+            }
+        }
+        "Disable" => {
+            let _ = display_tx.send(DisplayEvent::Disable).await;
+        }
+        other => {
+            debug!(member = other, "ignoring unhandled dbus listener method");
+        }
+    }
+    Ok(())
+}
+
+/// Validates `ScanoutMap(handle: h, offset: u, width: u, height: u, stride: u,
+/// pixman_format: u)` against strict integer-overflow and `fstat` backing-file
+/// bounds before transferring ownership of `OwnedFd` zero-copy.
+pub fn parse_and_validate_scanout_map(msg: &mut DBusMessage) -> Result<DisplayEvent, String> {
+    if msg.body.len() < 24 {
+        return Err(format!("short ScanoutMap body ({} bytes)", msg.body.len()));
+    }
+    let handle_idx = u32::from_le_bytes(msg.body[0..4].try_into().unwrap()) as usize;
+    let offset = u32::from_le_bytes(msg.body[4..8].try_into().unwrap());
+    let width = u32::from_le_bytes(msg.body[8..12].try_into().unwrap());
+    let height = u32::from_le_bytes(msg.body[12..16].try_into().unwrap());
+    let stride = u32::from_le_bytes(msg.body[16..20].try_into().unwrap());
+    let pixman_format = u32::from_le_bytes(msg.body[20..24].try_into().unwrap());
+
+    if !is_native_xrgb_pixman(pixman_format) {
+        return Err(format!("unsupported pixman format 0x{pixman_format:x}"));
+    }
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(format!("invalid dimensions {width}x{height}"));
+    }
+    let min_stride = u64::from(width) * 4;
+    if u64::from(stride) < min_stride {
+        return Err(format!(
+            "stride {stride} smaller than row width {min_stride}"
+        ));
+    }
+    if handle_idx >= msg.fds.len() {
+        return Err(format!(
+            "missing SCM_RIGHTS fd for handle {handle_idx} (have {})",
+            msg.fds.len()
+        ));
+    }
+
+    let st = rustix::fs::fstat(&msg.fds[handle_idx])
+        .map_err(|e| format!("fstat scanout map fd: {e}"))?;
+    if st.st_size <= 0 {
+        return Err(format!(
+            "empty scanout map backing file (size={})",
+            st.st_size
+        ));
+    }
+
+    let surface_bytes = u64::from(height)
+        .checked_mul(u64::from(stride))
+        .ok_or_else(|| "scanout map surface size overflow".to_string())?;
+    let end = u64::from(offset)
+        .checked_add(surface_bytes)
+        .ok_or_else(|| "scanout map offset+size overflow".to_string())?;
+    let file_size = st.st_size as u64;
+    if end > file_size || end > i32::MAX as u64 {
+        return Err(format!(
+            "scanout map bounds overflow: offset={offset} surface={surface_bytes} file={file_size}"
+        ));
+    }
+
+    let fd = msg.fds.swap_remove(handle_idx);
+    Ok(DisplayEvent::ScanoutMap {
+        fd,
+        offset,
+        width,
+        height,
+        stride,
+        pixman_format,
+    })
+}
+
+fn parse_scanout_inline(body: &[u8]) -> Option<DisplayEvent> {
+    if body.len() < 20 {
+        return None;
+    }
+    let width = u32::from_le_bytes(body[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(body[4..8].try_into().ok()?);
+    let stride = u32::from_le_bytes(body[8..12].try_into().ok()?);
+    let pixman_format = u32::from_le_bytes(body[12..16].try_into().ok()?);
+    let len = u32::from_le_bytes(body[16..20].try_into().ok()?) as usize;
+    if !is_native_xrgb_pixman(pixman_format)
+        || width == 0
+        || height == 0
+        || width > 16384
+        || height > 16384
+    {
+        return None;
+    }
+    let end = 20usize.checked_add(len)?;
+    if end > body.len() {
+        return None;
+    }
+    Some(DisplayEvent::ScanoutInline {
+        width,
+        height,
+        stride,
+        pixman_format,
+        data: body[20..end].to_vec(),
+    })
+}
+
+fn parse_update_inline(body: &[u8]) -> Option<DisplayEvent> {
+    if body.len() < 28 {
+        return None;
+    }
+    let x = i32::from_le_bytes(body[0..4].try_into().ok()?);
+    let y = i32::from_le_bytes(body[4..8].try_into().ok()?);
+    let width = i32::from_le_bytes(body[8..12].try_into().ok()?);
+    let height = i32::from_le_bytes(body[12..16].try_into().ok()?);
+    let stride = u32::from_le_bytes(body[16..20].try_into().ok()?);
+    let pixman_format = u32::from_le_bytes(body[20..24].try_into().ok()?);
+    let len = u32::from_le_bytes(body[24..28].try_into().ok()?) as usize;
+    if !is_native_xrgb_pixman(pixman_format) || width <= 0 || height <= 0 {
+        return None;
+    }
+    let end = 28usize.checked_add(len)?;
+    if end > body.len() {
+        return None;
+    }
+    Some(DisplayEvent::UpdateInline {
+        x,
+        y,
+        width,
+        height,
+        stride,
+        pixman_format,
+        data: body[28..end].to_vec(),
+    })
+}
+
+/// Parses `org.qemu.Display1.Listener.CursorDefine(i, i, i, i, ay)`.
+pub fn parse_cursor_define(body: &[u8]) -> Option<DisplayEvent> {
+    if body.len() < 20 {
+        return None;
+    }
+    let width = i32::from_le_bytes(body[0..4].try_into().ok()?);
+    let height = i32::from_le_bytes(body[4..8].try_into().ok()?);
+    let hot_x = i32::from_le_bytes(body[8..12].try_into().ok()?);
+    let hot_y = i32::from_le_bytes(body[12..16].try_into().ok()?);
+    let len = u32::from_le_bytes(body[16..20].try_into().ok()?) as usize;
+    let end = 20usize.checked_add(len)?;
+    if width < 0 || height < 0 || width > 1024 || height > 1024 || end > body.len() {
+        return None;
+    }
+    Some(DisplayEvent::CursorDefine {
+        width,
+        height,
+        hot_x,
+        hot_y,
+        data: body[20..end].to_vec(),
+    })
+}
+
+/// Parses `org.qemu.Display1.Listener.ScanoutDMABUF(h, u, u, u, u, t, b)`.
+pub fn parse_scanout_dmabuf_v1(msg: &mut DBusMessage) -> Result<DisplayEvent, String> {
+    // Offsets: h(0), w(4), h(8), stride(12), fourcc(16), pad(20..24), modifier(24..32), y0_top(32..36)
+    if msg.body.len() < 36 {
+        return Err(format!(
+            "short ScanoutDMABUF body ({} bytes)",
+            msg.body.len()
+        ));
+    }
+    let handle_idx = u32::from_le_bytes(msg.body[0..4].try_into().unwrap()) as usize;
+    let width = u32::from_le_bytes(msg.body[4..8].try_into().unwrap());
+    let height = u32::from_le_bytes(msg.body[8..12].try_into().unwrap());
+    let stride = u32::from_le_bytes(msg.body[12..16].try_into().unwrap());
+    let fourcc = u32::from_le_bytes(msg.body[16..20].try_into().unwrap());
+    let modifier = u64::from_le_bytes(msg.body[24..32].try_into().unwrap());
+    let y0_top = u32::from_le_bytes(msg.body[32..36].try_into().unwrap()) != 0;
+
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(format!("invalid DMABUF dimensions {width}x{height}"));
+    }
+    if handle_idx >= msg.fds.len() {
+        return Err(format!(
+            "missing SCM_RIGHTS fd for DMABUF handle {handle_idx}"
+        ));
+    }
+    let fd = msg.fds.swap_remove(handle_idx);
+    Ok(DisplayEvent::ScanoutDmabuf {
+        fds: vec![fd],
+        offsets: vec![0],
+        strides: vec![stride],
+        width,
+        height,
+        fourcc,
+        modifier,
+        y0_top,
+    })
+}
+
+/// Parses `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2(ah, u, u, u, u, au, au, u, u, u, u, t, b)`.
+pub fn parse_scanout_dmabuf2(msg: &mut DBusMessage) -> Result<DisplayEvent, String> {
+    let body = &msg.body;
+    let read_u32 = |off: &mut usize| -> Result<u32, String> {
+        *off = align(*off, 4);
+        if *off + 4 > body.len() {
+            return Err("truncated ScanoutDMABUF2 u32".to_string());
+        }
+        let v = u32::from_le_bytes(body[*off..*off + 4].try_into().unwrap());
+        *off += 4;
+        Ok(v)
+    };
+    let read_u32_array = |off: &mut usize| -> Result<Vec<u32>, String> {
+        let byte_len = read_u32(off)? as usize;
+        if !byte_len.is_multiple_of(4) || *off + byte_len > body.len() {
+            return Err("truncated ScanoutDMABUF2 u32 array".to_string());
+        }
+        let count = byte_len / 4;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(read_u32(off)?);
+        }
+        Ok(out)
+    };
+
+    let mut off = 0usize;
+    let handle_indices = read_u32_array(&mut off)?;
+    let _x = read_u32(&mut off)?;
+    let _y = read_u32(&mut off)?;
+    let width = read_u32(&mut off)?;
+    let height = read_u32(&mut off)?;
+    let offsets = read_u32_array(&mut off)?;
+    let strides = read_u32_array(&mut off)?;
+    let num_planes = read_u32(&mut off)? as usize;
+    let fourcc = read_u32(&mut off)?;
+    let _backing_w = read_u32(&mut off)?;
+    let _backing_h = read_u32(&mut off)?;
+
+    off = align(off, 8);
+    if off + 12 > body.len() {
+        return Err("truncated ScanoutDMABUF2 modifier/y0_top".to_string());
+    }
+    let modifier = u64::from_le_bytes(body[off..off + 8].try_into().unwrap());
+    let y0_top = u32::from_le_bytes(body[off + 8..off + 12].try_into().unwrap()) != 0;
+
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(format!("invalid DMABUF2 dimensions {width}x{height}"));
+    }
+    if num_planes == 0 || num_planes > 4 || handle_indices.len() < num_planes {
+        return Err(format!(
+            "invalid DMABUF2 planes={num_planes} handles={}",
+            handle_indices.len()
+        ));
+    }
+
+    let mut fds = Vec::with_capacity(num_planes);
+    let mut pool: Vec<Option<std::os::fd::OwnedFd>> = msg.fds.drain(..).map(Some).collect();
+    for &idx in handle_indices.iter().take(num_planes) {
+        let idx = idx as usize;
+        let slot = pool
+            .get_mut(idx)
+            .ok_or_else(|| format!("missing SCM_RIGHTS fd for DMABUF2 handle {idx}"))?;
+        let fd = slot
+            .take()
+            .ok_or_else(|| format!("duplicate DMABUF2 handle index {idx}"))?;
+        fds.push(fd);
+    }
+
+    Ok(DisplayEvent::ScanoutDmabuf {
+        fds,
+        offsets,
+        strides,
+        width,
+        height,
+        fourcc,
+        modifier,
+        y0_top,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dbus::wire::{DBUS_TYPE_METHOD_RETURN, enc_basic, unix_socketpair};
+    use crate::types::PIXMAN_X8R8G8B8;
+    use std::io::Write;
+
+    fn test_config() -> Config {
+        Config::load_with_reader(
+            |k| match k {
+                "QMP_SOCKET" => Some("/tmp/qmp.sock".to_string()),
+                _ => None,
+            },
+            |_| Ok(vec![]),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scanout_map_validates_bounds_and_replies_synchronously() {
+        let (a, b) = unix_socketpair().unwrap();
+        let mut peer = DBusConn::from_authenticated_stream(a);
+        let mut listener = DBusConn::from_authenticated_stream(b);
+
+        // Create a real backing file with enough bytes for 16x16x4 = 1024 bytes + 64 offset.
+        let path = std::env::temp_dir().join(format!(
+            "sq-scanout-map-test-{}",
+            rustix::process::getpid().as_raw_nonzero()
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&vec![0xABu8; 4096]).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let gw = AtomicU32::new(0);
+        let gh = AtomicU32::new(0);
+        let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
+        let cfg = test_config();
+
+        // Send valid ScanoutMap(handle=0, offset=64, w=16, h=16, stride=64, x8r8g8b8)
+        peer.call(
+            "/org/qemu/Display1/Listener",
+            DBUS_LISTENER_UNIX_MAP_IFACE,
+            "ScanoutMap",
+            "huuuuu",
+            &[
+                DBusVal::UnixFd(0),
+                DBusVal::Uint32(64),
+                DBusVal::Uint32(16),
+                DBusVal::Uint32(16),
+                DBusVal::Uint32(64),
+                DBusVal::Uint32(PIXMAN_X8R8G8B8),
+            ],
+            Some(f.as_fd()),
+        )
+        .await
+        .unwrap();
+
+        let msg = listener.read_message().await.unwrap();
+        dispatch_listener_msg(&cfg, &mut listener, msg, &tx, &gw, &gh, &gate)
+            .await
+            .unwrap();
+
+        // Peer must immediately receive synchronous METHOD_RETURN!
+        let reply = peer.read_message().await.unwrap();
+        assert_eq!(reply.msg_type, DBUS_TYPE_METHOD_RETURN);
+        assert_eq!(gw.load(Ordering::Relaxed), 16);
+        assert_eq!(gh.load(Ordering::Relaxed), 16);
+
+        let ev = rx.recv().await.unwrap();
+        match ev {
+            DisplayEvent::ScanoutMap {
+                offset,
+                width,
+                height,
+                stride,
+                pixman_format,
+                ..
+            } => {
+                assert_eq!(
+                    (offset, width, height, stride, pixman_format),
+                    (64, 16, 16, 64, PIXMAN_X8R8G8B8)
+                );
+            }
+            other => panic!("expected ScanoutMap, got {other:?}"),
+        }
+
+        // Now send an out-of-bounds ScanoutMap -> must receive D-Bus ERROR for inline fallback!
+        peer.call(
+            "/org/qemu/Display1/Listener",
+            DBUS_LISTENER_UNIX_MAP_IFACE,
+            "ScanoutMap",
+            "huuuuu",
+            &[
+                DBusVal::UnixFd(0),
+                DBusVal::Uint32(4000),
+                DBusVal::Uint32(16),
+                DBusVal::Uint32(16),
+                DBusVal::Uint32(64),
+                DBusVal::Uint32(PIXMAN_X8R8G8B8),
+            ],
+            Some(f.as_fd()),
+        )
+        .await
+        .unwrap();
+        let bad = listener.read_message().await.unwrap();
+        dispatch_listener_msg(&cfg, &mut listener, bad, &tx, &gw, &gh, &gate)
+            .await
+            .unwrap();
+        let err_reply = peer.read_message().await.unwrap();
+        assert_eq!(err_reply.msg_type, DBUS_TYPE_ERROR);
+        assert_eq!(err_reply.error_name, "org.qemu.Display1.Error.Failed");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn properties_get_all_advertises_unix_map_and_dmabuf2() {
+        let (a, b) = unix_socketpair().unwrap();
+        let mut peer = DBusConn::from_authenticated_stream(a);
+        let mut listener = DBusConn::from_authenticated_stream(b);
+        let (tx, _rx) = mpsc::channel(4);
+        let gw = AtomicU32::new(0);
+        let gh = AtomicU32::new(0);
+        let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
+        let cfg = test_config();
+
+        peer.call(
+            "/org/qemu/Display1/Listener",
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            "s",
+            &[DBusVal::Str(DBUS_LISTENER_IFACE)],
+            None,
+        )
+        .await
+        .unwrap();
+
+        let msg = listener.read_message().await.unwrap();
+        dispatch_listener_msg(&cfg, &mut listener, msg, &tx, &gw, &gh, &gate)
+            .await
+            .unwrap();
+        let reply = peer.read_message().await.unwrap();
+        assert_eq!(reply.msg_type, DBUS_TYPE_METHOD_RETURN);
+        assert_eq!(reply.signature, "a{sv}");
+        let body_str = String::from_utf8_lossy(&reply.body);
+        assert!(body_str.contains(DBUS_LISTENER_UNIX_MAP_IFACE));
+        assert!(body_str.contains(DBUS_LISTENER_DMABUF2_IFACE));
+    }
+
+    #[tokio::test]
+    async fn update_map_does_not_rearm_idle_pump_gate() {
+        let (a, b) = unix_socketpair().unwrap();
+        let mut peer = DBusConn::from_authenticated_stream(a);
+        let mut listener = DBusConn::from_authenticated_stream(b);
+        let (tx, mut rx) = mpsc::channel(4);
+        let gw = AtomicU32::new(1920);
+        let gh = AtomicU32::new(1080);
+        let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
+        let cfg = test_config();
+
+        assert!(!gate.is_active());
+        peer.call_no_reply(
+            "/org/qemu/Display1/Listener",
+            DBUS_LISTENER_UNIX_MAP_IFACE,
+            "UpdateMap",
+            "iiii",
+            &[
+                DBusVal::Int32(0),
+                DBusVal::Int32(0),
+                DBusVal::Int32(32),
+                DBusVal::Int32(32),
+            ],
+        )
+        .await
+        .unwrap();
+        let msg = listener.read_message().await.unwrap();
+        dispatch_listener_msg(&cfg, &mut listener, msg, &tx, &gw, &gh, &gate)
+            .await
+            .unwrap();
+        assert!(
+            !gate.is_active(),
+            "UpdateMap must NOT re-arm pump gate (prevents BQL self-rearming loop)"
+        );
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            DisplayEvent::UpdateMap {
+                x: 0,
+                y: 0,
+                width: 32,
+                height: 32
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn input_state_handles_key_wheel_resize_and_release_all() {
+        let (a, b) = unix_socketpair().unwrap();
+        let client = Arc::new(Mutex::new(DBusConn::from_authenticated_stream(a)));
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+
+        let gw = Arc::new(AtomicU32::new(1920));
+        let gh = Arc::new(AtomicU32::new(1080));
+        let mut state = DBusInputState::new(client, gw, gh);
+        state.key_gap = Duration::ZERO;
+
+        // Key down (evdev 30 = KeyA -> 0x1E)
+        assert!(
+            state
+                .handle_event(InputEvent::Key {
+                    evdev_code: 30,
+                    pressed: true
+                })
+                .await
+                .unwrap()
+        );
+        let m = qemu.read_message().await.unwrap();
+        assert_eq!(m.iface, DBUS_KEYBOARD_IFACE);
+        assert_eq!(m.member, "Press");
+        assert_eq!(m.flags, DBUS_FLAG_NO_REPLY_EXPECTED);
+        assert_eq!(u32::from_le_bytes(m.body[0..4].try_into().unwrap()), 0x1E);
+
+        // Wheel up 2 detents -> 2 Presses of button 3 (NO Release!)
+        assert!(
+            state
+                .handle_event(InputEvent::PointerAxis {
+                    vertical_steps: 2,
+                    horizontal_steps: 0
+                })
+                .await
+                .unwrap()
+        );
+        for _ in 0..2 {
+            let m = qemu.read_message().await.unwrap();
+            assert_eq!(m.iface, DBUS_MOUSE_IFACE);
+            assert_eq!(m.member, "Press");
+            assert_eq!(
+                u32::from_le_bytes(m.body[0..4].try_into().unwrap()),
+                QEMU_BTN_WHEEL_UP
+            );
+        }
+
+        // Resize -> sends SetUIInfo + UIInfo.Apply
+        assert!(
+            state
+                .handle_event(InputEvent::Resize {
+                    width: 1600,
+                    height: 900,
+                    scale_120: 120
+                })
+                .await
+                .unwrap()
+        );
+        let m1 = qemu.read_message().await.unwrap();
+        assert_eq!(m1.iface, DBUS_CONSOLE_IFACE);
+        assert_eq!(m1.member, "SetUIInfo");
+        let m2 = qemu.read_message().await.unwrap();
+        assert_eq!(m2.iface, DBUS_UIINFO_IFACE);
+        assert_eq!(m2.member, "Apply");
+
+        // ReleaseAll lifts held KeyA!
+        assert!(!state.handle_event(InputEvent::ReleaseAll).await.unwrap());
+        let rel = qemu.read_message().await.unwrap();
+        assert_eq!(rel.iface, DBUS_KEYBOARD_IFACE);
+        assert_eq!(rel.member, "Release");
+        assert_eq!(u32::from_le_bytes(rel.body[0..4].try_into().unwrap()), 0x1E);
+    }
+
+    #[test]
+    fn parses_cursor_define_and_scanout_dmabuf2() {
+        let mut body = Vec::new();
+        enc_basic(&mut body, &DBusVal::Int32(2), 0);
+        enc_basic(&mut body, &DBusVal::Int32(2), 0);
+        enc_basic(&mut body, &DBusVal::Int32(1), 0);
+        enc_basic(&mut body, &DBusVal::Int32(1), 0);
+        enc_basic(&mut body, &DBusVal::Uint32(16), 0);
+        body.extend_from_slice(&[0xFFu8; 16]);
+        let ev = parse_cursor_define(&body).unwrap();
+        match ev {
+            DisplayEvent::CursorDefine {
+                width,
+                height,
+                hot_x,
+                hot_y,
+                data,
+            } => {
+                assert_eq!((width, height, hot_x, hot_y, data.len()), (2, 2, 1, 1, 16));
+            }
+            _ => panic!("expected CursorDefine"),
+        }
+
+        // Build ScanoutDMABUF2 body (1 plane) + dummy OwnedFd from socketpair.
+        let (fd_a, _fd_b) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::empty(),
+            None,
+        )
+        .unwrap();
+        let mut db = Vec::new();
+        // ah: len=4, handle=0
+        enc_basic(&mut db, &DBusVal::Uint32(4), 0);
+        enc_basic(&mut db, &DBusVal::Uint32(0), 0);
+        // x, y, width, height
+        enc_basic(&mut db, &DBusVal::Uint32(0), 0);
+        enc_basic(&mut db, &DBusVal::Uint32(0), 0);
+        enc_basic(&mut db, &DBusVal::Uint32(1920), 0);
+        enc_basic(&mut db, &DBusVal::Uint32(1080), 0);
+        // offsets au: [0]
+        enc_basic(&mut db, &DBusVal::Uint32(4), 0);
+        enc_basic(&mut db, &DBusVal::Uint32(0), 0);
+        // strides au: [7680]
+        enc_basic(&mut db, &DBusVal::Uint32(4), 0);
+        enc_basic(&mut db, &DBusVal::Uint32(7680), 0);
+        // num_planes, fourcc, backing_w, backing_h
+        enc_basic(&mut db, &DBusVal::Uint32(1), 0);
+        enc_basic(&mut db, &DBusVal::Uint32(0x3432_5258), 0); // XR24
+        enc_basic(&mut db, &DBusVal::Uint32(1920), 0);
+        enc_basic(&mut db, &DBusVal::Uint32(1080), 0);
+        // modifier (u64, 8-byte aligned) + y0_top (bool)
+        enc_basic(&mut db, &DBusVal::Uint64(0x0100_0000_0000_0001), 0);
+        enc_basic(&mut db, &DBusVal::Bool(true), 0);
+
+        let mut msg = DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: 0,
+            serial: 7,
+            reply_serial: 0,
+            unix_fds: 1,
+            path: "/org/qemu/Display1/Listener".to_string(),
+            iface: DBUS_LISTENER_DMABUF2_IFACE.to_string(),
+            member: "ScanoutDMABUF2".to_string(),
+            error_name: String::new(),
+            signature: String::new(),
+            body: db,
+            fds: vec![fd_a],
+        };
+        let ev = parse_scanout_dmabuf2(&mut msg).unwrap();
+        match ev {
+            DisplayEvent::ScanoutDmabuf {
+                fds,
+                offsets,
+                strides,
+                width,
+                height,
+                fourcc,
+                modifier,
+                y0_top,
+            } => {
+                assert_eq!(fds.len(), 1);
+                assert_eq!(offsets, vec![0]);
+                assert_eq!(strides, vec![7680]);
+                assert_eq!((width, height, fourcc), (1920, 1080, 0x3432_5258));
+                assert_eq!(modifier, 0x0100_0000_0000_0001);
+                assert!(y0_top);
+            }
+            _ => panic!("expected ScanoutDmabuf"),
+        }
+    }
+}

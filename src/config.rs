@@ -1,0 +1,717 @@
+//! Runtime configuration for `selkies-qemu`.
+//!
+//! Preserves 100% environment-variable and validation parity with the Go
+//! `internal/bridge/config.go` implementation while adding Wayland/X11 display
+//! server, RDP certificate mode, QEMU audio mode, and hardware-cursor toggles.
+
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use tracing::Level;
+
+/// Display/input backend mode (`BACKEND`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    DBus,
+    Rdp,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DBus => "dbus",
+            Self::Rdp => "rdp",
+        }
+    }
+}
+
+impl fmt::Display for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// FreeRDP 3.x graphics pipeline mode (`RDP_GFX_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpGfxMode {
+    Rfx,
+    Avc444,
+    Avc420,
+    Progressive,
+}
+
+impl RdpGfxMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rfx => "rfx",
+            Self::Avc444 => "avc444",
+            Self::Avc420 => "avc420",
+            Self::Progressive => "progressive",
+        }
+    }
+}
+
+impl fmt::Display for RdpGfxMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Display server used by the FreeRDP backend (`RDP_DISPLAY_SERVER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpDisplayServer {
+    /// `xfreerdp3` on XLibre `Xvfb` (`SELKIES-FRAMEBUFFER`, default).
+    X11,
+    /// `wlfreerdp3` directly into `selkies --wayland` Smithay compositor.
+    Wayland,
+}
+
+impl RdpDisplayServer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X11 => "x11",
+            Self::Wayland => "wayland",
+        }
+    }
+}
+
+/// FreeRDP TLS certificate verification policy (`RDP_CERT_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpCertMode {
+    /// Trust-on-first-use (`/cert:tofu`, default).
+    Tofu,
+    /// Accept any certificate (`/cert:ignore`, useful across Windows OOBE renames).
+    Ignore,
+}
+
+impl RdpCertMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tofu => "tofu",
+            Self::Ignore => "ignore",
+        }
+    }
+}
+
+/// Guest audio ingestion mode for `BACKEND=dbus` (`QEMU_AUDIO_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QemuAudioMode {
+    /// Auto-detect: use `org.qemu.Display1.Audio` if exported by QEMU, otherwise
+    /// fall back to `AUDIO_SOCKET` (`/run/shm/audio.sock`).
+    Auto,
+    /// Only read raw 48 kHz s16le stereo PCM from `AUDIO_SOCKET`.
+    Socket,
+    /// Only register `org.qemu.Display1.Audio` (`-audiodev dbus`).
+    Dbus,
+}
+
+impl QemuAudioMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Socket => "socket",
+            Self::Dbus => "dbus",
+        }
+    }
+}
+
+/// Display server used by the QEMU D-Bus backend (`DBUS_DISPLAY_SERVER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbusDisplayServer {
+    /// Embedded `selkies --wayland` Smithay compositor (zero-copy `ScanoutMap` -> `wl_shm`, default).
+    Wayland,
+    /// Legacy XLibre `Xvfb` fallback.
+    X11,
+}
+
+impl DbusDisplayServer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wayland => "wayland",
+            Self::X11 => "x11",
+        }
+    }
+}
+
+/// Structured log verbosity (`LOG_LEVEL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn tracing_level(self) -> Level {
+        match self {
+            Self::Debug => Level::DEBUG,
+            Self::Info => Level::INFO,
+            Self::Warn => Level::WARN,
+            Self::Error => Level::ERROR,
+        }
+    }
+}
+
+/// Validated runtime configuration for `selkies-qemu`.
+///
+/// `Debug` intentionally redacts `rdp_password` and `selkies_auth_password`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Config {
+    pub backend: Backend,
+
+    // QEMU D-Bus backend settings.
+    pub qmp_socket: String,
+    pub audio_socket: String,
+    pub heal_xhci_tablet: bool,
+    pub dbus_shared_map: bool,
+    pub dbus_dmabuf: bool,
+    pub dbus_keyring_dir: String,
+    pub pump_file: String,
+    pub qemu_audio_mode: QemuAudioMode,
+    pub dbus_display_server: DbusDisplayServer,
+    pub enable_hw_cursor: bool,
+
+    // FreeRDP backend settings.
+    pub rdp_host: String,
+    pub rdp_port: u16,
+    pub rdp_user: String,
+    pub rdp_password: String,
+    pub rdp_password_file: String,
+    pub rdp_gfx_mode: RdpGfxMode,
+    pub rdp_display_server: RdpDisplayServer,
+    pub rdp_cert_mode: RdpCertMode,
+
+    // Virtual display & Wayland settings.
+    pub display_num: String,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub fps: u32,
+    pub wayland_runtime_dir: String,
+    pub wayland_socket: String,
+
+    // Selkies 2.3.0 server settings.
+    pub selkies_port: u16,
+    pub selkies_bind_host: String,
+    pub selkies_auth_user: String,
+    pub selkies_auth_password: String,
+    pub selkies_encoder: String,
+    pub selkies_bitrate: String,
+
+    // Logging.
+    pub log_level: LogLevel,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("backend", &self.backend)
+            .field("qmp_socket", &self.qmp_socket)
+            .field("audio_socket", &self.audio_socket)
+            .field("heal_xhci_tablet", &self.heal_xhci_tablet)
+            .field("dbus_shared_map", &self.dbus_shared_map)
+            .field("dbus_dmabuf", &self.dbus_dmabuf)
+            .field("dbus_keyring_dir", &self.dbus_keyring_dir)
+            .field("pump_file", &self.pump_file)
+            .field("qemu_audio_mode", &self.qemu_audio_mode)
+            .field("dbus_display_server", &self.dbus_display_server)
+            .field("enable_hw_cursor", &self.enable_hw_cursor)
+            .field("rdp_host", &self.rdp_host)
+            .field("rdp_port", &self.rdp_port)
+            .field("rdp_user", &self.rdp_user)
+            .field(
+                "rdp_password",
+                &if self.rdp_password.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("rdp_password_file", &self.rdp_password_file)
+            .field("rdp_gfx_mode", &self.rdp_gfx_mode)
+            .field("rdp_display_server", &self.rdp_display_server)
+            .field("rdp_cert_mode", &self.rdp_cert_mode)
+            .field("display_num", &self.display_num)
+            .field("display_width", &self.display_width)
+            .field("display_height", &self.display_height)
+            .field("fps", &self.fps)
+            .field("wayland_runtime_dir", &self.wayland_runtime_dir)
+            .field("wayland_socket", &self.wayland_socket)
+            .field("selkies_port", &self.selkies_port)
+            .field("selkies_bind_host", &self.selkies_bind_host)
+            .field("selkies_auth_user", &self.selkies_auth_user)
+            .field(
+                "selkies_auth_password",
+                &if self.selkies_auth_password.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("selkies_encoder", &self.selkies_encoder)
+            .field("selkies_bitrate", &self.selkies_bitrate)
+            .field("log_level", &self.log_level)
+            .finish()
+    }
+}
+
+impl Config {
+    /// Returns the display geometry formatted as `"<width>x<height>"`.
+    pub fn size(&self) -> String {
+        format!("{}x{}", self.display_width, self.display_height)
+    }
+
+    /// Reports whether Basic authentication is configured for Selkies.
+    pub fn auth_enabled(&self) -> bool {
+        !self.selkies_auth_user.is_empty() && !self.selkies_auth_password.is_empty()
+    }
+
+    /// Reports whether Selkies should run in embedded Smithay Wayland mode
+    /// (zero `Xvfb`) for the current backend configuration.
+    pub fn uses_wayland(&self) -> bool {
+        match self.backend {
+            Backend::DBus => self.dbus_display_server == DbusDisplayServer::Wayland,
+            Backend::Rdp => self.rdp_display_server == RdpDisplayServer::Wayland,
+        }
+    }
+
+    /// Parses configuration from `getenv` using `std::fs::read` for secret files.
+    pub fn load<F>(getenv: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        Self::load_with_reader(getenv, |p| fs::read(Path::new(p)))
+    }
+
+    /// Parses configuration from `getenv` with an injectable file reader for tests.
+    pub fn load_with_reader<F, R>(getenv: F, read_file: R) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+        R: Fn(&str) -> std::io::Result<Vec<u8>>,
+    {
+        let get = |k: &str| getenv(k).unwrap_or_default();
+
+        let backend_raw = env_or(&get, "BACKEND", "dbus").trim().to_ascii_lowercase();
+        let backend = match backend_raw.as_str() {
+            "dbus" => Backend::DBus,
+            "rdp" => Backend::Rdp,
+            other => return Err(format!("BACKEND {other:?} must be \"dbus\" or \"rdp\"")),
+        };
+
+        let rdp_gfx_raw = env_or(&get, "RDP_GFX_MODE", "rfx")
+            .trim()
+            .to_ascii_lowercase();
+        let rdp_gfx_mode = match rdp_gfx_raw.as_str() {
+            "" | "rfx" => RdpGfxMode::Rfx,
+            "avc444" => RdpGfxMode::Avc444,
+            "avc420" => RdpGfxMode::Avc420,
+            "progressive" => RdpGfxMode::Progressive,
+            other => {
+                return Err(format!(
+                    "RDP_GFX_MODE {other:?} must be rfx, avc444, avc420, or progressive"
+                ));
+            }
+        };
+
+        let rdp_ds_raw = env_or(&get, "RDP_DISPLAY_SERVER", "x11")
+            .trim()
+            .to_ascii_lowercase();
+        let rdp_display_server = match rdp_ds_raw.as_str() {
+            "" | "x11" => RdpDisplayServer::X11,
+            "wayland" => RdpDisplayServer::Wayland,
+            other => {
+                return Err(format!(
+                    "RDP_DISPLAY_SERVER {other:?} must be x11 or wayland"
+                ));
+            }
+        };
+
+        let rdp_cert_raw = env_or(&get, "RDP_CERT_MODE", "tofu")
+            .trim()
+            .to_ascii_lowercase();
+        let rdp_cert_mode = match rdp_cert_raw.as_str() {
+            "" | "tofu" => RdpCertMode::Tofu,
+            "ignore" => RdpCertMode::Ignore,
+            other => return Err(format!("RDP_CERT_MODE {other:?} must be tofu or ignore")),
+        };
+
+        let audio_mode_raw = env_or(&get, "QEMU_AUDIO_MODE", "auto")
+            .trim()
+            .to_ascii_lowercase();
+        let qemu_audio_mode = match audio_mode_raw.as_str() {
+            "" | "auto" => QemuAudioMode::Auto,
+            "socket" => QemuAudioMode::Socket,
+            "dbus" => QemuAudioMode::Dbus,
+            other => {
+                return Err(format!(
+                    "QEMU_AUDIO_MODE {other:?} must be auto, socket, or dbus"
+                ));
+            }
+        };
+
+        let dbus_ds_raw = env_or(&get, "DBUS_DISPLAY_SERVER", "wayland")
+            .trim()
+            .to_ascii_lowercase();
+        let dbus_display_server = match dbus_ds_raw.as_str() {
+            "" | "wayland" => DbusDisplayServer::Wayland,
+            "x11" => DbusDisplayServer::X11,
+            other => {
+                return Err(format!(
+                    "DBUS_DISPLAY_SERVER {other:?} must be wayland or x11"
+                ));
+            }
+        };
+
+        let log_level_raw = env_or(&get, "LOG_LEVEL", "info")
+            .trim()
+            .to_ascii_lowercase();
+        let log_level = match log_level_raw.as_str() {
+            "" | "info" => LogLevel::Info,
+            "debug" => LogLevel::Debug,
+            "warn" | "warning" => LogLevel::Warn,
+            "error" => LogLevel::Error,
+            other => {
+                return Err(format!(
+                    "LOG_LEVEL {other:?} must be debug, info, warn, or error"
+                ));
+            }
+        };
+
+        let mut cfg = Self {
+            backend,
+            qmp_socket: get("QMP_SOCKET").trim().to_string(),
+            audio_socket: get("AUDIO_SOCKET").trim().to_string(),
+            heal_xhci_tablet: parse_bool_env(
+                "QEMU_HEAL_XHCI_TABLET",
+                &get("QEMU_HEAL_XHCI_TABLET"),
+                false,
+            )?,
+            dbus_shared_map: parse_bool_env(
+                "QEMU_DBUS_SHARED_MAP",
+                &get("QEMU_DBUS_SHARED_MAP"),
+                true,
+            )?,
+            dbus_dmabuf: parse_bool_env("QEMU_DBUS_DMABUF", &get("QEMU_DBUS_DMABUF"), true)?,
+            dbus_keyring_dir: get("G_DBUS_COOKIE_SHA1_KEYRING_DIR").trim().to_string(),
+            pump_file: "/dev/null".to_string(),
+            qemu_audio_mode,
+            dbus_display_server,
+            enable_hw_cursor: parse_bool_env("QEMU_HW_CURSOR", &get("QEMU_HW_CURSOR"), false)?,
+
+            rdp_host: env_or(&get, "RDP_HOST", "127.0.0.1").trim().to_string(),
+            rdp_port: parse_port_env("RDP_PORT", &env_or(&get, "RDP_PORT", "3389"))?,
+            rdp_user: get("RDP_USER"),
+            rdp_password: get("RDP_PASSWORD"),
+            rdp_password_file: get("RDP_PASSWORD_FILE").trim().to_string(),
+            rdp_gfx_mode,
+            rdp_display_server,
+            rdp_cert_mode,
+
+            display_num: env_or(&get, "DISPLAY_NUM", ":99").trim().to_string(),
+            display_width: parse_positive_u32_env(
+                "DISPLAY_WIDTH",
+                &env_or(&get, "DISPLAY_WIDTH", "1920"),
+                16384,
+            )?,
+            display_height: parse_positive_u32_env(
+                "DISPLAY_HEIGHT",
+                &env_or(&get, "DISPLAY_HEIGHT", "1080"),
+                16384,
+            )?,
+            fps: parse_positive_u32_env("FPS", &env_or(&get, "FPS", "60"), 240)?,
+            wayland_runtime_dir: env_or(&get, "XDG_RUNTIME_DIR", "/tmp/selkies-runtime")
+                .trim()
+                .to_string(),
+            wayland_socket: env_or(&get, "WAYLAND_DISPLAY", "wayland-0")
+                .trim()
+                .to_string(),
+
+            selkies_port: parse_port_env("SELKIES_PORT", &env_or(&get, "SELKIES_PORT", "8080"))?,
+            selkies_bind_host: env_or(&get, "SELKIES_BIND_HOST", "0.0.0.0")
+                .trim()
+                .to_string(),
+            selkies_auth_user: get("SELKIES_AUTH_USER"),
+            selkies_auth_password: get("SELKIES_AUTH_PASSWORD"),
+            selkies_encoder: env_or(&get, "SELKIES_ENCODER", "x264enc")
+                .trim()
+                .to_string(),
+            selkies_bitrate: get("SELKIES_BITRATE").trim().to_string(),
+            log_level,
+        };
+
+        cfg.resolve_secrets(read_file)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Reads secret files referenced by `Config` (`RDP_PASSWORD_FILE`).
+    /// When set, `RDP_PASSWORD_FILE` overrides `RDP_PASSWORD`.
+    pub fn resolve_secrets<R>(&mut self, read_file: R) -> Result<(), String>
+    where
+        R: Fn(&str) -> std::io::Result<Vec<u8>>,
+    {
+        if self.rdp_password_file.is_empty() {
+            return Ok(());
+        }
+        let raw = read_file(&self.rdp_password_file)
+            .map_err(|e| format!("read RDP_PASSWORD_FILE {:?}: {e}", self.rdp_password_file))?;
+        let text = String::from_utf8(raw).map_err(|e| {
+            format!(
+                "RDP_PASSWORD_FILE {:?} is not valid UTF-8: {e}",
+                self.rdp_password_file
+            )
+        })?;
+        self.rdp_password = text.trim_end_matches(['\r', '\n']).to_string();
+        Ok(())
+    }
+
+    /// Validates cross-field invariants and normalizes empty defaults.
+    pub fn validate(&mut self) -> Result<(), String> {
+        match self.backend {
+            Backend::DBus => {
+                if self.qmp_socket.is_empty() {
+                    return Err("QMP_SOCKET is required when BACKEND=dbus".to_string());
+                }
+            }
+            Backend::Rdp => {
+                if self.rdp_host.is_empty() {
+                    return Err("RDP_HOST is required when BACKEND=rdp".to_string());
+                }
+                if self.rdp_port == 0 {
+                    return Err("RDP_PORT must be between 1 and 65535".to_string());
+                }
+            }
+        }
+
+        validate_display_num(&self.display_num)?;
+        if self.display_width == 0 || self.display_width > 16384 {
+            return Err(format!(
+                "DISPLAY_WIDTH {} must be between 1 and 16384",
+                self.display_width
+            ));
+        }
+        if self.display_height == 0 || self.display_height > 16384 {
+            return Err(format!(
+                "DISPLAY_HEIGHT {} must be between 1 and 16384",
+                self.display_height
+            ));
+        }
+        if self.fps == 0 || self.fps > 240 {
+            return Err(format!("FPS {} must be between 1 and 240", self.fps));
+        }
+        if self.selkies_port == 0 {
+            return Err("SELKIES_PORT must be between 1 and 65535".to_string());
+        }
+        if self.selkies_bind_host.is_empty() {
+            self.selkies_bind_host = "0.0.0.0".to_string();
+        }
+        if self.selkies_auth_user.is_empty() != self.selkies_auth_password.is_empty() {
+            return Err(
+                "SELKIES_AUTH_USER and SELKIES_AUTH_PASSWORD must both be set or both be empty"
+                    .to_string(),
+            );
+        }
+        if self.selkies_encoder.is_empty() {
+            self.selkies_encoder = "x264enc".to_string();
+        }
+        if self.pump_file.is_empty() {
+            self.pump_file = "/dev/null".to_string();
+        }
+        if self.wayland_runtime_dir.is_empty() {
+            self.wayland_runtime_dir = "/tmp/selkies-runtime".to_string();
+        }
+        if self.wayland_socket.is_empty() {
+            self.wayland_socket = "wayland-0".to_string();
+        }
+        Ok(())
+    }
+}
+
+fn env_or<F: Fn(&str) -> String>(get: &F, key: &str, fallback: &str) -> String {
+    let v = get(key);
+    if v.is_empty() {
+        fallback.to_string()
+    } else {
+        v
+    }
+}
+
+fn parse_bool_env(name: &str, raw: &str, fallback: bool) -> Result<bool, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(fallback);
+    }
+    match trimmed.as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        other => Err(format!("{name} {other:?} must be 0|1|true|false")),
+    }
+}
+
+fn parse_port_env(name: &str, raw: &str) -> Result<u16, String> {
+    let v: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("{name} {:?} is not a valid TCP port (1-65535)", raw))?;
+    if v == 0 || v > 65535 {
+        return Err(format!(
+            "{name} {:?} is not a valid TCP port (1-65535)",
+            raw
+        ));
+    }
+    Ok(v as u16)
+}
+
+fn parse_positive_u32_env(name: &str, raw: &str, max_val: u32) -> Result<u32, String> {
+    let v: u32 = raw.trim().parse().map_err(|_| {
+        format!(
+            "{name} {:?} must be an integer between 1 and {max_val}",
+            raw
+        )
+    })?;
+    if v == 0 || v > max_val {
+        return Err(format!(
+            "{name} {:?} must be an integer between 1 and {max_val}",
+            raw
+        ));
+    }
+    Ok(v)
+}
+
+fn validate_display_num(display: &str) -> Result<(), String> {
+    let Some(rest) = display.strip_prefix(':') else {
+        return Err(format!(
+            "DISPLAY_NUM {display:?} must start with ':' (e.g. :99)"
+        ));
+    };
+    let num = rest.split('.').next().unwrap_or("");
+    if num.parse::<u32>().is_err() {
+        return Err(format!(
+            "DISPLAY_NUM {display:?} has invalid display number"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn map_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k: &str| map.get(k).cloned()
+    }
+
+    #[test]
+    fn dbus_defaults_and_wayland_mode() {
+        let cfg = Config::load_with_reader(
+            map_env(&[("QMP_SOCKET", "/run/shm/qmp.sock")]),
+            |_| unreachable!(),
+        )
+        .expect("valid dbus config");
+        assert_eq!(cfg.backend, Backend::DBus);
+        assert!(cfg.dbus_shared_map);
+        assert!(cfg.dbus_dmabuf);
+        assert!(!cfg.heal_xhci_tablet);
+        assert!(!cfg.enable_hw_cursor);
+        assert_eq!(cfg.dbus_display_server, DbusDisplayServer::Wayland);
+        assert_eq!(cfg.qemu_audio_mode, QemuAudioMode::Auto);
+        assert!(cfg.uses_wayland());
+        assert_eq!(cfg.size(), "1920x1080");
+        assert!(!cfg.auth_enabled());
+    }
+
+    #[test]
+    fn rdp_defaults_gfx_modes_and_password_file_override() {
+        for (raw, expected) in [
+            ("rfx", RdpGfxMode::Rfx),
+            ("avc444", RdpGfxMode::Avc444),
+            ("avc420", RdpGfxMode::Avc420),
+            ("progressive", RdpGfxMode::Progressive),
+        ] {
+            let cfg = Config::load_with_reader(
+                map_env(&[
+                    ("BACKEND", "rdp"),
+                    ("RDP_HOST", "vm-win"),
+                    ("RDP_GFX_MODE", raw),
+                    ("RDP_PASSWORD", "env-pass"),
+                    ("RDP_PASSWORD_FILE", "/run/secrets/rdp"),
+                    ("RDP_CERT_MODE", "ignore"),
+                    ("RDP_DISPLAY_SERVER", "wayland"),
+                ]),
+                |p| {
+                    assert_eq!(p, "/run/secrets/rdp");
+                    Ok(b"file-pass\r\n".to_vec())
+                },
+            )
+            .expect("valid rdp config");
+            assert_eq!(cfg.rdp_gfx_mode, expected);
+            assert_eq!(cfg.rdp_password, "file-pass");
+            assert_eq!(cfg.rdp_cert_mode, RdpCertMode::Ignore);
+            assert_eq!(cfg.rdp_display_server, RdpDisplayServer::Wayland);
+            assert!(cfg.uses_wayland());
+            let dbg = format!("{cfg:?}");
+            assert!(!dbg.contains("file-pass"), "Debug must redact rdp_password");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_configs() {
+        assert!(Config::load_with_reader(map_env(&[]), |_| Ok(vec![])).is_err());
+        assert!(
+            Config::load_with_reader(
+                map_env(&[("BACKEND", "rdp"), ("RDP_GFX_MODE", "h265")]),
+                |_| Ok(vec![]),
+            )
+            .is_err()
+        );
+        assert!(
+            Config::load_with_reader(
+                map_env(&[
+                    ("QMP_SOCKET", "/tmp/qmp.sock"),
+                    ("SELKIES_AUTH_USER", "only-user"),
+                ]),
+                |_| Ok(vec![]),
+            )
+            .is_err()
+        );
+        assert!(
+            Config::load_with_reader(
+                map_env(&[("QMP_SOCKET", "/tmp/qmp.sock"), ("DISPLAY_NUM", "99"),]),
+                |_| Ok(vec![]),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn redacts_auth_password_in_debug() {
+        let cfg = Config::load_with_reader(
+            map_env(&[
+                ("QMP_SOCKET", "/tmp/qmp.sock"),
+                ("SELKIES_AUTH_USER", "selkies"),
+                ("SELKIES_AUTH_PASSWORD", "super-secret-value"),
+            ]),
+            |_| Ok(vec![]),
+        )
+        .expect("valid config");
+        assert!(cfg.auth_enabled());
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-value"));
+        assert!(dbg.contains("<redacted>"));
+    }
+}

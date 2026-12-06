@@ -5,12 +5,12 @@
 README.md
 CONTRIBUTING.md
 examples/
+target/
 dist/
 bin/
 *.md
 *.sock
-__pycache__/
-*.py[cod]
 .DS_Store
 .env
 .env.*
+secrets/
