@@ -1,0 +1,81 @@
+# Example: Replace noVNC on a Windows QEMU container (`dockurr/windows`) with
+# 60 fps Selkies 2.0 video, low-latency PulseAudio audio, and clipboard sync
+# using selkies-qemu in FreeRDP 3.x mode (`BACKEND=rdp`).
+#
+# Quick start (from repository root):
+#   1. Create a password file for the Windows RDP user (never passed in argv;
+#      selkies-qemu pipes it to xfreerdp3 over `/from-stdin`):
+#        mkdir -p examples/secrets
+#        printf '%s' 'change-me-windows-pw' > examples/secrets/rdp_password
+#        chmod 600 examples/secrets/rdp_password
+#   2. Start the stack:
+#        export SELKIES_AUTH_USER=admin
+#        export SELKIES_AUTH_PASSWORD=change-me-console-pw
+#        docker compose -f examples/docker-compose.rdp-windows.yml up --build
+#   3. Wait for Windows to finish booting and open http://127.0.0.1:8080.
+
+services:
+  windows:
+    image: dockurr/windows:latest
+    container_name: windows-vm
+    restart: unless-stopped
+    devices:
+      - /dev/kvm
+    cap_add:
+      - NET_ADMIN
+    environment:
+      VERSION: "11"
+      RAM_SIZE: "4G"
+      CPU_CORES: "4"
+      DISK_SIZE: "64G"
+      USERNAME: "${RDP_USER:-Docker}"
+      # Match the password stored in examples/secrets/rdp_password (or RDP_PASSWORD).
+      PASSWORD: "${RDP_PASSWORD:-change-me-windows-pw}"
+    volumes:
+      - windows-storage:/storage
+    stop_grace_period: 2m
+    # Notice: port 8006 (noVNC) and port 3389 (RDP) are NOT published to the host.
+    # selkies-qemu reaches Windows over the private Compose network on windows:3389.
+
+  selkies-qemu:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: selkies-qemu:local
+    restart: unless-stopped
+    depends_on:
+      - windows
+    environment:
+      BACKEND: rdp
+      RDP_HOST: windows
+      RDP_PORT: "3389"
+      RDP_USER: "${RDP_USER:-Docker}"
+      # Preferred: read password from a mounted secret file (piped via /from-stdin).
+      RDP_PASSWORD_FILE: /run/secrets/rdp_password
+      # Alternative (if not using secrets): unset RDP_PASSWORD_FILE and set RDP_PASSWORD.
+      # RDP_PASSWORD: "${RDP_PASSWORD}"
+      RDP_GFX_MODE: "rfx"
+      DISPLAY_NUM: ":99"
+      DISPLAY_WIDTH: "1920"
+      DISPLAY_HEIGHT: "1080"
+      FPS: "60"
+      SELKIES_PORT: "8080"
+      SELKIES_BIND_HOST: "0.0.0.0"
+      SELKIES_AUTH_USER: "${SELKIES_AUTH_USER:-admin}"
+      SELKIES_AUTH_PASSWORD: "${SELKIES_AUTH_PASSWORD:-change-me-console-pw}"
+      SELKIES_ENCODER: "x264enc"
+      SELKIES_BITRATE: ""
+      LOG_LEVEL: "info"
+    secrets:
+      - rdp_password
+    ports:
+      # Bind to localhost by default; place behind a TLS reverse proxy for remote access.
+      - "127.0.0.1:8080:8080"
+    shm_size: "512m"
+
+secrets:
+  rdp_password:
+    file: ./secrets/rdp_password
+
+volumes:
+  windows-storage:

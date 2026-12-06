@@ -1,0 +1,70 @@
+# Example: Attach selkies-qemu (BACKEND=dbus) to a QEMU VM exposing
+# `-display dbus,p2p=yes` and `-qmp unix:/run/qemu/qmp.sock,server=on,wait=off`.
+#
+# Quick start:
+#   1. Launch QEMU on the host with `./examples/qemu-launch.sh` (creates
+#      `/run/qemu/qmp.sock`), OR share a named volume with a QEMU container.
+#   2. Export credentials (recommended whenever exposing beyond localhost):
+#        export SELKIES_AUTH_USER=admin
+#        export SELKIES_AUTH_PASSWORD=change-me-please
+#   3. Start the sidecar:
+#        docker compose -f examples/docker-compose.qemu-dbus.yml up --build
+#   4. Open http://127.0.0.1:8080 in your browser.
+
+services:
+  selkies-qemu:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: selkies-qemu:local
+    restart: unless-stopped
+    environment:
+      BACKEND: dbus
+      QMP_SOCKET: /run/qemu/qmp.sock
+      # Optional: path to a raw 48 kHz s16le stereo PCM Unix socket from QEMU.
+      AUDIO_SOCKET: ""
+      # Set to 1 for macOS (or other) guests that need automatic QMP hotplug of
+      # `device_add usb-tablet,bus=xhci.0`.
+      QEMU_HEAL_XHCI_TABLET: "0"
+      DISPLAY_NUM: ":99"
+      DISPLAY_WIDTH: "1920"
+      DISPLAY_HEIGHT: "1080"
+      FPS: "60"
+      SELKIES_PORT: "8080"
+      SELKIES_BIND_HOST: "0.0.0.0"
+      SELKIES_AUTH_USER: "${SELKIES_AUTH_USER:-admin}"
+      SELKIES_AUTH_PASSWORD: "${SELKIES_AUTH_PASSWORD:-change-me}"
+      SELKIES_ENCODER: "x264enc"
+      # Optional bitrate cap in kbps (empty = Selkies default).
+      SELKIES_BITRATE: ""
+      LOG_LEVEL: "info"
+    volumes:
+      # Mount the directory containing QEMU's QMP (and optional audio) Unix socket.
+      # For a containerized QEMU peer, replace this bind mount with a shared named
+      # volume (e.g., `qemu-sockets:/run/qemu`) mounted into both containers.
+      - /run/qemu:/run/qemu
+    ports:
+      # Bind to localhost by default; place behind a TLS reverse proxy for remote access.
+      - "127.0.0.1:8080:8080"
+    shm_size: "512m"
+    # Optional: share the QEMU container's PID namespace if you want EXTERNAL
+    # D-Bus auth, though selkies-qemu automatically falls back to DBUS_COOKIE_SHA1
+    # across separate PID namespaces.
+    # pid: "service:qemu"
+
+  # Example peer QEMU container (uncomment if running QEMU inside Compose instead
+  # of on the host via examples/qemu-launch.sh):
+  #
+  # qemu:
+  #   image: qemux/qemu:latest
+  #   devices:
+  #     - /dev/kvm
+  #   cap_add:
+  #     - NET_ADMIN
+  #   environment:
+  #     ARGUMENTS: "-display dbus,p2p=yes -qmp unix:/run/qemu/qmp.sock,server=on,wait=off -device qemu-xhci,id=xhci.0 -device usb-tablet,bus=xhci.0"
+  #   volumes:
+  #     - qemu-sockets:/run/qemu
+  #
+  # volumes:
+  #   qemu-sockets:

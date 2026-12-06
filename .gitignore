@@ -1,0 +1,27 @@
+# Go build artifacts and coverage
+/selkies-qemu
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+coverage.txt
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Local secrets & runtime sockets
+.env
+.env.local
+*.sock
+secrets/

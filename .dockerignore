@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+.dockerignore
+README.md
+CONTRIBUTING.md
+examples/
+dist/
+bin/
+*.md
+*.sock
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*
