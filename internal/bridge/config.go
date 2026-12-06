@@ -23,6 +23,7 @@ type Config struct {
 	QMPSocket      string // QMP_SOCKET (required when Backend == "dbus")
 	AudioSocket    string // AUDIO_SOCKET (optional raw 48 kHz s16le stereo PCM socket)
 	HealXHCITablet bool   // QEMU_HEAL_XHCI_TABLET (hot-add usb-tablet on xhci.0)
+	DBusSharedMap  bool   // QEMU_DBUS_SHARED_MAP (opt into org.qemu.Display1.Listener.Unix.Map; default true)
 	DBusKeyringDir string // G_DBUS_COOKIE_SHA1_KEYRING_DIR (optional override)
 	PumpFile       string // QMP screendump target (default "/dev/null")
 
@@ -32,7 +33,7 @@ type Config struct {
 	RDPUser         string // RDP_USER
 	RDPPassword     string // RDP_PASSWORD (or loaded from RDP_PASSWORD_FILE)
 	RDPPasswordFile string // RDP_PASSWORD_FILE (read during LoadConfig/Resolve)
-	RDPGFXMode      string // RDP_GFX_MODE ("rfx" or "avc420", default "rfx")
+	RDPGFXMode      string // RDP_GFX_MODE ("rfx", "avc444", "avc420", or "progressive"; default "rfx")
 
 	// Virtual display settings.
 	DisplayNum    string // DISPLAY_NUM (default ":99")
@@ -108,6 +109,9 @@ func loadConfigWithReadFile(getenv func(string) string, readFile func(string) ([
 	if c.HealXHCITablet, err = parseBoolEnv("QEMU_HEAL_XHCI_TABLET", getenv("QEMU_HEAL_XHCI_TABLET"), false); err != nil {
 		return Config{}, err
 	}
+	if c.DBusSharedMap, err = parseBoolEnv("QEMU_DBUS_SHARED_MAP", getenv("QEMU_DBUS_SHARED_MAP"), true); err != nil {
+		return Config{}, err
+	}
 	if c.RDPPort, err = parsePortEnv("RDP_PORT", envOr(getenv, "RDP_PORT", "3389")); err != nil {
 		return Config{}, err
 	}
@@ -168,9 +172,9 @@ func (c *Config) Validate() error {
 		switch c.RDPGFXMode {
 		case "", "rfx":
 			c.RDPGFXMode = "rfx"
-		case "avc420":
+		case "avc444", "avc420", "progressive":
 		default:
-			return fmt.Errorf("RDP_GFX_MODE %q must be rfx or avc420", c.RDPGFXMode)
+			return fmt.Errorf("RDP_GFX_MODE %q must be rfx, avc444, avc420, or progressive", c.RDPGFXMode)
 		}
 	default:
 		return fmt.Errorf("BACKEND %q must be %q or %q", c.Backend, BackendDBus, BackendRDP)

@@ -13,7 +13,12 @@ import (
 	"time"
 )
 
-const xhciTabletDeviceID = "sq-tab0"
+const (
+	xhciTabletDeviceID = "sq-tab0"
+	xhciTabletBus      = "xhci.0"
+	xhciTabletPort     = "4"
+	macTabletDeviceID  = "mac-tab0"
+)
 
 // qmpClient implements the subset of the QEMU Machine Protocol required by the
 // D-Bus display bridge: capabilities handshake, fd handover (`getfd` +
@@ -120,23 +125,72 @@ func tabletAlreadyPresent(err error) bool {
 		strings.Contains(msg, "conflict")
 }
 
-// ensureXhciTablet hot-adds a usb-tablet on xhci.0 if one with xhciTabletDeviceID
-// is not already present. Useful for guests (such as macOS on QEMU) where an
-// anonymous default-bus usb-tablet can intermittently enumerate dead while
-// devices on xhci.0 bind reliably.
+// hasXhciTablet checks via QOM whether a named usb-tablet (such as mac-tab0 or
+// sq-tab0) is already attached to xhci.0 so ensureXhciTablet never hot-adds a
+// duplicate tablet. Only /machine/peripheral is inspected so an anonymous
+// default-bus usb-tablet in /machine/peripheral-anon does not suppress healing.
+func hasXhciTablet(q *qmpClient) (string, bool) {
+	raw, err := q.cmd("qom-list", map[string]any{"path": "/machine/peripheral"})
+	if err != nil {
+		return "", false
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return "", false
+	}
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := entry["name"].(string)
+		typ, _ := entry["type"].(string)
+		if name == "" || typ != "child<usb-tablet>" {
+			continue
+		}
+		busRaw, err := q.cmd("qom-get", map[string]any{
+			"path":     "/machine/peripheral/" + name,
+			"property": "parent_bus",
+		})
+		if err == nil {
+			if busPath, ok := busRaw.(string); ok {
+				if busPath == xhciTabletBus || strings.HasSuffix(busPath, "/"+xhciTabletBus) {
+					return name, true
+				}
+				continue
+			}
+		}
+		if name == macTabletDeviceID || name == xhciTabletDeviceID {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// ensureXhciTablet hot-adds a usb-tablet pinned to port 4 on xhci.0 if no named
+// usb-tablet (e.g. mac-tab0 or sq-tab0) is already attached to xhci.0. Useful
+// for guests (such as macOS on QEMU) where an anonymous default-bus usb-tablet
+// can intermittently enumerate dead while devices on xhci.0 bind reliably;
+// pinning port=4 keeps the HID tablet on a USB2 port even when AUDIO=Y attaches
+// an unpinned usb-audio device.
 //
 // Uses structured QMP device_add (rather than HMP) so duplicate-ID errors arrive
 // as proper QMP error objects. Failures are logged and non-fatal.
 func ensureXhciTablet(q *qmpClient, log *slog.Logger) {
+	if id, ok := hasXhciTablet(q); ok {
+		log.Info("xhci usb-tablet already present — skipping hot-add", "id", id, "bus", xhciTabletBus)
+		return
+	}
 	var err error
 	for attempt := 1; attempt <= 3; attempt++ {
 		_, err = q.cmd("device_add", map[string]any{
 			"driver": "usb-tablet",
-			"bus":    "xhci.0",
+			"bus":    xhciTabletBus,
+			"port":   xhciTabletPort,
 			"id":     xhciTabletDeviceID,
 		})
 		if err == nil {
-			log.Info("hot-added xhci usb-tablet", "id", xhciTabletDeviceID, "bus", "xhci.0")
+			log.Info("hot-added xhci usb-tablet", "id", xhciTabletDeviceID, "bus", xhciTabletBus, "port", xhciTabletPort)
 			return
 		}
 		if tabletAlreadyPresent(err) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"sync"
@@ -33,13 +34,15 @@ import (
 // Any read/write failure or unexpected panic tears down the session cleanly
 // and reconnects with backoff.
 const (
-	dbusRetryBackoff    = 2 * time.Second
-	pixmanX8R8G8B8      = 0x20020888
-	pixmanA8R8G8B8      = 0x20028888
-	dbusConsoleObj      = "/org/qemu/Display1/Console_0"
-	dbusConsoleIface    = "org.qemu.Display1.Console"
-	dbusKeyboardIface   = "org.qemu.Display1.Keyboard"
-	dbusMouseIface      = "org.qemu.Display1.Mouse"
+	dbusRetryBackoff         = 2 * time.Second
+	pixmanX8R8G8B8           = 0x20020888
+	pixmanA8R8G8B8           = 0x20028888
+	dbusConsoleObj           = "/org/qemu/Display1/Console_0"
+	dbusConsoleIface         = "org.qemu.Display1.Console"
+	dbusKeyboardIface        = "org.qemu.Display1.Keyboard"
+	dbusMouseIface           = "org.qemu.Display1.Mouse"
+	dbusListenerIface        = "org.qemu.Display1.Listener"
+	dbusListenerUnixMapIface = "org.qemu.Display1.Listener.Unix.Map"
 )
 
 // Package variables so unit tests can adjust timings deterministically.
@@ -82,6 +85,14 @@ type qemuDBusCapture struct {
 	full    bool
 	dirtyAt time.Time
 	frames  uint64
+
+	// Shared-memory scanout mapping (org.qemu.Display1.Listener.Unix.Map).
+	mapBuf    []byte // raw syscall.Mmap backing slice (passed to Munmap)
+	mapView   []byte // slice starting at ScanoutMap offset, length mapH*mapStride
+	mapW      int
+	mapH      int
+	mapStride int
+	mapFmt    uint32
 
 	wake chan struct{} // cap 1: reader -> flusher
 	kick chan struct{} // cap 1: input -> pump boost
@@ -154,8 +165,8 @@ func (c *qemuDBusCapture) session(ctx context.Context) error {
 	}
 	pair[1].Close()
 	our, err := unixConnFromFile(pair[0])
+	pair[0].Close()
 	if err != nil {
-		pair[0].Close()
 		qmp.close()
 		return fmt.Errorf("display conn: %w", err)
 	}
@@ -185,13 +196,13 @@ func (c *qemuDBusCapture) session(ctx context.Context) error {
 	}
 	lp[1].Close()
 	lOur, err := unixConnFromFile(lp[0])
+	lp[0].Close()
 	if err != nil {
-		lp[0].Close()
 		our.Close()
 		qmp.close()
 		return fmt.Errorf("listener conn: %w", err)
 	}
-	listener, err := dbusConnect(lOur, false, c.cfg.DBusKeyringDir)
+	listener, err := dbusConnect(lOur, true, c.cfg.DBusKeyringDir)
 	if err != nil {
 		lOur.Close()
 		our.Close()
@@ -249,18 +260,225 @@ func (c *qemuDBusCapture) serveListener(l *dbusConn) (retErr error) {
 		if err != nil {
 			return err
 		}
-		switch {
-		case m.typ == dbusTypeError:
-			c.log.Warn("dbus error from qemu", "body", string(m.body))
-		case m.typ == dbusTypeMethodCall && m.member == "GetAll":
-			// Decline Unix.Map / dmabuf opt-ins so frames arrive inline (ay).
-			if err := l.replyMethodReturn(m.serial, "a{sv}", []byte{0, 0, 0, 0}); err != nil {
-				return err
-			}
-		case m.typ == dbusTypeMethodCall:
-			c.applyDisplayCall(m)
+		if err := c.dispatchListenerMsg(l, m); err != nil {
+			return err
 		}
 	}
+}
+
+func (c *qemuDBusCapture) dispatchListenerMsg(l *dbusConn, m *dbusMessage) error {
+	defer closeFDs(m.fds)
+	switch {
+	case m.typ == dbusTypeError:
+		c.log.Warn("dbus error from qemu", "body", string(m.body))
+	case m.typ == dbusTypeMethodCall && m.member == "GetAll":
+		iface, _, _ := parseDBusString(m.body, 0)
+		var ifaces []string
+		if c.cfg.DBusSharedMap && (iface == "" || iface == dbusListenerIface) {
+			ifaces = []string{dbusListenerUnixMapIface}
+		}
+		if err := l.replyMethodReturn(m.serial, "a{sv}", encodeGetAllInterfacesReply(ifaces)); err != nil {
+			return err
+		}
+	case m.typ == dbusTypeMethodCall && m.member == "Get":
+		iface, next, ok1 := parseDBusString(m.body, 0)
+		prop, _, ok2 := parseDBusString(m.body, next)
+		if ok1 && ok2 && c.cfg.DBusSharedMap && iface == dbusListenerIface && prop == "Interfaces" {
+			if err := l.replyMethodReturn(m.serial, "v", encodeVariantStringArray([]string{dbusListenerUnixMapIface})); err != nil {
+				return err
+			}
+			return nil
+		}
+		if err := l.replyError(m.serial, "org.freedesktop.DBus.Error.UnknownProperty", "unknown property"); err != nil {
+			return err
+		}
+	case m.typ == dbusTypeMethodCall && m.member == "ScanoutMap":
+		if err := c.applyScanoutMap(m); err != nil {
+			c.log.Warn("dbus capture scanout_map rejected — falling back to inline", "err", err)
+			if rerr := l.replyError(m.serial, "org.qemu.Display1.Error.Failed", err.Error()); rerr != nil {
+				return rerr
+			}
+			return nil
+		}
+		// QEMU invokes ScanoutMap synchronously; reply promptly so it commits SHARE_KIND_MAPPED.
+		if err := l.replyMethodReturn(m.serial, "", nil); err != nil {
+			return err
+		}
+	case m.typ == dbusTypeMethodCall && m.member == "UpdateMap":
+		c.applyUpdateMap(m)
+	case m.typ == dbusTypeMethodCall:
+		c.applyDisplayCall(m)
+	}
+	return nil
+}
+
+func (c *qemuDBusCapture) unmapLocked() {
+	if c.mapBuf != nil {
+		_ = syscall.Munmap(c.mapBuf)
+		c.mapBuf = nil
+		c.mapView = nil
+		c.mapW = 0
+		c.mapH = 0
+		c.mapStride = 0
+		c.mapFmt = 0
+	}
+}
+
+func (c *qemuDBusCapture) unmap() {
+	c.mu.Lock()
+	c.unmapLocked()
+	c.mu.Unlock()
+}
+
+// applyScanoutMap validates and read-only mmaps a QEMU Unix.Map shared-memory
+// scanout FD (ScanoutMap(handle: h, offset: u, width: u, height: u, stride: u,
+// pixman_format: u)), then snapshots the initial full frame into c.fb.
+func (c *qemuDBusCapture) applyScanoutMap(m *dbusMessage) error {
+	if len(m.body) < 24 {
+		return fmt.Errorf("short ScanoutMap body (%d bytes)", len(m.body))
+	}
+	handleIdx := binary.LittleEndian.Uint32(m.body[0:4])
+	offset := binary.LittleEndian.Uint32(m.body[4:8])
+	w := binary.LittleEndian.Uint32(m.body[8:12])
+	h := binary.LittleEndian.Uint32(m.body[12:16])
+	stride := binary.LittleEndian.Uint32(m.body[16:20])
+	format := binary.LittleEndian.Uint32(m.body[20:24])
+
+	if format != pixmanX8R8G8B8 && format != pixmanA8R8G8B8 {
+		return fmt.Errorf("unsupported pixman format 0x%x", format)
+	}
+	if w == 0 || h == 0 || w > 16384 || h > 16384 {
+		return fmt.Errorf("invalid dimensions %dx%d", w, h)
+	}
+	if uint64(stride) < uint64(w)*4 {
+		return fmt.Errorf("stride %d smaller than row width %d", stride, uint64(w)*4)
+	}
+	if int(handleIdx) >= len(m.fds) || m.fds[handleIdx] < 0 {
+		return fmt.Errorf("missing SCM_RIGHTS fd for handle %d (have %d)", handleIdx, len(m.fds))
+	}
+	fd := m.fds[handleIdx]
+
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("fstat scanout map fd: %w", err)
+	}
+	if st.Size <= 0 {
+		return fmt.Errorf("empty scanout map backing file (size=%d)", st.Size)
+	}
+
+	surfaceBytes := uint64(h) * uint64(stride)
+	end := uint64(offset) + surfaceBytes
+	if end < uint64(offset) || end > uint64(st.Size) || end > math.MaxInt {
+		return fmt.Errorf("scanout map bounds overflow: offset=%d surface=%d file=%d", offset, surfaceBytes, st.Size)
+	}
+
+	pageSize := int64(os.Getpagesize())
+	if pageSize <= 0 {
+		pageSize = 4096
+	}
+	mapOff := (int64(offset) / pageSize) * pageSize
+	delta := int(int64(offset) - mapOff)
+	mapLen64 := int64(end) - mapOff
+	if mapLen64 <= 0 || mapLen64 > math.MaxInt {
+		return fmt.Errorf("invalid mmap length %d", mapLen64)
+	}
+	buf, err := syscall.Mmap(fd, mapOff, int(mapLen64), syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		return fmt.Errorf("mmap scanout map: %w", err)
+	}
+	view := buf[delta : delta+int(surfaceBytes)]
+
+	c.mu.Lock()
+	c.unmapLocked()
+	c.mapBuf = buf
+	c.mapView = view
+	c.mapW = int(w)
+	c.mapH = int(h)
+	c.mapStride = int(stride)
+	c.mapFmt = format
+	c.fbW, c.fbH = int(w), int(h)
+	need := int(w) * int(h) * 4
+	if cap(c.fb) < need {
+		c.fb = make([]byte, need)
+	} else {
+		c.fb = c.fb[:need]
+	}
+	row := int(w) * 4
+	for i := 0; i < int(h); i++ {
+		off := i * int(stride)
+		copy(c.fb[i*row:(i+1)*row], view[off:off+row])
+	}
+	c.full = true
+	c.dirty = c.dirty[:0]
+	c.dirtyAt = time.Now()
+	c.signalFlush()
+	c.mu.Unlock()
+
+	c.log.Info("dbus capture scanout_map",
+		"width", w,
+		"height", h,
+		"stride", stride,
+		"offset", offset,
+		"format", fmt.Sprintf("0x%x", format),
+	)
+	return nil
+}
+
+// applyUpdateMap reads a dirty rectangle from the active ScanoutMap mmap into
+// the shadow framebuffer without transferring pixel bytes over the D-Bus socket.
+func (c *qemuDBusCapture) applyUpdateMap(m *dbusMessage) {
+	if len(m.body) < 16 {
+		return
+	}
+	x := int(int32(binary.LittleEndian.Uint32(m.body[0:4])))
+	y := int(int32(binary.LittleEndian.Uint32(m.body[4:8])))
+	w := int(int32(binary.LittleEndian.Uint32(m.body[8:12])))
+	h := int(int32(binary.LittleEndian.Uint32(m.body[12:16])))
+	c.shadowUpdateFromMap(x, y, w, h)
+}
+
+func (c *qemuDBusCapture) shadowUpdateFromMap(x, y, w, h int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.mapView == nil || c.fbW == 0 || w <= 0 || h <= 0 {
+		return
+	}
+	if x < 0 {
+		w += x
+		x = 0
+	}
+	if y < 0 {
+		h += y
+		y = 0
+	}
+	if x+w > c.mapW {
+		w = c.mapW - x
+	}
+	if y+h > c.mapH {
+		h = c.mapH - y
+	}
+	if w <= 0 || h <= 0 {
+		return
+	}
+	row := w * 4
+	for i := 0; i < h; i++ {
+		src := (y+i)*c.mapStride + x*4
+		if src < 0 || src+row > len(c.mapView) {
+			return
+		}
+		dst := (y+i)*c.fbW*4 + x*4
+		copy(c.fb[dst:dst+row], c.mapView[src:src+row])
+	}
+	if c.full {
+		return
+	}
+	if len(c.dirty) < 256 {
+		c.dirty = append(c.dirty, [4]int{x, y, w, h})
+	} else {
+		c.full = true
+	}
+	c.dirtyAt = time.Now()
+	c.signalFlush()
 }
 
 func (c *qemuDBusCapture) applyDisplayCall(m *dbusMessage) {
@@ -309,6 +527,7 @@ func (c *qemuDBusCapture) shadowScanout(w, h, stride int, format uint32, data []
 	if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
 		return
 	}
+	c.unmapLocked()
 	c.fbW, c.fbH = w, h
 	need := w * h * 4
 	if cap(c.fb) < need {
@@ -590,11 +809,11 @@ func (c *qemuDBusCapture) KickPump() {
 func (c *qemuDBusCapture) dropConns() {
 	c.connMu.Lock()
 	if c.listener != nil {
-		c.listener.c.Close()
+		c.listener.close()
 		c.listener = nil
 	}
 	if c.client != nil {
-		c.client.c.Close()
+		c.client.close()
 		c.client = nil
 	}
 	if c.qmp != nil {
@@ -602,6 +821,8 @@ func (c *qemuDBusCapture) dropConns() {
 		c.qmp = nil
 	}
 	c.connMu.Unlock()
+
+	c.unmap()
 
 	c.xmu.Lock()
 	if c.x != nil {

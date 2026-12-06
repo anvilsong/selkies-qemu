@@ -3,6 +3,7 @@ package bridge
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ const (
 	xReqPutImage      = 72
 	xReply            = 1
 	xError            = 0
+	xGenericEvent     = 35
 )
 
 type xframeWriter struct {
@@ -150,19 +152,43 @@ func (x *xframeWriter) request(opcode, minor byte, payload []byte) {
 	_ = x.write(full)
 }
 
+// readReply reads the next X11 reply packet, draining any unsolicited
+// non-error event packets (such as MappingNotify, type 34) emitted by the
+// server while a request was in flight.
+func (x *xframeWriter) readReply(context string) ([32]byte, error) {
+	var reply [32]byte
+	for {
+		if _, err := readFull(x.conn, reply[:]); err != nil {
+			return reply, err
+		}
+		pktType := reply[0] & 0x7f
+		if pktType == xError {
+			return reply, fmt.Errorf("xframe: X error in %s (code %d, major %d, minor %d, bad value %#x)",
+				context, reply[1], reply[10], binary.LittleEndian.Uint16(reply[8:]), binary.LittleEndian.Uint32(reply[4:]))
+		}
+		if pktType == xReply {
+			if extra := int64(binary.LittleEndian.Uint32(reply[4:])) * 4; extra > 0 {
+				if _, err := io.CopyN(io.Discard, x.conn, extra); err != nil {
+					return reply, err
+				}
+			}
+			return reply, nil
+		}
+		// Unsolicited event (e.g. MappingNotify = 34). Standard events are
+		// exactly 32 bytes; GenericEvent (35) carries an extra payload length.
+		if pktType == xGenericEvent {
+			if extra := int64(binary.LittleEndian.Uint32(reply[4:])) * 4; extra > 0 {
+				if _, err := io.CopyN(io.Discard, x.conn, extra); err != nil {
+					return reply, err
+				}
+			}
+		}
+	}
+}
+
 func (x *xframeWriter) readOne(context string) error {
-	reply := make([]byte, 32)
-	if _, err := readFull(x.conn, reply); err != nil {
-		return err
-	}
-	if reply[0] == xError {
-		return fmt.Errorf("xframe: X error in %s (code %d, major %d, minor %d, bad value %#x)",
-			context, reply[1], reply[10], binary.LittleEndian.Uint16(reply[8:]), binary.LittleEndian.Uint32(reply[4:]))
-	}
-	if reply[0] != xReply {
-		return fmt.Errorf("xframe: unexpected packet type %d in %s", reply[0], context)
-	}
-	return nil
+	_, err := x.readReply(context)
+	return err
 }
 
 func (x *xframeWriter) createGC() error {
@@ -179,12 +205,9 @@ func (x *xframeWriter) queryExtension(name string) (byte, error) {
 	binary.LittleEndian.PutUint16(p[0:], uint16(len(name)))
 	copy(p[4:], name)
 	x.request(xReqQueryExt, 0, p)
-	var reply [32]byte
-	if _, err := readFull(x.conn, reply[:]); err != nil {
+	reply, err := x.readReply("QueryExtension")
+	if err != nil {
 		return 0, err
-	}
-	if reply[0] != xReply {
-		return 0, fmt.Errorf("xframe: QueryExtension got an error packet")
 	}
 	if reply[8] == 0 {
 		return 0, nil
@@ -194,12 +217,9 @@ func (x *xframeWriter) queryExtension(name string) (byte, error) {
 
 func (x *xframeWriter) enableBigRequests() (int, error) {
 	x.request(x.bigMajor, 0, nil)
-	var reply [32]byte
-	if _, err := readFull(x.conn, reply[:]); err != nil {
+	reply, err := x.readReply("BIG-REQUESTS Enable")
+	if err != nil {
 		return 0, err
-	}
-	if reply[0] != xReply {
-		return 0, fmt.Errorf("xframe: BIG-REQUESTS Enable got an error packet")
 	}
 	n := int(binary.LittleEndian.Uint32(reply[8:]))
 	if n <= 0 {

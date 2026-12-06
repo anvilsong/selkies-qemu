@@ -28,6 +28,9 @@ func TestLoadConfigDBusDefaults(t *testing.T) {
 	if cfg.HealXHCITablet {
 		t.Errorf("HealXHCITablet = true, want false by default")
 	}
+	if !cfg.DBusSharedMap {
+		t.Errorf("DBusSharedMap = false, want true by default")
+	}
 	if cfg.DisplayNum != ":99" || cfg.DisplayWidth != 1920 || cfg.DisplayHeight != 1080 || cfg.FPS != 60 {
 		t.Errorf("display = %s %dx%d@%d", cfg.DisplayNum, cfg.DisplayWidth, cfg.DisplayHeight, cfg.FPS)
 	}
@@ -111,7 +114,8 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 		"half auth user only":  {"QMP_SOCKET": "/q.sock", "SELKIES_AUTH_USER": "alice"},
 		"half auth pass only":  {"QMP_SOCKET": "/q.sock", "SELKIES_AUTH_PASSWORD": "secret"},
 		"bad log level":        {"QMP_SOCKET": "/q.sock", "LOG_LEVEL": "verbose"},
-		"bad rdp gfx mode":     {"BACKEND": "rdp", "RDP_GFX_MODE": "avc444"},
+		"bad rdp gfx mode":     {"BACKEND": "rdp", "RDP_GFX_MODE": "hevc"},
+		"bad shared map bool":  {"QMP_SOCKET": "/q.sock", "QEMU_DBUS_SHARED_MAP": "maybe"},
 	}
 	for name, env := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -119,5 +123,20 @@ func TestLoadConfigValidationErrors(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", name)
 			}
 		})
+	}
+}
+
+func TestLoadConfigRDPGFXModes(t *testing.T) {
+	for _, mode := range []string{"rfx", "avc444", "avc420", "progressive"} {
+		cfg, err := LoadConfig(envMap(map[string]string{
+			"BACKEND":      "rdp",
+			"RDP_GFX_MODE": mode,
+		}))
+		if err != nil {
+			t.Fatalf("RDP_GFX_MODE=%q failed: %v", mode, err)
+		}
+		if cfg.RDPGFXMode != mode {
+			t.Errorf("RDPGFXMode = %q, want %q", cfg.RDPGFXMode, mode)
+		}
 	}
 }

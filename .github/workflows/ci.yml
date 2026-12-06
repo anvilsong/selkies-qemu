@@ -55,22 +55,28 @@ jobs:
         run: go build -trimpath -ldflags="-s -w" -o /tmp/selkies-qemu ./cmd/selkies-qemu
 
   scripts:
-    name: Python & shell syntax checks
+    name: Shell syntax & lint checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Syntax-check shell scripts
+        run: |
+          bash -n examples/qemu-launch.sh \
+            examples/test-harness/*.sh \
+            examples/test-harness/lib/*.sh
 
-      - name: Compile-check Python scripts
-        run: python3 -m py_compile scripts/*.py
-
-      - name: Syntax-check shell examples
-        run: bash -n examples/qemu-launch.sh
+      - name: Lint shell scripts (shellcheck)
+        run: |
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck examples/qemu-launch.sh
+            shellcheck -x -P examples/test-harness \
+              examples/test-harness/*.sh \
+              examples/test-harness/lib/*.sh
+          else
+            echo "shellcheck not installed on runner; skipping lint"
+          fi
 
   docker:
     name: Docker image build

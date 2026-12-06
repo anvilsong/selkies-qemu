@@ -1,16 +1,15 @@
 # syntax=docker/dockerfile:1.7
 
 # selkies-qemu — Standalone zero-CGO Go sidecar bridging QEMU (-display dbus + QMP)
-# and FreeRDP 3.x into Selkies 2.0.
+# and FreeRDP 3.x into Selkies 2.3.0 (pure-Rust server + XLibre Xvfb).
 #
 # License hygiene:
 #   - selkies-qemu Go binary: Apache-2.0
-#   - Selkies 2.0 / pixelflux / pcmflux: MPL-2.0
+#   - Selkies 2.3.0 / pixelflux / pcmflux: MPL-2.0
 #   - FreeRDP 3.x: Apache-2.0
-#   - Base images: official public Docker Hub Debian / Go / Python images only.
+#   - Base images: official public Docker Hub Go & Debian images only (zero Python runtime).
 #
-# Platform note: the sha256-pinned pixelflux/pcmflux wheels and
-# scripts/selkies-requirements.txt target linux/amd64 (cp312 manylinux x86_64).
+# Platform note: the sha256-pinned Selkies 2.3.0 glibc bundle targets linux/amd64 (x86_64).
 
 # ---- Stage 1: build the zero-dependency Go binary ----------------------------
 FROM golang:1.26-bookworm AS go-builder
@@ -25,89 +24,56 @@ RUN go vet ./... \
  && go test -count=1 ./... \
  && GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/selkies-qemu ./cmd/selkies-qemu
 
-# ---- Stage 2: hash-locked Python runtime (pixelflux, pcmflux, selkies 2.0) ---
-# Install the sha256-pinned pixelflux and pcmflux wheels FIRST so selkies 2.0.0's
-# pixelflux~=2.1.0 and pcmflux~=2.1.0 constraints resolve to them; those wheels
-# are omitted from scripts/selkies-requirements.txt so pip never replaces them.
-FROM python:3.12-slim-bookworm AS pydeps
-RUN apt-get update \
- && apt-get install -y --no-install-recommends curl ca-certificates \
- && rm -rf /var/lib/apt/lists/* \
- && curl -sSfL -o /tmp/pixelflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl \
-      https://github.com/selkies-project/pixelflux/releases/download/d558bc9/pixelflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl \
- && echo "527703ba5c8b32ba6e15f2c3e170aa9c416879c71b2c782477f24c04ad022af4  /tmp/pixelflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl" | sha256sum -c - \
- && curl -sSfL -o /tmp/pcmflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl \
-      https://github.com/selkies-project/pcmflux/releases/download/1985efa/pcmflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl \
- && echo "057a913d536b4992f9a7f2852f37614277879cbdaa8603b5ecc8606e9f78eaec  /tmp/pcmflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl" | sha256sum -c - \
- && pip install --no-cache-dir \
-      /tmp/pixelflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl \
-      /tmp/pcmflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl \
-      python-xlib==0.33 \
- && rm -f /tmp/pixelflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl \
-          /tmp/pcmflux-2.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
-
-COPY scripts/selkies-requirements.txt /tmp/selkies-requirements.txt
-RUN pip install --no-cache-dir --require-hashes -r /tmp/selkies-requirements.txt \
- && rm -f /tmp/selkies-requirements.txt
-
-# ---- Stage 3: runtime --------------------------------------------------------
-# Debian trixie provides FreeRDP 3.x (freerdp3-x11) alongside Xvfb and
-# PulseAudio; pixelflux/pcmflux wheels bundle x264/x265/SVT-AV1/libvpx/libpulse/
-# libopus via auditwheel and only require standard X11/GBM/pixman/xkbcommon libs.
+# ---- Stage 2: runtime (Debian trixie + Selkies 2.3.0 Rust bundle + XLibre Xvfb)
+# Selkies 2.3.0 ships a self-contained glibc (>=2.17) bundle containing the pure-Rust
+# `selkies` server (with linked pixelflux 2.3.0, pcmflux 2.3.0, and embedded web UI)
+# plus the patched XLibre Xvfb exposing the `SELKIES-FRAMEBUFFER` zero-copy memfd
+# extension (with relative xkbcomp + xkeyboard-config 2.44 via /proc/self/exe).
 FROM debian:trixie-slim
 
+ARG SELKIES_VERSION=2.3.0
+ARG SELKIES_BUNDLE_SHA256=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
+
 LABEL org.opencontainers.image.title="selkies-qemu" \
-      org.opencontainers.image.description="Headless QEMU D-Bus/QMP and FreeRDP 3.x sidecar for Selkies 2.0" \
+      org.opencontainers.image.description="Headless QEMU D-Bus/QMP and FreeRDP 3.x sidecar for Selkies 2.3.0" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="https://github.com/selkies-qemu/selkies-qemu"
 
+# Debian trixie provides FreeRDP 3.x (freerdp3-x11), PulseAudio 17.0 (daemon +
+# pactl/pacat for the container-local null-sink relay), xsetroot, and xclip.
+# Debian's stock `xvfb` package is intentionally omitted so `/usr/local/bin/Xvfb`
+# resolves unambiguously to the bundled patched XLibre Xvfb.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      xvfb \
       freerdp3-x11 \
       pulseaudio \
       pulseaudio-utils \
       x11-xserver-utils \
       xclip \
       libgbm1 \
-      libpixman-1-0 \
-      libxkbcommon0 \
-      libx11-6 \
-      libxext6 \
-      libice6 \
-      libsm6 \
-      libxfixes3 \
-      libxtst6 \
       ca-certificates \
       curl \
       procps \
  && rm -rf /var/lib/apt/lists/*
 
-# Copy Python 3.12 + Selkies 2.0.0 + pixelflux + pcmflux from pydeps stage.
-COPY --from=pydeps /usr/local /usr/local
+# Download, SHA-256 verify, and install the official Selkies 2.3.0 glibc bundle.
+RUN curl -fsSL -o /tmp/selkies.tar.gz \
+      "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz" \
+ && echo "${SELKIES_BUNDLE_SHA256}  /tmp/selkies.tar.gz" | sha256sum -c - \
+ && mkdir -p /opt \
+ && tar -xzf /tmp/selkies.tar.gz -C /opt \
+ && mv "/opt/selkies-${SELKIES_VERSION}-x86_64-linux-gnu" /opt/selkies \
+ && rm -f /tmp/selkies.tar.gz \
+ && ln -sf /opt/selkies/bin/selkies /usr/local/bin/selkies \
+ && ln -sf /opt/selkies/libexec/selkies/Xvfb /usr/local/bin/Xvfb
 
-# Install the selkies-qemu Go binary and symlink xfreerdp -> xfreerdp3.
+# Install the selkies-qemu Go binary, symlink xfreerdp -> xfreerdp3, and create
+# runtime directories (/var/lib/xkb is XLibre Xvfb's compiled-keymap output dir).
 COPY --from=go-builder /out/selkies-qemu /usr/local/bin/selkies-qemu
 RUN ln -sf /usr/bin/xfreerdp3 /usr/local/bin/xfreerdp \
- && mkdir -p /var/run/pulse /run/qemu \
- && chmod 0755 /usr/local/bin/selkies-qemu /var/run/pulse /run/qemu
-
-# Optional Selkies 2.0 web-client clipboard reliability patch (set
-# --build-arg APPLY_CLIPBOARD_PATCH=0 to keep the upstream bundle untouched).
-ARG APPLY_CLIPBOARD_PATCH=1
-COPY scripts/patch_selkies_clipboard.py /tmp/patch_selkies_clipboard.py
-RUN if [ "$APPLY_CLIPBOARD_PATCH" = "1" ]; then \
-      python3 /tmp/patch_selkies_clipboard.py /usr/local/lib/python3.12/site-packages/selkies/selkies_web; \
-    fi \
- && rm -f /tmp/patch_selkies_clipboard.py
-
-# Build-time runtime verification: confirm shared libraries, Python modules,
-# and all supervised runtime binaries resolve cleanly.
-RUN ldconfig \
- && python3 -c "import pixelflux, pcmflux, selkies; print('selkies-qemu runtime deps OK')" \
- && for b in Xvfb xfreerdp3 xfreerdp pulseaudio pactl pacat xsetroot xclip selkies selkies-qemu; do \
-      command -v "$b" >/dev/null || { echo "missing binary: $b" >&2; exit 1; }; \
-    done
+ && mkdir -p /var/run/pulse /run/qemu /var/lib/xkb \
+ && chmod 0755 /usr/local/bin/selkies-qemu /var/run/pulse /run/qemu \
+ && chmod 1777 /var/lib/xkb
 
 ENV BACKEND=dbus \
     DISPLAY_NUM=:99 \
@@ -116,12 +82,26 @@ ENV BACKEND=dbus \
     FPS=60 \
     SELKIES_PORT=8080 \
     SELKIES_BIND_HOST=0.0.0.0 \
-    SELKIES_ENCODER=x264enc \
+    SELKIES_ENCODER=h264enc \
+    XKB_CONFIG_ROOT=/opt/selkies/share/selkies/xkb \
     LOG_LEVEL=info
+
+# Build-time runtime verification: confirm Selkies 2.3.0 runs, Xvfb is the
+# bundled XLibre build (with -glamor / SELKIES-FRAMEBUFFER), bundled XKB data
+# is intact, and all supervised runtime binaries resolve cleanly on PATH.
+RUN ldconfig \
+ && selkies --version \
+ && test "$(command -v Xvfb)" = "/usr/local/bin/Xvfb" \
+ && (Xvfb -help 2>&1 || true) | grep -q -- '-glamor' \
+ && test -x /opt/selkies/libexec/selkies/xkbcomp \
+ && test -f /opt/selkies/share/selkies/xkb/rules/evdev \
+ && for b in Xvfb xfreerdp3 xfreerdp pulseaudio pactl pacat xsetroot xclip selkies selkies-qemu; do \
+      command -v "$b" >/dev/null || { echo "missing binary: $b" >&2; exit 1; }; \
+    done
 
 EXPOSE 8080
 
-# Selkies 2.0 serves /api/health without requiring Basic auth.
+# Selkies 2.3.0 serves /api/health without requiring Basic auth.
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
   CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${SELKIES_PORT:-8080}/api/health >/dev/null || exit 1"]
 

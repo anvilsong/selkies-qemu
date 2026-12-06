@@ -35,6 +35,7 @@ const (
 	dbusFieldPath        = 1
 	dbusFieldInterface   = 2
 	dbusFieldMember      = 3
+	dbusFieldErrorName   = 4
 	dbusFieldReplySerial = 5
 	dbusFieldSignature   = 8
 	dbusFieldUnixFds     = 9
@@ -48,7 +49,11 @@ const (
 // (QMP greeting included, via qmpDial). A GDBus auth server blocks indefinitely
 // on an incomplete auth line, so a bounded deadline ensures a wedged handshake
 // errors out into the reconnect loop.
-var dbusAuthTimeout = 15 * time.Second
+var (
+	dbusAuthTimeout = 15 * time.Second
+	dbusKeyringWait = 2 * time.Second
+	dbusKeyringPoll = 100 * time.Millisecond
+)
 
 // dbusHeaderField is one (code, variant value) pair.
 type dbusHeaderField struct {
@@ -61,11 +66,13 @@ type dbusMessage struct {
 	typ         byte
 	serial      uint32
 	replySerial uint32
+	unixFds     uint32
 	path        string
 	iface       string
 	member      string
 	signature   string
 	body        []byte
+	fds         []int
 }
 
 // dbusConn is one authenticated p2p D-Bus connection over a Unix socket.
@@ -77,6 +84,21 @@ type dbusConn struct {
 	buf    []byte // partial message accumulation (parsed from the front)
 	rbuf   []byte // pinned 1 MiB read chunk
 	oob    []byte // pinned ancillary-data buffer
+	fds    []int  // FIFO queue of SCM_RIGHTS fds received ahead of parsed messages
+}
+
+// close closes the underlying socket and any queued unconsumed SCM_RIGHTS fds.
+func (d *dbusConn) close() {
+	if d == nil {
+		return
+	}
+	if d.c != nil {
+		_ = d.c.Close()
+	}
+	if len(d.fds) > 0 {
+		closeFDs(d.fds)
+		d.fds = nil
+	}
 }
 
 // dbusConnect runs the client half of the SASL handshake. fds negotiates
@@ -225,19 +247,22 @@ func keyringCookie(dir, context string, cookieID int) (string, error) {
 		dir = filepath.Join(home, ".dbus-keyrings")
 	}
 	path := filepath.Join(dir, context)
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(dbusKeyringWait)
 	for {
 		cookie, err := readKeyringCookie(path, cookieID)
 		if err == nil {
 			return cookie, nil
 		}
-		if !errors.Is(err, errCookieNotFound) {
+		if !errors.Is(err, errCookieNotFound) && !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
 		if time.Now().After(deadline) {
-			return "", fmt.Errorf("dbus keyring %s: cookie id %d not found after 2s (keyring not shared with the QEMU server?)", path, cookieID)
+			if errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("dbus keyring %s: not found after %v (keyring not shared with the QEMU server?): %w", path, dbusKeyringWait, err)
+			}
+			return "", fmt.Errorf("dbus keyring %s: cookie id %d not found after %v (keyring not shared with the QEMU server?)", path, cookieID, dbusKeyringWait)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(dbusKeyringPoll)
 	}
 }
 
@@ -464,8 +489,91 @@ func (d *dbusConn) replyMethodReturn(replyTo uint32, sig string, body []byte) er
 	return err
 }
 
-// readMessage reads one complete D-Bus message. Any unexpected ancillary fds
-// attached by the peer are closed immediately to prevent fd leaks.
+// replyError answers an incoming method call with a D-Bus ERROR message.
+func (d *dbusConn) replyError(replyTo uint32, errName, errMsg string) error {
+	d.serial++
+	var body bytes.Buffer
+	encBasic(&body, 's', errMsg, 0)
+	fields := []dbusHeaderField{
+		{dbusFieldErrorName, 's', errName},
+		{dbusFieldReplySerial, 'u', replyTo},
+		{dbusFieldSignature, 'g', "s"},
+	}
+	msg, err := d.marshal(dbusTypeError, d.serial, fields, body.Bytes())
+	if err != nil {
+		return err
+	}
+	_, _, err = d.c.WriteMsgUnix(msg, nil, nil)
+	return err
+}
+
+// encodeVariantStringArray encodes a D-Bus variant `v` wrapping `as` (array of
+// strings) starting at offset 0 (8-byte aligned body start).
+func encodeVariantStringArray(ifaces []string) []byte {
+	var b bytes.Buffer
+	// Variant signature 'g' = "as": len(2), 'a', 's', NUL -> 4 bytes.
+	b.WriteByte(2)
+	b.WriteString("as")
+	b.WriteByte(0)
+	var arr bytes.Buffer
+	for _, s := range ifaces {
+		encBasic(&arr, 's', s, arr.Len())
+	}
+	encBasic(&b, 'u', uint32(arr.Len()), b.Len())
+	b.Write(arr.Bytes())
+	return b.Bytes()
+}
+
+// encodeGetAllInterfacesReply encodes a D-Bus `a{sv}` body containing the
+// single entry `{"Interfaces": <as ifaces>}` (or an empty `a{sv}` when ifaces
+// is empty), aligned to D-Bus little-endian wire rules.
+func encodeGetAllInterfacesReply(ifaces []string) []byte {
+	if len(ifaces) == 0 {
+		return []byte{0, 0, 0, 0}
+	}
+	var entry bytes.Buffer
+	// Dict entry {sv} begins at absolute offset 8 (8-byte aligned).
+	encBasic(&entry, 's', "Interfaces", 0)
+	// Variant signature "as": len(2), "as", NUL.
+	entry.WriteByte(2)
+	entry.WriteString("as")
+	entry.WriteByte(0)
+	// Align 'as' array length to 4 bytes relative to entry start (8-byte aligned).
+	if pad := align(entry.Len(), 4) - entry.Len(); pad > 0 {
+		entry.Write(make([]byte, pad))
+	}
+	var arr bytes.Buffer
+	for _, s := range ifaces {
+		encBasic(&arr, 's', s, arr.Len())
+	}
+	var tmp [4]byte
+	binary.LittleEndian.PutUint32(tmp[:], uint32(arr.Len()))
+	entry.Write(tmp[:])
+	entry.Write(arr.Bytes())
+
+	// Outer a{sv}: uint32 byte length of dict entries, 4 bytes padding to align
+	// the first {sv} struct to offset 8, followed by entry bytes.
+	out := make([]byte, 8+entry.Len())
+	binary.LittleEndian.PutUint32(out[0:4], uint32(entry.Len()))
+	copy(out[8:], entry.Bytes())
+	return out
+}
+
+// parseDBusString decodes one little-endian D-Bus string starting at aligned off.
+func parseDBusString(body []byte, off int) (string, int, bool) {
+	off = align(off, 4)
+	if off+4 > len(body) {
+		return "", off, false
+	}
+	n := int(binary.LittleEndian.Uint32(body[off:]))
+	if n < 0 || off+4+n+1 > len(body) {
+		return "", off, false
+	}
+	return string(body[off+4 : off+4+n]), off + 4 + n + 1, true
+}
+
+// readMessage reads one complete D-Bus message, attaching any SCM_RIGHTS fds
+// declared by its UNIX_FDS header field to m.fds.
 func (d *dbusConn) readMessage() (*dbusMessage, error) {
 	for {
 		if len(d.buf) >= 16 {
@@ -475,7 +583,19 @@ func (d *dbusConn) readMessage() (*dbusMessage, error) {
 			if len(d.buf) >= total {
 				raw := d.buf[:total]
 				d.buf = d.buf[total:]
-				return parseMessage(raw)
+				m, err := parseMessage(raw)
+				if err != nil {
+					return nil, err
+				}
+				if m.unixFds > 0 && len(d.fds) > 0 {
+					take := int(m.unixFds)
+					if take > len(d.fds) {
+						take = len(d.fds)
+					}
+					m.fds = append([]int(nil), d.fds[:take]...)
+					d.fds = d.fds[take:]
+				}
+				return m, nil
 			}
 		}
 		chunk := d.rbuf
@@ -488,7 +608,9 @@ func (d *dbusConn) readMessage() (*dbusMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-		closeUnixRights(d.oob[:oobn])
+		if oobn > 0 {
+			d.fds = append(d.fds, parseUnixRights(d.oob[:oobn])...)
+		}
 		d.buf = append(d.buf, chunk[:n]...)
 	}
 }
@@ -535,8 +657,11 @@ func parseMessage(raw []byte) (*dbusMessage, error) {
 		case 'u':
 			v := binary.LittleEndian.Uint32(raw[off:])
 			off += 4
-			if code == dbusFieldReplySerial {
+			switch code {
+			case dbusFieldReplySerial:
 				m.replySerial = v
+			case dbusFieldUnixFds:
+				m.unixFds = v
 			}
 		case 't':
 			off += 8
@@ -552,18 +677,27 @@ func unixRights(fd uintptr) []byte {
 	return syscall.UnixRights(int(fd))
 }
 
-// closeUnixRights closes any fds received in an ancillary control message.
-func closeUnixRights(oob []byte) {
+// parseUnixRights extracts all file descriptors from an ancillary control message.
+func parseUnixRights(oob []byte) []int {
 	cmsgs, err := syscall.ParseSocketControlMessage(oob)
 	if err != nil {
-		return
+		return nil
 	}
+	var out []int
 	for _, m := range cmsgs {
 		fds, err := syscall.ParseUnixRights(&m)
 		if err != nil {
-			return
+			continue
 		}
-		for _, fd := range fds {
+		out = append(out, fds...)
+	}
+	return out
+}
+
+// closeFDs closes every valid fd in fds.
+func closeFDs(fds []int) {
+	for _, fd := range fds {
+		if fd >= 0 {
 			_ = syscall.Close(fd)
 		}
 	}

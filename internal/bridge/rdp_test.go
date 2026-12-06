@@ -61,9 +61,10 @@ func TestRDPArgsAvoidFreeRDP3Traps(t *testing.T) {
 		"/network:lan",
 		"/bpp:32",
 		"-decorations",
+		"/clipboard:direction-to:all,files-to:off",
 		"+rfx",
 		"/rfx-mode:image",
-		"/sound:sys:pulse,dev:" + pulseSinkName + ",format:1,quality:high,latency:100",
+		"/sound:sys:pulse,dev:" + pulseSinkName + ",format:1,quality:high,latency:30",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("rdp args missing %q in %q", want, joined)
@@ -88,8 +89,14 @@ func TestRDPGFXArgsModes(t *testing.T) {
 	if got := strings.Join(rdpGFXArgs(""), " "); got != "+rfx /rfx-mode:image" {
 		t.Errorf("default = %q", got)
 	}
+	if got := strings.Join(rdpGFXArgs("avc444"), " "); got != "/gfx:AVC444" {
+		t.Errorf("avc444 = %q", got)
+	}
 	if got := strings.Join(rdpGFXArgs("avc420"), " "); got != "/gfx:AVC420" {
 		t.Errorf("avc420 = %q", got)
+	}
+	if got := strings.Join(rdpGFXArgs("progressive"), " "); got != "/gfx:progressive" {
+		t.Errorf("progressive = %q", got)
 	}
 }
 

@@ -189,3 +189,65 @@ func TestXframePutRectWritesHeaderThenPixels(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestXframePutRectDrainsMappingNotify(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	x := &xframeWriter{conn: client, root: 0x4B, depth: 24, gc: 0x200001, maxReq: 1 << 16}
+
+	pixels := make([]byte, 2*2*4)
+	go func() {
+		req := make([]byte, 4+20+len(pixels)+4)
+		if _, err := io.ReadFull(server, req); err != nil {
+			return
+		}
+		// Inject unsolicited MappingNotify (34), SendEvent|MappingNotify (0x80|34),
+		// and a GenericEvent (35) with 4 extra bytes ahead of the GetInputFocus reply.
+		ev1 := make([]byte, 32)
+		ev1[0] = 34 // MappingNotify
+		ev2 := make([]byte, 32)
+		ev2[0] = 0x80 | 34 // SendEvent MappingNotify
+		ev3 := make([]byte, 36)
+		ev3[0] = xGenericEvent
+		binary.LittleEndian.PutUint32(ev3[4:], 1) // 1 * 4 = 4 extra bytes
+		reply := make([]byte, 32)
+		reply[0] = xReply
+		_, _ = server.Write(ev1)
+		_, _ = server.Write(ev2)
+		_, _ = server.Write(ev3)
+		_, _ = server.Write(reply)
+	}()
+
+	if err := x.PutRect(0, 0, 2, 2, pixels); err != nil {
+		t.Fatalf("PutRect failed after unsolicited events: %v", err)
+	}
+}
+
+func TestXframePutRectReturnsXErrorAfterEvent(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	x := &xframeWriter{conn: client, root: 0x4B, depth: 24, gc: 0x200001, maxReq: 1 << 16}
+
+	pixels := make([]byte, 2*2*4)
+	go func() {
+		req := make([]byte, 4+20+len(pixels)+4)
+		if _, err := io.ReadFull(server, req); err != nil {
+			return
+		}
+		ev := make([]byte, 32)
+		ev[0] = 34
+		errPkt := make([]byte, 32)
+		errPkt[0] = xError
+		errPkt[1] = 8 // BadMatch
+		errPkt[10] = xReqPutImage
+		_, _ = server.Write(ev)
+		_, _ = server.Write(errPkt)
+	}()
+
+	err := x.PutRect(0, 0, 2, 2, pixels)
+	if err == nil {
+		t.Fatal("expected X error, got nil")
+	}
+}

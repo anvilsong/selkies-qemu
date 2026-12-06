@@ -114,14 +114,19 @@ func rdpBaseArgs(cfg Config) []string {
 		"/network:lan",
 		"/bpp:32",
 		"-decorations",
+		"/clipboard:direction-to:all,files-to:off",
 	)
 	return args
 }
 
 func rdpGFXArgs(gfxMode string) []string {
 	switch strings.ToLower(strings.TrimSpace(gfxMode)) {
+	case "avc444":
+		return []string{"/gfx:AVC444"}
 	case "avc420":
 		return []string{"/gfx:AVC420"}
+	case "progressive":
+		return []string{"/gfx:progressive"}
 	default:
 		return []string{"+rfx", "/rfx-mode:image"}
 	}
@@ -129,7 +134,7 @@ func rdpGFXArgs(gfxMode string) []string {
 
 func rdpSoundArgs() []string {
 	return []string{
-		"/sound:sys:pulse,dev:" + pulseSinkName + ",format:1,quality:high,latency:100",
+		"/sound:sys:pulse,dev:" + pulseSinkName + ",format:1,quality:high,latency:30",
 		"/log-filters:com.freerdp.channels.rdpsnd:DEBUG",
 	}
 }

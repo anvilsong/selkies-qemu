@@ -60,7 +60,7 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	fs.IntVar(&rdpPort, "rdp-port", 0, "RDP server port (env: RDP_PORT)")
 	fs.StringVar(&rdpUser, "rdp-user", "", "RDP username (env: RDP_USER)")
 	fs.StringVar(&rdpPasswordFile, "rdp-password-file", "", "path to file containing RDP password (env: RDP_PASSWORD_FILE)")
-	fs.StringVar(&rdpGFXMode, "rdp-gfx-mode", "", "RDP graphics mode: rfx or avc420 (env: RDP_GFX_MODE)")
+	fs.StringVar(&rdpGFXMode, "rdp-gfx-mode", "", "RDP graphics mode: rfx, avc444, avc420, or progressive (env: RDP_GFX_MODE)")
 	fs.StringVar(&displayNum, "display", "", "X11 display number (env: DISPLAY_NUM)")
 	fs.IntVar(&displayWidth, "width", 0, "virtual display width (env: DISPLAY_WIDTH)")
 	fs.IntVar(&displayHeight, "height", 0, "virtual display height (env: DISPLAY_HEIGHT)")

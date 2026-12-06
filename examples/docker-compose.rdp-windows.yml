@@ -21,13 +21,15 @@ services:
     restart: unless-stopped
     devices:
       - /dev/kvm
+      - /dev/net/tun
     cap_add:
       - NET_ADMIN
     environment:
       VERSION: "11"
-      RAM_SIZE: "4G"
+      RAM_SIZE: "8G"
       CPU_CORES: "4"
       DISK_SIZE: "64G"
+      AUDIO: "Y"
       USERNAME: "${RDP_USER:-Docker}"
       # Match the password stored in examples/secrets/rdp_password (or RDP_PASSWORD).
       PASSWORD: "${RDP_PASSWORD:-change-me-windows-pw}"
@@ -54,7 +56,8 @@ services:
       RDP_PASSWORD_FILE: /run/secrets/rdp_password
       # Alternative (if not using secrets): unset RDP_PASSWORD_FILE and set RDP_PASSWORD.
       # RDP_PASSWORD: "${RDP_PASSWORD}"
-      RDP_GFX_MODE: "rfx"
+      # FreeRDP 3.x GFX mode: rfx (default), avc444, progressive, or avc420.
+      RDP_GFX_MODE: "${RDP_GFX_MODE:-rfx}"
       DISPLAY_NUM: ":99"
       DISPLAY_WIDTH: "1920"
       DISPLAY_HEIGHT: "1080"

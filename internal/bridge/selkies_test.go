@@ -50,19 +50,29 @@ func TestSelkiesEnvLockdown(t *testing.T) {
 	seen := envToMap(t, selkiesEnv(cfg, base))
 
 	for _, k := range []string{
-		"ENABLE_BASIC_AUTH", "ENABLE_RESIZE", "ENABLE_DUAL_MODE",
+		"ENABLE_BASIC_AUTH", "ENABLE_DUAL_MODE",
 		"GAMEPAD_ENABLED", "MICROPHONE_ENABLED", "WEBCAM_ENABLED", "PRINTING_ENABLED", "COMMAND_ENABLED",
 	} {
 		if got := seen["SELKIES_"+k]; got != "false|locked" {
 			t.Errorf("SELKIES_%s = %q, want false|locked", k, got)
 		}
 	}
-	if got := seen["SELKIES_MANUAL_RESOLUTION"]; got != "true|locked" {
-		t.Errorf("SELKIES_MANUAL_RESOLUTION = %q, want true|locked", got)
+	// RDP enables dynamic resize (paired with xfreerdp3 +dynamic-resolution)
+	// and strips inherited SELKIES_MANUAL_{WIDTH,HEIGHT} so selkies 2.3.0 does
+	// not lock resize off.
+	if got := seen["SELKIES_ENABLE_RESIZE"]; got != "true" {
+		t.Errorf("SELKIES_ENABLE_RESIZE = %q, want true on rdp backend", got)
+	}
+	if got := seen["SELKIES_MANUAL_RESOLUTION"]; got != "false" {
+		t.Errorf("SELKIES_MANUAL_RESOLUTION = %q, want false on rdp backend", got)
+	}
+	if _, ok := seen["SELKIES_MANUAL_WIDTH"]; ok {
+		t.Errorf("rdp backend must strip SELKIES_MANUAL_WIDTH so dynamic resize works")
+	}
+	if _, ok := seen["SELKIES_MANUAL_HEIGHT"]; ok {
+		t.Errorf("rdp backend must strip SELKIES_MANUAL_HEIGHT so dynamic resize works")
 	}
 	for k, want := range map[string]string{
-		"SELKIES_MANUAL_WIDTH":      "1920",
-		"SELKIES_MANUAL_HEIGHT":     "1080",
 		"SELKIES_MODE":              "websockets",
 		"SELKIES_FILE_TRANSFERS":    "none",
 		"SELKIES_AUDIO_DEVICE_NAME": pulseSinkName + ".monitor",
@@ -120,14 +130,49 @@ func TestSelkiesEnvDBusClipboardAndMacCmd(t *testing.T) {
 	if seen["SELKIES_ENABLE_CLIPBOARD"] != "false" || seen["SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD"] != "false|locked" {
 		t.Errorf("dbus clipboard lockdown missing: %v", seen)
 	}
+	if seen["SELKIES_ENABLE_RESIZE"] != "false|locked" || seen["SELKIES_MANUAL_RESOLUTION"] != "true|locked" {
+		t.Errorf("dbus resize lockdown missing: enable=%q manual=%q", seen["SELKIES_ENABLE_RESIZE"], seen["SELKIES_MANUAL_RESOLUTION"])
+	}
+	if seen["SELKIES_MANUAL_WIDTH"] != "1920" || seen["SELKIES_MANUAL_HEIGHT"] != "1080" {
+		t.Errorf("dbus manual resolution size = %sx%s, want 1920x1080", seen["SELKIES_MANUAL_WIDTH"], seen["SELKIES_MANUAL_HEIGHT"])
+	}
 	if seen["SELKIES_MAC_CMD_AS_CTRL"] != "false|locked" {
 		t.Errorf("SELKIES_MAC_CMD_AS_CTRL = %q, want false|locked when HealXHCITablet=true", seen["SELKIES_MAC_CMD_AS_CTRL"])
+	}
+	if seen["CAPTURE_CURSOR"] != "0" {
+		t.Errorf("CAPTURE_CURSOR = %q, want 0 by default on dbus backend", seen["CAPTURE_CURSOR"])
+	}
+
+	// Explicit caller overrides for CAPTURE_CURSOR and SELKIES_MAC_CMD_AS_CTRL
+	// (when HealXHCITablet=false, e.g. macOS with mac-tab0 already on port=4).
+	noHealCfg := Config{Backend: BackendDBus, DisplayNum: ":99", HealXHCITablet: false}
+	overrideSeen := envToMap(t, selkiesEnv(noHealCfg, []string{
+		"CAPTURE_CURSOR=1",
+		"SELKIES_MAC_CMD_AS_CTRL=false|locked",
+	}))
+	if overrideSeen["CAPTURE_CURSOR"] != "1" {
+		t.Errorf("explicit CAPTURE_CURSOR override = %q, want 1", overrideSeen["CAPTURE_CURSOR"])
+	}
+	if overrideSeen["SELKIES_MAC_CMD_AS_CTRL"] != "false|locked" {
+		t.Errorf("explicit SELKIES_MAC_CMD_AS_CTRL override = %q, want false|locked", overrideSeen["SELKIES_MAC_CMD_AS_CTRL"])
+	}
+
+	// Empty CAPTURE_CURSOR= still falls back to 0 on dbus backend.
+	emptyCursorSeen := envToMap(t, selkiesEnv(noHealCfg, []string{"CAPTURE_CURSOR="}))
+	if emptyCursorSeen["CAPTURE_CURSOR"] != "0" {
+		t.Errorf("empty CAPTURE_CURSOR = %q, want 0", emptyCursorSeen["CAPTURE_CURSOR"])
+	}
+	if _, ok := emptyCursorSeen["SELKIES_MAC_CMD_AS_CTRL"]; ok {
+		t.Errorf("HealXHCITablet=false without override should not inject SELKIES_MAC_CMD_AS_CTRL")
 	}
 
 	rdpCfg := Config{Backend: BackendRDP, DisplayNum: ":99"}
 	rdpSeen := envToMap(t, selkiesEnv(rdpCfg, nil))
 	if _, ok := rdpSeen["SELKIES_ENABLE_CLIPBOARD"]; ok {
 		t.Errorf("rdp backend must not disable clipboard")
+	}
+	if _, ok := rdpSeen["CAPTURE_CURSOR"]; ok {
+		t.Errorf("rdp backend must not force CAPTURE_CURSOR")
 	}
 }
 
@@ -162,10 +207,14 @@ func TestSelkiesLineLevel(t *testing.T) {
 func TestStreamSelkiesStderr(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	in := "INFO one\n\nWARNING two\r\nERROR three\n" + strings.Repeat("x", 200<<10) + "\n"
+	in := "INFO one\n\nWARNING two\r\nERROR three\n[X11] Reading the screen in place from the X server's shared framebuffer (1920x1080)\n" + strings.Repeat("x", 200<<10) + "\n"
 	streamSelkiesStderr(strings.NewReader(in), log)
 	out := buf.String()
-	for _, want := range []string{"level=INFO", "level=WARN", "level=ERROR", "INFO one", "WARNING two", "ERROR three"} {
+	for _, want := range []string{
+		"level=INFO", "level=WARN", "level=ERROR",
+		"INFO one", "WARNING two", "ERROR three",
+		"Reading the screen in place from the X server's shared framebuffer (1920x1080)",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log missing %q in:\n%s", want, out)
 		}

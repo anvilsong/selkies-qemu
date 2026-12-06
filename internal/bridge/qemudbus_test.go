@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"log/slog"
 	"net"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -425,4 +428,266 @@ func TestPumpInputDrivenDumpCoalesces(t *testing.T) {
 		t.Fatal("dump fired with no viewers")
 	case <-time.After(100 * time.Millisecond):
 	}
+}
+
+func TestScanoutMapAndUpdateMapOverSocketPair(t *testing.T) {
+	logBuf := newRing(8 << 10)
+	log := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	c := newQemuDBusCapture(Config{DisplayNum: ":99", PumpFile: "/dev/null", DBusSharedMap: true}, nil, log)
+	defer c.unmap()
+
+	pair, err := socketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	qemuEnd, err := unixConnFromFile(pair[0])
+	pair[0].Close()
+	if err != nil {
+		pair[1].Close()
+		t.Fatal(err)
+	}
+	defer qemuEnd.Close()
+	ourEnd, err := unixConnFromFile(pair[1])
+	pair[1].Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ourEnd.Close()
+
+	listener := &dbusConn{c: ourEnd}
+	qemu := &dbusConn{c: qemuEnd}
+
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- c.serveListener(listener)
+	}()
+
+	// 1. GetAll("org.qemu.Display1.Listener") must advertise Listener.Unix.Map.
+	if err := qemu.call("/org/qemu/Display1/Listener", "org.freedesktop.DBus.Properties", "GetAll", "s", []any{dbusListenerIface}, -1); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := qemu.readMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.typ != dbusTypeMethodReturn || reply.signature != "a{sv}" || !bytes.Contains(reply.body, []byte(dbusListenerUnixMapIface)) {
+		t.Fatalf("GetAll(Listener) reply = typ:%d sig:%q body:%q", reply.typ, reply.signature, reply.body)
+	}
+
+	// 2. GetAll("org.qemu.Display1.Listener.Unix.Map") returns empty a{sv}.
+	if err := qemu.call("/org/qemu/Display1/Listener", "org.freedesktop.DBus.Properties", "GetAll", "s", []any{dbusListenerUnixMapIface}, -1); err != nil {
+		t.Fatal(err)
+	}
+	reply, err = qemu.readMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.typ != dbusTypeMethodReturn || !bytes.Equal(reply.body, []byte{0, 0, 0, 0}) {
+		t.Fatalf("GetAll(Unix.Map) reply = typ:%d body:%x, want empty a{sv}", reply.typ, reply.body)
+	}
+
+	// 3. Create backing shm file with non-zero, non-page-aligned offset (128) and padded stride (20 for 4px width).
+	const (
+		offset = 128
+		w      = 4
+		h      = 4
+		stride = 20
+	)
+	f, err := os.CreateTemp(t.TempDir(), "qemu-map-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	backing := make([]byte, offset+h*stride)
+	// Row 0 pixel 0 = 0x11, 0x22, 0x33, 0x00; row 2 pixel 1 = 0xAA, 0xBB, 0xCC, 0x00.
+	copy(backing[offset+0*stride+0*4:], []byte{0x11, 0x22, 0x33, 0x00})
+	copy(backing[offset+2*stride+1*4:], []byte{0xAA, 0xBB, 0xCC, 0x00})
+	if _, err := f.Write(backing); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send ScanoutMap with SCM_RIGHTS fd and expect synchronous METHOD_RETURN.
+	if err := qemu.call("/org/qemu/Display1/Listener", dbusListenerUnixMapIface, "ScanoutMap",
+		"huuuuu", []any{uint32(0), uint32(offset), uint32(w), uint32(h), uint32(stride), uint32(pixmanX8R8G8B8)}, int(f.Fd())); err != nil {
+		t.Fatal(err)
+	}
+	reply, err = qemu.readMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.typ != dbusTypeMethodReturn {
+		t.Fatalf("ScanoutMap reply typ = %d, want METHOD_RETURN (body=%q)", reply.typ, reply.body)
+	}
+
+	c.mu.Lock()
+	if c.mapBuf == nil || c.fbW != w || c.fbH != h || !c.full {
+		c.mu.Unlock()
+		t.Fatalf("after ScanoutMap: mapBuf=%v fb=%dx%d full=%v", c.mapBuf != nil, c.fbW, c.fbH, c.full)
+	}
+	if !bytes.Equal(c.fb[0:4], []byte{0x11, 0x22, 0x33, 0x00}) ||
+		!bytes.Equal(c.fb[(2*w+1)*4:(2*w+2)*4], []byte{0xAA, 0xBB, 0xCC, 0x00}) {
+		c.mu.Unlock()
+		t.Fatalf("ScanoutMap pixels mismatch: fb=%x", c.fb)
+	}
+	c.full = false
+	c.dirty = c.dirty[:0]
+	c.mu.Unlock()
+
+	if !strings.Contains(logBuf.String(), "dbus capture scanout_map") {
+		t.Fatalf("expected scanout_map log line, got:\n%s", logBuf.String())
+	}
+
+	// 4. Modify backing file in place at (1,1,2,2) and send UpdateMap(1,1,2,2).
+	if _, err := f.WriteAt([]byte{0xDE, 0xAD, 0xBE, 0xEF}, offset+1*stride+1*4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{0xCA, 0xFE, 0xBA, 0xBE}, offset+2*stride+2*4); err != nil {
+		t.Fatal(err)
+	}
+	if err := qemu.call("/org/qemu/Display1/Listener", dbusListenerUnixMapIface, "UpdateMap",
+		"iiii", []any{1, 1, 2, 2}, -1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sync via a quick GetAll so we know UpdateMap has been processed.
+	if err := qemu.call("/org/qemu/Display1/Listener", "org.freedesktop.DBus.Properties", "GetAll", "s", []any{dbusListenerUnixMapIface}, -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qemu.readMessage(); err != nil {
+		t.Fatal(err)
+	}
+
+	c.mu.Lock()
+	if len(c.dirty) != 1 || c.dirty[0] != [4]int{1, 1, 2, 2} {
+		c.mu.Unlock()
+		t.Fatalf("UpdateMap dirty = %v, want [{1 1 2 2}]", c.dirty)
+	}
+	if !bytes.Equal(c.fb[(1*w+1)*4:(1*w+2)*4], []byte{0xDE, 0xAD, 0xBE, 0xEF}) ||
+		!bytes.Equal(c.fb[(2*w+2)*4:(2*w+3)*4], []byte{0xCA, 0xFE, 0xBA, 0xBE}) {
+		c.mu.Unlock()
+		t.Fatalf("UpdateMap pixels not copied from mmap: fb=%x", c.fb)
+	}
+	c.mu.Unlock()
+
+	// 5. Re-ScanoutMap replaces and unmaps the previous mmap cleanly.
+	f2, err := os.CreateTemp(t.TempDir(), "qemu-map2-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	b2 := make([]byte, 2*2*4)
+	copy(b2[0:4], []byte{0x44, 0x55, 0x66, 0x00})
+	if _, err := f2.Write(b2); err != nil {
+		t.Fatal(err)
+	}
+	if err := qemu.call("/org/qemu/Display1/Listener", dbusListenerUnixMapIface, "ScanoutMap",
+		"huuuuu", []any{uint32(0), uint32(0), uint32(2), uint32(2), uint32(8), uint32(pixmanX8R8G8B8)}, int(f2.Fd())); err != nil {
+		t.Fatal(err)
+	}
+	reply, err = qemu.readMessage()
+	if err != nil || reply.typ != dbusTypeMethodReturn {
+		t.Fatalf("second ScanoutMap reply = %+v err=%v", reply, err)
+	}
+	c.mu.Lock()
+	if c.fbW != 2 || c.fbH != 2 || !bytes.Equal(c.fb[0:4], []byte{0x44, 0x55, 0x66, 0x00}) {
+		c.mu.Unlock()
+		t.Fatalf("re-ScanoutMap state mismatch: %dx%d fb=%x", c.fbW, c.fbH, c.fb)
+	}
+	c.mu.Unlock()
+
+	// 6. Inline Scanout fallback must cleanly unmap mapBuf and apply inline pixels.
+	var scanBody bytes.Buffer
+	for _, u := range []uint32{2, 1, 8, pixmanX8R8G8B8, 8} {
+		var tmp [4]byte
+		binary.LittleEndian.PutUint32(tmp[:], u)
+		scanBody.Write(tmp[:])
+	}
+	scanBody.Write([]byte{0x77, 0x88, 0x99, 0x00, 0x10, 0x20, 0x30, 0x00})
+	msg, err := qemu.marshal(dbusTypeMethodCall, 999, []dbusHeaderField{
+		{dbusFieldPath, 'o', "/org/qemu/Display1/Listener"},
+		{dbusFieldInterface, 's', dbusListenerIface},
+		{dbusFieldMember, 's', "Scanout"},
+		{dbusFieldSignature, 'g', "uuuuay"},
+	}, scanBody.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := qemuEnd.WriteMsgUnix(msg, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := qemu.call("/org/qemu/Display1/Listener", "org.freedesktop.DBus.Properties", "GetAll", "s", []any{dbusListenerUnixMapIface}, -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qemu.readMessage(); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	if c.mapBuf != nil || c.fbW != 2 || c.fbH != 1 || !bytes.Equal(c.fb[0:4], []byte{0x77, 0x88, 0x99, 0x00}) {
+		c.mu.Unlock()
+		t.Fatalf("inline Scanout fallback mismatch: mapBuf=%v %dx%d fb=%x", c.mapBuf != nil, c.fbW, c.fbH, c.fb)
+	}
+	c.mu.Unlock()
+
+	qemuEnd.Close()
+	<-serveDone
+}
+
+func TestScanoutMapBoundsRejectionReturnsError(t *testing.T) {
+	c := newQemuDBusCapture(Config{DisplayNum: ":99", PumpFile: "/dev/null", DBusSharedMap: true}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer c.unmap()
+
+	pair, err := socketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	qemuEnd, err := unixConnFromFile(pair[0])
+	pair[0].Close()
+	if err != nil {
+		pair[1].Close()
+		t.Fatal(err)
+	}
+	defer qemuEnd.Close()
+	ourEnd, err := unixConnFromFile(pair[1])
+	pair[1].Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ourEnd.Close()
+
+	listener := &dbusConn{c: ourEnd}
+	qemu := &dbusConn{c: qemuEnd}
+
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- c.serveListener(listener) }()
+
+	// Tiny 16-byte backing file cannot satisfy a 4x4 (64-byte) scanout.
+	f, err := os.CreateTemp(t.TempDir(), "qemu-small-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(make([]byte, 16)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := qemu.call("/org/qemu/Display1/Listener", dbusListenerUnixMapIface, "ScanoutMap",
+		"huuuuu", []any{uint32(0), uint32(0), uint32(4), uint32(4), uint32(16), uint32(pixmanX8R8G8B8)}, int(f.Fd())); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := qemu.readMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.typ != dbusTypeError {
+		t.Fatalf("out-of-bounds ScanoutMap reply typ = %d, want ERROR", reply.typ)
+	}
+	c.mu.Lock()
+	if c.mapBuf != nil {
+		c.mu.Unlock()
+		t.Fatal("rejected ScanoutMap must not leave mapBuf populated")
+	}
+	c.mu.Unlock()
+
+	qemuEnd.Close()
+	<-serveDone
 }

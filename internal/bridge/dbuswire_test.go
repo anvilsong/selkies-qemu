@@ -3,6 +3,7 @@ package bridge
 import (
 	"bytes"
 	"crypto/sha1"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -342,6 +344,11 @@ func TestDBusAuthDeadlineErrors(t *testing.T) {
 }
 
 func TestKeyringCookieLookup(t *testing.T) {
+	oldWait, oldPoll := dbusKeyringWait, dbusKeyringPoll
+	dbusKeyringWait = 120 * time.Millisecond
+	dbusKeyringPoll = 20 * time.Millisecond
+	defer func() { dbusKeyringWait, dbusKeyringPoll = oldWait, oldPoll }()
+
 	dir := t.TempDir()
 	data := "3 1700000000 aaa\n" +
 		"not a cookie line with too many fields\n" +
@@ -361,8 +368,44 @@ func TestKeyringCookieLookup(t *testing.T) {
 		!strings.Contains(err.Error(), "not shared") {
 		t.Fatalf("missing id err = %v, want the not-shared hint", err)
 	}
-	if _, err := keyringCookie(filepath.Join(dir, "absent"), cookieAuthContext, 5); err == nil {
-		t.Fatal("missing keyring file must error")
+	if _, err := keyringCookie(filepath.Join(dir, "absent"), cookieAuthContext, 5); err == nil ||
+		!errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "not shared") {
+		t.Fatalf("missing keyring err = %v, want os.ErrNotExist with not-shared hint", err)
+	}
+}
+
+func TestKeyringCookieRetriesUntilFileAppears(t *testing.T) {
+	oldWait, oldPoll := dbusKeyringWait, dbusKeyringPoll
+	dbusKeyringWait = time.Second
+	dbusKeyringPoll = 20 * time.Millisecond
+	defer func() { dbusKeyringWait, dbusKeyringPoll = oldWait, oldPoll }()
+
+	keyringDir := filepath.Join(t.TempDir(), "dbus-keyrings")
+	const want = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	errCh := make(chan error, 1)
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		if err := os.MkdirAll(keyringDir, 0o700); err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- os.WriteFile(
+			filepath.Join(keyringDir, cookieAuthContext),
+			[]byte("11 1700000200 "+want+"\n"),
+			0o600,
+		)
+	}()
+
+	got, err := keyringCookie(keyringDir, cookieAuthContext, 11)
+	if werr := <-errCh; werr != nil {
+		t.Fatalf("delayed keyring write: %v", werr)
+	}
+	if err != nil {
+		t.Fatalf("keyringCookie failed on delayed file: %v", err)
+	}
+	if got != want {
+		t.Fatalf("cookie = %q, want %q", got, want)
 	}
 }
 
@@ -419,5 +462,86 @@ func TestDBusReadBufferPinnedAcrossMessages(t *testing.T) {
 	}
 	if r.oob == nil || cap(r.oob) != 64 {
 		t.Fatalf("oob buffer not pinned: cap=%d", cap(r.oob))
+	}
+}
+
+func TestEncodeGetAllInterfacesReply(t *testing.T) {
+	if got := encodeGetAllInterfacesReply(nil); !bytes.Equal(got, []byte{0, 0, 0, 0}) {
+		t.Fatalf("empty reply = %x, want 00000000", got)
+	}
+	body := encodeGetAllInterfacesReply([]string{"org.qemu.Display1.Listener.Unix.Map"})
+	// 4B outer len (64) + 4B struct align pad + 64B dict entry = 72 bytes.
+	if len(body) != 72 {
+		t.Fatalf("body len = %d, want 72", len(body))
+	}
+	if outerLen := binary.LittleEndian.Uint32(body[0:4]); outerLen != 64 {
+		t.Fatalf("outer dict len = %d, want 64", outerLen)
+	}
+	if !bytes.Equal(body[4:8], []byte{0, 0, 0, 0}) {
+		t.Fatalf("struct align pad = %x, want 00000000", body[4:8])
+	}
+	key, next, ok := parseDBusString(body, 8)
+	if !ok || key != "Interfaces" {
+		t.Fatalf("key = %q (ok=%v), want Interfaces", key, ok)
+	}
+	if body[next] != 2 || string(body[next+1:next+3]) != "as" || body[next+3] != 0 {
+		t.Fatalf("variant sig = %x, want 02 61 73 00", body[next:next+4])
+	}
+	arrOff := align(next+4, 4)
+	if arrLen := binary.LittleEndian.Uint32(body[arrOff : arrOff+4]); arrLen != 40 {
+		t.Fatalf("as byte len = %d, want 40", arrLen)
+	}
+	elem, _, ok := parseDBusString(body, arrOff+4)
+	if !ok || elem != "org.qemu.Display1.Listener.Unix.Map" {
+		t.Fatalf("elem = %q (ok=%v)", elem, ok)
+	}
+}
+
+func TestDBusReadMessageReceivesUnixFDs(t *testing.T) {
+	pair, err := socketPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair[0].Close()
+	defer pair[1].Close()
+
+	a, err := unixConnFromFile(pair[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := unixConnFromFile(pair[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	f, err := os.CreateTemp(t.TempDir(), "scanout-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write([]byte("hello-shm")); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &dbusConn{c: a}
+	if err := w.call("/org/qemu/Display1/Listener", "org.qemu.Display1.Listener.Unix.Map", "ScanoutMap",
+		"huuuuu", []any{uint32(0), uint32(0), uint32(1), uint32(1), uint32(4), uint32(pixmanX8R8G8B8)}, int(f.Fd())); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &dbusConn{c: b}
+	m, err := r.readMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFDs(m.fds)
+	if m.member != "ScanoutMap" || m.unixFds != 1 || len(m.fds) != 1 {
+		t.Fatalf("msg = member:%q unixFds:%d fds:%v", m.member, m.unixFds, m.fds)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(m.fds[0], &st); err != nil || st.Size != 9 {
+		t.Fatalf("received fd stat = size:%d err:%v, want size 9", st.Size, err)
 	}
 }

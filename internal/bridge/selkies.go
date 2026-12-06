@@ -82,10 +82,6 @@ func selkiesEnv(cfg Config, base []string) []string {
 	set := []string{
 		"DISPLAY=" + cfg.DisplayNum,
 		"PULSE_SERVER=unix:" + pulseSock,
-		"SELKIES_ENABLE_RESIZE=false|locked",
-		"SELKIES_MANUAL_RESOLUTION=true|locked",
-		"SELKIES_MANUAL_WIDTH=" + strconv.Itoa(w),
-		"SELKIES_MANUAL_HEIGHT=" + strconv.Itoa(h),
 		"SELKIES_FILE_TRANSFERS=none",
 		"SELKIES_MODE=websockets",
 		"SELKIES_ENABLE_DUAL_MODE=false|locked",
@@ -102,11 +98,32 @@ func selkiesEnv(cfg Config, base []string) []string {
 	if cfg.SelkiesBitrate != "" {
 		set = append(set, "SELKIES_VIDEO_BITRATE="+cfg.SelkiesBitrate)
 	}
+	if cfg.Backend == BackendRDP {
+		// Pair browser dynamic resize with xfreerdp3 +dynamic-resolution.
+		// Omit SELKIES_MANUAL_{WIDTH,HEIGHT} because selkies 2.3.0 treats any
+		// non-zero manual width/height as an override that locks resize off.
+		set = append(set,
+			"SELKIES_ENABLE_RESIZE=true",
+			"SELKIES_MANUAL_RESOLUTION=false",
+		)
+	} else {
+		set = append(set,
+			"SELKIES_ENABLE_RESIZE=false|locked",
+			"SELKIES_MANUAL_RESOLUTION=true|locked",
+			"SELKIES_MANUAL_WIDTH="+strconv.Itoa(w),
+			"SELKIES_MANUAL_HEIGHT="+strconv.Itoa(h),
+		)
+	}
 	if cfg.Backend == BackendDBus {
 		set = append(set,
 			"SELKIES_ENABLE_CLIPBOARD=false",
 			"SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD=false|locked",
 		)
+		if !hasNonEmptyEnv(base, "CAPTURE_CURSOR") {
+			// Guests compositing their own cursor (e.g. macOS) should not have
+			// pixelflux overlay the Xvfb cursor on top of the guest framebuffer.
+			set = append(set, "CAPTURE_CURSOR=0")
+		}
 		if cfg.HealXHCITablet {
 			// Preserve Command as Super for macOS guests instead of mapping it to Ctrl.
 			set = append(set, "SELKIES_MAC_CMD_AS_CTRL=false|locked")
@@ -118,6 +135,10 @@ func selkiesEnv(cfg Config, base []string) []string {
 		"SELKIES_BASIC_AUTH_PASSWORD":          true,
 		"SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD": true,
 		"SELKIES_MASTER_TOKEN":                 true,
+	}
+	if cfg.Backend == BackendRDP {
+		strip["SELKIES_MANUAL_WIDTH"] = true
+		strip["SELKIES_MANUAL_HEIGHT"] = true
 	}
 	if cfg.AuthEnabled() {
 		set = append(set, selkiesAuthEnv(cfg.SelkiesAuthUser, cfg.SelkiesAuthPassword)...)
@@ -136,6 +157,15 @@ func selkiesEnv(cfg Config, base []string) []string {
 		}
 	}
 	return append(env, set...)
+}
+
+func hasNonEmptyEnv(env []string, key string) bool {
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == key && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // selkiesAuthEnv arms Selkies Basic auth and explicitly pins both
@@ -190,28 +220,37 @@ func superviseSelkies(ctx context.Context, cfg Config, log *slog.Logger, afterSt
 		}
 		cmd := exec.CommandContext(ctx, bin, selkiesArgs(cfg)...)
 		cmd.Env = selkiesEnv(cfg, os.Environ())
-		stderr, err := cmd.StderrPipe()
+		// Merge stdout and stderr into one log stream: selkies 2.3.0 / pixelflux
+		// prints SELKIES-FRAMEBUFFER / XShm diagnostics to stdout while structured
+		// server logs go to stderr.
+		pr, pw, err := os.Pipe()
 		if err != nil {
-			log.Warn("selkies stderr pipe — respawning in 2s", "err", err)
+			log.Warn("selkies output pipe — respawning in 2s", "err", err)
 			if !sleepCtx(ctx, 2*time.Second) {
 				return
 			}
 			continue
 		}
+		cmd.Stdout = pw
+		cmd.Stderr = pw
 		log.Info("selkies spawn", "port", cfg.SelkiesPort, "bind", cfg.SelkiesBindHost, "display", cfg.DisplayNum)
 		if err := cmd.Start(); err != nil {
+			pw.Close()
+			pr.Close()
 			log.Warn("selkies start failed — respawning in 2s", "err", err)
 			if !sleepCtx(ctx, 2*time.Second) {
 				return
 			}
 			continue
 		}
+		pw.Close()
 		if afterStart != nil {
 			afterStart()
 		}
 		done := make(chan struct{})
 		go func() {
-			streamSelkiesStderr(stderr, selkiesLog)
+			defer pr.Close()
+			streamSelkiesStderr(pr, selkiesLog)
 			close(done)
 		}()
 		err = cmd.Wait()
