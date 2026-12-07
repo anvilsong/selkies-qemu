@@ -166,6 +166,7 @@ async fn run_session(
         cfg.display_height,
         cfg.enable_hw_cursor,
         cfg.qemu_dbus_resize,
+        cfg.enable_second_screen,
         input_tx.clone(),
         clip_tx,
     );
@@ -185,19 +186,26 @@ async fn run_session(
         .roundtrip(&mut state)
         .map_err(|e| format!("wayland toplevel configure roundtrip: {e}"))?;
 
+    // Ensure relative pointer object is created if both wl_pointer and
+    // zwp_relative_pointer_manager_v1 are now bound.
+    state.ensure_relative_pointer(&qh);
+
     // Flush any newly created pointer/keyboard/touch/data-control objects cleanly.
     conn.flush()
         .map_err(|e| format!("wayland flush after init: {e}"))?;
 
+    let (primary_w, primary_h) = state.active_surface_dimensions_for(0);
     info!(
         target: "wayland",
         socket = %cfg.wayland_socket,
-        width = state.surface_width,
-        height = state.surface_height,
-        configured = state.configured,
+        width = primary_w,
+        height = primary_h,
+        configured = state.is_primary_configured(),
         dmabuf = state.has_dmabuf(),
         fractional_scale = state.has_fractional_scale(),
         data_control = state.has_data_control(),
+        relative_pointer = state.has_relative_pointer(),
+        second_screen = cfg.enable_second_screen,
         hw_cursor = cfg.enable_hw_cursor,
         "wayland smithay connected"
     );

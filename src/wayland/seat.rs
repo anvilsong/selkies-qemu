@@ -12,14 +12,33 @@ use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
+    self, ZwpRelativePointerV1,
+};
 
 use crate::types::{InputEvent, TouchKind};
 use crate::wayland::surface::WaylandState;
 
+/// Selects the preferred relative motion delta from `zwp_relative_pointer_v1`:
+/// prefers unaccelerated counts `(dx_unaccel, dy_unaccel)` when non-zero,
+/// falling back to `(dx, dy)` otherwise.
+pub(crate) fn pick_relative_delta(
+    dx: f64,
+    dy: f64,
+    dx_unaccel: f64,
+    dy_unaccel: f64,
+) -> (f64, f64) {
+    if dx_unaccel != 0.0 || dy_unaccel != 0.0 {
+        (dx_unaccel, dy_unaccel)
+    } else {
+        (dx, dy)
+    }
+}
+
 /// Per-connection scroll & multi-touch state so high-resolution `axis_value120`,
 /// legacy `axis_discrete`, and continuous `axis` events coalesce cleanly per
 /// `wl_pointer::Event::Frame` without double-counting, and `wl_touch::Up` /
-/// `Cancel` preserve the last known coordinates for each active slot.
+/// `Cancel` preserve the last known coordinates and console for each active slot.
 #[derive(Debug, Default)]
 pub(crate) struct SeatInputState {
     v120_accum: i32,
@@ -31,7 +50,7 @@ pub(crate) struct SeatInputState {
     frame_cont_v: f64,
     frame_cont_h: f64,
     frame_has_discrete: bool,
-    touch_slots: HashMap<i32, (f64, f64)>,
+    touch_slots: HashMap<i32, (u32, f64, f64)>,
 }
 
 impl SeatInputState {
@@ -82,7 +101,7 @@ impl SeatInputState {
     }
 
     /// Flushes accumulated scroll detents at `wl_pointer::Event::Frame`.
-    pub(crate) fn take_frame_axis(&mut self) -> Option<InputEvent> {
+    pub(crate) fn take_frame_axis(&mut self, console_idx: u32) -> Option<InputEvent> {
         const CONTINUOUS_STEP: f64 = 10.0;
 
         let (v_steps, h_steps) = if self.frame_has_discrete {
@@ -110,6 +129,7 @@ impl SeatInputState {
             None
         } else {
             Some(InputEvent::PointerAxis {
+                console_idx,
                 vertical_steps: v_steps,
                 horizontal_steps: h_steps,
             })
@@ -118,14 +138,16 @@ impl SeatInputState {
 
     pub(crate) fn on_touch_down(
         &mut self,
+        console_idx: u32,
         id: i32,
         x: f64,
         y: f64,
         surface_w: u32,
         surface_h: u32,
     ) -> InputEvent {
-        self.touch_slots.insert(id, (x, y));
+        self.touch_slots.insert(id, (console_idx, x, y));
         InputEvent::Touch {
+            console_idx,
             kind: TouchKind::Begin,
             slot: id.max(0) as u64,
             x,
@@ -133,6 +155,10 @@ impl SeatInputState {
             surface_w,
             surface_h,
         }
+    }
+
+    pub(crate) fn touch_slot_console(&self, id: i32) -> u32 {
+        self.touch_slots.get(&id).map(|(c, _, _)| *c).unwrap_or(0)
     }
 
     pub(crate) fn on_touch_motion(
@@ -143,8 +169,10 @@ impl SeatInputState {
         surface_w: u32,
         surface_h: u32,
     ) -> InputEvent {
-        self.touch_slots.insert(id, (x, y));
+        let console_idx = self.touch_slot_console(id);
+        self.touch_slots.insert(id, (console_idx, x, y));
         InputEvent::Touch {
+            console_idx,
             kind: TouchKind::Update,
             slot: id.max(0) as u64,
             x,
@@ -155,8 +183,9 @@ impl SeatInputState {
     }
 
     pub(crate) fn on_touch_up(&mut self, id: i32, surface_w: u32, surface_h: u32) -> InputEvent {
-        let (x, y) = self.touch_slots.remove(&id).unwrap_or((0.0, 0.0));
+        let (console_idx, x, y) = self.touch_slots.remove(&id).unwrap_or((0, 0.0, 0.0));
         InputEvent::Touch {
+            console_idx,
             kind: TouchKind::End,
             slot: id.max(0) as u64,
             x,
@@ -166,18 +195,25 @@ impl SeatInputState {
         }
     }
 
-    pub(crate) fn on_touch_cancel(&mut self, surface_w: u32, surface_h: u32) -> Vec<InputEvent> {
-        let mut slots: Vec<(i32, (f64, f64))> = self.touch_slots.drain().collect();
+    pub(crate) fn on_touch_cancel<F>(&mut self, dims_for: F) -> Vec<InputEvent>
+    where
+        F: Fn(u32) -> (u32, u32),
+    {
+        let mut slots: Vec<(i32, (u32, f64, f64))> = self.touch_slots.drain().collect();
         slots.sort_by_key(|(id, _)| *id);
         slots
             .into_iter()
-            .map(|(id, (x, y))| InputEvent::Touch {
-                kind: TouchKind::Cancel,
-                slot: id.max(0) as u64,
-                x,
-                y,
-                surface_w,
-                surface_h,
+            .map(|(id, (console_idx, x, y))| {
+                let (surface_w, surface_h) = dims_for(console_idx);
+                InputEvent::Touch {
+                    console_idx,
+                    kind: TouchKind::Cancel,
+                    slot: id.max(0) as u64,
+                    x,
+                    y,
+                    surface_w,
+                    surface_h,
+                }
             })
             .collect()
     }
@@ -211,7 +247,11 @@ impl Dispatch<WlSeat, ()> for WaylandState {
             let has_pointer = caps.contains(wl_seat::Capability::Pointer);
             if has_pointer && state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
+                state.ensure_relative_pointer(qh);
             } else if !has_pointer && let Some(ptr) = state.pointer.take() {
+                if let Some(rp) = state.relative_pointer.take() {
+                    rp.destroy();
+                }
                 ptr.release();
                 state.pointer_enter_serial = None;
             }
@@ -227,8 +267,12 @@ impl Dispatch<WlSeat, ()> for WaylandState {
             if has_touch && state.touch.is_none() {
                 state.touch = Some(seat.get_touch(qh, ()));
             } else if !has_touch && let Some(touch) = state.touch.take() {
-                let (surface_w, surface_h) = state.active_surface_dimensions();
-                for ev in state.seat_state.on_touch_cancel(surface_w, surface_h) {
+                let d0 = state.active_surface_dimensions_for(0);
+                let d1 = state.active_surface_dimensions_for(1);
+                let cancelled = state
+                    .seat_state
+                    .on_touch_cancel(|idx| if idx == 1 { d1 } else { d0 });
+                for ev in cancelled {
                     state.emit_input(ev);
                 }
                 touch.release();
@@ -288,14 +332,17 @@ impl Dispatch<WlPointer, ()> for WaylandState {
         match event {
             wl_pointer::Event::Enter {
                 serial,
+                surface,
                 surface_x,
                 surface_y,
-                ..
             } => {
+                let console_idx = state.surface_console_idx(&surface);
+                state.focused_pointer_console = console_idx;
                 state.pointer_enter_serial = Some(serial);
                 state.apply_cursor();
-                let (surface_w, surface_h) = state.active_surface_dimensions();
+                let (surface_w, surface_h) = state.active_surface_dimensions_for(console_idx);
                 state.emit_input(InputEvent::PointerMotionAbs {
+                    console_idx,
                     x: surface_x,
                     y: surface_y,
                     surface_w,
@@ -307,8 +354,10 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 surface_y,
                 ..
             } => {
-                let (surface_w, surface_h) = state.active_surface_dimensions();
+                let console_idx = state.focused_pointer_console;
+                let (surface_w, surface_h) = state.active_surface_dimensions_for(console_idx);
                 state.emit_input(InputEvent::PointerMotionAbs {
+                    console_idx,
                     x: surface_x,
                     y: surface_y,
                     surface_w,
@@ -326,6 +375,7 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     _ => return,
                 };
                 state.emit_input(InputEvent::PointerButton {
+                    console_idx: state.focused_pointer_console,
                     linux_button: button,
                     pressed,
                 });
@@ -350,7 +400,8 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 state.seat_state.on_axis_continuous(axis, value);
             }
             wl_pointer::Event::Frame => {
-                if let Some(ev) = state.seat_state.take_frame_axis() {
+                let console_idx = state.focused_pointer_console;
+                if let Some(ev) = state.seat_state.take_frame_axis(console_idx) {
                     state.emit_input(ev);
                 }
             }
@@ -360,6 +411,35 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 state.emit_input(InputEvent::ReleaseAll);
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpRelativePointerV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion {
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+            ..
+        } = event
+        {
+            let (rx, ry) = pick_relative_delta(dx, dy, dx_unaccel, dy_unaccel);
+            if rx != 0.0 || ry != 0.0 {
+                state.emit_input(InputEvent::PointerMotionRel {
+                    console_idx: state.focused_pointer_console,
+                    dx: rx,
+                    dy: ry,
+                });
+            }
         }
     }
 }
@@ -374,28 +454,38 @@ impl Dispatch<WlTouch, ()> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_touch::Event::Down { id, x, y, .. } => {
-                let (surface_w, surface_h) = state.active_surface_dimensions();
-                let ev = state
-                    .seat_state
-                    .on_touch_down(id, x, y, surface_w, surface_h);
+            wl_touch::Event::Down {
+                id, surface, x, y, ..
+            } => {
+                let console_idx = state.surface_console_idx(&surface);
+                let (surface_w, surface_h) = state.active_surface_dimensions_for(console_idx);
+                let ev =
+                    state
+                        .seat_state
+                        .on_touch_down(console_idx, id, x, y, surface_w, surface_h);
                 state.emit_input(ev);
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
-                let (surface_w, surface_h) = state.active_surface_dimensions();
+                let console_idx = state.seat_state.touch_slot_console(id);
+                let (surface_w, surface_h) = state.active_surface_dimensions_for(console_idx);
                 let ev = state
                     .seat_state
                     .on_touch_motion(id, x, y, surface_w, surface_h);
                 state.emit_input(ev);
             }
             wl_touch::Event::Up { id, .. } => {
-                let (surface_w, surface_h) = state.active_surface_dimensions();
+                let console_idx = state.seat_state.touch_slot_console(id);
+                let (surface_w, surface_h) = state.active_surface_dimensions_for(console_idx);
                 let ev = state.seat_state.on_touch_up(id, surface_w, surface_h);
                 state.emit_input(ev);
             }
             wl_touch::Event::Cancel => {
-                let (surface_w, surface_h) = state.active_surface_dimensions();
-                for ev in state.seat_state.on_touch_cancel(surface_w, surface_h) {
+                let d0 = state.active_surface_dimensions_for(0);
+                let d1 = state.active_surface_dimensions_for(1);
+                let cancelled = state
+                    .seat_state
+                    .on_touch_cancel(|idx| if idx == 1 { d1 } else { d0 });
+                for ev in cancelled {
                     state.emit_input(ev);
                 }
             }
@@ -416,8 +506,9 @@ mod tests {
         // Smithay also emits continuous Axis in the same frame; must not double-count.
         s.on_axis_continuous(wl_pointer::Axis::VerticalScroll, -15.0);
         assert_eq!(
-            s.take_frame_axis(),
+            s.take_frame_axis(0),
             Some(InputEvent::PointerAxis {
+                console_idx: 0,
                 vertical_steps: 1,
                 horizontal_steps: 0,
             })
@@ -426,8 +517,9 @@ mod tests {
         // Positive vertical = wheel down => vertical_steps = -2.
         s.on_axis_value120(wl_pointer::Axis::VerticalScroll, 240);
         assert_eq!(
-            s.take_frame_axis(),
+            s.take_frame_axis(1),
             Some(InputEvent::PointerAxis {
+                console_idx: 1,
                 vertical_steps: -2,
                 horizontal_steps: 0,
             })
@@ -438,11 +530,12 @@ mod tests {
     fn v120_accumulates_fractional_detents_across_frames() {
         let mut s = SeatInputState::default();
         s.on_axis_value120(wl_pointer::Axis::VerticalScroll, -60);
-        assert_eq!(s.take_frame_axis(), None);
+        assert_eq!(s.take_frame_axis(0), None);
         s.on_axis_value120(wl_pointer::Axis::VerticalScroll, -60);
         assert_eq!(
-            s.take_frame_axis(),
+            s.take_frame_axis(0),
             Some(InputEvent::PointerAxis {
+                console_idx: 0,
                 vertical_steps: 1,
                 horizontal_steps: 0,
             })
@@ -455,8 +548,9 @@ mod tests {
         s.on_axis_continuous(wl_pointer::Axis::VerticalScroll, 15.0);
         s.on_axis_continuous(wl_pointer::Axis::HorizontalScroll, 10.0);
         assert_eq!(
-            s.take_frame_axis(),
+            s.take_frame_axis(0),
             Some(InputEvent::PointerAxis {
+                console_idx: 0,
                 vertical_steps: -1,
                 horizontal_steps: 1,
             })
@@ -467,8 +561,9 @@ mod tests {
     fn touch_tracks_per_slot_coords_for_up_and_cancel() {
         let mut s = SeatInputState::default();
         assert_eq!(
-            s.on_touch_down(0, 100.5, 200.5, 1920, 1080),
+            s.on_touch_down(0, 0, 100.5, 200.5, 1920, 1080),
             InputEvent::Touch {
+                console_idx: 0,
                 kind: TouchKind::Begin,
                 slot: 0,
                 x: 100.5,
@@ -480,6 +575,7 @@ mod tests {
         assert_eq!(
             s.on_touch_motion(0, 150.0, 250.0, 1920, 1080),
             InputEvent::Touch {
+                console_idx: 0,
                 kind: TouchKind::Update,
                 slot: 0,
                 x: 150.0,
@@ -489,20 +585,22 @@ mod tests {
             }
         );
         assert_eq!(
-            s.on_touch_down(1, 500.0, 600.0, 1920, 1080),
+            s.on_touch_down(1, 1, 500.0, 600.0, 1280, 720),
             InputEvent::Touch {
+                console_idx: 1,
                 kind: TouchKind::Begin,
                 slot: 1,
                 x: 500.0,
                 y: 600.0,
-                surface_w: 1920,
-                surface_h: 1080,
+                surface_w: 1280,
+                surface_h: 720,
             }
         );
-        // Up remembers last Motion coordinates for slot 0.
+        // Up remembers last Motion coordinates and console for slot 0.
         assert_eq!(
             s.on_touch_up(0, 1920, 1080),
             InputEvent::Touch {
+                console_idx: 0,
                 kind: TouchKind::End,
                 slot: 0,
                 x: 150.0,
@@ -511,17 +609,25 @@ mod tests {
                 surface_h: 1080,
             }
         );
-        // Cancel drains remaining active slot 1.
+        // Cancel drains remaining active slot 1 with console 1's dimensions.
         assert_eq!(
-            s.on_touch_cancel(1920, 1080),
+            s.on_touch_cancel(|idx| if idx == 1 { (1280, 720) } else { (1920, 1080) }),
             vec![InputEvent::Touch {
+                console_idx: 1,
                 kind: TouchKind::Cancel,
                 slot: 1,
                 x: 500.0,
                 y: 600.0,
-                surface_w: 1920,
-                surface_h: 1080,
+                surface_w: 1280,
+                surface_h: 720,
             }]
         );
+    }
+
+    #[test]
+    fn picks_unaccelerated_relative_delta_with_fallback() {
+        assert_eq!(pick_relative_delta(2.0, 3.0, 5.5, -4.25), (5.5, -4.25));
+        assert_eq!(pick_relative_delta(2.0, -3.0, 0.0, 0.0), (2.0, -3.0));
+        assert_eq!(pick_relative_delta(0.0, 0.0, 0.0, 0.0), (0.0, 0.0));
     }
 }

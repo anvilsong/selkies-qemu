@@ -365,15 +365,6 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
             cfg.wayland_runtime_dir.clone(),
         ));
         set.push(("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS".into(), "true".into()));
-        if cfg.gamepad_slots >= 2 {
-            set.push(("SELKIES_ENABLE_PLAYER2".into(), "true".into()));
-        }
-        if cfg.gamepad_slots >= 3 {
-            set.push(("SELKIES_ENABLE_PLAYER3".into(), "true".into()));
-        }
-        if cfg.gamepad_slots >= 4 {
-            set.push(("SELKIES_ENABLE_PLAYER4".into(), "true".into()));
-        }
     } else {
         set.push(("SELKIES_GAMEPAD_ENABLED".into(), "false|locked".into()));
         set.push((
@@ -381,6 +372,40 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
             "false|locked".into(),
         ));
     }
+
+    // Selkies 2.3.0 defaults `enable_player{2,3,4}` to `True`, which allows
+    // `?role=viewer&slot=2..4` connections even when gamepads are disabled or
+    // single-slot. Lock every unused player slot explicitly.
+    for (slot_min, key) in [
+        (2u8, "SELKIES_ENABLE_PLAYER2"),
+        (3u8, "SELKIES_ENABLE_PLAYER3"),
+        (4u8, "SELKIES_ENABLE_PLAYER4"),
+    ] {
+        set.push((
+            key.into(),
+            opt_in_bool_env(
+                cfg.enable_gamepad && cfg.backend == Backend::DBus && cfg.gamepad_slots >= slot_min,
+            ),
+        ));
+    }
+
+    // Lock binary/image clipboard off on BOTH backends:
+    // - BACKEND=dbus: QEMU `ui/dbus-clipboard.c` strictly supports `QEMU_CLIPBOARD_TYPE_TEXT` only.
+    // - BACKEND=rdp: Debian `freerdp3-x11` (3.15.0) is built with `WITH_LODEPNG=OFF` /
+    //   `WITH_CAIRO=OFF` and skips X11 `image/png` as `[NOT SUPPORTED]` over CLIPRDR.
+    // Bidirectional UTF-8 text clipboard remains fully enabled where supported.
+    set.push((
+        "SELKIES_ENABLE_BINARY_CLIPBOARD".into(),
+        "false|locked".into(),
+    ));
+
+    // Lock `Add Screen +` (`second_screen`) off unless native QEMU dual-console
+    // (`ENABLE_SECOND_SCREEN=1` on `BACKEND=dbus`) is opted in so single-console
+    // and RDP sessions never spawn a blank secondary output.
+    set.push((
+        "SELKIES_SECOND_SCREEN".into(),
+        opt_in_bool_env(cfg.backend == Backend::DBus && cfg.enable_second_screen),
+    ));
 
     if cfg.file_transfers.is_enabled() {
         set.push((
@@ -465,6 +490,10 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
             // cursor into the scanout, so suppress cursor capture to avoid doubles.
             let capture = if cfg.enable_hw_cursor { "1" } else { "0" };
             set.push(("CAPTURE_CURSOR".into(), capture.into()));
+        }
+        if !cfg.enable_hw_cursor {
+            // Cursor is baked into the guest scanout; CSS browser cursors are inert.
+            set.push(("SELKIES_USE_BROWSER_CURSORS".into(), "false|locked".into()));
         }
         if cfg.heal_xhci_tablet {
             set.push(("SELKIES_MAC_CMD_AS_CTRL".into(), "false|locked".into()));
@@ -1440,13 +1469,35 @@ mod tests {
             dbus_env.get("SELKIES_ENABLE_PLAYER3").map(String::as_str),
             Some("true")
         );
-        assert!(!dbus_env.contains_key("SELKIES_ENABLE_PLAYER4"));
+        assert_eq!(
+            dbus_env.get("SELKIES_ENABLE_PLAYER4").map(String::as_str),
+            Some("false|locked")
+        );
 
-        // On BACKEND=rdp, gamepad MUST stay locked off even if ENABLE_GAMEPAD=1.
+        // Single-slot gamepad MUST lock player 2..4 off so `?role=viewer&slot=2` is rejected.
+        let single_slot = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("ENABLE_GAMEPAD", "1"),
+            ("GAMEPAD_SLOTS", "1"),
+        ]);
+        let single_env = env_map(&selkies_env(&single_slot, &[]));
+        for key in [
+            "SELKIES_ENABLE_PLAYER2",
+            "SELKIES_ENABLE_PLAYER3",
+            "SELKIES_ENABLE_PLAYER4",
+        ] {
+            assert_eq!(
+                single_env.get(key).map(String::as_str),
+                Some("false|locked")
+            );
+        }
+
+        // On BACKEND=rdp, gamepad AND player2..4 MUST stay locked off even if ENABLE_GAMEPAD=1.
         let rdp_cfg = load_cfg(&[
             ("BACKEND", "rdp"),
             ("RDP_HOST", "vm-win"),
             ("ENABLE_GAMEPAD", "1"),
+            ("GAMEPAD_SLOTS", "4"),
         ]);
         let rdp_env = env_map(&selkies_env(&rdp_cfg, &[]));
         assert_eq!(
@@ -1459,6 +1510,83 @@ mod tests {
                 .map(String::as_str),
             Some("false|locked")
         );
+        for key in [
+            "SELKIES_ENABLE_PLAYER2",
+            "SELKIES_ENABLE_PLAYER3",
+            "SELKIES_ENABLE_PLAYER4",
+        ] {
+            assert_eq!(rdp_env.get(key).map(String::as_str), Some("false|locked"));
+        }
+    }
+
+    #[test]
+    fn p0_p1_truth_and_security_locks_on_dbus_and_rdp() {
+        // Default D-Bus (e.g. macOS vmware_vga: single console, no hw cursor, no gamepad).
+        let mac_cfg = load_cfg(&[("QMP_SOCKET", "/run/shm/qmp.sock")]);
+        let mac_env = env_map(&selkies_env(&mac_cfg, &[]));
+        assert_eq!(
+            mac_env.get("SELKIES_SECOND_SCREEN").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            mac_env
+                .get("SELKIES_ENABLE_BINARY_CLIPBOARD")
+                .map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            mac_env
+                .get("SELKIES_USE_BROWSER_CURSORS")
+                .map(String::as_str),
+            Some("false|locked")
+        );
+        for key in [
+            "SELKIES_ENABLE_PLAYER2",
+            "SELKIES_ENABLE_PLAYER3",
+            "SELKIES_ENABLE_PLAYER4",
+        ] {
+            assert_eq!(mac_env.get(key).map(String::as_str), Some("false|locked"));
+        }
+
+        // D-Bus with QEMU_HW_CURSOR=1 + ENABLE_SECOND_SCREEN=1 unlocks both cleanly,
+        // while keeping binary clipboard locked off (QEMU dbus-clipboard is text-only).
+        let dual_cfg = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("QEMU_HW_CURSOR", "1"),
+            ("ENABLE_SECOND_SCREEN", "1"),
+        ]);
+        let dual_env = env_map(&selkies_env(&dual_cfg, &[]));
+        assert_eq!(
+            dual_env.get("SELKIES_SECOND_SCREEN").map(String::as_str),
+            Some("true")
+        );
+        assert!(!dual_env.contains_key("SELKIES_USE_BROWSER_CURSORS"));
+        assert_eq!(
+            dual_env
+                .get("SELKIES_ENABLE_BINARY_CLIPBOARD")
+                .map(String::as_str),
+            Some("false|locked")
+        );
+
+        // RDP locks second_screen (even if ENABLE_SECOND_SCREEN=1) and locks binary
+        // clipboard (Debian freerdp3-x11 skips image/png), while keeping CSS cursors unlocked.
+        let rdp_cfg = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("ENABLE_SECOND_SCREEN", "1"),
+        ]);
+        let rdp_env = env_map(&selkies_env(&rdp_cfg, &[]));
+        assert_eq!(
+            rdp_env.get("SELKIES_SECOND_SCREEN").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            rdp_env
+                .get("SELKIES_ENABLE_BINARY_CLIPBOARD")
+                .map(String::as_str),
+            Some("false|locked")
+        );
+        assert!(!rdp_env.contains_key("SELKIES_USE_BROWSER_CURSORS"));
     }
 
     #[test]

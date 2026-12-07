@@ -47,6 +47,8 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
     self, ZwpLinuxDmabufV1,
 };
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
@@ -208,6 +210,58 @@ impl ActiveBuffer {
     }
 }
 
+/// Per-output Wayland toplevel surface & framebuffer state (`console_idx = 0`
+/// primary, `console_idx = 1` optional secondary monitor for `Add Screen +`).
+pub(crate) struct DisplaySurface {
+    pub(crate) surface: WlSurface,
+    pub(crate) xdg_surface: XdgSurface,
+    pub(crate) xdg_toplevel: XdgToplevel,
+    pub(crate) fractional_scale: Option<WpFractionalScaleV1>,
+    pub(crate) configured: bool,
+    pub(crate) surface_width: u32,
+    pub(crate) surface_height: u32,
+    pub(crate) pending_width: u32,
+    pub(crate) pending_height: u32,
+    pub(crate) scale_120: u32,
+    pub(crate) last_requested_resize: Option<(u32, u32, u32)>,
+    pub(crate) needs_commit_on_configure: bool,
+    active_buffer: Option<ActiveBuffer>,
+}
+
+impl DisplaySurface {
+    fn dimensions(&self) -> (u32, u32) {
+        self.active_buffer
+            .as_ref()
+            .map(ActiveBuffer::dimensions)
+            .unwrap_or((self.surface_width, self.surface_height))
+    }
+
+    fn commit_active_buffer(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        if !self.configured {
+            self.needs_commit_on_configure = true;
+            return;
+        }
+        let Some(ref active) = self.active_buffer else {
+            return;
+        };
+        self.surface.attach(Some(active.wl_buffer()), 0, 0);
+        self.surface.damage_buffer(x, y, width, height);
+        self.surface.commit();
+    }
+
+    fn destroy(mut self) {
+        if let Some(old) = self.active_buffer.take() {
+            old.destroy();
+        }
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        self.xdg_toplevel.destroy();
+        self.xdg_surface.destroy();
+        self.surface.destroy();
+    }
+}
+
 /// Complete client state for a single Wayland connection to Selkies Smithay.
 pub(crate) struct WaylandState {
     // Required Wayland globals.
@@ -215,33 +269,26 @@ pub(crate) struct WaylandState {
     pub(crate) shm: Option<WlShm>,
     pub(crate) wm_base: Option<XdgWmBase>,
     pub(crate) seat: Option<WlSeat>,
-    pub(crate) output: Option<WlOutput>,
+    pub(crate) outputs: Vec<(u32, WlOutput)>,
 
     // Optional Wayland globals.
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
     pub(crate) fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     pub(crate) data_control_mgr: Option<ExtDataControlManagerV1>,
+    pub(crate) relative_pointer_mgr: Option<ZwpRelativePointerManagerV1>,
 
-    // Primary toplevel surface & shell objects.
-    pub(crate) surface: Option<WlSurface>,
-    pub(crate) xdg_surface: Option<XdgSurface>,
-    pub(crate) xdg_toplevel: Option<XdgToplevel>,
-    pub(crate) fractional_scale: Option<WpFractionalScaleV1>,
+    // Primary (`Console_0`) and optional dynamic secondary (`Console_1`) toplevels.
+    pub(crate) primary: Option<DisplaySurface>,
+    pub(crate) secondary: Option<DisplaySurface>,
+    secondary_output_name: Option<u32>,
+    pending_secondary_buffer: Option<ActiveBuffer>,
 
-    // Geometry & configure state.
-    pub(crate) configured: bool,
+    // Initial dimensions, resize & multi-monitor toggles.
+    initial_width: u32,
+    initial_height: u32,
     pub(crate) closed: bool,
-    pub(crate) surface_width: u32,
-    pub(crate) surface_height: u32,
-    pub(crate) pending_width: u32,
-    pub(crate) pending_height: u32,
-    pub(crate) scale_120: u32,
     pub(crate) enable_resize: bool,
-    last_requested_resize: Option<(u32, u32, u32)>,
-    needs_commit_on_configure: bool,
-
-    // Active framebuffer.
-    active_buffer: Option<ActiveBuffer>,
+    pub(crate) enable_second_screen: bool,
     dmabuf_warned: bool,
 
     // Hardware cursor state.
@@ -251,9 +298,11 @@ pub(crate) struct WaylandState {
     cursor_hotspot: (i32, i32),
     cursor_visible: bool,
     pub(crate) pointer_enter_serial: Option<u32>,
+    pub(crate) focused_pointer_console: u32,
 
     // Seat input devices & channel (dispatched in seat.rs).
     pub(crate) pointer: Option<WlPointer>,
+    pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
     pub(crate) keyboard: Option<WlKeyboard>,
     pub(crate) touch: Option<WlTouch>,
     pub(crate) input_tx: mpsc::Sender<InputEvent>,
@@ -273,6 +322,7 @@ impl WaylandState {
         initial_height: u32,
         enable_hw_cursor: bool,
         enable_resize: bool,
+        enable_second_screen: bool,
         input_tx: mpsc::Sender<InputEvent>,
         clipboard_tx: Option<mpsc::Sender<ClipboardEvent>>,
     ) -> Self {
@@ -281,25 +331,20 @@ impl WaylandState {
             shm: None,
             wm_base: None,
             seat: None,
-            output: None,
+            outputs: Vec::new(),
             dmabuf: None,
             fractional_scale_mgr: None,
             data_control_mgr: None,
-            surface: None,
-            xdg_surface: None,
-            xdg_toplevel: None,
-            fractional_scale: None,
-            configured: false,
+            relative_pointer_mgr: None,
+            primary: None,
+            secondary: None,
+            secondary_output_name: None,
+            pending_secondary_buffer: None,
+            initial_width,
+            initial_height,
             closed: false,
-            surface_width: initial_width,
-            surface_height: initial_height,
-            pending_width: initial_width,
-            pending_height: initial_height,
-            scale_120: 120,
             enable_resize,
-            last_requested_resize: None,
-            needs_commit_on_configure: false,
-            active_buffer: None,
+            enable_second_screen,
             dmabuf_warned: false,
             enable_hw_cursor,
             cursor_surface: None,
@@ -307,7 +352,9 @@ impl WaylandState {
             cursor_hotspot: (0, 0),
             cursor_visible: false,
             pointer_enter_serial: None,
+            focused_pointer_console: 0,
             pointer: None,
+            relative_pointer: None,
             keyboard: None,
             touch: None,
             input_tx,
@@ -332,15 +379,58 @@ impl WaylandState {
         self.data_control_device.is_some()
     }
 
-    /// Returns the dimensions of the currently attached Wayland surface buffer
-    /// (falling back to configured surface dimensions before first scanout) so
-    /// pointer and touch coordinates remain pixel-exact even mid-resize or when
-    /// `virtio-gpu` rounds odd widths.
-    pub(crate) fn active_surface_dimensions(&self) -> (u32, u32) {
-        self.active_buffer
+    pub(crate) fn has_relative_pointer(&self) -> bool {
+        self.relative_pointer.is_some()
+    }
+
+    pub(crate) fn is_primary_configured(&self) -> bool {
+        self.primary.as_ref().is_some_and(|s| s.configured)
+    }
+
+    pub(crate) fn surface_mut(&mut self, console_idx: u32) -> Option<&mut DisplaySurface> {
+        match console_idx {
+            0 => self.primary.as_mut(),
+            1 => self.secondary.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Maps a Wayland `wl_surface` received on pointer/touch enter/down to its
+    /// QEMU console index (`0` = primary, `1` = secondary).
+    pub(crate) fn surface_console_idx(&self, surface: &WlSurface) -> u32 {
+        if self
+            .secondary
             .as_ref()
-            .map(ActiveBuffer::dimensions)
-            .unwrap_or((self.surface_width, self.surface_height))
+            .is_some_and(|s| s.surface.id() == surface.id())
+        {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Returns the dimensions of the currently attached Wayland surface buffer
+    /// for `console_idx` (falling back to configured surface dimensions before
+    /// first scanout) so pointer and touch coordinates remain pixel-exact even
+    /// mid-resize or when `virtio-gpu` rounds odd widths.
+    pub(crate) fn active_surface_dimensions_for(&self, console_idx: u32) -> (u32, u32) {
+        let surf = match console_idx {
+            1 => self.secondary.as_ref(),
+            _ => self.primary.as_ref(),
+        };
+        surf.map(DisplaySurface::dimensions)
+            .unwrap_or((self.initial_width, self.initial_height))
+    }
+
+    /// Binds `zwp_relative_pointer_v1` once both `wl_pointer` and
+    /// `zwp_relative_pointer_manager_v1` are available.
+    pub(crate) fn ensure_relative_pointer(&mut self, qh: &QueueHandle<Self>) {
+        if self.relative_pointer.is_none()
+            && let (Some(mgr), Some(ptr)) =
+                (self.relative_pointer_mgr.as_ref(), self.pointer.as_ref())
+        {
+            self.relative_pointer = Some(mgr.get_relative_pointer(ptr, qh, ()));
+        }
     }
 
     pub(crate) fn init_toplevel(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
@@ -357,14 +447,15 @@ impl WaylandState {
             .ok_or_else(|| "wayland compositor did not advertise xdg_wm_base".to_string())?;
 
         let surface = compositor.create_surface(qh, ());
-        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, ());
-        let xdg_toplevel = xdg_surface.get_toplevel(qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, 0u32);
+        let xdg_toplevel = xdg_surface.get_toplevel(qh, 0u32);
         xdg_toplevel.set_title("selkies-qemu".to_string());
         xdg_toplevel.set_app_id("selkies-qemu".to_string());
 
-        if let Some(ref mgr) = self.fractional_scale_mgr {
-            self.fractional_scale = Some(mgr.get_fractional_scale(&surface, qh, ()));
-        }
+        let fractional_scale = self
+            .fractional_scale_mgr
+            .as_ref()
+            .map(|mgr| mgr.get_fractional_scale(&surface, qh, 0u32));
 
         if self.clipboard_tx.is_some()
             && let (Some(mgr), Some(seat)) = (self.data_control_mgr.as_ref(), self.seat.as_ref())
@@ -375,10 +466,103 @@ impl WaylandState {
         // Initial bufferless commit triggers the compositor's xdg_surface::configure.
         surface.commit();
 
-        self.surface = Some(surface);
-        self.xdg_surface = Some(xdg_surface);
-        self.xdg_toplevel = Some(xdg_toplevel);
+        self.primary = Some(DisplaySurface {
+            surface,
+            xdg_surface,
+            xdg_toplevel,
+            fractional_scale,
+            configured: false,
+            surface_width: self.initial_width,
+            surface_height: self.initial_height,
+            pending_width: self.initial_width,
+            pending_height: self.initial_height,
+            scale_120: 120,
+            last_requested_resize: None,
+            needs_commit_on_configure: false,
+            active_buffer: None,
+        });
+
+        // If a 2nd wl_output was already advertised on connect and multi-monitor
+        // is enabled, open the secondary toplevel immediately.
+        self.maybe_init_secondary(qh);
         Ok(())
+    }
+
+    /// Creates a secondary fullscreen `xdg_toplevel` bound to Smithay's 2nd
+    /// `wl_output` when `ENABLE_SECOND_SCREEN=1` and a 2nd output is present.
+    pub(crate) fn maybe_init_secondary(&mut self, qh: &QueueHandle<Self>) {
+        if !self.enable_second_screen || self.primary.is_none() || self.secondary.is_some() {
+            return;
+        }
+        let Some((output_name, output)) = self.outputs.get(1) else {
+            return;
+        };
+        let (Some(compositor), Some(wm_base)) = (self.compositor.as_ref(), self.wm_base.as_ref())
+        else {
+            return;
+        };
+
+        let output_name = *output_name;
+        let surface = compositor.create_surface(qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, 1u32);
+        let xdg_toplevel = xdg_surface.get_toplevel(qh, 1u32);
+        xdg_toplevel.set_title("selkies-qemu-2".to_string());
+        xdg_toplevel.set_app_id("selkies-qemu".to_string());
+        // Explicitly pin Console_1's toplevel onto Smithay's secondary wl_output.
+        xdg_toplevel.set_fullscreen(Some(output));
+
+        let fractional_scale = self
+            .fractional_scale_mgr
+            .as_ref()
+            .map(|mgr| mgr.get_fractional_scale(&surface, qh, 1u32));
+
+        surface.commit();
+
+        let pending_buf = self.pending_secondary_buffer.take();
+        let (init_w, init_h) = pending_buf
+            .as_ref()
+            .map(ActiveBuffer::dimensions)
+            .unwrap_or((self.initial_width, self.initial_height));
+        let needs_commit = pending_buf.is_some();
+
+        self.secondary = Some(DisplaySurface {
+            surface,
+            xdg_surface,
+            xdg_toplevel,
+            fractional_scale,
+            configured: false,
+            surface_width: init_w,
+            surface_height: init_h,
+            pending_width: init_w,
+            pending_height: init_h,
+            scale_120: 120,
+            last_requested_resize: None,
+            needs_commit_on_configure: needs_commit,
+            active_buffer: pending_buf,
+        });
+        self.secondary_output_name = Some(output_name);
+        info!(
+            target: "wayland",
+            output_name,
+            "wayland secondary output toplevel created (Console_1)"
+        );
+    }
+
+    /// Tears down the secondary `xdg_toplevel` cleanly and instructs QEMU to
+    /// disable `Console_1` so guest windows return to the primary monitor.
+    pub(crate) fn teardown_secondary(&mut self) {
+        if let Some(sec) = self.secondary.take() {
+            sec.destroy();
+            info!(
+                target: "wayland",
+                "wayland secondary output toplevel destroyed (Console_1)"
+            );
+        }
+        self.secondary_output_name = None;
+        if self.focused_pointer_console == 1 {
+            self.focused_pointer_console = 0;
+        }
+        self.emit_input(InputEvent::OutputDisable { console_idx: 1 });
     }
 
     pub(crate) fn emit_input(&self, ev: InputEvent) {
@@ -507,27 +691,48 @@ impl WaylandState {
     pub(crate) fn handle_display_event(&mut self, ev: DisplayEvent, qh: &QueueHandle<Self>) {
         match ev {
             DisplayEvent::ScanoutMap {
+                console_idx,
                 fd,
                 offset,
                 width,
                 height,
                 stride,
                 pixman_format,
-            } => self.handle_scanout_map(fd, offset, width, height, stride, pixman_format, qh),
+            } => self.handle_scanout_map(
+                console_idx,
+                fd,
+                offset,
+                width,
+                height,
+                stride,
+                pixman_format,
+                qh,
+            ),
             DisplayEvent::UpdateMap {
+                console_idx,
                 x,
                 y,
                 width,
                 height,
-            } => self.handle_update_active(x, y, width, height, "scanout_map"),
+            } => self.handle_update_active(console_idx, x, y, width, height, "scanout_map"),
             DisplayEvent::ScanoutInline {
+                console_idx,
                 width,
                 height,
                 stride,
                 pixman_format,
                 data,
-            } => self.handle_scanout_inline(width, height, stride, pixman_format, &data, qh),
+            } => self.handle_scanout_inline(
+                console_idx,
+                width,
+                height,
+                stride,
+                pixman_format,
+                &data,
+                qh,
+            ),
             DisplayEvent::UpdateInline {
+                console_idx,
                 x,
                 y,
                 width,
@@ -535,8 +740,18 @@ impl WaylandState {
                 stride,
                 pixman_format,
                 data,
-            } => self.handle_update_inline(x, y, width, height, stride, pixman_format, &data),
+            } => self.handle_update_inline(
+                console_idx,
+                x,
+                y,
+                width,
+                height,
+                stride,
+                pixman_format,
+                &data,
+            ),
             DisplayEvent::ScanoutDmabuf {
+                console_idx,
                 fds,
                 offsets,
                 strides,
@@ -546,14 +761,24 @@ impl WaylandState {
                 modifier,
                 y0_top,
             } => self.handle_scanout_dmabuf(
-                fds, offsets, strides, width, height, fourcc, modifier, y0_top, qh,
+                console_idx,
+                fds,
+                offsets,
+                strides,
+                width,
+                height,
+                fourcc,
+                modifier,
+                y0_top,
+                qh,
             ),
             DisplayEvent::UpdateDmabuf {
+                console_idx,
                 x,
                 y,
                 width,
                 height,
-            } => self.handle_update_active(x, y, width, height, "dmabuf"),
+            } => self.handle_update_active(console_idx, x, y, width, height, "dmabuf"),
             DisplayEvent::CursorDefine {
                 width,
                 height,
@@ -567,23 +792,47 @@ impl WaylandState {
                     self.apply_cursor();
                 }
             }
-            DisplayEvent::Disable => {
-                if let Some(old) = self.active_buffer.take() {
-                    old.destroy();
+            DisplayEvent::Disable { console_idx } => {
+                if console_idx == 1 && self.secondary.is_none() {
+                    if let Some(old) = self.pending_secondary_buffer.take() {
+                        old.destroy();
+                    }
+                    return;
                 }
-                if self.configured
-                    && let Some(ref surface) = self.surface
-                {
-                    surface.attach(None, 0, 0);
-                    surface.commit();
+                if let Some(ds) = self.surface_mut(console_idx) {
+                    if let Some(old) = ds.active_buffer.take() {
+                        old.destroy();
+                    }
+                    if ds.configured {
+                        ds.surface.attach(None, 0, 0);
+                        ds.surface.commit();
+                    }
                 }
             }
+        }
+    }
+
+    fn install_buffer(&mut self, console_idx: u32, buf: ActiveBuffer, width: u32, height: u32) {
+        if let Some(ds) = self.surface_mut(console_idx) {
+            if let Some(old) = ds.active_buffer.replace(buf) {
+                old.destroy();
+            }
+            ds.surface_width = width;
+            ds.surface_height = height;
+            ds.commit_active_buffer(0, 0, width as i32, height as i32);
+        } else if console_idx == 1 && self.enable_second_screen {
+            if let Some(old) = self.pending_secondary_buffer.replace(buf) {
+                old.destroy();
+            }
+        } else {
+            buf.destroy();
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn handle_scanout_map(
         &mut self,
+        console_idx: u32,
         fd: OwnedFd,
         offset: u32,
         width: u32,
@@ -595,6 +844,7 @@ impl WaylandState {
         let Some(wl_fmt) = pixman_to_native_wl_shm_format(pixman_format) else {
             warn!(
                 target: "wayland",
+                console_idx,
                 pixman_format = format_args!("{pixman_format:#x}"),
                 "unsupported pixman format for zero-copy ScanoutMap"
             );
@@ -603,6 +853,7 @@ impl WaylandState {
         let Some(pool_size) = compute_pool_size(offset, height, stride) else {
             warn!(
                 target: "wayland",
+                console_idx,
                 offset,
                 width,
                 height,
@@ -617,7 +868,7 @@ impl WaylandState {
             i32::try_from(height),
             i32::try_from(stride),
         ) else {
-            warn!(target: "wayland", "ScanoutMap dimensions exceed i32::MAX");
+            warn!(target: "wayland", console_idx, "ScanoutMap dimensions exceed i32::MAX");
             return;
         };
         let Some(ref shm) = self.shm else {
@@ -635,22 +886,22 @@ impl WaylandState {
             (),
         );
 
-        if let Some(old) = self.active_buffer.replace(ActiveBuffer::ScanoutMap {
-            _fd: fd,
-            pool,
-            buffer,
+        self.install_buffer(
+            console_idx,
+            ActiveBuffer::ScanoutMap {
+                _fd: fd,
+                pool,
+                buffer,
+                width,
+                height,
+            },
             width,
             height,
-        }) {
-            old.destroy();
-        }
-
-        self.surface_width = width;
-        self.surface_height = height;
-        self.commit_active_buffer(0, 0, width_i32, height_i32);
+        );
 
         info!(
             target: "wayland",
+            console_idx,
             width,
             height,
             stride,
@@ -660,20 +911,34 @@ impl WaylandState {
         );
     }
 
-    fn handle_update_active(&mut self, x: i32, y: i32, width: i32, height: i32, kind: &str) {
-        let Some(ref active) = self.active_buffer else {
-            debug!(target: "wayland", kind, "ignoring update before active scanout");
+    fn handle_update_active(
+        &mut self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        kind: &str,
+    ) {
+        let Some(ds) = self.surface_mut(console_idx) else {
+            debug!(target: "wayland", console_idx, kind, "ignoring update for inactive surface");
+            return;
+        };
+        let Some(ref active) = ds.active_buffer else {
+            debug!(target: "wayland", console_idx, kind, "ignoring update before active scanout");
             return;
         };
         let (buf_w, buf_h) = active.dimensions();
         let Some((cx, cy, cw, ch)) = clamp_damage_rect(x, y, width, height, buf_w, buf_h) else {
             return;
         };
-        self.commit_active_buffer(cx, cy, cw, ch);
+        ds.commit_active_buffer(cx, cy, cw, ch);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_scanout_inline(
         &mut self,
+        console_idx: u32,
         width: u32,
         height: u32,
         stride: u32,
@@ -699,7 +964,7 @@ impl WaylandState {
         let mut mapping = match ShmMapping::new(total_bytes) {
             Ok(m) => m,
             Err(e) => {
-                warn!(target: "wayland", err = %e, "failed to allocate inline SHM buffer");
+                warn!(target: "wayland", console_idx, err = %e, "failed to allocate inline SHM buffer");
                 return;
             }
         };
@@ -730,29 +995,26 @@ impl WaylandState {
             (),
         );
 
-        if let Some(old) = self
-            .active_buffer
-            .replace(ActiveBuffer::Inline(InlineShmBuffer {
+        self.install_buffer(
+            console_idx,
+            ActiveBuffer::Inline(InlineShmBuffer {
                 mapping,
                 pool,
                 buffer,
                 width,
                 height,
                 stride: dst_stride,
-            }))
-        {
-            old.destroy();
-        }
-
-        self.surface_width = width;
-        self.surface_height = height;
-        self.commit_active_buffer(0, 0, width as i32, height as i32);
-        info!(target: "wayland", width, height, "wayland inline scanout attached");
+            }),
+            width,
+            height,
+        );
+        info!(target: "wayland", console_idx, width, height, "wayland inline scanout attached");
     }
 
     #[allow(clippy::too_many_arguments)]
     fn handle_update_inline(
         &mut self,
+        console_idx: u32,
         x: i32,
         y: i32,
         width: i32,
@@ -761,7 +1023,10 @@ impl WaylandState {
         pixman_format: u32,
         data: &[u8],
     ) {
-        let Some(ActiveBuffer::Inline(ref mut buf)) = self.active_buffer else {
+        let Some(ds) = self.surface_mut(console_idx) else {
+            return;
+        };
+        let Some(ActiveBuffer::Inline(ref mut buf)) = ds.active_buffer else {
             return;
         };
         let Some((cx, cy, cw, ch)) = clamp_damage_rect(x, y, width, height, buf.width, buf.height)
@@ -788,12 +1053,13 @@ impl WaylandState {
             cw as usize,
             ch as usize,
         );
-        self.commit_active_buffer(cx, cy, cw, ch);
+        ds.commit_active_buffer(cx, cy, cw, ch);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn handle_scanout_dmabuf(
         &mut self,
+        console_idx: u32,
         fds: Vec<OwnedFd>,
         offsets: Vec<u32>,
         strides: Vec<u32>,
@@ -848,21 +1114,21 @@ impl WaylandState {
         let buffer = params.create_immed(width_i32, height_i32, fourcc, flags, qh, ());
         params.destroy();
 
-        if let Some(old) = self.active_buffer.replace(ActiveBuffer::Dmabuf {
-            _fds: fds,
-            buffer,
+        self.install_buffer(
+            console_idx,
+            ActiveBuffer::Dmabuf {
+                _fds: fds,
+                buffer,
+                width,
+                height,
+            },
             width,
             height,
-        }) {
-            old.destroy();
-        }
-
-        self.surface_width = width;
-        self.surface_height = height;
-        self.commit_active_buffer(0, 0, width_i32, height_i32);
+        );
 
         info!(
             target: "wayland",
+            console_idx,
             width,
             height,
             fourcc = format_args!("{fourcc:#x}"),
@@ -948,26 +1214,21 @@ impl WaylandState {
         self.cursor_visible = true;
         self.apply_cursor();
     }
-
-    fn commit_active_buffer(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        if !self.configured {
-            self.needs_commit_on_configure = true;
-            return;
-        }
-        let (Some(surface), Some(active)) = (self.surface.as_ref(), self.active_buffer.as_ref())
-        else {
-            return;
-        };
-        surface.attach(Some(active.wl_buffer()), 0, 0);
-        surface.damage_buffer(x, y, width, height);
-        surface.commit();
-    }
 }
 
 impl Drop for WaylandState {
     fn drop(&mut self) {
-        if let Some(old) = self.active_buffer.take() {
+        if let Some(rp) = self.relative_pointer.take() {
+            rp.destroy();
+        }
+        if let Some(sec) = self.secondary.take() {
+            sec.destroy();
+        }
+        if let Some(old) = self.pending_secondary_buffer.take() {
             old.destroy();
+        }
+        if let Some(pri) = self.primary.take() {
+            pri.destroy();
         }
         if let Some(old) = self.cursor_buffer.take() {
             old.destroy();
@@ -1130,13 +1391,12 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_compositor" => {
                     state.compositor =
                         Some(registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ()));
@@ -1155,10 +1415,9 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     }
                 }
                 "wl_output" => {
-                    if state.output.is_none() {
-                        state.output =
-                            Some(registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ()));
-                    }
+                    let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
+                    state.outputs.push((name, output));
+                    state.maybe_init_secondary(qh);
                 }
                 "zwp_linux_dmabuf_v1" => {
                     state.dmabuf =
@@ -1173,6 +1432,18 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                             (),
                         ));
                 }
+                "zwp_relative_pointer_manager_v1" => {
+                    if state.relative_pointer_mgr.is_none() {
+                        state.relative_pointer_mgr =
+                            Some(registry.bind::<ZwpRelativePointerManagerV1, _, _>(
+                                name,
+                                version.min(1),
+                                qh,
+                                (),
+                            ));
+                        state.ensure_relative_pointer(qh);
+                    }
+                }
                 "ext_data_control_manager_v1" => {
                     if state.clipboard_tx.is_some() && state.data_control_mgr.is_none() {
                         state.data_control_mgr =
@@ -1185,7 +1456,21 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     }
                 }
                 _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(pos) = state.outputs.iter().position(|(n, _)| *n == name) {
+                    let (_, removed_output) = state.outputs.remove(pos);
+                    if removed_output.version() >= 3 {
+                        removed_output.release();
+                    }
+                    if state.secondary_output_name == Some(name) {
+                        state.teardown_secondary();
+                        // If another spare output still exists, attach it.
+                        state.maybe_init_secondary(qh);
+                    }
+                }
             }
+            _ => {}
         }
     }
 }
@@ -1296,96 +1581,132 @@ impl Dispatch<XdgWmBase, ()> for WaylandState {
     }
 }
 
-impl Dispatch<XdgSurface, ()> for WaylandState {
+impl Dispatch<XdgSurface, u32> for WaylandState {
     fn event(
         state: &mut Self,
         xdg_surface: &XdgSurface,
         event: xdg_surface::Event,
-        _data: &(),
+        console_idx: &u32,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        let console_idx = *console_idx;
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surface.ack_configure(serial);
-            let was_configured = state.configured;
-            state.configured = true;
+            let allow_resize = state.enable_resize || console_idx > 0;
+            let mut resize_to_emit = None;
 
-            let resized = state.pending_width != state.surface_width
-                || state.pending_height != state.surface_height;
-            if resized {
-                state.surface_width = state.pending_width;
-                state.surface_height = state.pending_height;
-                let req = (state.surface_width, state.surface_height, state.scale_120);
-                if state.enable_resize && state.last_requested_resize != Some(req) {
-                    state.last_requested_resize = Some(req);
-                    state.emit_input(InputEvent::Resize {
-                        width: state.surface_width,
-                        height: state.surface_height,
-                        scale_120: state.scale_120,
-                    });
+            if let Some(ds) = state.surface_mut(console_idx) {
+                let was_configured = ds.configured;
+                ds.configured = true;
+
+                let resized =
+                    ds.pending_width != ds.surface_width || ds.pending_height != ds.surface_height;
+                if resized {
+                    ds.surface_width = ds.pending_width;
+                    ds.surface_height = ds.pending_height;
+                }
+
+                // Secondary consoles (`Console_1`) MUST always send initial
+                // `SetUIInfo` on first configure so QEMU `virtio-gpu` enables
+                // `pmodes[1]` and hotplugs Display 2 inside the guest.
+                let should_notify =
+                    allow_resize && (resized || (console_idx > 0 && !was_configured));
+                if should_notify {
+                    let req = (ds.surface_width, ds.surface_height, ds.scale_120);
+                    if ds.last_requested_resize != Some(req) {
+                        ds.last_requested_resize = Some(req);
+                        resize_to_emit = Some(req);
+                    }
+                }
+
+                if (!was_configured || ds.needs_commit_on_configure)
+                    && let Some((w, h)) = ds.active_buffer.as_ref().map(ActiveBuffer::dimensions)
+                {
+                    ds.needs_commit_on_configure = false;
+                    ds.commit_active_buffer(0, 0, w as i32, h as i32);
                 }
             }
 
-            if (!was_configured || state.needs_commit_on_configure)
-                && let Some((w, h)) = state.active_buffer.as_ref().map(ActiveBuffer::dimensions)
-            {
-                state.needs_commit_on_configure = false;
-                state.commit_active_buffer(0, 0, w as i32, h as i32);
+            if let Some((width, height, scale_120)) = resize_to_emit {
+                state.emit_input(InputEvent::Resize {
+                    console_idx,
+                    width,
+                    height,
+                    scale_120,
+                });
             }
         }
     }
 }
 
-impl Dispatch<XdgToplevel, ()> for WaylandState {
+impl Dispatch<XdgToplevel, u32> for WaylandState {
     fn event(
         state: &mut Self,
         _toplevel: &XdgToplevel,
         event: xdg_toplevel::Event,
-        _data: &(),
+        console_idx: &u32,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        let console_idx = *console_idx;
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } => {
-                if width > 0 {
-                    state.pending_width = width as u32;
-                }
-                if height > 0 {
-                    state.pending_height = height as u32;
+                if let Some(ds) = state.surface_mut(console_idx) {
+                    if width > 0 {
+                        ds.pending_width = width as u32;
+                    }
+                    if height > 0 {
+                        ds.pending_height = height as u32;
+                    }
                 }
             }
             xdg_toplevel::Event::Close => {
-                state.closed = true;
+                if console_idx == 0 {
+                    state.closed = true;
+                } else {
+                    state.teardown_secondary();
+                }
             }
             _ => {}
         }
     }
 }
 
-impl Dispatch<WpFractionalScaleV1, ()> for WaylandState {
+impl Dispatch<WpFractionalScaleV1, u32> for WaylandState {
     fn event(
         state: &mut Self,
         _proxy: &WpFractionalScaleV1,
         event: wp_fractional_scale_v1::Event,
-        _data: &(),
+        console_idx: &u32,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        let console_idx = *console_idx;
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
             && scale > 0
-            && scale != state.scale_120
         {
-            state.scale_120 = scale;
-            if state.configured && state.enable_resize {
-                let req = (state.surface_width, state.surface_height, state.scale_120);
-                if state.last_requested_resize != Some(req) {
-                    state.last_requested_resize = Some(req);
-                    state.emit_input(InputEvent::Resize {
-                        width: state.surface_width,
-                        height: state.surface_height,
-                        scale_120: state.scale_120,
-                    });
+            let allow_resize = state.enable_resize || console_idx > 0;
+            let mut resize_to_emit = None;
+            if let Some(ds) = state.surface_mut(console_idx)
+                && scale != ds.scale_120
+            {
+                ds.scale_120 = scale;
+                if ds.configured && allow_resize {
+                    let req = (ds.surface_width, ds.surface_height, ds.scale_120);
+                    if ds.last_requested_resize != Some(req) {
+                        ds.last_requested_resize = Some(req);
+                        resize_to_emit = Some(req);
+                    }
                 }
+            }
+            if let Some((width, height, scale_120)) = resize_to_emit {
+                state.emit_input(InputEvent::Resize {
+                    console_idx,
+                    width,
+                    height,
+                    scale_120,
+                });
             }
         }
     }
@@ -1451,6 +1772,7 @@ delegate_noop!(WaylandState: ignore WlShmPool);
 delegate_noop!(WaylandState: ignore WlOutput);
 delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
 delegate_noop!(WaylandState: ignore ExtDataControlManagerV1);
+delegate_noop!(WaylandState: ignore ZwpRelativePointerManagerV1);
 
 #[cfg(test)]
 mod tests {

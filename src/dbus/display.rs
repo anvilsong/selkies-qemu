@@ -9,14 +9,15 @@
 //! - `org.qemu.Display1.Listener.Unix.Map` (`ScanoutMap` zero-copy `memfd` validation + sync `METHOD_RETURN`/`ERROR` fallback, `UpdateMap`)
 //! - `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2` (`ScanoutDMABUF2` zero-copy DMA-BUF)
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, mpsc, watch};
-use tokio::time::sleep;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, QemuAudioMode};
@@ -25,11 +26,11 @@ use crate::dbus::audio::{
 };
 use crate::dbus::clipboard::DBusClipboard;
 use crate::dbus::wire::{
-    DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_ERROR, DBUS_TYPE_METHOD_CALL, DBusConn, DBusMessage,
-    DBusVal, DBusWriter, align, encode_get_all_interfaces_reply, encode_ui_info_dict,
-    encode_variant_string_array, parse_dbus_string, unix_socketpair_handover,
+    DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_ERROR, DBUS_TYPE_METHOD_CALL, DBUS_TYPE_METHOD_RETURN,
+    DBusConn, DBusMessage, DBusVal, DBusWriter, align, encode_get_all_interfaces_reply,
+    encode_ui_info_dict, encode_variant_string_array, parse_dbus_string, unix_socketpair_handover,
 };
-use crate::gamepad::spawn_gamepad_bridges;
+use crate::gamepad::{RelativeMouseHandle, spawn_gamepad_bridges, spawn_relative_mouse_bridge};
 use crate::keymap::{
     QEMU_BTN_WHEEL_DOWN, QEMU_BTN_WHEEL_LEFT, QEMU_BTN_WHEEL_RIGHT, QEMU_BTN_WHEEL_UP,
     QEMU_KEY_META_LEFT, QEMU_KEY_META_RIGHT, evdev_to_qemu_key_number, linux_button_to_qemu,
@@ -43,6 +44,7 @@ use crate::types::{
 };
 
 pub const DBUS_CONSOLE_OBJ: &str = "/org/qemu/Display1/Console_0";
+pub const DBUS_CONSOLE_1_OBJ: &str = "/org/qemu/Display1/Console_1";
 pub const DBUS_CONSOLE_IFACE: &str = "org.qemu.Display1.Console";
 pub const DBUS_KEYBOARD_IFACE: &str = "org.qemu.Display1.Keyboard";
 pub const DBUS_MOUSE_IFACE: &str = "org.qemu.Display1.Mouse";
@@ -51,6 +53,26 @@ pub const DBUS_UIINFO_IFACE: &str = "org.qemu.Display1.UIInfo";
 pub const DBUS_LISTENER_IFACE: &str = "org.qemu.Display1.Listener";
 pub const DBUS_LISTENER_UNIX_MAP_IFACE: &str = "org.qemu.Display1.Listener.Unix.Map";
 pub const DBUS_LISTENER_DMABUF2_IFACE: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
+
+/// Returns the QEMU D-Bus object path for `console_idx` (`0` -> `Console_0`,
+/// `1` -> `Console_1`, etc.).
+pub fn dbus_console_path(console_idx: u32) -> Cow<'static, str> {
+    match console_idx {
+        0 => Cow::Borrowed(DBUS_CONSOLE_OBJ),
+        1 => Cow::Borrowed(DBUS_CONSOLE_1_OBJ),
+        n => Cow::Owned(format!("/org/qemu/Display1/Console_{n}")),
+    }
+}
+
+/// Decodes a little-endian D-Bus variant (`v`) containing a boolean (`b`) as
+/// returned by `org.freedesktop.DBus.Properties.Get(..., "IsAbsolute")`.
+pub fn parse_dbus_variant_bool(body: &[u8]) -> Option<bool> {
+    if body.len() < 8 || body[0] != 1 || body[1] != b'b' || body[2] != 0 {
+        return None;
+    }
+    let val = u32::from_le_bytes(body[4..8].try_into().ok()?);
+    Some(val != 0)
+}
 
 /// Optional bidirectional clipboard channels owned by the D-Bus side of the bridge.
 pub struct DbusClipboardChannels {
@@ -62,17 +84,21 @@ pub struct DbusClipboardChannels {
 /// 16-entry USB HID keyboard queue.
 pub const HID_KEY_GAP: Duration = Duration::from_millis(2);
 
-/// Tracks active keyboard/pointer state for `ReleaseAll` on disconnect and
-/// scales Wayland surface coordinates into QEMU guest scanout dimensions.
+/// Tracks active keyboard/pointer state for `ReleaseAll` on disconnect, routes
+/// multi-console pointer/resize events (`Console_0` / `Console_1`), and handles
+/// raw pointer relative motion (`Mouse.RelMotion`, opt-in uinput `EV_REL`, or
+/// clamped absolute integration fallback).
 pub struct DBusInputState {
     client: Arc<Mutex<DBusWriter>>,
     pressed_keys: HashSet<u32>,
-    pressed_buttons: HashSet<u32>,
+    pressed_buttons: HashSet<(u32, u32)>,
     last_key_at: Option<Instant>,
-    last_abs_x: u32,
-    last_abs_y: u32,
-    guest_w: Arc<AtomicU32>,
-    guest_h: Arc<AtomicU32>,
+    last_abs: [(u32, u32); 2],
+    rel_accum: [(f64, f64); 2],
+    guest_w: [Arc<AtomicU32>; 2],
+    guest_h: [Arc<AtomicU32>; 2],
+    mouse_is_absolute: bool,
+    rel_mouse: Option<RelativeMouseHandle>,
     key_gap: Duration,
 }
 
@@ -82,17 +108,39 @@ impl DBusInputState {
         guest_w: Arc<AtomicU32>,
         guest_h: Arc<AtomicU32>,
     ) -> Self {
+        Self::new_multi(
+            client,
+            [guest_w, Arc::new(AtomicU32::new(0))],
+            [guest_h, Arc::new(AtomicU32::new(0))],
+            true,
+            None,
+        )
+    }
+
+    pub fn new_multi(
+        client: Arc<Mutex<DBusWriter>>,
+        guest_w: [Arc<AtomicU32>; 2],
+        guest_h: [Arc<AtomicU32>; 2],
+        mouse_is_absolute: bool,
+        rel_mouse: Option<RelativeMouseHandle>,
+    ) -> Self {
         Self {
             client,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
             last_key_at: None,
-            last_abs_x: 0,
-            last_abs_y: 0,
+            last_abs: [(0, 0); 2],
+            rel_accum: [(0.0, 0.0); 2],
             guest_w,
             guest_h,
+            mouse_is_absolute,
+            rel_mouse,
             key_gap: HID_KEY_GAP,
         }
+    }
+
+    fn console_slot(console_idx: u32) -> usize {
+        (console_idx as usize).min(1)
     }
 
     pub async fn handle_event(&mut self, ev: InputEvent) -> Result<bool, String> {
@@ -132,17 +180,19 @@ impl DBusInputState {
                 Ok(pressed)
             }
             InputEvent::PointerMotionAbs {
+                console_idx,
                 x,
                 y,
                 surface_w,
                 surface_h,
             } => {
-                let (gx, gy) = self.scale_pointer(x, y, surface_w, surface_h);
-                self.last_abs_x = gx;
-                self.last_abs_y = gy;
+                let slot = Self::console_slot(console_idx);
+                let (gx, gy) = self.scale_pointer(console_idx, x, y, surface_w, surface_h);
+                self.last_abs[slot] = (gx, gy);
+                let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
                 c.call_no_reply(
-                    DBUS_CONSOLE_OBJ,
+                    &obj,
                     DBUS_MOUSE_IFACE,
                     "SetAbsPosition",
                     "uu",
@@ -151,40 +201,108 @@ impl DBusInputState {
                 .await?;
                 Ok(true)
             }
+            InputEvent::PointerMotionRel {
+                console_idx,
+                dx,
+                dy,
+            } => {
+                let slot = Self::console_slot(console_idx);
+                self.rel_accum[slot].0 += dx;
+                self.rel_accum[slot].1 += dy;
+                let ix = self.rel_accum[slot].0.trunc() as i32;
+                let iy = self.rel_accum[slot].1.trunc() as i32;
+                self.rel_accum[slot].0 -= f64::from(ix);
+                self.rel_accum[slot].1 -= f64::from(iy);
+                if ix == 0 && iy == 0 {
+                    return Ok(false);
+                }
+
+                if !self.mouse_is_absolute {
+                    // Relative-only QEMU mouse (no tablet attached): RelMotion is accepted.
+                    let obj = dbus_console_path(console_idx);
+                    let mut c = self.client.lock().await;
+                    c.call_no_reply(
+                        &obj,
+                        DBUS_MOUSE_IFACE,
+                        "RelMotion",
+                        "ii",
+                        &[DBusVal::Int32(ix), DBusVal::Int32(iy)],
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+
+                // Tablet attached: QEMU rejects `Mouse.RelMotion` with "Mouse is not relative".
+                // Prefer the opt-in per-VM `/dev/uinput` relative mouse (`virtio-input-host-pci`)
+                // for genuine unbounded 3D/FPS hardware deltas when enabled and ready.
+                if let Some(ref handle) = self.rel_mouse
+                    && handle.send_delta(ix, iy)
+                {
+                    return Ok(true);
+                }
+
+                // Fallback when `ENABLE_RAW_POINTER=0`: integrate smoothly into clamped
+                // absolute coordinates so desktop pointer lock works with zero QEMU errors.
+                let gw = self.guest_w[slot].load(Ordering::Relaxed);
+                let gh = self.guest_h[slot].load(Ordering::Relaxed);
+                let max_x = i64::from(gw.saturating_sub(1));
+                let max_y = i64::from(gh.saturating_sub(1));
+                let nx = if gw > 0 {
+                    (i64::from(self.last_abs[slot].0) + i64::from(ix)).clamp(0, max_x) as u32
+                } else {
+                    (i64::from(self.last_abs[slot].0) + i64::from(ix)).max(0) as u32
+                };
+                let ny = if gh > 0 {
+                    (i64::from(self.last_abs[slot].1) + i64::from(iy)).clamp(0, max_y) as u32
+                } else {
+                    (i64::from(self.last_abs[slot].1) + i64::from(iy)).max(0) as u32
+                };
+                self.last_abs[slot] = (nx, ny);
+                let obj = dbus_console_path(console_idx);
+                let mut c = self.client.lock().await;
+                c.call_no_reply(
+                    &obj,
+                    DBUS_MOUSE_IFACE,
+                    "SetAbsPosition",
+                    "uu",
+                    &[DBusVal::Uint32(nx), DBusVal::Uint32(ny)],
+                )
+                .await?;
+                Ok(true)
+            }
             InputEvent::PointerButton {
+                console_idx,
                 linux_button,
                 pressed,
             } => {
                 let Some(btn) = linux_button_to_qemu(linux_button) else {
                     return Ok(false);
                 };
-                if pressed == self.pressed_buttons.contains(&btn) {
+                let key = (console_idx, btn);
+                if pressed == self.pressed_buttons.contains(&key) {
                     return Ok(false);
                 }
                 let member = if pressed { "Press" } else { "Release" };
+                let obj = dbus_console_path(console_idx);
                 {
                     let mut c = self.client.lock().await;
-                    c.call_no_reply(
-                        DBUS_CONSOLE_OBJ,
-                        DBUS_MOUSE_IFACE,
-                        member,
-                        "u",
-                        &[DBusVal::Uint32(btn)],
-                    )
-                    .await?;
+                    c.call_no_reply(&obj, DBUS_MOUSE_IFACE, member, "u", &[DBusVal::Uint32(btn)])
+                        .await?;
                 }
                 if pressed {
-                    self.pressed_buttons.insert(btn);
+                    self.pressed_buttons.insert(key);
                 } else {
-                    self.pressed_buttons.remove(&btn);
+                    self.pressed_buttons.remove(&key);
                 }
                 Ok(true)
             }
             InputEvent::PointerAxis {
+                console_idx,
                 vertical_steps,
                 horizontal_steps,
             } => {
                 // Wheel presses ONLY (no Release: QEMU HID tablet wheel has no button-map bit).
+                let obj = dbus_console_path(console_idx);
                 let mut kicked = false;
                 if vertical_steps != 0 {
                     let btn = if vertical_steps > 0 {
@@ -196,7 +314,7 @@ impl DBusInputState {
                     let mut c = self.client.lock().await;
                     for _ in 0..count {
                         c.call_no_reply(
-                            DBUS_CONSOLE_OBJ,
+                            &obj,
                             DBUS_MOUSE_IFACE,
                             "Press",
                             "u",
@@ -216,7 +334,7 @@ impl DBusInputState {
                     let mut c = self.client.lock().await;
                     for _ in 0..count {
                         c.call_no_reply(
-                            DBUS_CONSOLE_OBJ,
+                            &obj,
                             DBUS_MOUSE_IFACE,
                             "Press",
                             "u",
@@ -229,6 +347,7 @@ impl DBusInputState {
                 Ok(kicked)
             }
             InputEvent::Touch {
+                console_idx,
                 kind,
                 slot,
                 x,
@@ -236,10 +355,11 @@ impl DBusInputState {
                 surface_w,
                 surface_h,
             } => {
-                let (gx, gy) = self.scale_pointer_f64(x, y, surface_w, surface_h);
+                let (gx, gy) = self.scale_pointer_f64(console_idx, x, y, surface_w, surface_h);
+                let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
                 c.call_no_reply(
-                    DBUS_CONSOLE_OBJ,
+                    &obj,
                     DBUS_MULTITOUCH_IFACE,
                     "SendEvent",
                     "utdd",
@@ -254,6 +374,7 @@ impl DBusInputState {
                 Ok(!matches!(kind, TouchKind::End | TouchKind::Cancel))
             }
             InputEvent::Resize {
+                console_idx,
                 width,
                 height,
                 scale_120: _,
@@ -261,20 +382,27 @@ impl DBusInputState {
                 if width == 0 || height == 0 || width > 16384 || height > 16384 {
                     return Ok(false);
                 }
+                // Place secondary monitor immediately to the right of primary in guest layout.
+                let xoff = if console_idx > 0 {
+                    self.guest_w[0].load(Ordering::Relaxed) as i32
+                } else {
+                    0
+                };
+                let obj = dbus_console_path(console_idx);
                 // Send both Console.SetUIInfo (QEMU >= 7.0) and UIInfo.Apply (QEMU >= 9.x)
                 // with NO_REPLY_EXPECTED so devices without guest resize (e.g. vmware_vga)
                 // never stall or produce unhandled errors.
                 let mut c = self.client.lock().await;
                 let _ = c
                     .call_no_reply(
-                        DBUS_CONSOLE_OBJ,
+                        &obj,
                         DBUS_CONSOLE_IFACE,
                         "SetUIInfo",
                         "qqiiuu",
                         &[
                             DBusVal::Uint16(0),
                             DBusVal::Uint16(0),
-                            DBusVal::Int32(0),
+                            DBusVal::Int32(xoff),
                             DBusVal::Int32(0),
                             DBusVal::Uint32(width),
                             DBusVal::Uint32(height),
@@ -283,9 +411,36 @@ impl DBusInputState {
                     .await;
                 let dict = encode_ui_info_dict(width, height);
                 let _ = c
-                    .call_no_reply_raw(DBUS_CONSOLE_OBJ, DBUS_UIINFO_IFACE, "Apply", "a{sv}", &dict)
+                    .call_no_reply_raw(&obj, DBUS_UIINFO_IFACE, "Apply", "a{sv}", &dict)
                     .await;
                 Ok(true)
+            }
+            InputEvent::OutputDisable { console_idx } => {
+                if console_idx == 0 {
+                    return Ok(false);
+                }
+                let slot = Self::console_slot(console_idx);
+                self.guest_w[slot].store(0, Ordering::Relaxed);
+                self.guest_h[slot].store(0, Ordering::Relaxed);
+                let obj = dbus_console_path(console_idx);
+                let mut c = self.client.lock().await;
+                let _ = c
+                    .call_no_reply(
+                        &obj,
+                        DBUS_CONSOLE_IFACE,
+                        "SetUIInfo",
+                        "qqiiuu",
+                        &[
+                            DBusVal::Uint16(0),
+                            DBusVal::Uint16(0),
+                            DBusVal::Int32(0),
+                            DBusVal::Int32(0),
+                            DBusVal::Uint32(0),
+                            DBusVal::Uint32(0),
+                        ],
+                    )
+                    .await;
+                Ok(false)
             }
             InputEvent::ReleaseAll => {
                 self.release_all().await;
@@ -294,9 +449,17 @@ impl DBusInputState {
         }
     }
 
-    fn scale_pointer_f64(&self, x: f64, y: f64, surface_w: u32, surface_h: u32) -> (f64, f64) {
-        let gw = self.guest_w.load(Ordering::Relaxed);
-        let gh = self.guest_h.load(Ordering::Relaxed);
+    fn scale_pointer_f64(
+        &self,
+        console_idx: u32,
+        x: f64,
+        y: f64,
+        surface_w: u32,
+        surface_h: u32,
+    ) -> (f64, f64) {
+        let slot = Self::console_slot(console_idx);
+        let gw = self.guest_w[slot].load(Ordering::Relaxed);
+        let gh = self.guest_h[slot].load(Ordering::Relaxed);
         if gw == 0 || gh == 0 {
             return (x.max(0.0), y.max(0.0));
         }
@@ -316,8 +479,15 @@ impl DBusInputState {
         )
     }
 
-    fn scale_pointer(&self, x: f64, y: f64, surface_w: u32, surface_h: u32) -> (u32, u32) {
-        let (sx, sy) = self.scale_pointer_f64(x, y, surface_w, surface_h);
+    fn scale_pointer(
+        &self,
+        console_idx: u32,
+        x: f64,
+        y: f64,
+        surface_w: u32,
+        surface_h: u32,
+    ) -> (u32, u32) {
+        let (sx, sy) = self.scale_pointer_f64(console_idx, x, y, surface_w, surface_h);
         (sx.round() as u32, sy.round() as u32)
     }
 
@@ -325,7 +495,7 @@ impl DBusInputState {
     /// disconnect never leaves stuck modifiers or dragged buttons in the guest.
     pub async fn release_all(&mut self) {
         let keys: Vec<u32> = self.pressed_keys.drain().collect();
-        let btns: Vec<u32> = self.pressed_buttons.drain().collect();
+        let btns: Vec<(u32, u32)> = self.pressed_buttons.drain().collect();
         let mut c = self.client.lock().await;
         for k in keys {
             let _ = c
@@ -338,10 +508,11 @@ impl DBusInputState {
                 )
                 .await;
         }
-        for b in btns {
+        for (console_idx, b) in btns {
+            let obj = dbus_console_path(console_idx);
             let _ = c
                 .call_no_reply(
-                    DBUS_CONSOLE_OBJ,
+                    &obj,
                     DBUS_MOUSE_IFACE,
                     "Release",
                     "u",
@@ -443,9 +614,30 @@ async fn run_dbus_session(
 
     let mut client = DBusConn::connect(our_display, true, &cfg.dbus_keyring_dir).await?;
 
-    // 2. Register display listener via SCM_RIGHTS. Keep `qemu_listener` alive
-    // until `DBusConn::connect` succeeds (proving QEMU already `recvmsg`'d it)
-    // so an in-flight FD is never collected early, then drop immediately.
+    // 2. Optional xHCI USB tablet heal + fast FD-free D-Bus probes BEFORE
+    // `Console_0.RegisterListener`! Once `RegisterListener` runs, QEMU's main
+    // loop synchronously blocks on `listener.Properties.GetAll` until our
+    // `tokio::select!` loop begins servicing `listener`, so probing first while
+    // QEMU's main loop is idle avoids any 1-second deadlock.
+    if cfg.heal_xhci_tablet {
+        qmp.ensure_xhci_tablet().await;
+    }
+    let mouse_is_absolute = probe_mouse_is_absolute(&mut client).await;
+    let has_console_1 = if cfg.enable_second_screen {
+        let present = probe_console_exists(&mut client, DBUS_CONSOLE_1_OBJ).await;
+        if !present {
+            warn!(
+                "ENABLE_SECOND_SCREEN=1 but QEMU did not export /org/qemu/Display1/Console_1 (start QEMU with max_outputs=2)"
+            );
+        }
+        present
+    } else {
+        false
+    };
+
+    // 3. Register primary display listener (`Console_0`) via SCM_RIGHTS. Keep
+    // `qemu_listener` alive until `DBusConn::connect` succeeds (proving QEMU
+    // already `recvmsg`'d it) so an in-flight FD is never collected early.
     let (our_listener, qemu_listener) = unix_socketpair_handover()?;
     client
         .call(
@@ -461,23 +653,45 @@ async fn run_dbus_session(
     let mut listener = DBusConn::connect(our_listener, true, &cfg.dbus_keyring_dir).await?;
     drop(qemu_listener);
 
-    // 3. Optional xHCI USB tablet heal (skips if mac-tab0 / sq-tab0 already on xhci.0).
-    if cfg.heal_xhci_tablet {
-        qmp.ensure_xhci_tablet().await;
-    }
-
     let (mut client_reader, client_writer) = client.into_split();
     let client = Arc::new(Mutex::new(client_writer));
 
-    info!(qmp = %cfg.qmp_socket, "dbus capture connected");
+    info!(
+        qmp = %cfg.qmp_socket,
+        mouse_is_absolute,
+        second_console = has_console_1,
+        "dbus capture connected"
+    );
 
-    // 4. Optional native QEMU D-Bus audio listeners (-audiodev dbus) and
-    //    multi-VM-safe gamepad bridge (ENABLE_GAMEPAD=1 -> virtio-input-host-pci).
-    // Probed asynchronously AFTER `dbus capture connected` with a short 500 ms
-    // timeout in Auto mode so VMs without `-audiodev dbus` add 0 ms to startup.
+    // 4. Optional secondary display listener (`Console_1` for `ENABLE_SECOND_SCREEN=1`),
+    //    native QEMU D-Bus audio listeners (-audiodev dbus), multi-VM-safe gamepad
+    //    bridge (ENABLE_GAMEPAD=1), and opt-in raw pointer relative mouse bridge.
+    // `Console_1` registers asynchronously so the main `tokio::select!` loop is
+    // already servicing `Console_0`'s initial `Properties.GetAll` / `ScanoutMap`.
     let (session_stop_tx, session_stop_rx) = watch::channel(false);
-    let gamepad_tasks = spawn_gamepad_bridges(cfg, Arc::clone(&qmp), session_stop_rx.clone());
+    let mut uinput_tasks = spawn_gamepad_bridges(cfg, Arc::clone(&qmp), session_stop_rx.clone());
+    let rel_mouse = if let Some((handle, task)) =
+        spawn_relative_mouse_bridge(cfg, Arc::clone(&qmp), session_stop_rx.clone())
+    {
+        uinput_tasks.push(task);
+        Some(handle)
+    } else {
+        None
+    };
     let mut bg_tasks = Vec::new();
+    let mut listener_1: Option<DBusConn> = None;
+    let mut listener_1_rx: Option<oneshot::Receiver<Option<DBusConn>>> = if has_console_1 {
+        let (tx, rx) = oneshot::channel();
+        let client_l1 = Arc::clone(&client);
+        let keyring_l1 = cfg.dbus_keyring_dir.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            let conn = register_secondary_console_async(client_l1, keyring_l1).await;
+            let _ = tx.send(conn);
+        }));
+        Some(rx)
+    } else {
+        None
+    };
     if let Some(q) = audio_queue
         && matches!(
             cfg.qemu_audio_mode,
@@ -554,12 +768,16 @@ async fn run_dbus_session(
         None
     };
 
-    let guest_w = Arc::new(AtomicU32::new(cfg.display_width));
-    let guest_h = Arc::new(AtomicU32::new(cfg.display_height));
-    let mut input_state = DBusInputState::new(
+    let guest_w0 = Arc::new(AtomicU32::new(cfg.display_width));
+    let guest_h0 = Arc::new(AtomicU32::new(cfg.display_height));
+    let guest_w1 = Arc::new(AtomicU32::new(0));
+    let guest_h1 = Arc::new(AtomicU32::new(0));
+    let mut input_state = DBusInputState::new_multi(
         Arc::clone(&client),
-        Arc::clone(&guest_w),
-        Arc::clone(&guest_h),
+        [Arc::clone(&guest_w0), Arc::clone(&guest_w1)],
+        [Arc::clone(&guest_h0), Arc::clone(&guest_h1)],
+        mouse_is_absolute,
+        rel_mouse,
     );
     input_state.release_meta().await;
 
@@ -584,17 +802,60 @@ async fn run_dbus_session(
                     Ok(msg) => {
                         if let Err(err) = dispatch_listener_msg(
                             cfg,
+                            0,
                             &mut listener,
                             msg,
                             display_tx,
-                            &guest_w,
-                            &guest_h,
+                            &guest_w0,
+                            &guest_h0,
                             &gate,
                         ).await {
                             break Err(err);
                         }
                     }
                     Err(err) => break Err(err),
+                }
+            }
+            l1_ready = async {
+                match listener_1_rx.as_mut() {
+                    Some(rx) => rx.await.ok().flatten(),
+                    None => std::future::pending().await,
+                }
+            }, if listener_1_rx.is_some() => {
+                listener_1_rx = None;
+                if let Some(conn) = l1_ready {
+                    listener_1 = Some(conn);
+                }
+            }
+            msg1_res = async {
+                match listener_1.as_mut() {
+                    Some(l1) => l1.read_message().await,
+                    None => std::future::pending().await,
+                }
+            }, if listener_1.is_some() => {
+                match msg1_res {
+                    Ok(msg) => {
+                        if let Some(ref mut l1) = listener_1
+                            && let Err(err) = dispatch_listener_msg(
+                                cfg,
+                                1,
+                                l1,
+                                msg,
+                                display_tx,
+                                &guest_w1,
+                                &guest_h1,
+                                &gate,
+                            )
+                            .await
+                        {
+                            warn!(err = %err, "secondary Console_1 listener ended; primary continues");
+                            listener_1 = None;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(err = %err, "secondary Console_1 listener disconnected; primary continues");
+                        listener_1 = None;
+                    }
                 }
             }
             maybe_input = input_rx.recv() => {
@@ -655,9 +916,9 @@ async fn run_dbus_session(
     for h in bg_tasks {
         h.abort();
     }
-    // Give gamepad slots a brief grace window to run QMP `device_del` and
-    // `UI_DEV_DESTROY` cleanly before aborting.
-    for mut h in gamepad_tasks {
+    // Give uinput devices (gamepads + optional raw pointer mouse) a brief grace
+    // window to run QMP `device_del` and `UI_DEV_DESTROY` cleanly before aborting.
+    for mut h in uinput_tasks {
         if tokio::time::timeout(Duration::from_secs(2), &mut h)
             .await
             .is_err()
@@ -666,6 +927,116 @@ async fn run_dbus_session(
         }
     }
     res
+}
+
+/// Probes whether a QEMU D-Bus console object (e.g. `/org/qemu/Display1/Console_1`)
+/// is exported using a pure FD-free `Properties.Get(Console, "Label")` RPC so
+/// `try_register_secondary_console` never deadlocks with QEMU's synchronous
+/// `g_dbus_connection_new_sync` inside `RegisterListener`.
+async fn probe_console_exists(client: &mut DBusConn, obj_path: &str) -> bool {
+    let Ok(serial) = client
+        .call(
+            obj_path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            "ss",
+            &[DBusVal::Str(DBUS_CONSOLE_IFACE), DBusVal::Str("Label")],
+            None,
+        )
+        .await
+    else {
+        return false;
+    };
+
+    let wait_res = timeout(Duration::from_secs(1), async {
+        loop {
+            let msg = client.read_message().await?;
+            if msg.reply_serial == serial {
+                return Ok::<DBusMessage, String>(msg);
+            }
+        }
+    })
+    .await;
+
+    matches!(wait_res, Ok(Ok(reply)) if reply.msg_type == DBUS_TYPE_METHOD_RETURN)
+}
+
+async fn register_secondary_console_async(
+    client: Arc<Mutex<DBusWriter>>,
+    keyring_dir: String,
+) -> Option<DBusConn> {
+    let (our_l1, qemu_l1) = match unix_socketpair_handover() {
+        Ok(pair) => pair,
+        Err(err) => {
+            warn!(err = %err, "failed to create Console_1 listener socketpair");
+            return None;
+        }
+    };
+    {
+        let mut c = client.lock().await;
+        if let Err(err) = c
+            .call(
+                DBUS_CONSOLE_1_OBJ,
+                DBUS_CONSOLE_IFACE,
+                "RegisterListener",
+                "h",
+                &[DBusVal::UnixFd(0)],
+                Some(qemu_l1.as_fd()),
+            )
+            .await
+        {
+            warn!(err = %err, "failed to call Console_1.RegisterListener");
+            return None;
+        }
+    }
+
+    // Run SASL/DBus handshake immediately while `run_dbus_session` is actively
+    // servicing `Console_0` (so QEMU's main loop is never blocked on Console_0's
+    // initial `Properties.GetAll`).
+    match DBusConn::connect(our_l1, true, &keyring_dir).await {
+        Ok(conn) => {
+            drop(qemu_l1);
+            info!("dbus secondary console listener connected (Console_1)");
+            Some(conn)
+        }
+        Err(err) => {
+            warn!(err = %err, "Console_1 listener D-Bus auth failed — continuing single-console");
+            None
+        }
+    }
+}
+
+async fn probe_mouse_is_absolute(client: &mut DBusConn) -> bool {
+    let Ok(serial) = client
+        .call(
+            DBUS_CONSOLE_OBJ,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            "ss",
+            &[DBusVal::Str(DBUS_MOUSE_IFACE), DBusVal::Str("IsAbsolute")],
+            None,
+        )
+        .await
+    else {
+        return true;
+    };
+
+    let wait_res = timeout(Duration::from_secs(1), async {
+        loop {
+            let msg = client.read_message().await?;
+            if msg.reply_serial == serial {
+                return Ok::<DBusMessage, String>(msg);
+            }
+        }
+    })
+    .await;
+
+    match wait_res {
+        Ok(Ok(reply)) if reply.msg_type == DBUS_TYPE_METHOD_RETURN => {
+            parse_dbus_variant_bool(&reply.body).unwrap_or(true)
+        }
+        _ => true,
+    }
 }
 
 /// Advertised extension interfaces for `org.qemu.Display1.Listener`.
@@ -680,9 +1051,12 @@ pub fn advertised_listener_interfaces(cfg: &Config) -> Vec<&'static str> {
     out
 }
 
-/// Dispatches one incoming `org.qemu.Display1.Listener` (or extension) message.
+/// Dispatches one incoming `org.qemu.Display1.Listener` (or extension) message
+/// for `console_idx` (`0` = primary `Console_0`, `1` = secondary `Console_1`).
+#[allow(clippy::too_many_arguments)]
 pub async fn dispatch_listener_msg(
     cfg: &Config,
+    console_idx: u32,
     listener: &mut DBusConn,
     mut msg: DBusMessage,
     display_tx: &mpsc::Sender<DisplayEvent>,
@@ -692,6 +1066,7 @@ pub async fn dispatch_listener_msg(
 ) -> Result<(), String> {
     if msg.msg_type == DBUS_TYPE_ERROR {
         warn!(
+            console_idx,
             error_name = %msg.error_name,
             body = %String::from_utf8_lossy(&msg.body),
             "dbus error from qemu"
@@ -740,7 +1115,7 @@ pub async fn dispatch_listener_msg(
                 )
                 .await?;
         }
-        "ScanoutMap" => match parse_and_validate_scanout_map(&mut msg) {
+        "ScanoutMap" => match parse_and_validate_scanout_map(&mut msg, console_idx) {
             Ok(ev) => {
                 if let DisplayEvent::ScanoutMap {
                     width,
@@ -754,6 +1129,7 @@ pub async fn dispatch_listener_msg(
                     guest_w.store(*width, Ordering::Relaxed);
                     guest_h.store(*height, Ordering::Relaxed);
                     info!(
+                        console_idx,
                         width = *width,
                         height = *height,
                         stride = *stride,
@@ -768,7 +1144,7 @@ pub async fn dispatch_listener_msg(
                 listener.reply_method_return(msg.serial, "", &[]).await?;
             }
             Err(err) => {
-                warn!(err = %err, "dbus capture scanout_map rejected — falling back to inline");
+                warn!(console_idx, err = %err, "dbus capture scanout_map rejected — falling back to inline");
                 listener
                     .reply_error(msg.serial, "org.qemu.Display1.Error.Failed", &err)
                     .await?;
@@ -785,6 +1161,7 @@ pub async fn dispatch_listener_msg(
                 // spinning forever and starve QEMU usb-audio BQL slices.
                 let _ = display_tx
                     .send(DisplayEvent::UpdateMap {
+                        console_idx,
                         x,
                         y,
                         width,
@@ -794,7 +1171,7 @@ pub async fn dispatch_listener_msg(
             }
         }
         "Scanout" => {
-            if let Some(ev) = parse_scanout_inline(&msg.body) {
+            if let Some(ev) = parse_scanout_inline(&msg.body, console_idx) {
                 if let DisplayEvent::ScanoutInline { width, height, .. } = &ev {
                     guest_w.store(*width, Ordering::Relaxed);
                     guest_h.store(*height, Ordering::Relaxed);
@@ -804,11 +1181,11 @@ pub async fn dispatch_listener_msg(
             }
         }
         "Update" => {
-            if let Some(ev) = parse_update_inline(&msg.body) {
+            if let Some(ev) = parse_update_inline(&msg.body, console_idx) {
                 let _ = display_tx.send(ev).await;
             }
         }
-        "ScanoutDMABUF2" => match parse_scanout_dmabuf2(&mut msg) {
+        "ScanoutDMABUF2" => match parse_scanout_dmabuf2(&mut msg, console_idx) {
             Ok(ev) => {
                 if let DisplayEvent::ScanoutDmabuf { width, height, .. } = &ev {
                     guest_w.store(*width, Ordering::Relaxed);
@@ -821,7 +1198,7 @@ pub async fn dispatch_listener_msg(
                 }
             }
             Err(err) => {
-                warn!(err = %err, "dbus scanout_dmabuf2 rejected");
+                warn!(console_idx, err = %err, "dbus scanout_dmabuf2 rejected");
                 if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                     listener
                         .reply_error(msg.serial, "org.qemu.Display1.Error.Failed", &err)
@@ -829,7 +1206,7 @@ pub async fn dispatch_listener_msg(
                 }
             }
         },
-        "ScanoutDMABUF" => match parse_scanout_dmabuf_v1(&mut msg) {
+        "ScanoutDMABUF" => match parse_scanout_dmabuf_v1(&mut msg, console_idx) {
             Ok(ev) => {
                 if let DisplayEvent::ScanoutDmabuf { width, height, .. } = &ev {
                     guest_w.store(*width, Ordering::Relaxed);
@@ -842,7 +1219,7 @@ pub async fn dispatch_listener_msg(
                 }
             }
             Err(err) => {
-                warn!(err = %err, "dbus scanout_dmabuf rejected");
+                warn!(console_idx, err = %err, "dbus scanout_dmabuf rejected");
                 if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                     listener
                         .reply_error(msg.serial, "org.qemu.Display1.Error.Failed", &err)
@@ -858,6 +1235,7 @@ pub async fn dispatch_listener_msg(
                 let height = i32::from_le_bytes(msg.body[12..16].try_into().unwrap());
                 let _ = display_tx
                     .send(DisplayEvent::UpdateDmabuf {
+                        console_idx,
                         x,
                         y,
                         width,
@@ -880,10 +1258,14 @@ pub async fn dispatch_listener_msg(
             }
         }
         "Disable" => {
-            let _ = display_tx.send(DisplayEvent::Disable).await;
+            let _ = display_tx.send(DisplayEvent::Disable { console_idx }).await;
         }
         other => {
-            debug!(member = other, "ignoring unhandled dbus listener method");
+            debug!(
+                console_idx,
+                member = other,
+                "ignoring unhandled dbus listener method"
+            );
         }
     }
     Ok(())
@@ -892,7 +1274,10 @@ pub async fn dispatch_listener_msg(
 /// Validates `ScanoutMap(handle: h, offset: u, width: u, height: u, stride: u,
 /// pixman_format: u)` against strict integer-overflow and `fstat` backing-file
 /// bounds before transferring ownership of `OwnedFd` zero-copy.
-pub fn parse_and_validate_scanout_map(msg: &mut DBusMessage) -> Result<DisplayEvent, String> {
+pub fn parse_and_validate_scanout_map(
+    msg: &mut DBusMessage,
+    console_idx: u32,
+) -> Result<DisplayEvent, String> {
     if msg.body.len() < 24 {
         return Err(format!("short ScanoutMap body ({} bytes)", msg.body.len()));
     }
@@ -946,6 +1331,7 @@ pub fn parse_and_validate_scanout_map(msg: &mut DBusMessage) -> Result<DisplayEv
 
     let fd = msg.fds.swap_remove(handle_idx);
     Ok(DisplayEvent::ScanoutMap {
+        console_idx,
         fd,
         offset,
         width,
@@ -955,7 +1341,7 @@ pub fn parse_and_validate_scanout_map(msg: &mut DBusMessage) -> Result<DisplayEv
     })
 }
 
-fn parse_scanout_inline(body: &[u8]) -> Option<DisplayEvent> {
+fn parse_scanout_inline(body: &[u8], console_idx: u32) -> Option<DisplayEvent> {
     if body.len() < 20 {
         return None;
     }
@@ -977,6 +1363,7 @@ fn parse_scanout_inline(body: &[u8]) -> Option<DisplayEvent> {
         return None;
     }
     Some(DisplayEvent::ScanoutInline {
+        console_idx,
         width,
         height,
         stride,
@@ -985,7 +1372,7 @@ fn parse_scanout_inline(body: &[u8]) -> Option<DisplayEvent> {
     })
 }
 
-fn parse_update_inline(body: &[u8]) -> Option<DisplayEvent> {
+fn parse_update_inline(body: &[u8], console_idx: u32) -> Option<DisplayEvent> {
     if body.len() < 28 {
         return None;
     }
@@ -1004,6 +1391,7 @@ fn parse_update_inline(body: &[u8]) -> Option<DisplayEvent> {
         return None;
     }
     Some(DisplayEvent::UpdateInline {
+        console_idx,
         x,
         y,
         width,
@@ -1038,7 +1426,10 @@ pub fn parse_cursor_define(body: &[u8]) -> Option<DisplayEvent> {
 }
 
 /// Parses `org.qemu.Display1.Listener.ScanoutDMABUF(h, u, u, u, u, t, b)`.
-pub fn parse_scanout_dmabuf_v1(msg: &mut DBusMessage) -> Result<DisplayEvent, String> {
+pub fn parse_scanout_dmabuf_v1(
+    msg: &mut DBusMessage,
+    console_idx: u32,
+) -> Result<DisplayEvent, String> {
     // Offsets: h(0), w(4), h(8), stride(12), fourcc(16), pad(20..24), modifier(24..32), y0_top(32..36)
     if msg.body.len() < 36 {
         return Err(format!(
@@ -1064,6 +1455,7 @@ pub fn parse_scanout_dmabuf_v1(msg: &mut DBusMessage) -> Result<DisplayEvent, St
     }
     let fd = msg.fds.swap_remove(handle_idx);
     Ok(DisplayEvent::ScanoutDmabuf {
+        console_idx,
         fds: vec![fd],
         offsets: vec![0],
         strides: vec![stride],
@@ -1076,7 +1468,10 @@ pub fn parse_scanout_dmabuf_v1(msg: &mut DBusMessage) -> Result<DisplayEvent, St
 }
 
 /// Parses `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2(ah, u, u, u, u, au, au, u, u, u, u, t, b)`.
-pub fn parse_scanout_dmabuf2(msg: &mut DBusMessage) -> Result<DisplayEvent, String> {
+pub fn parse_scanout_dmabuf2(
+    msg: &mut DBusMessage,
+    console_idx: u32,
+) -> Result<DisplayEvent, String> {
     let body = &msg.body;
     let read_u32 = |off: &mut usize| -> Result<u32, String> {
         *off = align(*off, 4);
@@ -1144,6 +1539,7 @@ pub fn parse_scanout_dmabuf2(msg: &mut DBusMessage) -> Result<DisplayEvent, Stri
     }
 
     Ok(DisplayEvent::ScanoutDmabuf {
+        console_idx,
         fds,
         offsets,
         strides,
@@ -1219,7 +1615,7 @@ mod tests {
         .unwrap();
 
         let msg = listener.read_message().await.unwrap();
-        dispatch_listener_msg(&cfg, &mut listener, msg, &tx, &gw, &gh, &gate)
+        dispatch_listener_msg(&cfg, 0, &mut listener, msg, &tx, &gw, &gh, &gate)
             .await
             .unwrap();
 
@@ -1232,6 +1628,7 @@ mod tests {
         let ev = rx.recv().await.unwrap();
         match ev {
             DisplayEvent::ScanoutMap {
+                console_idx,
                 offset,
                 width,
                 height,
@@ -1240,8 +1637,8 @@ mod tests {
                 ..
             } => {
                 assert_eq!(
-                    (offset, width, height, stride, pixman_format),
-                    (64, 16, 16, 64, PIXMAN_X8R8G8B8)
+                    (console_idx, offset, width, height, stride, pixman_format),
+                    (0, 64, 16, 16, 64, PIXMAN_X8R8G8B8)
                 );
             }
             other => panic!("expected ScanoutMap, got {other:?}"),
@@ -1266,7 +1663,7 @@ mod tests {
         .await
         .unwrap();
         let bad = listener.read_message().await.unwrap();
-        dispatch_listener_msg(&cfg, &mut listener, bad, &tx, &gw, &gh, &gate)
+        dispatch_listener_msg(&cfg, 0, &mut listener, bad, &tx, &gw, &gh, &gate)
             .await
             .unwrap();
         let err_reply = peer.read_message().await.unwrap();
@@ -1299,7 +1696,7 @@ mod tests {
         .unwrap();
 
         let msg = listener.read_message().await.unwrap();
-        dispatch_listener_msg(&cfg, &mut listener, msg, &tx, &gw, &gh, &gate)
+        dispatch_listener_msg(&cfg, 0, &mut listener, msg, &tx, &gw, &gh, &gate)
             .await
             .unwrap();
         let reply = peer.read_message().await.unwrap();
@@ -1337,7 +1734,7 @@ mod tests {
         .await
         .unwrap();
         let msg = listener.read_message().await.unwrap();
-        dispatch_listener_msg(&cfg, &mut listener, msg, &tx, &gw, &gh, &gate)
+        dispatch_listener_msg(&cfg, 1, &mut listener, msg, &tx, &gw, &gh, &gate)
             .await
             .unwrap();
         assert!(
@@ -1347,6 +1744,7 @@ mod tests {
         assert!(matches!(
             rx.recv().await.unwrap(),
             DisplayEvent::UpdateMap {
+                console_idx: 1,
                 x: 0,
                 y: 0,
                 width: 32,
@@ -1387,6 +1785,7 @@ mod tests {
         assert!(
             state
                 .handle_event(InputEvent::PointerAxis {
+                    console_idx: 0,
                     vertical_steps: 2,
                     horizontal_steps: 0
                 })
@@ -1407,6 +1806,7 @@ mod tests {
         assert!(
             state
                 .handle_event(InputEvent::Touch {
+                    console_idx: 0,
                     kind: TouchKind::Begin,
                     slot: 3,
                     x: 480.0,
@@ -1438,6 +1838,7 @@ mod tests {
         assert!(
             state
                 .handle_event(InputEvent::Resize {
+                    console_idx: 0,
                     width: 1600,
                     height: 900,
                     scale_120: 120
@@ -1458,6 +1859,234 @@ mod tests {
         assert_eq!(rel.iface, DBUS_KEYBOARD_IFACE);
         assert_eq!(rel.member, "Release");
         assert_eq!(u32::from_le_bytes(rel.body[0..4].try_into().unwrap()), 0x1E);
+    }
+
+    #[tokio::test]
+    async fn relative_pointer_routes_cleanly_for_non_abs_uinput_and_abs_fallback() {
+        // 1. Relative-only QEMU mouse (`mouse_is_absolute = false`) -> Mouse.RelMotion("ii")
+        {
+            let (a, b) = unix_socketpair().unwrap();
+            let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+            let mut qemu = DBusConn::from_authenticated_stream(b);
+            let mut state = DBusInputState::new_multi(
+                Arc::new(Mutex::new(writer)),
+                [Arc::new(AtomicU32::new(1920)), Arc::new(AtomicU32::new(0))],
+                [Arc::new(AtomicU32::new(1080)), Arc::new(AtomicU32::new(0))],
+                false,
+                None,
+            );
+            // Sub-pixel deltas accumulate without dropping movement.
+            assert!(
+                !state
+                    .handle_event(InputEvent::PointerMotionRel {
+                        console_idx: 0,
+                        dx: 0.6,
+                        dy: -0.4,
+                    })
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                state
+                    .handle_event(InputEvent::PointerMotionRel {
+                        console_idx: 0,
+                        dx: 0.6,
+                        dy: -0.8,
+                    })
+                    .await
+                    .unwrap()
+            );
+            let msg = qemu.read_message().await.unwrap();
+            assert_eq!(msg.path, DBUS_CONSOLE_OBJ);
+            assert_eq!(msg.iface, DBUS_MOUSE_IFACE);
+            assert_eq!(msg.member, "RelMotion");
+            assert_eq!(msg.signature, "ii");
+            assert_eq!(i32::from_le_bytes(msg.body[0..4].try_into().unwrap()), 1);
+            assert_eq!(i32::from_le_bytes(msg.body[4..8].try_into().unwrap()), -1);
+        }
+
+        // 2. Tablet attached (`mouse_is_absolute = true`) + ready uinput relative mouse -> EV_REL channel
+        {
+            let (a, _b) = unix_socketpair().unwrap();
+            let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+            let (rel_tx, mut rel_rx) = mpsc::channel(8);
+            let rel_handle = RelativeMouseHandle::new_for_test(rel_tx, true);
+            let mut state = DBusInputState::new_multi(
+                Arc::new(Mutex::new(writer)),
+                [Arc::new(AtomicU32::new(1920)), Arc::new(AtomicU32::new(0))],
+                [Arc::new(AtomicU32::new(1080)), Arc::new(AtomicU32::new(0))],
+                true,
+                Some(rel_handle),
+            );
+            assert!(
+                state
+                    .handle_event(InputEvent::PointerMotionRel {
+                        console_idx: 0,
+                        dx: 12.0,
+                        dy: -7.0,
+                    })
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(rel_rx.try_recv().unwrap(), (12, -7));
+        }
+
+        // 3. Tablet attached (`mouse_is_absolute = true`) + no uinput -> clamped SetAbsPosition fallback
+        {
+            let (a, b) = unix_socketpair().unwrap();
+            let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+            let mut qemu = DBusConn::from_authenticated_stream(b);
+            let mut state = DBusInputState::new_multi(
+                Arc::new(Mutex::new(writer)),
+                [Arc::new(AtomicU32::new(100)), Arc::new(AtomicU32::new(0))],
+                [Arc::new(AtomicU32::new(50)), Arc::new(AtomicU32::new(0))],
+                true,
+                None,
+            );
+            // Seed abs position at (90, 5), then push (+20, -10) -> clamped to (99, 0)
+            state
+                .handle_event(InputEvent::PointerMotionAbs {
+                    console_idx: 0,
+                    x: 90.0,
+                    y: 5.0,
+                    surface_w: 100,
+                    surface_h: 50,
+                })
+                .await
+                .unwrap();
+            let _seed = qemu.read_message().await.unwrap();
+
+            state
+                .handle_event(InputEvent::PointerMotionRel {
+                    console_idx: 0,
+                    dx: 20.0,
+                    dy: -10.0,
+                })
+                .await
+                .unwrap();
+            let msg = qemu.read_message().await.unwrap();
+            assert_eq!(msg.iface, DBUS_MOUSE_IFACE);
+            assert_eq!(msg.member, "SetAbsPosition");
+            assert_eq!(u32::from_le_bytes(msg.body[0..4].try_into().unwrap()), 99);
+            assert_eq!(u32::from_le_bytes(msg.body[4..8].try_into().unwrap()), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn secondary_console_routes_pointer_resize_and_disable_to_console_1() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let gw0 = Arc::new(AtomicU32::new(1920));
+        let gh0 = Arc::new(AtomicU32::new(1080));
+        let gw1 = Arc::new(AtomicU32::new(1280));
+        let gh1 = Arc::new(AtomicU32::new(720));
+        let mut state = DBusInputState::new_multi(
+            Arc::new(Mutex::new(writer)),
+            [gw0, Arc::clone(&gw1)],
+            [gh0, Arc::clone(&gh1)],
+            true,
+            None,
+        );
+
+        // Resize Console_1 -> SetUIInfo with xoff=1920 (right of primary) + UIInfo.Apply on Console_1
+        state
+            .handle_event(InputEvent::Resize {
+                console_idx: 1,
+                width: 1280,
+                height: 720,
+                scale_120: 120,
+            })
+            .await
+            .unwrap();
+        let m1 = qemu.read_message().await.unwrap();
+        assert_eq!(m1.path, DBUS_CONSOLE_1_OBJ);
+        assert_eq!(m1.member, "SetUIInfo");
+        // qq (4 bytes) + xoff i32 at [4..8]
+        assert_eq!(i32::from_le_bytes(m1.body[4..8].try_into().unwrap()), 1920);
+        let m2 = qemu.read_message().await.unwrap();
+        assert_eq!(m2.path, DBUS_CONSOLE_1_OBJ);
+        assert_eq!(m2.member, "Apply");
+
+        // PointerMotionAbs on Console_1 routes to Console_1 scaled against 1280x720
+        state
+            .handle_event(InputEvent::PointerMotionAbs {
+                console_idx: 1,
+                x: 640.0,
+                y: 360.0,
+                surface_w: 1280,
+                surface_h: 720,
+            })
+            .await
+            .unwrap();
+        let mp = qemu.read_message().await.unwrap();
+        assert_eq!(mp.path, DBUS_CONSOLE_1_OBJ);
+        assert_eq!(mp.member, "SetAbsPosition");
+        assert_eq!(u32::from_le_bytes(mp.body[0..4].try_into().unwrap()), 640);
+        assert_eq!(u32::from_le_bytes(mp.body[4..8].try_into().unwrap()), 360);
+
+        // OutputDisable on Console_1 sends zero-sized SetUIInfo and zeroes guest_w1/h1
+        state
+            .handle_event(InputEvent::OutputDisable { console_idx: 1 })
+            .await
+            .unwrap();
+        let md = qemu.read_message().await.unwrap();
+        assert_eq!(md.path, DBUS_CONSOLE_1_OBJ);
+        assert_eq!(md.member, "SetUIInfo");
+        assert_eq!(u32::from_le_bytes(md.body[12..16].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(md.body[16..20].try_into().unwrap()), 0);
+        assert_eq!(gw1.load(Ordering::Relaxed), 0);
+        assert_eq!(gh1.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn parses_dbus_variant_bool_and_console_paths() {
+        assert_eq!(dbus_console_path(0), DBUS_CONSOLE_OBJ);
+        assert_eq!(dbus_console_path(1), DBUS_CONSOLE_1_OBJ);
+        assert_eq!(dbus_console_path(2), "/org/qemu/Display1/Console_2");
+        assert_eq!(
+            parse_dbus_variant_bool(&[1, b'b', 0, 0, 1, 0, 0, 0]),
+            Some(true)
+        );
+        assert_eq!(
+            parse_dbus_variant_bool(&[1, b'b', 0, 0, 0, 0, 0, 0]),
+            Some(false)
+        );
+        assert_eq!(parse_dbus_variant_bool(&[1, b'u', 0, 0, 1, 0, 0, 0]), None);
+        assert_eq!(parse_dbus_variant_bool(&[1, b'b', 0]), None);
+    }
+
+    #[tokio::test]
+    async fn probe_console_exists_handles_present_and_absent_console_1() {
+        let (a, b) = unix_socketpair().unwrap();
+        let mut client = DBusConn::from_authenticated_stream(a);
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+
+        // Simulate Console_1 present, with an earlier Console_0 reply still queued.
+        let server_task = tokio::spawn(async move {
+            let req = qemu.read_message().await.unwrap();
+            assert_eq!(req.path, DBUS_CONSOLE_1_OBJ);
+            assert_eq!(req.member, "Get");
+            // Send an unrelated earlier reply first, then the matching METHOD_RETURN.
+            qemu.reply_method_return(999, "", &[]).await.unwrap();
+            qemu.reply_method_return(req.serial, "v", &[1, b's', 0, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+
+            // Second probe: simulate single-console QEMU returning UnknownObject error.
+            let req2 = qemu.read_message().await.unwrap();
+            qemu.reply_error(
+                req2.serial,
+                "org.freedesktop.DBus.Error.UnknownObject",
+                "No such object",
+            )
+            .await
+            .unwrap();
+        });
+
+        assert!(probe_console_exists(&mut client, DBUS_CONSOLE_1_OBJ).await);
+        assert!(!probe_console_exists(&mut client, DBUS_CONSOLE_1_OBJ).await);
+        server_task.await.unwrap();
     }
 
     #[test]
@@ -1529,9 +2158,10 @@ mod tests {
             body: db,
             fds: vec![fd_a],
         };
-        let ev = parse_scanout_dmabuf2(&mut msg).unwrap();
+        let ev = parse_scanout_dmabuf2(&mut msg, 0).unwrap();
         match ev {
             DisplayEvent::ScanoutDmabuf {
+                console_idx,
                 fds,
                 offsets,
                 strides,
@@ -1541,6 +2171,7 @@ mod tests {
                 modifier,
                 y0_top,
             } => {
+                assert_eq!(console_idx, 0);
                 assert_eq!(fds.len(), 1);
                 assert_eq!(offsets, vec![0]);
                 assert_eq!(strides, vec![7680]);

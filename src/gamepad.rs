@@ -24,11 +24,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 #[cfg(target_os = "linux")]
@@ -47,8 +48,22 @@ pub const INPUT_EVENT_64_SIZE: usize = 24;
 // Linux evdev event types (`linux/input-event-codes.h`).
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
+pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 pub const SYN_REPORT: u16 = 0x00;
+
+// Linux relative mouse axes & buttons (for `ENABLE_RAW_POINTER=1` uinput mouse).
+pub const REL_X: u16 = 0x00;
+pub const REL_Y: u16 = 0x01;
+pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+
+pub const REL_MOUSE_QMP_ID: &str = "sq-relmouse";
+pub const REL_MOUSE_VENDOR: u16 = 0x1d6b;
+pub const REL_MOUSE_PRODUCT: u16 = 0x0105;
+pub const REL_MOUSE_VERSION: u16 = 0x0100;
+pub const REL_MOUSE_NAME: &str = "Selkies Virtual Relative Mouse";
 
 // Linux joystick button range (`0x120..0x12F`) required by Windows `vioinput` (`HidJoystick.c:153`).
 pub const BTN_JOYSTICK: u16 = 0x120;
@@ -259,6 +274,220 @@ pub fn resolve_sysfs_event_node(sysfs_base: &Path, sysname: &str) -> Option<Stri
     nodes.into_iter().next()
 }
 
+/// Returns the per-VM unique `UI_SET_PHYS` string for the relative pointer mouse
+/// (`ENABLE_RAW_POINTER=1`), avoiding cross-container collisions.
+pub fn rel_mouse_phys_path(pid: u32) -> String {
+    format!("selkies-qemu/{pid}/relmouse")
+}
+
+/// Resolves the QMP PCIe bus name for the opt-in relative mouse device:
+/// honors `QEMU_RAW_POINTER_BUS` if non-empty, otherwise picks the next root
+/// port after `GAMEPAD_SLOTS` when `ENABLE_GAMEPAD=1` (e.g. `sq-rp1`), or
+/// `QEMU_GAMEPAD_BUS` directly (e.g. `sq-rp0`) when gamepads are disabled.
+pub fn rel_mouse_bus(cfg: &Config) -> String {
+    let explicit = cfg.raw_pointer_pci_bus.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    if cfg.enable_gamepad {
+        gamepad_bus_for_slot(&cfg.gamepad_pci_bus, cfg.gamepad_slots.clamp(1, 4))
+    } else {
+        cfg.gamepad_pci_bus.trim().to_string()
+    }
+}
+
+/// Non-blocking handle for sending raw relative mouse `(dx, dy)` counts to the
+/// hotplugged `/dev/uinput` -> QEMU `virtio-input-host-pci` relative mouse.
+#[derive(Clone)]
+pub struct RelativeMouseHandle {
+    tx: mpsc::Sender<(i32, i32)>,
+    ready: Arc<AtomicBool>,
+}
+
+impl RelativeMouseHandle {
+    /// Returns `true` once `/dev/uinput` is created and hotplugged into QEMU.
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Queues a non-zero `(dx, dy)` relative delta for immediate evdev injection.
+    /// Returns `false` if the device is not ready (allowing callers to fall back
+    /// cleanly to clamped absolute pointer integration).
+    pub fn send_delta(&self, dx: i32, dy: i32) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        if dx == 0 && dy == 0 {
+            return true;
+        }
+        match self.tx.try_send((dx, dy)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Device is active; drop oldest/burst without falling back to abs.
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(tx: mpsc::Sender<(i32, i32)>, ready: bool) -> Self {
+        Self {
+            tx,
+            ready: Arc::new(AtomicBool::new(ready)),
+        }
+    }
+}
+
+/// Spawns the opt-in per-VM `/dev/uinput` relative mouse bridge when
+/// `ENABLE_RAW_POINTER=1`, allowing 3D/FPS/CAD apps inside a VM with an
+/// absolute tablet (`usb-tablet`/`virtio-tablet-pci`) to receive genuine
+/// unbounded hardware `EV_REL` deltas via `virtio-input-host-pci`.
+pub fn spawn_relative_mouse_bridge(
+    cfg: &Config,
+    qmp: Arc<QmpClient>,
+    shutdown: watch::Receiver<bool>,
+) -> Option<(RelativeMouseHandle, JoinHandle<()>)> {
+    if !cfg.enable_raw_pointer {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel::<(i32, i32)>(256);
+    let ready = Arc::new(AtomicBool::new(false));
+    let handle = RelativeMouseHandle {
+        tx,
+        ready: Arc::clone(&ready),
+    };
+    let bus = rel_mouse_bus(cfg);
+    let task = tokio::spawn(async move {
+        run_relative_mouse_loop(bus, qmp, rx, ready, shutdown).await;
+    });
+    Some((handle, task))
+}
+
+async fn run_relative_mouse_loop(
+    bus: String,
+    qmp: Arc<QmpClient>,
+    mut rx: mpsc::Receiver<(i32, i32)>,
+    ready: Arc<AtomicBool>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(err) =
+            run_linux_rel_mouse_session(&bus, &qmp, &mut rx, &ready, &mut shutdown).await
+            && !*shutdown.borrow()
+        {
+            warn!(
+                bus = %bus,
+                qmp_id = REL_MOUSE_QMP_ID,
+                err = %err,
+                "raw pointer uinput bridge inactive — falling back to clamped absolute integration"
+            );
+        }
+        ready.store(false, Ordering::Release);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (&bus, &qmp, &mut rx, &ready);
+        warn!("ENABLE_RAW_POINTER requires Linux /dev/uinput — bridge inactive on non-Linux host");
+        let _ = shutdown.changed().await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_linux_rel_mouse_session(
+    bus: &str,
+    qmp: &QmpClient,
+    rx: &mut mpsc::Receiver<(i32, i32)>,
+    ready: &Arc<AtomicBool>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let phys = rel_mouse_phys_path(std::process::id());
+    let dev = linux_uinput::UInputDevice::create_relative_mouse(&phys)?;
+    let evdev_path = dev.wait_event_node(Duration::from_secs(2)).await?;
+
+    let mut attached_bus = bus.to_string();
+    let mut hotplug_res = qmp
+        .hotplug_virtio_input(REL_MOUSE_QMP_ID, &evdev_path, &attached_bus)
+        .await;
+    if let Err(ref err) = hotplug_res {
+        let low = err.to_ascii_lowercase();
+        if low.contains("duplicate") {
+            let _ = qmp.unplug_device(REL_MOUSE_QMP_ID).await;
+            sleep(Duration::from_millis(300)).await;
+            hotplug_res = qmp
+                .hotplug_virtio_input(REL_MOUSE_QMP_ID, &evdev_path, &attached_bus)
+                .await;
+        } else if !attached_bus.is_empty() && (low.contains("not found") || low.contains("no free"))
+        {
+            // Retry on QEMU's default PCI bus when the derived root port doesn't exist.
+            debug!(
+                bus = %attached_bus,
+                err = %err,
+                "raw pointer bus unavailable — retrying on default QEMU bus"
+            );
+            attached_bus.clear();
+            hotplug_res = qmp
+                .hotplug_virtio_input(REL_MOUSE_QMP_ID, &evdev_path, "")
+                .await;
+        }
+    }
+    hotplug_res.map_err(|err| format!("qmp hotplug_virtio_input ({REL_MOUSE_QMP_ID}): {err}"))?;
+
+    ready.store(true, Ordering::Release);
+    info!(
+        qmp_id = REL_MOUSE_QMP_ID,
+        bus = %attached_bus,
+        phys = %phys,
+        evdev = %evdev_path,
+        "raw pointer relative mouse bridge active (uinput EV_REL -> virtio-input-host-pci)"
+    );
+
+    let loop_res: Result<(), String> = loop {
+        tokio::select! {
+            maybe = rx.recv() => {
+                match maybe {
+                    Some((dx, dy)) => {
+                        if dx != 0
+                            && let Err(err) = dev.emit(EV_REL, REL_X, dx)
+                        {
+                            break Err(format!("uinput emit REL_X: {err}"));
+                        }
+                        if dy != 0
+                            && let Err(err) = dev.emit(EV_REL, REL_Y, dy)
+                        {
+                            break Err(format!("uinput emit REL_Y: {err}"));
+                        }
+                        if (dx != 0 || dy != 0)
+                            && let Err(err) = dev.emit(EV_SYN, SYN_REPORT, 0)
+                        {
+                            break Err(format!("uinput emit SYN_REPORT: {err}"));
+                        }
+                    }
+                    None => break Ok(()),
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break Ok(());
+                }
+            }
+        }
+    };
+
+    ready.store(false, Ordering::Release);
+    if let Err(err) = qmp.unplug_device(REL_MOUSE_QMP_ID).await {
+        debug!(
+            qmp_id = REL_MOUSE_QMP_ID,
+            err = %err,
+            "qmp unplug_device during raw pointer teardown"
+        );
+    }
+    drop(dev);
+    loop_res
+}
+
 /// Spawns per-slot gamepad bridges for `0..cfg.gamepad_slots` sharing `qmp`.
 pub fn spawn_gamepad_bridges(
     cfg: &Config,
@@ -460,10 +689,11 @@ mod linux_uinput {
 
     use super::{
         ABS_HAT_MAX_VAL, ABS_HAT_MIN_VAL, ABS_HAT0X, ABS_HAT0Y, ABS_MAX_VAL, ABS_MIN_VAL,
-        BTN_JOYSTICK, BUS_USB, EV_ABS, EV_KEY, EV_SYN, WIN_JOY_AXES, WIN_JOY_BUTTON_COUNT,
-        WIN_JOY_PAD_NAME, WIN_JOY_PRODUCT, WIN_JOY_VENDOR, WIN_JOY_VERSION, XBOX_AXES,
-        XBOX_BUTTONS, XBOX_PAD_NAME, XBOX_PRODUCT, XBOX_VENDOR, XBOX_VERSION,
-        encode_evdev_event_64, resolve_sysfs_event_node,
+        BTN_JOYSTICK, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BUS_USB, EV_ABS, EV_KEY, EV_REL, EV_SYN,
+        REL_MOUSE_NAME, REL_MOUSE_PRODUCT, REL_MOUSE_VENDOR, REL_MOUSE_VERSION, REL_X, REL_Y,
+        WIN_JOY_AXES, WIN_JOY_BUTTON_COUNT, WIN_JOY_PAD_NAME, WIN_JOY_PRODUCT, WIN_JOY_VENDOR,
+        WIN_JOY_VERSION, XBOX_AXES, XBOX_BUTTONS, XBOX_PAD_NAME, XBOX_PRODUCT, XBOX_VENDOR,
+        XBOX_VERSION, encode_evdev_event_64, resolve_sysfs_event_node,
     };
     use crate::config::GamepadProfile;
 
@@ -493,6 +723,7 @@ mod linux_uinput {
     const UI_ABS_SETUP: c_ulong = uinput_ioc(IOC_WRITE, 4, UINPUT_ABS_SETUP_SIZE);
     const UI_SET_EVBIT: c_ulong = uinput_ioc(IOC_WRITE, 100, 4);
     const UI_SET_KEYBIT: c_ulong = uinput_ioc(IOC_WRITE, 101, 4);
+    const UI_SET_RELBIT: c_ulong = uinput_ioc(IOC_WRITE, 102, 4);
     const UI_SET_ABSBIT: c_ulong = uinput_ioc(IOC_WRITE, 103, 4);
     const UI_SET_PHYS: c_ulong = uinput_ioc(IOC_WRITE, 108, size_of::<usize>());
     const UI_GET_SYSNAME: c_ulong = uinput_ioc(IOC_READ, 44, UINPUT_SYSNAME_LEN);
@@ -641,6 +872,65 @@ mod linux_uinput {
             Ok(Self { file, sysname })
         }
 
+        pub fn create_relative_mouse(phys: &str) -> Result<Self, String> {
+            let file = OpenOptions::new()
+                .write(true)
+                .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as c_int)
+                .open(UINPUT_PATH)
+                .map_err(|e| format!("open {UINPUT_PATH}: {e}"))?;
+            let fd = file.as_raw_fd();
+
+            for ev in [EV_SYN, EV_KEY, EV_REL] {
+                ioctl_int(fd, UI_SET_EVBIT, c_int::from(ev))
+                    .map_err(|e| format!("UI_SET_EVBIT({ev}): {e}"))?;
+            }
+            for rel in [REL_X, REL_Y] {
+                ioctl_int(fd, UI_SET_RELBIT, c_int::from(rel))
+                    .map_err(|e| format!("UI_SET_RELBIT({rel}): {e}"))?;
+            }
+            // Advertising standard mouse buttons ensures Linux libinput and Windows
+            // vioinput HidMouse.c classify this virtio-input node as a relative mouse.
+            for btn in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+                ioctl_int(fd, UI_SET_KEYBIT, c_int::from(btn))
+                    .map_err(|e| format!("UI_SET_KEYBIT({btn:#x}): {e}"))?;
+            }
+
+            let phys_c =
+                CString::new(phys).map_err(|_| "invalid NUL byte in uinput phys".to_string())?;
+            // SAFETY: `fd` is valid and `phys_c` is a NUL-terminated C string.
+            let rc = unsafe { ioctl(fd, UI_SET_PHYS, phys_c.as_ptr()) };
+            if rc < 0 {
+                return Err(format!(
+                    "UI_SET_PHYS({phys}): {}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            let mut setup = pack_uinput_setup(
+                BUS_USB,
+                REL_MOUSE_VENDOR,
+                REL_MOUSE_PRODUCT,
+                REL_MOUSE_VERSION,
+                REL_MOUSE_NAME,
+            );
+            ioctl_buf(fd, UI_DEV_SETUP, &mut setup).map_err(|e| format!("UI_DEV_SETUP: {e}"))?;
+            ioctl_int(fd, UI_DEV_CREATE, 0).map_err(|e| format!("UI_DEV_CREATE: {e}"))?;
+
+            let mut sys_buf = [0u8; UINPUT_SYSNAME_LEN];
+            ioctl_buf(fd, UI_GET_SYSNAME, &mut sys_buf)
+                .map_err(|e| format!("UI_GET_SYSNAME: {e}"))?;
+            let end = sys_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(sys_buf.len());
+            let sysname = String::from_utf8_lossy(&sys_buf[..end]).into_owned();
+            if sysname.is_empty() {
+                return Err("UI_GET_SYSNAME returned empty sysname".to_string());
+            }
+
+            Ok(Self { file, sysname })
+        }
+
         pub async fn wait_event_node(&self, timeout: Duration) -> Result<String, String> {
             let deadline = Instant::now() + timeout;
             let base = Path::new(UINPUT_SYSFS_BASE);
@@ -686,10 +976,59 @@ mod tests {
             PathBuf::from("/tmp/selkies-runtime/selkies_event1003.sock")
         );
         assert_eq!(gamepad_phys_path(42, 0), "selkies-qemu/42/pad0");
+        assert_eq!(rel_mouse_phys_path(42), "selkies-qemu/42/relmouse");
         assert_eq!(gamepad_qmp_id(0), "sq-pad0");
         assert_eq!(gamepad_bus_for_slot("sq-rp0", 0), "sq-rp0");
         assert_eq!(gamepad_bus_for_slot("sq-rp0", 2), "sq-rp2");
         assert_eq!(gamepad_bus_for_slot("", 1), "");
+    }
+
+    #[test]
+    fn resolves_rel_mouse_bus_and_handle_readiness() {
+        let cfg_only_raw = Config::load_with_reader(
+            |k| match k {
+                "QMP_SOCKET" => Some("/tmp/qmp.sock".into()),
+                "ENABLE_RAW_POINTER" => Some("1".into()),
+                _ => None,
+            },
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert_eq!(rel_mouse_bus(&cfg_only_raw), "sq-rp0");
+
+        let cfg_with_pad = Config::load_with_reader(
+            |k| match k {
+                "QMP_SOCKET" => Some("/tmp/qmp.sock".into()),
+                "ENABLE_GAMEPAD" => Some("1".into()),
+                "GAMEPAD_SLOTS" => Some("1".into()),
+                "ENABLE_RAW_POINTER" => Some("1".into()),
+                _ => None,
+            },
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert_eq!(rel_mouse_bus(&cfg_with_pad), "sq-rp1");
+
+        let cfg_explicit = Config::load_with_reader(
+            |k| match k {
+                "QMP_SOCKET" => Some("/tmp/qmp.sock".into()),
+                "ENABLE_GAMEPAD" => Some("1".into()),
+                "QEMU_RAW_POINTER_BUS" => Some("pcie.0".into()),
+                _ => None,
+            },
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert_eq!(rel_mouse_bus(&cfg_explicit), "pcie.0");
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let not_ready = RelativeMouseHandle::new_for_test(tx.clone(), false);
+        assert!(!not_ready.send_delta(5, -3));
+        assert!(rx.try_recv().is_err());
+
+        let ready = RelativeMouseHandle::new_for_test(tx, true);
+        assert!(ready.send_delta(5, -3));
+        assert_eq!(rx.try_recv().unwrap(), (5, -3));
     }
 
     #[test]

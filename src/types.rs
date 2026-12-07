@@ -72,6 +72,7 @@ pub enum DisplayEvent {
     /// `fd` has already been validated against `offset + height * stride <= file_size`
     /// and may be handed directly to `wl_shm::create_pool`.
     ScanoutMap {
+        console_idx: u32,
         fd: OwnedFd,
         offset: u32,
         width: u32,
@@ -81,6 +82,7 @@ pub enum DisplayEvent {
     },
     /// Dirty rectangle inside the currently active `ScanoutMap` buffer.
     UpdateMap {
+        console_idx: u32,
         x: i32,
         y: i32,
         width: i32,
@@ -88,6 +90,7 @@ pub enum DisplayEvent {
     },
     /// Inline full-frame scanout fallback (`org.qemu.Display1.Listener.Scanout`).
     ScanoutInline {
+        console_idx: u32,
         width: u32,
         height: u32,
         stride: u32,
@@ -96,6 +99,7 @@ pub enum DisplayEvent {
     },
     /// Inline dirty rectangle fallback (`org.qemu.Display1.Listener.Update`).
     UpdateInline {
+        console_idx: u32,
         x: i32,
         y: i32,
         width: i32,
@@ -106,6 +110,7 @@ pub enum DisplayEvent {
     },
     /// Zero-copy DMA-BUF scanout (`org.qemu.Display1.Listener.Unix.ScanoutDMABUF2`).
     ScanoutDmabuf {
+        console_idx: u32,
         fds: Vec<OwnedFd>,
         offsets: Vec<u32>,
         strides: Vec<u32>,
@@ -117,6 +122,7 @@ pub enum DisplayEvent {
     },
     /// Dirty rectangle on the active DMA-BUF scanout (`UpdateDMABUF`).
     UpdateDmabuf {
+        console_idx: u32,
         x: i32,
         y: i32,
         width: i32,
@@ -134,7 +140,7 @@ pub enum DisplayEvent {
     /// Hardware cursor visibility and position (`org.qemu.Display1.Listener.MouseSet`).
     CursorPos { x: i32, y: i32, on: bool },
     /// Guest display output disabled (`org.qemu.Display1.Listener.Disable`).
-    Disable,
+    Disable { console_idx: u32 },
 }
 
 /// Input and resize events produced by `src/wayland/seat.rs` / `surface.rs`
@@ -143,22 +149,32 @@ pub enum DisplayEvent {
 pub enum InputEvent {
     /// Keyboard event carrying raw Linux evdev keycode (NO X11 `+8` offset).
     Key { evdev_code: u32, pressed: bool },
-    /// Absolute pointer position within the Wayland surface.
+    /// Absolute pointer position within the Wayland surface for `console_idx`.
     PointerMotionAbs {
+        console_idx: u32,
         x: f64,
         y: f64,
         surface_w: u32,
         surface_h: u32,
     },
+    /// Unaccelerated relative pointer motion (`zwp_relative_pointer_v1`) for
+    /// pointer-lock / raw pointer mode on `console_idx`.
+    PointerMotionRel { console_idx: u32, dx: f64, dy: f64 },
     /// Pointer button event carrying Linux `BTN_*` code (`0x110` = left, `0x111` = right, `0x112` = middle).
-    PointerButton { linux_button: u32, pressed: bool },
+    PointerButton {
+        console_idx: u32,
+        linux_button: u32,
+        pressed: bool,
+    },
     /// Scroll wheel detents (`vertical_steps > 0` = wheel up, `< 0` = wheel down).
     PointerAxis {
+        console_idx: u32,
         vertical_steps: i32,
         horizontal_steps: i32,
     },
     /// Multi-touch gesture event from `wl_touch` forwarded to `org.qemu.Display1.MultiTouch.SendEvent`.
     Touch {
+        console_idx: u32,
         kind: TouchKind,
         slot: u64,
         x: f64,
@@ -166,13 +182,18 @@ pub enum InputEvent {
         surface_w: u32,
         surface_h: u32,
     },
-    /// Wayland surface resize (`xdg_toplevel::configure`) forwarded to QEMU `UIInfo.Apply`.
+    /// Wayland surface resize (`xdg_toplevel::configure`) forwarded to QEMU `UIInfo.Apply`
+    /// and `Console.SetUIInfo` on `console_idx`.
     /// `scale_120` is fractional scale in 1/120th units (`120` = 1.0x).
     Resize {
+        console_idx: u32,
         width: u32,
         height: u32,
         scale_120: u32,
     },
+    /// Secondary Wayland output removed (`wl_registry::global_remove` or secondary
+    /// `xdg_toplevel::close`) — unplugs `Console_{console_idx}` via zero-sized `SetUIInfo`.
+    OutputDisable { console_idx: u32 },
     /// Release all held keys and pointer buttons (e.g. pointer leave / disconnect).
     ReleaseAll,
 }

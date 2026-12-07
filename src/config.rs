@@ -328,6 +328,9 @@ pub struct Config {
     pub gamepad_profile: GamepadProfile,
     pub gamepad_pci_bus: String,
     pub gamepad_slots: u8,
+    pub enable_second_screen: bool,
+    pub enable_raw_pointer: bool,
+    pub raw_pointer_pci_bus: String,
 
     // Logging.
     pub log_level: LogLevel,
@@ -406,6 +409,9 @@ impl fmt::Debug for Config {
             .field("gamepad_profile", &self.gamepad_profile)
             .field("gamepad_pci_bus", &self.gamepad_pci_bus)
             .field("gamepad_slots", &self.gamepad_slots)
+            .field("enable_second_screen", &self.enable_second_screen)
+            .field("enable_raw_pointer", &self.enable_raw_pointer)
+            .field("raw_pointer_pci_bus", &self.raw_pointer_pci_bus)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -685,6 +691,17 @@ impl Config {
             gamepad_profile,
             gamepad_pci_bus,
             gamepad_slots,
+            enable_second_screen: parse_bool_env(
+                "ENABLE_SECOND_SCREEN",
+                &get("ENABLE_SECOND_SCREEN"),
+                false,
+            )?,
+            enable_raw_pointer: parse_bool_env(
+                "ENABLE_RAW_POINTER",
+                &get("ENABLE_RAW_POINTER"),
+                false,
+            )?,
+            raw_pointer_pci_bus: get("QEMU_RAW_POINTER_BUS").trim().to_string(),
             log_level,
         };
 
@@ -1055,6 +1072,9 @@ mod tests {
         assert_eq!(def.gamepad_profile, GamepadProfile::Xbox360);
         assert_eq!(def.gamepad_pci_bus, "sq-rp0");
         assert_eq!(def.gamepad_slots, 1);
+        assert!(!def.enable_second_screen);
+        assert!(!def.enable_raw_pointer);
+        assert!(def.raw_pointer_pci_bus.is_empty());
         assert!(!def.qemu_dbus_resize);
         assert!(!def.qemu_dbus_clipboard);
 
@@ -1081,6 +1101,9 @@ mod tests {
                 ("GAMEPAD_PROFILE", "windows-joystick"),
                 ("QEMU_GAMEPAD_BUS", "pcie.0"),
                 ("GAMEPAD_SLOTS", "2"),
+                ("ENABLE_SECOND_SCREEN", "1"),
+                ("ENABLE_RAW_POINTER", "true"),
+                ("QEMU_RAW_POINTER_BUS", "sq-rp2"),
                 ("QEMU_DBUS_RESIZE", "1"),
                 ("QEMU_DBUS_CLIPBOARD", "true"),
             ]),
@@ -1106,6 +1129,9 @@ mod tests {
         assert_eq!(enabled.gamepad_profile, GamepadProfile::WindowsJoystick);
         assert_eq!(enabled.gamepad_pci_bus, "pcie.0");
         assert_eq!(enabled.gamepad_slots, 2);
+        assert!(enabled.enable_second_screen);
+        assert!(enabled.enable_raw_pointer);
+        assert_eq!(enabled.raw_pointer_pci_bus, "sq-rp2");
         assert!(enabled.qemu_dbus_resize);
         assert!(enabled.qemu_dbus_clipboard);
         let dbg = format!("{enabled:?}");
