@@ -31,6 +31,7 @@ dbus-keyrings/
 
 # Local test harness & VM/golden-image artifacts
 examples/test-harness/
+bench/
 *.img
 *.qcow2
 *.raw
