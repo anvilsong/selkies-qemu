@@ -59,7 +59,7 @@ use crate::types::{
     ClipboardEvent, DisplayEvent, InputEvent, PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8,
     PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8, PIXMAN_X8R8G8B8, is_native_xrgb_pixman,
 };
-use crate::wayland::seat::SeatInputState;
+use crate::wayland::seat::{InputOutbox, SeatInputState};
 
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -243,9 +243,17 @@ pub(crate) struct InlineShmBuffer {
     width: u32,
     height: u32,
     stride: u32,
+    format: wl_shm::Format,
 }
 
 impl InlineShmBuffer {
+    /// Returns `true` when this buffer can be rewritten in place for a frame of
+    /// identical geometry and `wl_shm` format, avoiding a fresh
+    /// `memfd_create` + `ftruncate` + `mmap` + `wl_shm_pool` + `wl_buffer`.
+    pub(crate) fn matches(&self, width: u32, height: u32, format: wl_shm::Format) -> bool {
+        self.width == width && self.height == height && self.format == format
+    }
+
     fn destroy(self) {
         self.buffer.destroy();
         self.pool.destroy();
@@ -405,6 +413,7 @@ pub(crate) struct WaylandState {
     pub(crate) keyboard: Option<WlKeyboard>,
     pub(crate) touch: Option<WlTouch>,
     pub(crate) input_tx: mpsc::Sender<InputEvent>,
+    pub(crate) input_outbox: InputOutbox,
     pub(crate) seat_state: SeatInputState,
 
     // Optional ext_data_control_v1 clipboard bridge (zero overhead when None).
@@ -458,6 +467,7 @@ impl WaylandState {
             keyboard: None,
             touch: None,
             input_tx,
+            input_outbox: InputOutbox::default(),
             seat_state: SeatInputState::default(),
             clipboard_tx,
             data_control_device: None,
@@ -667,10 +677,18 @@ impl WaylandState {
         self.emit_input(InputEvent::OutputDisable { console_idx: 1 });
     }
 
-    pub(crate) fn emit_input(&self, ev: InputEvent) {
-        if let Err(e) = self.input_tx.try_send(ev) {
-            debug!(target: "wayland", err = %e, "dropping input event (channel full or closed)");
-        }
+    /// Forwards one input event to the D-Bus input task. Never drops discrete
+    /// events (keys, buttons, wheel, touch, resize) when the channel saturates
+    /// under a 500-1000 Hz mouse burst: overflow is staged in order in
+    /// [`InputOutbox`] (coalescing consecutive motion) and flushed as soon as
+    /// the channel has capacity.
+    pub(crate) fn emit_input(&mut self, ev: InputEvent) {
+        self.input_outbox.emit(&self.input_tx, ev);
+    }
+
+    /// Flushes any staged input events into the channel without blocking.
+    pub(crate) fn flush_input(&mut self) {
+        self.input_outbox.flush(&self.input_tx);
     }
 
     pub(crate) fn handle_guest_clipboard_event(
@@ -1180,6 +1198,34 @@ impl WaylandState {
             wl_shm::Format::Xrgb8888
         };
 
+        let allow_resize = self.enable_resize || console_idx > 0;
+        // Fast path: repeated `Scanout` at the same resolution/format rewrites
+        // the existing SHM buffer in place (same semantics as `UpdateInline`),
+        // eliminating an ~8 MiB memfd+mmap+pool+buffer churn per call.
+        if let Some(ds) = self.surface_mut(console_idx)
+            && let Some(ActiveBuffer::Inline(ref mut buf)) = ds.active_buffer
+            && buf.matches(width, height, wl_fmt)
+        {
+            blit_rows_to_xrgb(
+                pixman_format,
+                data,
+                stride as usize,
+                buf.mapping.as_mut_slice(),
+                buf.stride as usize,
+                0,
+                0,
+                width as usize,
+                height as usize,
+            );
+            ds.commit_active_buffer(0, 0, width as i32, height as i32);
+            let allow = ds.configured && allow_resize;
+            let _ = ds
+                .resize_replay
+                .on_scanout(width, height, Instant::now(), allow);
+            debug!(target: "wayland", console_idx, width, height, "wayland inline scanout reused in place");
+            return;
+        }
+
         let mut mapping = match ShmMapping::new(total_bytes) {
             Ok(m) => m,
             Err(e) => {
@@ -1223,6 +1269,7 @@ impl WaylandState {
                 width,
                 height,
                 stride: dst_stride,
+                format: wl_fmt,
             }),
             width,
             height,
@@ -1392,6 +1439,22 @@ impl WaylandState {
         if data.len() < total || i32::try_from(total).is_err() {
             return;
         }
+        // Animated cursors (spinners, I-beams) redefine the same-sized image
+        // every frame: premultiply straight into the existing mapping and
+        // re-attach the same `wl_buffer` instead of a fresh memfd/mmap/pool.
+        if let (Some(buf), Some(surf)) = (self.cursor_buffer.as_mut(), self.cursor_surface.as_ref())
+            && buf.matches(w, h, wl_shm::Format::Argb8888)
+        {
+            premultiply_argb8888(&data[..total], buf.mapping.as_mut_slice());
+            surf.attach(Some(&buf.buffer), 0, 0);
+            surf.damage_buffer(0, 0, width, height);
+            surf.commit();
+            self.cursor_hotspot = (hot_x.clamp(0, width - 1), hot_y.clamp(0, height - 1));
+            self.cursor_visible = true;
+            self.apply_cursor();
+            return;
+        }
+
         let (Some(compositor), Some(shm)) = (self.compositor.as_ref(), self.shm.as_ref()) else {
             return;
         };
@@ -1430,6 +1493,7 @@ impl WaylandState {
             width: w,
             height: h,
             stride,
+            format: wl_shm::Format::Argb8888,
         }) {
             old.destroy();
         }
@@ -2181,5 +2245,115 @@ mod tests {
         push_damage_rect(&mut rects, (100, 0, 100, 100));
         push_damage_rect(&mut rects, (0, 0, 100, 100));
         assert_eq!(rects, vec![(0, 0, 100, 100), (100, 0, 100, 100)]);
+    }
+
+    fn inline_fd_and_ptr(st: &WaylandState) -> (i32, *const u8) {
+        use std::os::fd::AsRawFd;
+        match st.primary.as_ref().and_then(|p| p.active_buffer.as_ref()) {
+            Some(ActiveBuffer::Inline(b)) => (b.mapping.fd.as_raw_fd(), b.mapping.ptr.as_ptr()),
+            _ => panic!("expected inline active buffer"),
+        }
+    }
+
+    fn cursor_fd_and_ptr(st: &WaylandState) -> (i32, *const u8) {
+        use std::os::fd::AsRawFd;
+        let b = st.cursor_buffer.as_ref().expect("cursor buffer");
+        (b.mapping.fd.as_raw_fd(), b.mapping.ptr.as_ptr())
+    }
+
+    #[test]
+    fn inline_scanout_and_cursor_reuse_shm_for_identical_geometry() {
+        // Inert proxies on a live (but server-less) connection let us drive the
+        // real buffer-management paths without a compositor.
+        let (a, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let queue = conn.new_event_queue::<WaylandState>();
+        let qh = queue.handle();
+        let weak = conn.backend().downgrade();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut st = WaylandState::new(64, 32, true, false, false, tx, None);
+        st.shm = Some(WlShm::inert(weak.clone()));
+        st.compositor = Some(WlCompositor::inert(weak.clone()));
+        st.primary = Some(DisplaySurface {
+            surface: WlSurface::inert(weak.clone()),
+            xdg_surface: XdgSurface::inert(weak.clone()),
+            xdg_toplevel: XdgToplevel::inert(weak.clone()),
+            fractional_scale: None,
+            configured: true,
+            surface_width: 64,
+            surface_height: 32,
+            pending_width: 64,
+            pending_height: 32,
+            scale_120: 120,
+            last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
+            needs_commit_on_configure: false,
+            active_buffer: None,
+        });
+
+        let stride = 64 * 4;
+        st.handle_scanout_inline(
+            0,
+            64,
+            32,
+            stride,
+            PIXMAN_X8R8G8B8,
+            &vec![0x11; 64 * 32 * 4],
+            &qh,
+        );
+        let first = inline_fd_and_ptr(&st);
+
+        // Same resolution + format: pixels rewritten in place, same memfd/mmap.
+        st.handle_scanout_inline(
+            0,
+            64,
+            32,
+            stride,
+            PIXMAN_X8R8G8B8,
+            &vec![0x22; 64 * 32 * 4],
+            &qh,
+        );
+        assert_eq!(inline_fd_and_ptr(&st), first);
+        match st.primary.as_mut().unwrap().active_buffer.as_mut() {
+            Some(ActiveBuffer::Inline(b)) => {
+                assert!(b.mapping.as_mut_slice().iter().all(|&px| px == 0x22));
+            }
+            _ => unreachable!(),
+        }
+
+        // Format change (Argb8888) or resolution change allocates a new buffer.
+        st.handle_scanout_inline(
+            0,
+            64,
+            32,
+            stride,
+            PIXMAN_A8R8G8B8,
+            &vec![0x33; 64 * 32 * 4],
+            &qh,
+        );
+        let argb = inline_fd_and_ptr(&st);
+        assert_ne!(argb, first);
+        st.handle_scanout_inline(
+            0,
+            32,
+            32,
+            128,
+            PIXMAN_A8R8G8B8,
+            &vec![0x44; 32 * 32 * 4],
+            &qh,
+        );
+        assert_ne!(inline_fd_and_ptr(&st), argb);
+
+        // Animated cursor frames of identical size reuse the cursor SHM buffer.
+        st.handle_cursor_define(16, 16, 3, 4, &vec![0xFF; 16 * 16 * 4], &qh);
+        let cur = cursor_fd_and_ptr(&st);
+        for frame in 0..10u8 {
+            st.handle_cursor_define(16, 16, 1, 1, &vec![frame; 16 * 16 * 4], &qh);
+            assert_eq!(cursor_fd_and_ptr(&st), cur);
+        }
+        assert_eq!(st.cursor_hotspot, (1, 1));
+        assert!(st.cursor_visible);
+        st.handle_cursor_define(32, 32, 0, 0, &vec![0xFF; 32 * 32 * 4], &qh);
+        assert_ne!(cursor_fd_and_ptr(&st), cur);
     }
 }

@@ -28,6 +28,11 @@ use crate::types::{CLIPBOARD_MIME_UTF8, ClipboardEvent};
 pub const DBUS_CLIPBOARD_OBJ: &str = "/org/qemu/Display1/Clipboard";
 pub const DBUS_CLIPBOARD_IFACE: &str = "org.qemu.Display1.Clipboard";
 
+/// Maximum outstanding guest `Request` calls tracked at once. QEMU replies
+/// normally clear entries immediately; the cap guarantees replies dropped by
+/// a stalled or rebooting guest can never grow the map over multi-hour runs.
+pub const MAX_PENDING_CLIPBOARD_REQUESTS: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardOwner {
     None,
@@ -56,6 +61,23 @@ impl DBusClipboard {
             local_text: HashMap::new(),
             pending_requests: HashMap::new(),
         }
+    }
+
+    /// Records an outstanding `Request` call, evicting the oldest entries
+    /// (by wrapping D-Bus serial distance) beyond [`MAX_PENDING_CLIPBOARD_REQUESTS`].
+    fn track_pending_request(&mut self, req_serial: u32, selection: u32) {
+        while self.pending_requests.len() >= MAX_PENDING_CLIPBOARD_REQUESTS {
+            let Some(oldest) = self
+                .pending_requests
+                .keys()
+                .copied()
+                .max_by_key(|&s| req_serial.wrapping_sub(s))
+            else {
+                break;
+            };
+            self.pending_requests.remove(&oldest);
+        }
+        self.pending_requests.insert(req_serial, selection);
     }
 
     /// Registers this client on `/org/qemu/Display1/Clipboard` and resets serial to 0.
@@ -265,7 +287,7 @@ impl DBusClipboard {
                                 )
                                 .await?
                             };
-                            self.pending_requests.insert(req_serial, selection);
+                            self.track_pending_request(req_serial, selection);
                         }
                     }
                     "Release" => {
@@ -593,5 +615,30 @@ mod tests {
         assert_eq!(sel, CLIPBOARD_SELECTION_CLIPBOARD);
         assert_eq!(ser, 1);
         assert_eq!(mimes, vec![CLIPBOARD_MIME_UTF8]);
+    }
+
+    #[tokio::test]
+    async fn pending_requests_are_capped_and_keep_newest_across_serial_wrap() {
+        let (a, _b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let (to_wl_tx, _to_wl_rx) = mpsc::channel(8);
+        let mut clip = DBusClipboard::new(Arc::new(Mutex::new(writer)), to_wl_tx);
+
+        // Thousands of guest grabs whose Request replies never arrive.
+        let start = u32::MAX - 100; // exercise serial wraparound
+        for i in 0..5000u32 {
+            clip.track_pending_request(start.wrapping_add(i).max(1), i % 2);
+            assert!(clip.pending_requests.len() <= MAX_PENDING_CLIPBOARD_REQUESTS);
+        }
+        assert_eq!(clip.pending_requests.len(), MAX_PENDING_CLIPBOARD_REQUESTS);
+        // The newest 64 serials survive; the oldest were evicted.
+        let newest = start.wrapping_add(4999);
+        for back in 0..MAX_PENDING_CLIPBOARD_REQUESTS as u32 {
+            assert!(
+                clip.pending_requests
+                    .contains_key(&newest.wrapping_sub(back))
+            );
+        }
+        assert!(!clip.pending_requests.contains_key(&start));
     }
 }

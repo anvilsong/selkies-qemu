@@ -28,7 +28,7 @@ use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 use crate::dbus::wire::{
-    DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_METHOD_CALL, DBusConn, DBusVal, DBusWriter,
+    DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_METHOD_CALL, DBusConn, DBusMessage, DBusVal, DBusWriter,
     enc_byte_array, encode_get_all_interfaces_reply, unix_socketpair_handover,
 };
 use crate::selkies::{PULSE_SINK_NAME, PULSE_SOCK};
@@ -151,6 +151,13 @@ impl FrameAligner {
         if incoming.is_empty() {
             return None;
         }
+        if self.rem.is_empty() {
+            // Fast path (steady state): no carried partial frame, so copy only
+            // the whole frames once and stash the (usually empty) tail.
+            let whole = (incoming.len() / self.frame_bytes) * self.frame_bytes;
+            self.rem.extend_from_slice(&incoming[whole..]);
+            return (whole > 0).then(|| incoming[..whole].to_vec());
+        }
         let mut combined = Vec::with_capacity(self.rem.len() + incoming.len());
         combined.extend_from_slice(&self.rem);
         combined.extend_from_slice(incoming);
@@ -164,9 +171,39 @@ impl FrameAligner {
         Some(combined)
     }
 
+    /// Owned variant of [`Self::push`]: when no partial frame is carried over
+    /// (the steady state for QEMU's frame-aligned `AudioOutListener.Write`),
+    /// returns `incoming` itself with ZERO allocation or copy.
+    pub fn push_owned(&mut self, mut incoming: Vec<u8>) -> Option<Vec<u8>> {
+        if !self.rem.is_empty() {
+            return self.push(&incoming);
+        }
+        let whole = (incoming.len() / self.frame_bytes) * self.frame_bytes;
+        self.rem.extend_from_slice(&incoming[whole..]);
+        incoming.truncate(whole);
+        (whole > 0).then_some(incoming)
+    }
+
     pub fn clear(&mut self) {
         self.rem.clear();
     }
+}
+
+/// Extracts the `ay` PCM payload of `AudioOutListener.Write(t id, ay data)`
+/// by shifting it in place inside the owned message body (no allocation).
+fn take_write_pcm(msg: &mut DBusMessage) -> Option<Vec<u8>> {
+    if msg.body.len() < 12 {
+        return None;
+    }
+    let len = u32::from_le_bytes(msg.body[8..12].try_into().ok()?) as usize;
+    let end = 12usize.checked_add(len)?;
+    if end > msg.body.len() {
+        return None;
+    }
+    let mut body = std::mem::take(&mut msg.body);
+    body.truncate(end);
+    body.drain(..12);
+    Some(body)
 }
 
 /// Bounded drop-oldest async queue for aligned PCM chunks, plus an optional
@@ -422,7 +459,7 @@ pub async fn try_register_dbus_audio(
             tokio::select! {
                 msg_res = listener.read_message() => {
                     match msg_res {
-                        Ok(msg) => {
+                        Ok(mut msg) => {
                             if msg.msg_type != DBUS_TYPE_METHOD_CALL {
                                 continue;
                             }
@@ -442,15 +479,10 @@ pub async fn try_register_dbus_audio(
                                 }
                                 "Write" => {
                                     // Write(id: t [8 bytes], data: ay [u32 len + bytes])
-                                    if msg.body.len() >= 12 {
-                                        let len = u32::from_le_bytes(
-                                            msg.body[8..12].try_into().unwrap(),
-                                        ) as usize;
-                                        if 12 + len <= msg.body.len()
-                                            && let Some(chunk) = aligner.push(&msg.body[12..12 + len])
-                                        {
-                                            queue.push(chunk);
-                                        }
+                                    if let Some(pcm) = take_write_pcm(&mut msg)
+                                        && let Some(chunk) = aligner.push_owned(pcm)
+                                    {
+                                        queue.push(chunk);
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
@@ -1023,6 +1055,72 @@ mod tests {
         assert_eq!(aligner.push(&[4, 5, 6]), Some(vec![1, 2, 3, 4]));
         assert_eq!(aligner.push(&[7, 8, 9, 10]), Some(vec![5, 6, 7, 8]));
         assert_eq!(aligner.push(&[11, 12]), Some(vec![9, 10, 11, 12]));
+    }
+
+    #[test]
+    fn frame_aligner_fast_paths_avoid_extra_copies_and_preserve_alignment() {
+        // Owned, already-aligned chunk with no carry: returned as-is (same allocation).
+        let mut a = FrameAligner::default();
+        let chunk = vec![1u8; 1920];
+        let ptr = chunk.as_ptr();
+        let out = a.push_owned(chunk).unwrap();
+        assert_eq!(out.len(), 1920);
+        assert_eq!(out.as_ptr(), ptr);
+
+        // Misaligned owned chunk: whole frames emitted in place, tail carried.
+        let out = a.push_owned(vec![1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(out, vec![1, 2, 3, 4]);
+        // Carry present: falls back to the combining path.
+        assert_eq!(a.push_owned(vec![7, 8, 9, 10]), Some(vec![5, 6, 7, 8]));
+        assert_eq!(a.push_owned(vec![11, 12]), Some(vec![9, 10, 11, 12]));
+        assert_eq!(a.push_owned(vec![1]), None);
+        assert_eq!(a.push(&[2, 3, 4, 5]), Some(vec![1, 2, 3, 4]));
+
+        // Slice fast path keeps exact parity with the combining path.
+        let mut fast = FrameAligner::default();
+        let mut reference = Vec::new();
+        let mut emitted = Vec::new();
+        for n in [4usize, 7, 1, 8, 3, 2, 16, 5] {
+            let data: Vec<u8> = (0..n as u8).collect();
+            reference.extend_from_slice(&data);
+            if let Some(c) = fast.push(&data) {
+                assert_eq!(c.len() % PCM_FRAME_BYTES, 0);
+                emitted.extend(c);
+            }
+        }
+        let whole = (reference.len() / PCM_FRAME_BYTES) * PCM_FRAME_BYTES;
+        assert_eq!(emitted, reference[..whole]);
+
+        // `Write(t, ay)` payload extraction reuses the message body allocation.
+        let mut body = vec![0u8; 8];
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&[9, 8, 7, 6, 0xEE]);
+        let ptr = body.as_ptr();
+        let mut msg = DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 1,
+            reply_serial: 0,
+            unix_fds: 0,
+            path: String::new(),
+            iface: String::new(),
+            member: "Write".to_string(),
+            error_name: String::new(),
+            signature: "tay".to_string(),
+            body,
+            fds: Vec::new(),
+        };
+        let pcm = take_write_pcm(&mut msg).unwrap();
+        assert_eq!(pcm, vec![9, 8, 7, 6]);
+        assert_eq!(pcm.as_ptr(), ptr);
+        let mut short = DBusMessage {
+            body: vec![0u8; 8]
+                .into_iter()
+                .chain(100u32.to_le_bytes())
+                .collect(),
+            ..msg
+        };
+        assert!(take_write_pcm(&mut short).is_none());
     }
 
     #[tokio::test]

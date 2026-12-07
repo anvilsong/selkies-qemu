@@ -3,7 +3,7 @@
 //! Implements:
 //! - `org.qemu.Display1.Console` (`RegisterListener`, `SetUIInfo`)
 //! - `org.qemu.Display1.UIInfo` (`Apply`)
-//! - `org.qemu.Display1.Keyboard` (`Press`, `Release` with 2 ms HID pacing + `ReleaseAll` + `ReleaseMeta`)
+//! - `org.qemu.Display1.Keyboard` (`Press`, `Release` with burst-credit 2 ms HID pacing + `ReleaseAll` + `ReleaseMeta`)
 //! - `org.qemu.Display1.Mouse` (`SetAbsPosition`, `Press`, `Release`, wheel press-only)
 //! - `org.qemu.Display1.Listener` (`Scanout`, `Update`, `Disable`, `MouseSet`, `CursorDefine`, `ScanoutDMABUF`, `UpdateDMABUF`)
 //! - `org.qemu.Display1.Listener.Unix.Map` (`ScanoutMap` zero-copy `memfd` validation + sync `METHOD_RETURN`/`ERROR` fallback, `UpdateMap`)
@@ -36,8 +36,7 @@ use crate::keymap::{
     QEMU_KEY_META_LEFT, QEMU_KEY_META_RIGHT, evdev_to_qemu_key_number, linux_button_to_qemu,
 };
 use crate::qmp::{
-    DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP, DEFAULT_BQL_BREATHING_GAP, QmpClient,
-    RefreshPumpGate, run_audio_safe_pump,
+    DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP, QmpClient, RefreshPumpGate, run_audio_safe_pump,
 };
 use crate::types::{
     ClipboardEvent, DisplayEvent, InputEvent, TouchKind, ViewerCountFn, is_native_xrgb_pixman,
@@ -80,9 +79,58 @@ pub struct DbusClipboardChannels {
     pub to_wayland: mpsc::Sender<ClipboardEvent>,
 }
 
-/// Minimum spacing between HID keyboard events to avoid overflowing QEMU's
-/// 16-entry USB HID keyboard queue.
+/// Sustained minimum spacing between HID keyboard events to avoid overflowing
+/// QEMU's 16-entry USB HID keyboard queue (`hw/input/hid.c` `QUEUE_LENGTH`).
 pub const HID_KEY_GAP: Duration = Duration::from_millis(2);
+
+/// Keyboard events that may be sent back-to-back with ZERO artificial delay
+/// before [`HID_KEY_GAP`] pacing engages. Single taps, press+release pairs,
+/// and 2-4 key chords (e.g. WASD diagonals, Ctrl+Shift+Esc) are never delayed,
+/// while a sustained flood is still paced at one event per `HID_KEY_GAP`.
+/// Even if every burst event expands to a 2-entry `E0`-prefixed scancode,
+/// a full burst occupies at most 8 of QEMU's 16 HID queue slots.
+pub const HID_KEY_BURST: u32 = 4;
+
+/// Burst-credit (GCRA / leaky-bucket) keyboard pacer.
+///
+/// Holds up to `burst` credits that refill continuously at one credit per
+/// `gap`. Each key event consumes one credit; when none are left the event
+/// waits only until the next credit accrues. Long-run throughput is therefore
+/// bounded by exactly `1 / gap` (identical to the previous fixed spacing),
+/// but short bursts incur zero added latency.
+#[derive(Debug, Clone)]
+pub(crate) struct HidKeyPacer {
+    gap: Duration,
+    burst: u32,
+    /// Theoretical arrival time of the next event when the bucket is empty.
+    tat: Option<Instant>,
+}
+
+impl HidKeyPacer {
+    pub(crate) fn new(gap: Duration, burst: u32) -> Self {
+        Self {
+            gap,
+            burst: burst.max(1),
+            tat: None,
+        }
+    }
+
+    /// Books one key event arriving at `now` and returns how long the caller
+    /// must wait before sending it (`Duration::ZERO` while credit remains).
+    pub(crate) fn reserve(&mut self, now: Instant) -> Duration {
+        if self.gap.is_zero() {
+            return Duration::ZERO;
+        }
+        let tolerance = self.gap.saturating_mul(self.burst - 1);
+        let tat = match self.tat {
+            Some(t) if t > now => t,
+            _ => now,
+        };
+        let wait = tat.saturating_duration_since(now).saturating_sub(tolerance);
+        self.tat = Some(tat + self.gap);
+        wait
+    }
+}
 
 /// Tracks active keyboard/pointer state for `ReleaseAll` on disconnect, routes
 /// multi-console pointer/resize events (`Console_0` / `Console_1`), and handles
@@ -92,14 +140,13 @@ pub struct DBusInputState {
     client: Arc<Mutex<DBusWriter>>,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<(u32, u32)>,
-    last_key_at: Option<Instant>,
     last_abs: [(u32, u32); 2],
     rel_accum: [(f64, f64); 2],
     guest_w: [Arc<AtomicU32>; 2],
     guest_h: [Arc<AtomicU32>; 2],
     mouse_is_absolute: bool,
     rel_mouse: Option<RelativeMouseHandle>,
-    key_gap: Duration,
+    key_pacer: HidKeyPacer,
 }
 
 impl DBusInputState {
@@ -128,14 +175,13 @@ impl DBusInputState {
             client,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
-            last_key_at: None,
             last_abs: [(0, 0); 2],
             rel_accum: [(0.0, 0.0); 2],
             guest_w,
             guest_h,
             mouse_is_absolute,
             rel_mouse,
-            key_gap: HID_KEY_GAP,
+            key_pacer: HidKeyPacer::new(HID_KEY_GAP, HID_KEY_BURST),
         }
     }
 
@@ -152,11 +198,9 @@ impl DBusInputState {
                 let Some(qemu_key) = evdev_to_qemu_key_number(evdev_code) else {
                     return Ok(false);
                 };
-                if let Some(prev) = self.last_key_at {
-                    let elapsed = prev.elapsed();
-                    if elapsed < self.key_gap {
-                        sleep(self.key_gap - elapsed).await;
-                    }
+                let wait = self.key_pacer.reserve(Instant::now());
+                if !wait.is_zero() {
+                    sleep(wait).await;
                 }
                 let member = if pressed { "Press" } else { "Release" };
                 {
@@ -170,7 +214,6 @@ impl DBusInputState {
                     )
                     .await?;
                 }
-                self.last_key_at = Some(Instant::now());
                 if pressed {
                     self.pressed_keys.insert(qemu_key);
                 } else {
@@ -937,7 +980,7 @@ async fn run_dbus_session(
             Arc::clone(&qmp),
             cfg.pump_file.clone(),
             cfg.fps,
-            DEFAULT_BQL_BREATHING_GAP,
+            Duration::from_millis(cfg.refresh_breathing_gap_ms),
             viewers,
             Arc::clone(&gate),
             session_stop_rx.clone(),
@@ -1337,7 +1380,7 @@ pub async fn dispatch_listener_msg(
             }
         }
         "Scanout" => {
-            if let Some(ev) = parse_scanout_inline(&msg.body, console_idx) {
+            if let Some(ev) = parse_scanout_inline(std::mem::take(&mut msg.body), console_idx) {
                 if let DisplayEvent::ScanoutInline { width, height, .. } = &ev {
                     guest_w.store(*width, Ordering::Relaxed);
                     guest_h.store(*height, Ordering::Relaxed);
@@ -1347,7 +1390,7 @@ pub async fn dispatch_listener_msg(
             }
         }
         "Update" => {
-            if let Some(ev) = parse_update_inline(&msg.body, console_idx) {
+            if let Some(ev) = parse_update_inline(std::mem::take(&mut msg.body), console_idx) {
                 gate.observe_display_update();
                 let _ = display_tx.send(ev).await;
             }
@@ -1413,7 +1456,7 @@ pub async fn dispatch_listener_msg(
             }
         }
         "CursorDefine" => {
-            if let Some(ev) = parse_cursor_define(&msg.body) {
+            if let Some(ev) = parse_cursor_define(std::mem::take(&mut msg.body)) {
                 let _ = display_tx.send(ev).await;
             }
         }
@@ -1509,7 +1552,16 @@ pub fn parse_and_validate_scanout_map(
     })
 }
 
-fn parse_scanout_inline(body: &[u8], console_idx: u32) -> Option<DisplayEvent> {
+/// Extracts `body[start..end]` as an owned payload by shifting it to the front
+/// of the already-owned message body (one in-place `memmove`, zero heap
+/// allocations) instead of copying an 8 MiB inline frame into a fresh `Vec`.
+fn take_payload(mut body: Vec<u8>, start: usize, end: usize) -> Vec<u8> {
+    body.truncate(end);
+    body.drain(..start);
+    body
+}
+
+fn parse_scanout_inline(body: Vec<u8>, console_idx: u32) -> Option<DisplayEvent> {
     if body.len() < 20 {
         return None;
     }
@@ -1536,11 +1588,11 @@ fn parse_scanout_inline(body: &[u8], console_idx: u32) -> Option<DisplayEvent> {
         height,
         stride,
         pixman_format,
-        data: body[20..end].to_vec(),
+        data: take_payload(body, 20, end),
     })
 }
 
-fn parse_update_inline(body: &[u8], console_idx: u32) -> Option<DisplayEvent> {
+fn parse_update_inline(body: Vec<u8>, console_idx: u32) -> Option<DisplayEvent> {
     if body.len() < 28 {
         return None;
     }
@@ -1566,12 +1618,12 @@ fn parse_update_inline(body: &[u8], console_idx: u32) -> Option<DisplayEvent> {
         height,
         stride,
         pixman_format,
-        data: body[28..end].to_vec(),
+        data: take_payload(body, 28, end),
     })
 }
 
 /// Parses `org.qemu.Display1.Listener.CursorDefine(i, i, i, i, ay)`.
-pub fn parse_cursor_define(body: &[u8]) -> Option<DisplayEvent> {
+pub fn parse_cursor_define(body: Vec<u8>) -> Option<DisplayEvent> {
     if body.len() < 20 {
         return None;
     }
@@ -1589,7 +1641,7 @@ pub fn parse_cursor_define(body: &[u8]) -> Option<DisplayEvent> {
         height,
         hot_x,
         hot_y,
-        data: body[20..end].to_vec(),
+        data: take_payload(body, 20, end),
     })
 }
 
@@ -1931,7 +1983,7 @@ mod tests {
         let gw = Arc::new(AtomicU32::new(1920));
         let gh = Arc::new(AtomicU32::new(1080));
         let mut state = DBusInputState::new(client, gw, gh);
-        state.key_gap = Duration::ZERO;
+        state.key_pacer = HidKeyPacer::new(Duration::ZERO, HID_KEY_BURST);
 
         // Key down (evdev 30 = KeyA -> 0x1E)
         assert!(
@@ -2266,7 +2318,7 @@ mod tests {
         enc_basic(&mut body, &DBusVal::Int32(1), 0);
         enc_basic(&mut body, &DBusVal::Uint32(16), 0);
         body.extend_from_slice(&[0xFFu8; 16]);
-        let ev = parse_cursor_define(&body).unwrap();
+        let ev = parse_cursor_define(body.clone()).unwrap();
         match ev {
             DisplayEvent::CursorDefine {
                 width,
@@ -2414,5 +2466,150 @@ mod tests {
                 pressed: true
             }
         ));
+    }
+
+    #[test]
+    fn hid_key_pacer_grants_zero_delay_bursts_and_paces_sustained_floods() {
+        let gap = HID_KEY_GAP;
+        let t0 = Instant::now();
+        let mut pacer = HidKeyPacer::new(gap, HID_KEY_BURST);
+
+        // A 4-key chord (or two press+release pairs) at the same instant: zero sleep.
+        for _ in 0..HID_KEY_BURST {
+            assert_eq!(pacer.reserve(t0), Duration::ZERO);
+        }
+        // Burst credit exhausted: the flood is paced at exactly one event per gap.
+        for k in 1..=12u32 {
+            assert_eq!(pacer.reserve(t0), gap * k);
+        }
+
+        // Any 16-key flood is never denser than `burst + elapsed / gap` events,
+        // i.e. long-run throughput is identical to the old fixed 2 ms spacing.
+        let mut flood = HidKeyPacer::new(gap, HID_KEY_BURST);
+        let send_times: Vec<Duration> = (0..16).map(|_| flood.reserve(t0)).collect();
+        for (i, &at) in send_times.iter().enumerate() {
+            let allowed_by_then =
+                HID_KEY_BURST as usize + (at.as_micros() / gap.as_micros()) as usize;
+            assert!(
+                i < allowed_by_then,
+                "event {i} at {at:?} exceeded burst budget"
+            );
+        }
+        assert_eq!(*send_times.last().unwrap(), gap * 12);
+
+        // Credit refills continuously: after idling `burst * gap`, a fresh
+        // press+release pair and 4-key chord again incur zero delay.
+        let mut p = HidKeyPacer::new(gap, HID_KEY_BURST);
+        for _ in 0..8 {
+            p.reserve(t0);
+        }
+        let later = t0 + gap * (8 + HID_KEY_BURST);
+        for _ in 0..HID_KEY_BURST {
+            assert_eq!(p.reserve(later), Duration::ZERO);
+        }
+        assert_eq!(p.reserve(later), gap);
+
+        // Typical typing / gaming cadence (press+release 30 ms apart) never sleeps.
+        let mut typing = HidKeyPacer::new(gap, HID_KEY_BURST);
+        for i in 0..200u32 {
+            let now = t0 + Duration::from_millis(30) * i;
+            assert_eq!(typing.reserve(now), Duration::ZERO);
+            assert_eq!(typing.reserve(now), Duration::ZERO);
+        }
+
+        // Zero gap (tests / disabled pacing) never sleeps.
+        let mut off = HidKeyPacer::new(Duration::ZERO, HID_KEY_BURST);
+        for _ in 0..64 {
+            assert_eq!(off.reserve(t0), Duration::ZERO);
+        }
+    }
+
+    #[tokio::test]
+    async fn key_press_release_pair_and_chord_send_without_artificial_delay() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let mut state = DBusInputState::new(
+            Arc::new(Mutex::new(writer)),
+            Arc::new(AtomicU32::new(1920)),
+            Arc::new(AtomicU32::new(1080)),
+        );
+        // W + D press, then W + D release: 4 events fit the burst credit.
+        for (code, pressed) in [(17, true), (32, true), (17, false), (32, false)] {
+            state
+                .handle_event(InputEvent::Key {
+                    evdev_code: code,
+                    pressed,
+                })
+                .await
+                .unwrap();
+        }
+        // The pacer granted all four from burst credit (no sleep was booked):
+        // a fifth key at the same instant would be the first one paced.
+        assert!(state.key_pacer.reserve(Instant::now()) > Duration::ZERO);
+        for member in ["Press", "Press", "Release", "Release"] {
+            let m = qemu.read_message().await.unwrap();
+            assert_eq!(m.iface, DBUS_KEYBOARD_IFACE);
+            assert_eq!(m.member, member);
+            assert_eq!(m.flags, DBUS_FLAG_NO_REPLY_EXPECTED);
+        }
+    }
+
+    #[test]
+    fn inline_scanout_and_update_payloads_reuse_owned_message_body() {
+        // Scanout(u width, u height, u stride, u format, ay data)
+        let mut body = Vec::new();
+        for v in [2u32, 2, 8, PIXMAN_X8R8G8B8, 16] {
+            enc_basic(&mut body, &DBusVal::Uint32(v), 0);
+        }
+        body.extend((0u8..16).collect::<Vec<_>>());
+        body.extend_from_slice(&[0xEE; 3]); // trailing bytes beyond `ay` are excluded
+        let ptr = body.as_ptr();
+        match parse_scanout_inline(body, 1).unwrap() {
+            DisplayEvent::ScanoutInline {
+                console_idx,
+                width,
+                height,
+                stride,
+                data,
+                ..
+            } => {
+                assert_eq!((console_idx, width, height, stride), (1, 2, 2, 8));
+                assert_eq!(data, (0u8..16).collect::<Vec<_>>());
+                assert_eq!(
+                    data.as_ptr(),
+                    ptr,
+                    "payload must reuse the message allocation"
+                );
+            }
+            other => panic!("expected ScanoutInline, got {other:?}"),
+        }
+
+        // Update(i x, i y, i w, i h, u stride, u format, ay data)
+        let mut body = Vec::new();
+        for v in [1i32, 2, 1, 1] {
+            enc_basic(&mut body, &DBusVal::Int32(v), 0);
+        }
+        for v in [4u32, PIXMAN_X8R8G8B8, 4] {
+            enc_basic(&mut body, &DBusVal::Uint32(v), 0);
+        }
+        body.extend_from_slice(&[9, 8, 7, 6]);
+        let ptr = body.as_ptr();
+        match parse_update_inline(body, 0).unwrap() {
+            DisplayEvent::UpdateInline { x, y, data, .. } => {
+                assert_eq!((x, y), (1, 2));
+                assert_eq!(data, vec![9, 8, 7, 6]);
+                assert_eq!(data.as_ptr(), ptr);
+            }
+            other => panic!("expected UpdateInline, got {other:?}"),
+        }
+
+        // Truncated payloads are still rejected.
+        let mut short = Vec::new();
+        for v in [2u32, 2, 8, PIXMAN_X8R8G8B8, 64] {
+            enc_basic(&mut short, &DBusVal::Uint32(v), 0);
+        }
+        short.extend_from_slice(&[0; 8]);
+        assert!(parse_scanout_inline(short, 0).is_none());
     }
 }

@@ -234,6 +234,7 @@ async fn run_session(
         }
 
         conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
+        state.flush_input();
 
         let Some(read_guard) = conn.prepare_read() else {
             continue;
@@ -246,6 +247,15 @@ async fn run_session(
                 if res.is_err() || *shutdown.borrow() {
                     let _ = input_tx.try_send(InputEvent::ReleaseAll);
                     return Ok(SessionExit::Shutdown);
+                }
+            }
+            // Staged input (channel was full during a mouse burst): forward it as
+            // soon as the D-Bus input task frees a slot, ahead of display work.
+            permit = input_tx.reserve(), if !state.input_outbox.is_empty() => {
+                drop(read_guard);
+                if let Ok(permit) = permit {
+                    let tx = state.input_tx.clone();
+                    state.input_outbox.flush_with_permit(permit, &tx);
                 }
             }
             // Prioritize incoming Wayland seat input (mouse/keyboard/touch) over

@@ -5,7 +5,10 @@
 //! `axis_discrete`, continuous `axis`, leave), and `wl_touch` (`Down`,
 //! `Motion`, `Up`, `Cancel`) events directly into [`crate::types::InputEvent`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tracing::debug;
 
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
@@ -18,6 +21,157 @@ use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v
 
 use crate::types::{InputEvent, TouchKind};
 use crate::wayland::surface::WaylandState;
+
+/// Hard bound on staged input events (only reached if the D-Bus input task is
+/// stalled for a long time, e.g. during a QEMU reconnect backoff). Consecutive
+/// motion coalesces, so the backlog normally holds only a handful of events.
+pub(crate) const INPUT_BACKLOG_MAX: usize = 512;
+
+/// Ordered overflow staging for `InputEvent`s when the bounded input channel is
+/// full, guaranteeing discrete events are never silently dropped.
+///
+/// - Preserves exact chronological order (a button press is never reordered
+///   relative to the motion that positioned it).
+/// - Coalesces consecutive same-console motion while staged
+///   (`PointerMotionAbs` keeps the latest position, `PointerMotionRel` sums
+///   deltas), so a 1000 Hz mouse burst cannot grow the backlog.
+/// - Bounded by [`INPUT_BACKLOG_MAX`]: new motion is dropped first, then the
+///   oldest staged event; cleared entirely once the receiver is closed.
+#[derive(Debug, Default)]
+pub(crate) struct InputOutbox {
+    backlog: VecDeque<InputEvent>,
+}
+
+impl InputOutbox {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.backlog.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.backlog.len()
+    }
+
+    /// Sends `ev` immediately when nothing is staged and the channel has room;
+    /// otherwise stages it (in order) for a later [`Self::flush`].
+    pub(crate) fn emit(&mut self, tx: &mpsc::Sender<InputEvent>, ev: InputEvent) {
+        self.flush(tx);
+        if self.backlog.is_empty() {
+            match tx.try_send(ev) {
+                Ok(()) => return,
+                Err(TrySendError::Closed(_)) => return,
+                Err(TrySendError::Full(ev)) => {
+                    self.stage(ev);
+                    return;
+                }
+            }
+        }
+        self.stage(ev);
+    }
+
+    /// Flushes staged events in order until the channel is full. Returns the
+    /// number of events forwarded.
+    pub(crate) fn flush(&mut self, tx: &mpsc::Sender<InputEvent>) -> usize {
+        let mut sent = 0;
+        while let Some(ev) = self.backlog.pop_front() {
+            match tx.try_send(ev) {
+                Ok(()) => sent += 1,
+                Err(TrySendError::Full(ev)) => {
+                    self.backlog.push_front(ev);
+                    break;
+                }
+                Err(TrySendError::Closed(_)) => {
+                    self.backlog.clear();
+                    break;
+                }
+            }
+        }
+        sent
+    }
+
+    /// Sends the oldest staged event through an already-reserved channel slot,
+    /// then flushes as many more as currently fit.
+    pub(crate) fn flush_with_permit(
+        &mut self,
+        permit: mpsc::Permit<'_, InputEvent>,
+        tx: &mpsc::Sender<InputEvent>,
+    ) {
+        if let Some(ev) = self.backlog.pop_front() {
+            permit.send(ev);
+        }
+        self.flush(tx);
+    }
+
+    fn stage(&mut self, ev: InputEvent) {
+        if let Some(last) = self.backlog.back_mut()
+            && merge_motion(last, &ev)
+        {
+            return;
+        }
+        if self.backlog.len() >= INPUT_BACKLOG_MAX {
+            if is_motion(&ev) {
+                debug!(target: "wayland", "input backlog full — dropping motion event");
+                return;
+            }
+            debug!(target: "wayland", "input backlog full — dropping oldest staged event");
+            self.backlog.pop_front();
+        }
+        self.backlog.push_back(ev);
+    }
+}
+
+fn is_motion(ev: &InputEvent) -> bool {
+    matches!(
+        ev,
+        InputEvent::PointerMotionAbs { .. } | InputEvent::PointerMotionRel { .. }
+    )
+}
+
+/// Merges `next` into `last` when both are same-console motion of the same
+/// kind (lossless: absolute keeps the latest sample, relative sums deltas).
+fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
+    match (last, next) {
+        (
+            InputEvent::PointerMotionAbs {
+                console_idx: lc,
+                x: lx,
+                y: ly,
+                surface_w: lw,
+                surface_h: lh,
+            },
+            InputEvent::PointerMotionAbs {
+                console_idx,
+                x,
+                y,
+                surface_w,
+                surface_h,
+            },
+        ) if *lc == *console_idx => {
+            *lx = *x;
+            *ly = *y;
+            *lw = *surface_w;
+            *lh = *surface_h;
+            true
+        }
+        (
+            InputEvent::PointerMotionRel {
+                console_idx: lc,
+                dx: ldx,
+                dy: ldy,
+            },
+            InputEvent::PointerMotionRel {
+                console_idx,
+                dx,
+                dy,
+            },
+        ) if *lc == *console_idx => {
+            *ldx += *dx;
+            *ldy += *dy;
+            true
+        }
+        _ => false,
+    }
+}
 
 /// Selects the preferred relative motion delta from `zwp_relative_pointer_v1`:
 /// prefers unaccelerated counts `(dx_unaccel, dy_unaccel)` when non-zero,
@@ -629,5 +783,132 @@ mod tests {
         assert_eq!(pick_relative_delta(2.0, 3.0, 5.5, -4.25), (5.5, -4.25));
         assert_eq!(pick_relative_delta(2.0, -3.0, 0.0, 0.0), (2.0, -3.0));
         assert_eq!(pick_relative_delta(0.0, 0.0, 0.0, 0.0), (0.0, 0.0));
+    }
+
+    fn abs(x: f64) -> InputEvent {
+        InputEvent::PointerMotionAbs {
+            console_idx: 0,
+            x,
+            y: x,
+            surface_w: 1920,
+            surface_h: 1080,
+        }
+    }
+
+    fn key(code: u32, pressed: bool) -> InputEvent {
+        InputEvent::Key {
+            evdev_code: code,
+            pressed,
+        }
+    }
+
+    #[test]
+    fn input_outbox_never_drops_keys_or_buttons_under_mouse_flood() {
+        let (tx, mut rx) = mpsc::channel::<InputEvent>(8);
+        let mut outbox = InputOutbox::default();
+
+        // 1000 Hz mouse burst saturates the 8-slot channel; discrete events interleave.
+        for i in 0..500 {
+            outbox.emit(&tx, abs(f64::from(i)));
+            if i == 100 {
+                outbox.emit(&tx, key(30, true));
+            }
+            if i == 250 {
+                outbox.emit(
+                    &tx,
+                    InputEvent::PointerButton {
+                        console_idx: 0,
+                        linux_button: 0x110,
+                        pressed: true,
+                    },
+                );
+            }
+            if i == 400 {
+                outbox.emit(&tx, key(30, false));
+            }
+        }
+        // Coalescing keeps the staged backlog tiny: motion/key/motion/button/motion/key/motion.
+        assert!(outbox.len() <= 7, "backlog grew to {}", outbox.len());
+
+        let mut got = Vec::new();
+        loop {
+            while let Ok(ev) = rx.try_recv() {
+                got.push(ev);
+            }
+            if outbox.is_empty() {
+                break;
+            }
+            outbox.flush(&tx);
+        }
+        let discrete: Vec<&InputEvent> = got
+            .iter()
+            .filter(|e| !matches!(e, InputEvent::PointerMotionAbs { .. }))
+            .collect();
+        assert_eq!(
+            discrete,
+            vec![
+                &key(30, true),
+                &InputEvent::PointerButton {
+                    console_idx: 0,
+                    linux_button: 0x110,
+                    pressed: true,
+                },
+                &key(30, false),
+            ]
+        );
+        // Final pointer position is never lost.
+        assert_eq!(got.last(), Some(&abs(499.0)));
+        // The button press is preceded by the motion that positioned it (order kept).
+        let btn_idx = got
+            .iter()
+            .position(|e| matches!(e, InputEvent::PointerButton { .. }))
+            .unwrap();
+        assert_eq!(got[btn_idx - 1], abs(250.0));
+    }
+
+    #[test]
+    fn input_outbox_sums_staged_relative_motion_and_clears_on_close() {
+        let (tx, mut rx) = mpsc::channel::<InputEvent>(1);
+        let mut outbox = InputOutbox::default();
+        outbox.emit(&tx, key(17, true)); // fills the single slot
+        for _ in 0..10 {
+            outbox.emit(
+                &tx,
+                InputEvent::PointerMotionRel {
+                    console_idx: 0,
+                    dx: 1.5,
+                    dy: -2.0,
+                },
+            );
+        }
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(rx.try_recv().unwrap(), key(17, true));
+        assert_eq!(outbox.flush(&tx), 1);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            InputEvent::PointerMotionRel {
+                console_idx: 0,
+                dx: 15.0,
+                dy: -20.0,
+            }
+        );
+
+        // Receiver gone: staged events are discarded instead of accumulating.
+        outbox.emit(&tx, key(1, true));
+        outbox.emit(&tx, key(1, false));
+        drop(rx);
+        outbox.flush(&tx);
+        assert!(outbox.is_empty());
+    }
+
+    #[test]
+    fn input_outbox_backlog_is_bounded() {
+        let (tx, _rx) = mpsc::channel::<InputEvent>(1);
+        let mut outbox = InputOutbox::default();
+        for i in 0..(INPUT_BACKLOG_MAX as u32 * 3) {
+            outbox.emit(&tx, key(i, true));
+            outbox.emit(&tx, abs(f64::from(i)));
+        }
+        assert!(outbox.len() <= INPUT_BACKLOG_MAX);
     }
 }

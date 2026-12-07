@@ -1766,4 +1766,66 @@ mod tests {
         assert_eq!(wayland_socket_index("wayland-2"), "2");
         assert_eq!(wayland_socket_index("custom"), "0");
     }
+
+    #[test]
+    fn low_latency_gaming_env_passes_through_unclobbered() {
+        // 240 FPS WebRTC gaming profile on BACKEND=dbus.
+        let cfg = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("SELKIES_MODE", "WebRTC"),
+            ("FPS", "240"),
+        ]);
+        let base = vec![
+            ("SELKIES_CONGESTION_CONTROL".into(), "false".into()),
+            ("SELKIES_VIDEO_STREAMING_MODE".into(), "true".into()),
+            ("SELKIES_USE_PAINT_OVER_QUALITY".into(), "false".into()),
+            ("SELKIES_CPU_ENCODE_THREADING".into(), "false".into()),
+            ("SELKIES_AUDIO_SILENCE_GATE".into(), "false".into()),
+            ("SELKIES_MODE".into(), "WebRTC".into()),
+        ];
+        let out = selkies_env(&cfg, &base);
+        let env = env_map(&out);
+        for (k, v) in [
+            ("SELKIES_CONGESTION_CONTROL", "false"),
+            ("SELKIES_VIDEO_STREAMING_MODE", "true"),
+            ("SELKIES_USE_PAINT_OVER_QUALITY", "false"),
+            ("SELKIES_CPU_ENCODE_THREADING", "false"),
+            ("SELKIES_AUDIO_SILENCE_GATE", "false"),
+            // Canonicalized from validated Config, never the raw inherited value.
+            ("SELKIES_MODE", "webrtc"),
+            // FPS up to 240 flows into the initial framerate.
+            ("SELKIES_FRAMERATE", "240"),
+        ] {
+            assert_eq!(env.get(k).map(String::as_str), Some(v), "{k}");
+        }
+        // No key is emitted twice (inherited copy stripped when we own it).
+        for k in [
+            "SELKIES_MODE",
+            "SELKIES_FRAMERATE",
+            "SELKIES_CPU_ENCODE_THREADING",
+        ] {
+            assert_eq!(out.iter().filter(|(key, _)| key == k).count(), 1, "{k}");
+        }
+
+        // Caller-supplied framerate range is preserved verbatim alongside FPS=240.
+        let ranged = env_map(&selkies_env(
+            &cfg,
+            &[("SELKIES_FRAMERATE".into(), "240,8-240".into())],
+        ));
+        assert_eq!(
+            ranged.get("SELKIES_FRAMERATE").map(String::as_str),
+            Some("240,8-240")
+        );
+
+        // FPS above 240 is rejected at config load.
+        let too_fast = Config::load_with_reader(
+            |k| match k {
+                "QMP_SOCKET" => Some("/run/shm/qmp.sock".to_string()),
+                "FPS" => Some("241".to_string()),
+                _ => None,
+            },
+            |_| Ok(Vec::new()),
+        );
+        assert!(too_fast.is_err());
+    }
 }

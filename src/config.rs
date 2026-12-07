@@ -41,6 +41,14 @@ pub fn normalize_selkies_encoder(raw: &str) -> String {
     }
 }
 
+/// Default post-`screendump` BQL breathing gap in ms (mirrors
+/// [`crate::qmp::DEFAULT_BQL_BREATHING_GAP`]).
+pub const DEFAULT_REFRESH_BREATHING_GAP_MS: u64 = 60;
+/// Minimum accepted `QEMU_REFRESH_BREATHING_GAP_MS`.
+pub const MIN_REFRESH_BREATHING_GAP_MS: u64 = 4;
+/// Maximum accepted `QEMU_REFRESH_BREATHING_GAP_MS`.
+pub const MAX_REFRESH_BREATHING_GAP_MS: u64 = 250;
+
 /// Display/input backend mode (`BACKEND`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -304,6 +312,9 @@ pub struct Config {
     pub dbus_keyring_dir: String,
     pub pump_file: String,
     pub refresh_pump_mode: RefreshPumpMode,
+    /// Minimum BQL breathing gap (ms) after each QMP `screendump`
+    /// (`QEMU_REFRESH_BREATHING_GAP_MS`, `4..=250`, default `60`).
+    pub refresh_breathing_gap_ms: u64,
     pub qemu_audio_mode: QemuAudioMode,
     pub dbus_display_server: DbusDisplayServer,
     pub enable_hw_cursor: bool,
@@ -373,6 +384,7 @@ impl fmt::Debug for Config {
             .field("dbus_keyring_dir", &self.dbus_keyring_dir)
             .field("pump_file", &self.pump_file)
             .field("refresh_pump_mode", &self.refresh_pump_mode)
+            .field("refresh_breathing_gap_ms", &self.refresh_breathing_gap_ms)
             .field("qemu_audio_mode", &self.qemu_audio_mode)
             .field("dbus_display_server", &self.dbus_display_server)
             .field("enable_hw_cursor", &self.enable_hw_cursor)
@@ -551,6 +563,14 @@ impl Config {
             }
         };
 
+        let refresh_breathing_gap_ms = parse_ranged_u64_env(
+            "QEMU_REFRESH_BREATHING_GAP_MS",
+            &get("QEMU_REFRESH_BREATHING_GAP_MS"),
+            DEFAULT_REFRESH_BREATHING_GAP_MS,
+            MIN_REFRESH_BREATHING_GAP_MS,
+            MAX_REFRESH_BREATHING_GAP_MS,
+        )?;
+
         let dbus_ds_raw = env_or(&get, "DBUS_DISPLAY_SERVER", "wayland")
             .trim()
             .to_ascii_lowercase();
@@ -641,6 +661,7 @@ impl Config {
             dbus_keyring_dir: get("G_DBUS_COOKIE_SHA1_KEYRING_DIR").trim().to_string(),
             pump_file: "/dev/null".to_string(),
             refresh_pump_mode,
+            refresh_breathing_gap_ms,
             qemu_audio_mode,
             dbus_display_server,
             enable_hw_cursor: parse_bool_env("QEMU_HW_CURSOR", &get("QEMU_HW_CURSOR"), false)?,
@@ -924,6 +945,27 @@ fn parse_bool_env(name: &str, raw: &str, fallback: bool) -> Result<bool, String>
     }
 }
 
+/// Parses an optional integer env var, returning `fallback` when unset/empty
+/// and rejecting values outside `min..=max`.
+fn parse_ranged_u64_env(
+    name: &str,
+    raw: &str,
+    fallback: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(fallback);
+    }
+    match trimmed.parse::<u64>() {
+        Ok(v) if (min..=max).contains(&v) => Ok(v),
+        _ => Err(format!(
+            "{name} {raw:?} must be an integer between {min} and {max}"
+        )),
+    }
+}
+
 fn parse_port_env(name: &str, raw: &str) -> Result<u16, String> {
     let v: u32 = raw
         .trim()
@@ -973,6 +1015,7 @@ fn validate_display_num(display: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::time::Duration;
 
     fn map_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
@@ -1229,5 +1272,47 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_refresh_breathing_gap_with_default_and_bounds() {
+        let load =
+            |pairs: &[(&str, &str)]| Config::load_with_reader(map_env(pairs), |_| Ok(Vec::new()));
+        let def = load(&[("QMP_SOCKET", "/run/shm/qmp.sock")]).unwrap();
+        assert_eq!(
+            def.refresh_breathing_gap_ms,
+            DEFAULT_REFRESH_BREATHING_GAP_MS
+        );
+        assert_eq!(
+            Duration::from_millis(DEFAULT_REFRESH_BREATHING_GAP_MS),
+            crate::qmp::DEFAULT_BQL_BREATHING_GAP
+        );
+        assert_eq!(
+            Duration::from_millis(MIN_REFRESH_BREATHING_GAP_MS),
+            crate::qmp::MIN_BQL_BREATHING_GAP
+        );
+        assert_eq!(
+            Duration::from_millis(MAX_REFRESH_BREATHING_GAP_MS),
+            crate::qmp::MAX_BQL_BREATHING_GAP
+        );
+
+        for (raw, want) in [("4", 4), (" 16 ", 16), ("60", 60), ("250", 250), ("", 60)] {
+            let cfg = load(&[
+                ("QMP_SOCKET", "/run/shm/qmp.sock"),
+                ("QEMU_REFRESH_BREATHING_GAP_MS", raw),
+            ])
+            .unwrap();
+            assert_eq!(cfg.refresh_breathing_gap_ms, want, "raw={raw:?}");
+        }
+        for bad in ["0", "3", "251", "-5", "fast", "16ms"] {
+            assert!(
+                load(&[
+                    ("QMP_SOCKET", "/run/shm/qmp.sock"),
+                    ("QEMU_REFRESH_BREATHING_GAP_MS", bad),
+                ])
+                .is_err(),
+                "expected QEMU_REFRESH_BREATHING_GAP_MS={bad:?} to be rejected"
+            );
+        }
     }
 }

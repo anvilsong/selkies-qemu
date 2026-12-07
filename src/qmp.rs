@@ -41,6 +41,32 @@ pub const QMP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// even when a `1920x1080` PPM dump holds the BQL for 15–20 ms.
 pub const DEFAULT_BQL_BREATHING_GAP: Duration = Duration::from_millis(60);
 
+/// Lower bound for `QEMU_REFRESH_BREATHING_GAP_MS` (keeps >= 4 ms of BQL
+/// release between back-to-back `screendump` calls even at 240 FPS).
+pub const MIN_BQL_BREATHING_GAP: Duration = Duration::from_millis(4);
+
+/// Upper bound for `QEMU_REFRESH_BREATHING_GAP_MS` and for the adaptive gap.
+pub const MAX_BQL_BREATHING_GAP: Duration = Duration::from_millis(250);
+
+/// Adaptive post-dump gap multiplier: after a `screendump` that held the BQL
+/// for `t`, sleep at least `3 * t`, capping the pump's BQL duty cycle at 25%
+/// (the same `>= 75%` `usb-audio` headroom the 60 ms default guarantees for a
+/// 20 ms 1080p dump) no matter how low the configured gap is.
+pub const BQL_ADAPTIVE_GAP_FACTOR: u32 = 3;
+
+/// Returns the effective post-`screendump` breathing gap:
+/// `max(configured, min(dump_elapsed * 3, 250 ms))`.
+///
+/// Fast dumps (e.g. 2-4 ms on `virtio-vga`/`vmware_vga` at 1080p) run at the
+/// low configured gap (enabling 30-120 Hz refresh), while slow dumps under
+/// host contention automatically back off to preserve audio headroom.
+pub fn adaptive_breathing_gap(configured: Duration, dump_elapsed: Duration) -> Duration {
+    let adaptive = dump_elapsed
+        .saturating_mul(BQL_ADAPTIVE_GAP_FACTOR)
+        .min(MAX_BQL_BREATHING_GAP);
+    configured.max(adaptive)
+}
+
 /// How long the refresh pump stays active after the most recent input event or
 /// dirty-rect update before going idle (0% BQL overhead while idle / audio-only).
 pub const DEFAULT_ACTIVITY_WINDOW: Duration = Duration::from_millis(400);
@@ -595,9 +621,10 @@ impl RefreshPumpGate {
 ///
 /// Design invariants (proven against live macOS 15 `usb-audio` BQL contention):
 /// 1. Strictly `<= 1` in-flight `screendump` (`cmd` waits for QMP reply).
-/// 2. Always sleeps at least `breathing_gap` (`>= 8 ms`) *after* `screendump`
-///    returns, guaranteeing QEMU BQL slices for `usb-audio` even if a single
-///    dump took > 16 ms under heavy multi-VM host load.
+/// 2. Always sleeps at least `max(breathing_gap, 3 * dump_time)` *after*
+///    `screendump` returns ([`adaptive_breathing_gap`]), guaranteeing QEMU BQL
+///    slices for `usb-audio` even if a single dump took > 16 ms under heavy
+///    multi-VM host load.
 /// 3. Activity-gated: when neither input nor dirty rects occurred within
 ///    `activity_window` (`400 ms`), sleeps until woken — **0% BQL overhead**
 ///    on idle or audio-only screens.
@@ -651,9 +678,12 @@ pub async fn run_audio_safe_pump(
         }
 
         // Enforce BOTH the frame period AND the mandatory post-return BQL
-        // breathing gap so slow screendumps can never pile up back-to-back.
+        // breathing gap (adaptively widened to 3x the dump duration) so slow
+        // screendumps can never pile up back-to-back or starve `usb-audio`.
         let elapsed = started.elapsed();
-        let wait_for = target_period.saturating_sub(elapsed).max(breathing_gap);
+        let wait_for = target_period
+            .saturating_sub(elapsed)
+            .max(adaptive_breathing_gap(breathing_gap, elapsed));
 
         tokio::select! {
             _ = sleep(wait_for) => {}
@@ -1081,5 +1111,46 @@ mod tests {
             sleep(Duration::from_millis(8)).await;
         }
         assert!(!forced_gate.is_native_push_active());
+    }
+
+    #[test]
+    fn adaptive_breathing_gap_caps_bql_duty_cycle_and_respects_configured_floor() {
+        let ms = Duration::from_millis;
+        // Default 60 ms: identical to the previous fixed gap for <= 20 ms dumps.
+        assert_eq!(
+            adaptive_breathing_gap(DEFAULT_BQL_BREATHING_GAP, ms(3)),
+            ms(60)
+        );
+        assert_eq!(
+            adaptive_breathing_gap(DEFAULT_BQL_BREATHING_GAP, ms(20)),
+            ms(60)
+        );
+        // Slower dumps widen the gap so BQL duty never exceeds 25%.
+        assert_eq!(
+            adaptive_breathing_gap(DEFAULT_BQL_BREATHING_GAP, ms(30)),
+            ms(90)
+        );
+        // Low configured gap + fast dump: refresh at the configured gap (>60 Hz possible).
+        assert_eq!(adaptive_breathing_gap(ms(8), ms(2)), ms(8));
+        assert_eq!(adaptive_breathing_gap(ms(4), ms(1)), ms(4));
+        // Low configured gap + slow dump: adaptive back-off keeps audio headroom.
+        assert_eq!(adaptive_breathing_gap(ms(8), ms(15)), ms(45));
+        for dump in [1u64, 5, 12, 20, 40, 80] {
+            let gap = adaptive_breathing_gap(ms(4), ms(dump));
+            let duty = dump as f64 / (dump as f64 + gap.as_secs_f64() * 1000.0);
+            assert!(
+                duty <= 0.25 + 1e-9,
+                "duty {duty} too high for {dump} ms dump"
+            );
+        }
+        // Pathological multi-second dumps are capped at 250 ms (pump stays responsive).
+        assert_eq!(
+            adaptive_breathing_gap(ms(16), ms(2000)),
+            MAX_BQL_BREATHING_GAP
+        );
+        assert_eq!(
+            adaptive_breathing_gap(MAX_BQL_BREATHING_GAP, ms(0)),
+            ms(250)
+        );
     }
 }

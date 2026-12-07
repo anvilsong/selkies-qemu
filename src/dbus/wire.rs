@@ -83,12 +83,6 @@ impl DBusVal<'_> {
     }
 }
 
-#[derive(Debug)]
-struct HeaderField<'a> {
-    code: u8,
-    val: DBusVal<'a>,
-}
-
 /// Decoded incoming D-Bus message with attached `SCM_RIGHTS` file descriptors.
 #[derive(Debug)]
 pub struct DBusMessage {
@@ -106,10 +100,18 @@ pub struct DBusMessage {
     pub fds: Vec<OwnedFd>,
 }
 
+/// Initial capacity of the reusable per-writer message encoding scratch buffer.
+/// Every hot-path input call (`SetAbsPosition`, `RelMotion`, `Press`, ...) is
+/// well below this, so steady-state encoding performs zero heap allocations.
+pub const WRITER_SCRATCH_INITIAL_CAP: usize = 512;
+
+/// Scratch buffers that grew beyond this (e.g. a 1 MiB clipboard reply) are
+/// released after the write so multi-hour sessions never pin large buffers.
+pub const WRITER_SCRATCH_RETAIN_CAP: usize = 64 * 1024;
+
 /// One authenticated peer-to-peer D-Bus connection over a Unix stream.
 pub struct DBusConn {
-    stream: Arc<UnixStream>,
-    serial: u32,
+    writer: DBusWriter,
     buf: Vec<u8>,
     read_off: usize,
     rbuf: Vec<u8>,
@@ -127,26 +129,44 @@ pub struct DBusReader {
 }
 
 /// Write half of a split `DBusConn`.
+///
+/// Owns a reusable `scratch` encoding buffer so every outgoing message is
+/// marshalled in a single pass with zero per-call heap allocations.
 pub struct DBusWriter {
     stream: Arc<UnixStream>,
     serial: u32,
+    scratch: Vec<u8>,
+}
+
+/// Source of an outgoing message body: pre-encoded bytes or typed arguments
+/// marshalled directly into the writer's scratch buffer.
+#[derive(Clone, Copy)]
+enum BodySrc<'b, 'a> {
+    Raw(&'b [u8]),
+    Args(&'b [DBusVal<'a>]),
 }
 
 impl DBusConn {
+    fn with_stream(stream: UnixStream, buf_cap: usize, rbuf_len: usize) -> Self {
+        Self {
+            writer: DBusWriter::new(Arc::new(stream)),
+            buf: Vec::with_capacity(buf_cap),
+            read_off: 0,
+            rbuf: vec![0u8; rbuf_len],
+            fds: VecDeque::new(),
+        }
+    }
+
     /// Splits this connection into independent async read and write halves.
     pub fn into_split(self) -> (DBusReader, DBusWriter) {
         let reader = DBusReader {
-            stream: Arc::clone(&self.stream),
+            stream: Arc::clone(&self.writer.stream),
             buf: self.buf,
             read_off: self.read_off,
             rbuf: self.rbuf,
             fds: self.fds,
         };
-        let writer = DBusWriter {
-            stream: self.stream,
-            serial: self.serial,
-        };
-        (reader, writer)
+        (reader, self.writer)
     }
     /// Runs the client SASL handshake (`EXTERNAL` -> `DBUS_COOKIE_SHA1` fallback),
     /// optional `NEGOTIATE_UNIX_FD`, and `BEGIN` within `DEFAULT_AUTH_TIMEOUT`.
@@ -190,33 +210,14 @@ impl DBusConn {
         .await
         .map_err(|_| "dbus auth handshake timed out".to_string())??;
 
-        Ok(Self {
-            stream: Arc::new(stream),
-            serial: 0,
-            buf: Vec::with_capacity(64 * 1024),
-            read_off: 0,
-            rbuf: vec![0u8; 1 << 20],
-            fds: VecDeque::new(),
-        })
+        Ok(Self::with_stream(stream, 64 * 1024, 1 << 20))
     }
 
     /// Creates a `DBusConn` directly over an already-authenticated Unix stream
     /// (for unit tests).
     #[cfg(test)]
     pub(crate) fn from_authenticated_stream(stream: UnixStream) -> Self {
-        Self {
-            stream: Arc::new(stream),
-            serial: 0,
-            buf: Vec::with_capacity(16 * 1024),
-            read_off: 0,
-            rbuf: vec![0u8; 64 * 1024],
-            fds: VecDeque::new(),
-        }
-    }
-
-    fn next_serial(&mut self) -> u32 {
-        self.serial = self.serial.wrapping_add(1).max(1);
-        self.serial
+        Self::with_stream(stream, 16 * 1024, 64 * 1024)
     }
 
     /// Sends a D-Bus `METHOD_CALL` with a pre-encoded body.
@@ -229,9 +230,9 @@ impl DBusConn {
         body: &[u8],
         fd: Option<BorrowedFd<'_>>,
     ) -> Result<u32, String> {
-        let serial = self.next_serial();
-        send_call_raw(&self.stream, serial, 0, path, iface, member, sig, body, fd).await?;
-        Ok(serial)
+        self.writer
+            .call_raw(path, iface, member, sig, body, fd)
+            .await
     }
 
     /// Sends a D-Bus `METHOD_CALL`. If `fd` is `Some`, attaches it via `SCM_RIGHTS`
@@ -245,11 +246,7 @@ impl DBusConn {
         args: &[DBusVal<'_>],
         fd: Option<BorrowedFd<'_>>,
     ) -> Result<u32, String> {
-        let mut body = Vec::new();
-        for a in args {
-            enc_basic(&mut body, a, 0);
-        }
-        self.call_raw(path, iface, member, sig, &body, fd).await
+        self.writer.call(path, iface, member, sig, args, fd).await
     }
 
     /// Sends a D-Bus `METHOD_CALL` with a pre-encoded body and `NO_REPLY_EXPECTED`
@@ -262,35 +259,9 @@ impl DBusConn {
         sig: &str,
         body: &[u8],
     ) -> Result<(), String> {
-        let serial = self.next_serial();
-        let mut fields = vec![
-            HeaderField {
-                code: DBUS_FIELD_PATH,
-                val: DBusVal::ObjPath(path),
-            },
-            HeaderField {
-                code: DBUS_FIELD_INTERFACE,
-                val: DBusVal::Str(iface),
-            },
-            HeaderField {
-                code: DBUS_FIELD_MEMBER,
-                val: DBusVal::Str(member),
-            },
-        ];
-        if !sig.is_empty() {
-            fields.push(HeaderField {
-                code: DBUS_FIELD_SIGNATURE,
-                val: DBusVal::Sig(sig),
-            });
-        }
-        let msg = marshal_message(
-            DBUS_TYPE_METHOD_CALL,
-            DBUS_FLAG_NO_REPLY_EXPECTED,
-            serial,
-            &mut fields,
-            body,
-        );
-        write_all_unix(&self.stream, &msg, None).await
+        self.writer
+            .call_no_reply_raw(path, iface, member, sig, body)
+            .await
     }
 
     /// Sends a D-Bus `METHOD_CALL` with `NO_REPLY_EXPECTED` set.
@@ -302,11 +273,8 @@ impl DBusConn {
         sig: &str,
         args: &[DBusVal<'_>],
     ) -> Result<(), String> {
-        let mut body = Vec::new();
-        for a in args {
-            enc_basic(&mut body, a, 0);
-        }
-        self.call_no_reply_raw(path, iface, member, sig, &body)
+        self.writer
+            .call_no_reply(path, iface, member, sig, args)
             .await
     }
 
@@ -317,19 +285,7 @@ impl DBusConn {
         sig: &str,
         body: &[u8],
     ) -> Result<(), String> {
-        let serial = self.next_serial();
-        let mut fields = vec![HeaderField {
-            code: DBUS_FIELD_REPLY_SERIAL,
-            val: DBusVal::Uint32(reply_to),
-        }];
-        if !sig.is_empty() {
-            fields.push(HeaderField {
-                code: DBUS_FIELD_SIGNATURE,
-                val: DBusVal::Sig(sig),
-            });
-        }
-        let msg = marshal_message(DBUS_TYPE_METHOD_RETURN, 0, serial, &mut fields, body);
-        write_all_unix(&self.stream, &msg, None).await
+        self.writer.reply_method_return(reply_to, sig, body).await
     }
 
     /// Sends a D-Bus `ERROR` replying to `reply_to`.
@@ -339,32 +295,14 @@ impl DBusConn {
         err_name: &str,
         err_msg: &str,
     ) -> Result<(), String> {
-        let serial = self.next_serial();
-        let mut body = Vec::new();
-        enc_basic(&mut body, &DBusVal::Str(err_msg), 0);
-        let mut fields = vec![
-            HeaderField {
-                code: DBUS_FIELD_ERROR_NAME,
-                val: DBusVal::Str(err_name),
-            },
-            HeaderField {
-                code: DBUS_FIELD_REPLY_SERIAL,
-                val: DBusVal::Uint32(reply_to),
-            },
-            HeaderField {
-                code: DBUS_FIELD_SIGNATURE,
-                val: DBusVal::Sig("s"),
-            },
-        ];
-        let msg = marshal_message(DBUS_TYPE_ERROR, 0, serial, &mut fields, &body);
-        write_all_unix(&self.stream, &msg, None).await
+        self.writer.reply_error(reply_to, err_name, err_msg).await
     }
 
     /// Reads one complete D-Bus message, attaching any `SCM_RIGHTS` FDs declared
     /// by its `UNIX_FDS` header field.
     pub async fn read_message(&mut self) -> Result<DBusMessage, String> {
         read_message_parts(
-            &self.stream,
+            &self.writer.stream,
             &mut self.buf,
             &mut self.read_off,
             &mut self.rbuf,
@@ -389,9 +327,54 @@ impl DBusReader {
 }
 
 impl DBusWriter {
+    fn new(stream: Arc<UnixStream>) -> Self {
+        Self {
+            stream,
+            serial: 0,
+            scratch: Vec::with_capacity(WRITER_SCRATCH_INITIAL_CAP),
+        }
+    }
+
     fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1).max(1);
         self.serial
+    }
+
+    /// Writes the message currently encoded in `scratch` (optionally passing
+    /// `fd` via `SCM_RIGHTS`), then releases oversized scratch capacity.
+    async fn send_scratch(&mut self, fd: Option<BorrowedFd<'_>>) -> Result<(), String> {
+        let res = write_all_unix(&self.stream, &self.scratch, fd).await;
+        if self.scratch.capacity() > WRITER_SCRATCH_RETAIN_CAP {
+            self.scratch = Vec::with_capacity(WRITER_SCRATCH_INITIAL_CAP);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_method_call(
+        &mut self,
+        flags: u8,
+        path: &str,
+        iface: &str,
+        member: &str,
+        sig: &str,
+        body: BodySrc<'_, '_>,
+        fd: Option<BorrowedFd<'_>>,
+    ) -> Result<u32, String> {
+        let serial = self.next_serial();
+        encode_method_call(
+            &mut self.scratch,
+            serial,
+            flags,
+            path,
+            iface,
+            member,
+            sig,
+            body,
+            fd.is_some(),
+        );
+        self.send_scratch(fd).await?;
+        Ok(serial)
     }
 
     pub async fn call_raw(
@@ -403,9 +386,8 @@ impl DBusWriter {
         body: &[u8],
         fd: Option<BorrowedFd<'_>>,
     ) -> Result<u32, String> {
-        let serial = self.next_serial();
-        send_call_raw(&self.stream, serial, 0, path, iface, member, sig, body, fd).await?;
-        Ok(serial)
+        self.send_method_call(0, path, iface, member, sig, BodySrc::Raw(body), fd)
+            .await
     }
 
     pub async fn call(
@@ -417,11 +399,8 @@ impl DBusWriter {
         args: &[DBusVal<'_>],
         fd: Option<BorrowedFd<'_>>,
     ) -> Result<u32, String> {
-        let mut body = Vec::new();
-        for a in args {
-            enc_basic(&mut body, a, 0);
-        }
-        self.call_raw(path, iface, member, sig, &body, fd).await
+        self.send_method_call(0, path, iface, member, sig, BodySrc::Args(args), fd)
+            .await
     }
 
     pub async fn call_no_reply_raw(
@@ -432,21 +411,22 @@ impl DBusWriter {
         sig: &str,
         body: &[u8],
     ) -> Result<(), String> {
-        let serial = self.next_serial();
-        send_call_raw(
-            &self.stream,
-            serial,
+        self.send_method_call(
             DBUS_FLAG_NO_REPLY_EXPECTED,
             path,
             iface,
             member,
             sig,
-            body,
+            BodySrc::Raw(body),
             None,
         )
         .await
+        .map(|_| ())
     }
 
+    /// Sends a `NO_REPLY_EXPECTED` method call, marshalling `args` directly
+    /// into the reusable scratch buffer (zero heap allocations on the hot
+    /// keyboard / pointer / touch input path).
     pub async fn call_no_reply(
         &mut self,
         path: &str,
@@ -455,12 +435,17 @@ impl DBusWriter {
         sig: &str,
         args: &[DBusVal<'_>],
     ) -> Result<(), String> {
-        let mut body = Vec::new();
-        for a in args {
-            enc_basic(&mut body, a, 0);
-        }
-        self.call_no_reply_raw(path, iface, member, sig, &body)
-            .await
+        self.send_method_call(
+            DBUS_FLAG_NO_REPLY_EXPECTED,
+            path,
+            iface,
+            member,
+            sig,
+            BodySrc::Args(args),
+            None,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn reply_method_return(
@@ -470,18 +455,8 @@ impl DBusWriter {
         body: &[u8],
     ) -> Result<(), String> {
         let serial = self.next_serial();
-        let mut fields = vec![HeaderField {
-            code: DBUS_FIELD_REPLY_SERIAL,
-            val: DBusVal::Uint32(reply_to),
-        }];
-        if !sig.is_empty() {
-            fields.push(HeaderField {
-                code: DBUS_FIELD_SIGNATURE,
-                val: DBusVal::Sig(sig),
-            });
-        }
-        let msg = marshal_message(DBUS_TYPE_METHOD_RETURN, 0, serial, &mut fields, body);
-        write_all_unix(&self.stream, &msg, None).await
+        encode_method_return(&mut self.scratch, serial, reply_to, sig, body);
+        self.send_scratch(None).await
     }
 
     pub async fn reply_error(
@@ -491,67 +466,101 @@ impl DBusWriter {
         err_msg: &str,
     ) -> Result<(), String> {
         let serial = self.next_serial();
-        let mut body = Vec::new();
-        enc_basic(&mut body, &DBusVal::Str(err_msg), 0);
-        let mut fields = vec![
-            HeaderField {
-                code: DBUS_FIELD_ERROR_NAME,
-                val: DBusVal::Str(err_name),
-            },
-            HeaderField {
-                code: DBUS_FIELD_REPLY_SERIAL,
-                val: DBusVal::Uint32(reply_to),
-            },
-            HeaderField {
-                code: DBUS_FIELD_SIGNATURE,
-                val: DBusVal::Sig("s"),
-            },
-        ];
-        let msg = marshal_message(DBUS_TYPE_ERROR, 0, serial, &mut fields, body.as_slice());
-        write_all_unix(&self.stream, &msg, None).await
+        encode_error(&mut self.scratch, serial, reply_to, err_name, err_msg);
+        self.send_scratch(None).await
     }
 }
 
+/// Starts a little-endian D-Bus message in `out` (cleared first) with
+/// placeholder body-length and header-field-array-length words.
+fn begin_header(out: &mut Vec<u8>, msg_type: u8, flags: u8, serial: u32) {
+    out.clear();
+    out.extend_from_slice(&[b'l', msg_type, flags, 1, 0, 0, 0, 0]);
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+}
+
+/// Appends one `(yv)` header field struct (8-byte aligned). Offsets are
+/// absolute within the message, which starts 8-byte aligned.
+fn push_header_field(out: &mut Vec<u8>, code: u8, val: &DBusVal<'_>) {
+    let pad = align(out.len(), 8) - out.len();
+    out.resize(out.len() + pad, 0);
+    out.extend_from_slice(&[code, 1, val.sig_byte(), 0]);
+    enc_basic(out, val, 0);
+}
+
+/// Patches the header-field array length, pads to the 8-byte body boundary,
+/// and returns the body start offset.
+fn end_header(out: &mut Vec<u8>) -> usize {
+    let fb_len = (out.len() - 16) as u32;
+    out[12..16].copy_from_slice(&fb_len.to_le_bytes());
+    let pad = align(out.len(), 8) - out.len();
+    out.resize(out.len() + pad, 0);
+    out.len()
+}
+
+/// Appends `body` at the (8-byte aligned) body start and patches the body length.
+fn finish_body(out: &mut Vec<u8>, body_start: usize, body: BodySrc<'_, '_>) {
+    match body {
+        BodySrc::Raw(raw) => out.extend_from_slice(raw),
+        BodySrc::Args(args) => {
+            for a in args {
+                // `body_start` is 8-byte aligned, so absolute alignment equals
+                // body-relative alignment.
+                enc_basic(out, a, 0);
+            }
+        }
+    }
+    let blen = (out.len() - body_start) as u32;
+    out[4..8].copy_from_slice(&blen.to_le_bytes());
+}
+
+/// Single-pass `METHOD_CALL` marshaller into a reusable buffer.
 #[allow(clippy::too_many_arguments)]
-async fn send_call_raw(
-    stream: &UnixStream,
+fn encode_method_call(
+    out: &mut Vec<u8>,
     serial: u32,
     flags: u8,
     path: &str,
     iface: &str,
     member: &str,
     sig: &str,
-    body: &[u8],
-    fd: Option<BorrowedFd<'_>>,
-) -> Result<(), String> {
-    let mut fields = vec![
-        HeaderField {
-            code: DBUS_FIELD_PATH,
-            val: DBusVal::ObjPath(path),
-        },
-        HeaderField {
-            code: DBUS_FIELD_INTERFACE,
-            val: DBusVal::Str(iface),
-        },
-        HeaderField {
-            code: DBUS_FIELD_MEMBER,
-            val: DBusVal::Str(member),
-        },
-    ];
+    body: BodySrc<'_, '_>,
+    with_fd: bool,
+) {
+    begin_header(out, DBUS_TYPE_METHOD_CALL, flags, serial);
+    push_header_field(out, DBUS_FIELD_PATH, &DBusVal::ObjPath(path));
+    push_header_field(out, DBUS_FIELD_INTERFACE, &DBusVal::Str(iface));
+    push_header_field(out, DBUS_FIELD_MEMBER, &DBusVal::Str(member));
     if !sig.is_empty() {
-        fields.push(HeaderField {
-            code: DBUS_FIELD_SIGNATURE,
-            val: DBusVal::Sig(sig),
-        });
+        push_header_field(out, DBUS_FIELD_SIGNATURE, &DBusVal::Sig(sig));
     }
-    if fd.is_some() {
-        fields.push(HeaderField {
-            code: DBUS_FIELD_UNIX_FDS,
-            val: DBusVal::Uint32(1),
-        });
+    if with_fd {
+        push_header_field(out, DBUS_FIELD_UNIX_FDS, &DBusVal::Uint32(1));
     }
-    let msg = marshal_message(DBUS_TYPE_METHOD_CALL, flags, serial, &mut fields, body);
-    write_all_unix(stream, &msg, fd).await
+    let body_start = end_header(out);
+    finish_body(out, body_start, body);
+}
+
+/// Single-pass `METHOD_RETURN` marshaller into a reusable buffer.
+fn encode_method_return(out: &mut Vec<u8>, serial: u32, reply_to: u32, sig: &str, body: &[u8]) {
+    begin_header(out, DBUS_TYPE_METHOD_RETURN, 0, serial);
+    push_header_field(out, DBUS_FIELD_REPLY_SERIAL, &DBusVal::Uint32(reply_to));
+    if !sig.is_empty() {
+        push_header_field(out, DBUS_FIELD_SIGNATURE, &DBusVal::Sig(sig));
+    }
+    let body_start = end_header(out);
+    finish_body(out, body_start, BodySrc::Raw(body));
+}
+
+/// Single-pass `ERROR` marshaller (`s` error message body) into a reusable buffer.
+fn encode_error(out: &mut Vec<u8>, serial: u32, reply_to: u32, err_name: &str, err_msg: &str) {
+    begin_header(out, DBUS_TYPE_ERROR, 0, serial);
+    push_header_field(out, DBUS_FIELD_ERROR_NAME, &DBusVal::Str(err_name));
+    push_header_field(out, DBUS_FIELD_REPLY_SERIAL, &DBusVal::Uint32(reply_to));
+    push_header_field(out, DBUS_FIELD_SIGNATURE, &DBusVal::Sig("s"));
+    let body_start = end_header(out);
+    finish_body(out, body_start, BodySrc::Args(&[DBusVal::Str(err_msg)]));
 }
 
 async fn read_message_parts(
@@ -593,6 +602,10 @@ async fn read_message_parts(
                 }
                 return Ok(msg);
             }
+            // Header known but body incomplete (e.g. 8 MiB inline `Scanout`):
+            // reserve the exact remainder once instead of repeated doubling
+            // reallocations (each copying the partial frame) while it streams in.
+            buf.reserve(total - avail);
         }
 
         stream
@@ -951,46 +964,6 @@ pub fn enc_basic(buf: &mut Vec<u8>, val: &DBusVal<'_>, base_off: usize) {
             buf.push(0);
         }
     }
-}
-
-fn enc_header_element(fields: &mut Vec<u8>, code: u8, val: &DBusVal<'_>) {
-    let pad = align(fields.len(), 8) - fields.len();
-    fields.resize(fields.len() + pad, 0);
-    let mut e = Vec::with_capacity(32);
-    e.push(code);
-    e.push(1); // variant signature length
-    e.push(val.sig_byte());
-    e.push(0); // NUL
-    enc_basic(&mut e, val, 0);
-    fields.extend_from_slice(&e);
-}
-
-fn marshal_message(
-    msg_type: u8,
-    flags: u8,
-    serial: u32,
-    fields: &mut [HeaderField<'_>],
-    body: &[u8],
-) -> Vec<u8> {
-    fields.sort_by_key(|f| f.code);
-    let mut fb = Vec::with_capacity(128);
-    for f in fields.iter() {
-        enc_header_element(&mut fb, f.code, &f.val);
-    }
-    let fb_len = fb.len();
-    let hdr_pad = align(16 + fb_len, 8) - (16 + fb_len);
-    let mut out = Vec::with_capacity(16 + fb_len + hdr_pad + body.len());
-    out.push(b'l');
-    out.push(msg_type);
-    out.push(flags);
-    out.push(1);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&serial.to_le_bytes());
-    out.extend_from_slice(&(fb_len as u32).to_le_bytes());
-    out.extend_from_slice(&fb);
-    out.resize(out.len() + hdr_pad, 0);
-    out.extend_from_slice(body);
-    out
 }
 
 /// Encodes a D-Bus variant `v` wrapping `as` (array of strings) starting at
@@ -1520,5 +1493,254 @@ mod tests {
         let (got, end) = parse_dbus_byte_array(&raw, 0).unwrap();
         assert_eq!(got, b"hello");
         assert_eq!(end, raw.len());
+    }
+
+    /// Verbatim copy of the previous multi-allocation marshaller, kept as a
+    /// byte-for-byte reference for the single-pass scratch encoder.
+    fn reference_marshal(
+        msg_type: u8,
+        flags: u8,
+        serial: u32,
+        fields: &mut [(u8, DBusVal<'_>)],
+        body: &[u8],
+    ) -> Vec<u8> {
+        fields.sort_by_key(|f| f.0);
+        let mut fb = Vec::with_capacity(128);
+        for (code, val) in fields.iter() {
+            let pad = align(fb.len(), 8) - fb.len();
+            fb.resize(fb.len() + pad, 0);
+            let mut e = Vec::with_capacity(32);
+            e.push(*code);
+            e.push(1);
+            e.push(val.sig_byte());
+            e.push(0);
+            enc_basic(&mut e, val, 0);
+            fb.extend_from_slice(&e);
+        }
+        let fb_len = fb.len();
+        let hdr_pad = align(16 + fb_len, 8) - (16 + fb_len);
+        let mut out = vec![b'l', msg_type, flags, 1];
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&(fb_len as u32).to_le_bytes());
+        out.extend_from_slice(&fb);
+        out.resize(out.len() + hdr_pad, 0);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn encode_args(args: &[DBusVal<'_>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for a in args {
+            enc_basic(&mut body, a, 0);
+        }
+        body
+    }
+
+    #[test]
+    fn single_pass_encoder_matches_reference_byte_for_byte() {
+        type Case<'a> = (&'a str, &'a str, &'a str, &'a str, Vec<DBusVal<'a>>, bool);
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "/org/qemu/Display1/Console_0",
+                "org.qemu.Display1.Mouse",
+                "SetAbsPosition",
+                "uu",
+                vec![DBusVal::Uint32(1919), DBusVal::Uint32(1079)],
+                false,
+            ),
+            (
+                "/org/qemu/Display1/Console_1",
+                "org.qemu.Display1.Mouse",
+                "RelMotion",
+                "ii",
+                vec![DBusVal::Int32(-7), DBusVal::Int32(12)],
+                false,
+            ),
+            (
+                "/org/qemu/Display1/Console_0",
+                "org.qemu.Display1.Keyboard",
+                "Press",
+                "u",
+                vec![DBusVal::Uint32(0x1E)],
+                false,
+            ),
+            (
+                "/org/qemu/Display1/Console_0",
+                "org.qemu.Display1.MultiTouch",
+                "SendEvent",
+                "utdd",
+                vec![
+                    DBusVal::Uint32(1),
+                    DBusVal::Uint64(3),
+                    DBusVal::Double(960.5),
+                    DBusVal::Double(540.25),
+                ],
+                false,
+            ),
+            (
+                "/org/qemu/Display1/Clipboard",
+                "org.qemu.Display1.Clipboard",
+                "Register",
+                "",
+                vec![],
+                false,
+            ),
+            (
+                "/org/qemu/Display1/Console_0",
+                "org.qemu.Display1.Console",
+                "RegisterListener",
+                "h",
+                vec![DBusVal::UnixFd(0)],
+                true,
+            ),
+        ];
+        let mut scratch = Vec::with_capacity(WRITER_SCRATCH_INITIAL_CAP);
+        for (i, (path, iface, member, sig, args, with_fd)) in cases.into_iter().enumerate() {
+            let serial = 41 + i as u32;
+            for flags in [0, DBUS_FLAG_NO_REPLY_EXPECTED] {
+                let body = encode_args(&args);
+                let mut fields = vec![
+                    (DBUS_FIELD_PATH, DBusVal::ObjPath(path)),
+                    (DBUS_FIELD_INTERFACE, DBusVal::Str(iface)),
+                    (DBUS_FIELD_MEMBER, DBusVal::Str(member)),
+                ];
+                if !sig.is_empty() {
+                    fields.push((DBUS_FIELD_SIGNATURE, DBusVal::Sig(sig)));
+                }
+                if with_fd {
+                    fields.push((DBUS_FIELD_UNIX_FDS, DBusVal::Uint32(1)));
+                }
+                let want =
+                    reference_marshal(DBUS_TYPE_METHOD_CALL, flags, serial, &mut fields, &body);
+
+                encode_method_call(
+                    &mut scratch,
+                    serial,
+                    flags,
+                    path,
+                    iface,
+                    member,
+                    sig,
+                    BodySrc::Args(&args),
+                    with_fd,
+                );
+                assert_eq!(scratch, want, "args encoding mismatch for {member}");
+                encode_method_call(
+                    &mut scratch,
+                    serial,
+                    flags,
+                    path,
+                    iface,
+                    member,
+                    sig,
+                    BodySrc::Raw(&body),
+                    with_fd,
+                );
+                assert_eq!(scratch, want, "raw encoding mismatch for {member}");
+
+                let parsed = parse_message(&scratch).unwrap();
+                assert_eq!(parsed.flags, flags);
+                assert_eq!(parsed.serial, serial);
+                assert_eq!(parsed.member, member);
+                assert_eq!(parsed.signature, sig);
+                assert_eq!(parsed.body, body);
+            }
+        }
+
+        // METHOD_RETURN with and without signature.
+        for (sig, body) in [("", Vec::new()), ("ay", vec![3, 0, 0, 0, 1, 2, 3])] {
+            let mut fields = vec![(DBUS_FIELD_REPLY_SERIAL, DBusVal::Uint32(77))];
+            if !sig.is_empty() {
+                fields.push((DBUS_FIELD_SIGNATURE, DBusVal::Sig(sig)));
+            }
+            let want = reference_marshal(DBUS_TYPE_METHOD_RETURN, 0, 9, &mut fields, &body);
+            encode_method_return(&mut scratch, 9, 77, sig, &body);
+            assert_eq!(scratch, want);
+        }
+
+        // ERROR replies carry an `s` message body.
+        let err_body = encode_args(&[DBusVal::Str("clipboard empty")]);
+        let mut fields = vec![
+            (
+                DBUS_FIELD_ERROR_NAME,
+                DBusVal::Str("org.qemu.Display1.Error.Failed"),
+            ),
+            (DBUS_FIELD_REPLY_SERIAL, DBusVal::Uint32(5)),
+            (DBUS_FIELD_SIGNATURE, DBusVal::Sig("s")),
+        ];
+        let want = reference_marshal(DBUS_TYPE_ERROR, 0, 10, &mut fields, &err_body);
+        encode_error(
+            &mut scratch,
+            10,
+            5,
+            "org.qemu.Display1.Error.Failed",
+            "clipboard empty",
+        );
+        assert_eq!(scratch, want);
+    }
+
+    #[tokio::test]
+    async fn writer_reuses_scratch_without_reallocating_and_sheds_oversized_buffers() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, mut writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut peer = DBusConn::from_authenticated_stream(b);
+
+        writer
+            .call_no_reply(
+                "/org/qemu/Display1/Console_0",
+                "org.qemu.Display1.Mouse",
+                "SetAbsPosition",
+                "uu",
+                &[DBusVal::Uint32(1), DBusVal::Uint32(2)],
+            )
+            .await
+            .unwrap();
+        let ptr = writer.scratch.as_ptr();
+        let cap = writer.scratch.capacity();
+        assert_eq!(cap, WRITER_SCRATCH_INITIAL_CAP);
+
+        // 1,000 hot-path input calls never reallocate the scratch buffer.
+        let drain = tokio::spawn(async move {
+            for i in 0..1001u32 {
+                let m = peer.read_message().await.unwrap();
+                assert_eq!(m.flags, DBUS_FLAG_NO_REPLY_EXPECTED);
+                if i == 0 {
+                    assert_eq!(m.member, "SetAbsPosition");
+                }
+            }
+            peer
+        });
+        for i in 0..1000u32 {
+            writer
+                .call_no_reply(
+                    "/org/qemu/Display1/Console_0",
+                    "org.qemu.Display1.Keyboard",
+                    if i % 2 == 0 { "Press" } else { "Release" },
+                    "u",
+                    &[DBusVal::Uint32(0x1E)],
+                )
+                .await
+                .unwrap();
+            assert_eq!(writer.scratch.as_ptr(), ptr);
+            assert_eq!(writer.scratch.capacity(), cap);
+        }
+        let mut peer = drain.await.unwrap();
+
+        // A one-off 256 KiB body grows the scratch, which is released afterwards.
+        let big = vec![0x5Au8; 256 * 1024];
+        let recv = tokio::spawn(async move { peer.read_message().await.unwrap() });
+        writer
+            .call_no_reply_raw(
+                "/org/qemu/Display1/Clipboard",
+                "org.qemu.Display1.Clipboard",
+                "Blob",
+                "",
+                &big,
+            )
+            .await
+            .unwrap();
+        assert!(writer.scratch.capacity() <= WRITER_SCRATCH_RETAIN_CAP);
+        assert_eq!(recv.await.unwrap().body.len(), big.len());
     }
 }
