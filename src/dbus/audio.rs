@@ -923,7 +923,7 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch:
             .env("MALLOC_TRIM_THRESHOLD_", "131072")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
         {

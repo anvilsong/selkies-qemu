@@ -29,7 +29,9 @@ const OP_GET_WINDOW_ATTRIBUTES: u8 = 3;
 const OP_CONFIGURE_WINDOW: u8 = 12;
 const OP_GET_GEOMETRY: u8 = 14;
 const OP_QUERY_TREE: u8 = 15;
+const OP_SET_INPUT_FOCUS: u8 = 42;
 const OP_QUERY_EXTENSION: u8 = 98;
+const REVERT_TO_POINTER_ROOT: u8 = 1;
 
 // X11 RANDR minor opcodes & masks.
 const RANDR_OP_QUERY_VERSION: u8 = 0;
@@ -335,6 +337,19 @@ pub(crate) fn encode_configure_window_geometry(
     buf[16..20].copy_from_slice(&(i32::from(y) as u32).to_le_bytes());
     buf[20..24].copy_from_slice(&u32::from(width).to_le_bytes());
     buf[24..28].copy_from_slice(&u32::from(height).to_le_bytes());
+    buf
+}
+
+/// Encodes `SetInputFocus(RevertToPointerRoot, window, CurrentTime)` so
+/// unmanaged top-level windows (e.g. `xfreerdp3` on WM-less `Xvfb`) always
+/// receive X11 `FocusIn` and hold input focus.
+pub(crate) fn encode_set_input_focus(window: u32) -> [u8; 12] {
+    let mut buf = [0u8; 12];
+    buf[0] = OP_SET_INPUT_FOCUS;
+    buf[1] = REVERT_TO_POINTER_ROOT;
+    buf[2..4].copy_from_slice(&3u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&window.to_le_bytes());
+    // bytes 8..12 = 0 (CurrentTime)
     buf
 }
 
@@ -707,6 +722,8 @@ impl WatcherState {
 
         let req = encode_configure_window_geometry(window, 0, 0, self.root_w, self.root_h);
         let _ = conn.send_request(&req).await?;
+        let focus_req = encode_set_input_focus(window);
+        let _ = conn.send_request(&focus_req).await?;
         self.last_configured.insert(window, target);
         info!(
             target: "x11-resize",
@@ -1023,6 +1040,14 @@ mod tests {
         assert_eq!(read_u32_le(&cfg, 16), 0);
         assert_eq!(read_u32_le(&cfg, 20), 3236);
         assert_eq!(read_u32_le(&cfg, 24), 2016);
+
+        let focus = encode_set_input_focus(0x0080_0002);
+        assert_eq!(focus.len(), 12);
+        assert_eq!(focus[0], OP_SET_INPUT_FOCUS);
+        assert_eq!(focus[1], REVERT_TO_POINTER_ROOT);
+        assert_eq!(read_u16_le(&focus, 2), 3);
+        assert_eq!(read_u32_le(&focus, 4), 0x0080_0002);
+        assert_eq!(read_u32_le(&focus, 8), 0);
     }
 
     #[test]
@@ -1099,6 +1124,7 @@ mod tests {
             let mut children = vec![WIN_EXISTING, WIN_POPUP, WIN_VANISHED];
             let mut seq: u16 = 0;
             let mut configured: Vec<(u32, u16, u16)> = Vec::new();
+            let mut focused: Vec<u32> = Vec::new();
             let mut stage = 0u8;
             let mut stage1_trees = 0u8;
 
@@ -1202,6 +1228,16 @@ mod tests {
                             sock.write_all(&reply).await.unwrap();
                         }
                     }
+                    OP_SET_INPUT_FOCUS => {
+                        assert_eq!(minor, REVERT_TO_POINTER_ROOT);
+                        let win = read_u32_le(&payload, 0);
+                        assert_eq!(read_u32_le(&payload, 4), 0); // CurrentTime
+                        focused.push(win);
+                        if stage == 3 && configured.len() == 5 && focused.len() == 5 {
+                            sock.flush().await.unwrap();
+                            break;
+                        }
+                    }
                     OP_CONFIGURE_WINDOW => {
                         let win = read_u32_le(&payload, 0);
                         let w = read_u32_le(&payload, 16) as u16;
@@ -1236,16 +1272,13 @@ mod tests {
                             cn[20..22].copy_from_slice(&1618u16.to_le_bytes());
                             cn[22..24].copy_from_slice(&1008u16.to_le_bytes());
                             sock.write_all(&cn).await.unwrap();
-                        } else if stage == 3 && configured.len() == 5 {
-                            sock.flush().await.unwrap();
-                            break;
                         }
                     }
                     other => panic!("unexpected X11 opcode {other}"),
                 }
                 sock.flush().await.unwrap();
             }
-            configured
+            (configured, focused)
         });
 
         let (sd_tx, sd_rx) = watch::channel(false);
@@ -1254,7 +1287,7 @@ mod tests {
             run_x11_resize_watcher_on_path(&watcher_path, sd_rx).await;
         });
 
-        let configured = tokio::time::timeout(Duration::from_secs(5), server_task)
+        let (configured, focused) = tokio::time::timeout(Duration::from_secs(5), server_task)
             .await
             .expect("mock X11 server timed out")
             .expect("mock X11 server panicked");
@@ -1273,6 +1306,17 @@ mod tests {
                 (WIN_LATE_MAP, 1618, 1008),
             ],
             "expected initial sync, deduped HiDPI resize, late MapNotify resize, shrink resize, and zero override-redirect popup resizes"
+        );
+        assert_eq!(
+            focused,
+            vec![
+                WIN_EXISTING,
+                WIN_EXISTING,
+                WIN_LATE_MAP,
+                WIN_EXISTING,
+                WIN_LATE_MAP,
+            ],
+            "SetInputFocus must track every configured top-level window and skip popups"
         );
     }
 

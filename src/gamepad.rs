@@ -296,6 +296,51 @@ pub fn rel_mouse_bus(cfg: &Config) -> String {
     }
 }
 
+/// Encodes a non-zero `(dx, dy)` relative mouse delta plus `SYN_REPORT` into a
+/// contiguous stack buffer (48 or 72 bytes) for a single atomic `/dev/uinput`
+/// `write()` syscall. Returns `(buf, byte_len)`.
+pub fn encode_rel_mouse_batch(dx: i32, dy: i32) -> ([u8; INPUT_EVENT_64_SIZE * 3], usize) {
+    let mut out = [0u8; INPUT_EVENT_64_SIZE * 3];
+    if dx == 0 && dy == 0 {
+        return (out, 0);
+    }
+    let mut off = 0usize;
+    if dx != 0 {
+        out[off..off + INPUT_EVENT_64_SIZE]
+            .copy_from_slice(&encode_evdev_event_64(EV_REL, REL_X, dx));
+        off += INPUT_EVENT_64_SIZE;
+    }
+    if dy != 0 {
+        out[off..off + INPUT_EVENT_64_SIZE]
+            .copy_from_slice(&encode_evdev_event_64(EV_REL, REL_Y, dy));
+        off += INPUT_EVENT_64_SIZE;
+    }
+    out[off..off + INPUT_EVENT_64_SIZE]
+        .copy_from_slice(&encode_evdev_event_64(EV_SYN, SYN_REPORT, 0));
+    off += INPUT_EVENT_64_SIZE;
+    (out, off)
+}
+
+/// Sums any immediately queued relative mouse `(dx, dy)` deltas via `try_recv`
+/// (up to 64 samples) so rapid high-polling bursts emit one coalesced atomic
+/// `SYN_REPORT` packet instead of queueing stale syscalls.
+pub fn drain_coalesced_rel_deltas(
+    first: (i32, i32),
+    rx: &mut mpsc::Receiver<(i32, i32)>,
+) -> (i32, i32) {
+    let (mut dx, mut dy) = first;
+    for _ in 0..64 {
+        match rx.try_recv() {
+            Ok((nx, ny)) => {
+                dx = dx.saturating_add(nx);
+                dy = dy.saturating_add(ny);
+            }
+            Err(_) => break,
+        }
+    }
+    (dx, dy)
+}
+
 /// Non-blocking handle for sending raw relative mouse `(dx, dy)` counts to the
 /// hotplugged `/dev/uinput` -> QEMU `virtio-input-host-pci` relative mouse.
 #[derive(Clone)]
@@ -486,21 +531,13 @@ async fn run_linux_rel_mouse_session(
         tokio::select! {
             maybe = rx.recv() => {
                 match maybe {
-                    Some((dx, dy)) => {
-                        if dx != 0
-                            && let Err(err) = dev.emit(EV_REL, REL_X, dx)
+                    Some(first) => {
+                        let (dx, dy) = drain_coalesced_rel_deltas(first, rx);
+                        let (buf, len) = encode_rel_mouse_batch(dx, dy);
+                        if len > 0
+                            && let Err(err) = dev.emit_raw(&buf[..len])
                         {
-                            break Err(format!("uinput emit REL_X: {err}"));
-                        }
-                        if dy != 0
-                            && let Err(err) = dev.emit(EV_REL, REL_Y, dy)
-                        {
-                            break Err(format!("uinput emit REL_Y: {err}"));
-                        }
-                        if (dx != 0 || dy != 0)
-                            && let Err(err) = dev.emit(EV_SYN, SYN_REPORT, 0)
-                        {
-                            break Err(format!("uinput emit SYN_REPORT: {err}"));
+                            break Err(format!("uinput emit rel mouse batch: {err}"));
                         }
                     }
                     None => break Ok(()),
@@ -990,6 +1027,10 @@ mod linux_uinput {
             let buf = encode_evdev_event_64(ev_type, code, value);
             (&self.file).write_all(&buf)
         }
+
+        pub fn emit_raw(&self, buf: &[u8]) -> io::Result<()> {
+            (&self.file).write_all(buf)
+        }
     }
 
     impl Drop for UInputDevice {
@@ -1218,5 +1259,28 @@ mod tests {
         assert_eq!(tr.translate(t2, c2, v2), vec![(EV_SYN, SYN_REPORT, 0)]);
 
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn rel_mouse_batch_coalesces_deltas_and_packs_atomic_evdev_buffer() {
+        let (tx, mut rx) = mpsc::channel(16);
+        tx.try_send((4, -3)).unwrap();
+        tx.try_send((-1, 10)).unwrap();
+        let (dx, dy) = drain_coalesced_rel_deltas((2, 1), &mut rx);
+        assert_eq!((dx, dy), (5, 8));
+
+        let (buf, len) = encode_rel_mouse_batch(dx, dy);
+        assert_eq!(len, INPUT_EVENT_64_SIZE * 3);
+        let e0: [u8; INPUT_EVENT_64_SIZE] = buf[0..24].try_into().unwrap();
+        let e1: [u8; INPUT_EVENT_64_SIZE] = buf[24..48].try_into().unwrap();
+        let e2: [u8; INPUT_EVENT_64_SIZE] = buf[48..72].try_into().unwrap();
+        assert_eq!(parse_evdev_event_64(&e0), (EV_REL, REL_X, 5));
+        assert_eq!(parse_evdev_event_64(&e1), (EV_REL, REL_Y, 8));
+        assert_eq!(parse_evdev_event_64(&e2), (EV_SYN, SYN_REPORT, 0));
+
+        let (_, len_x_only) = encode_rel_mouse_batch(-7, 0);
+        assert_eq!(len_x_only, INPUT_EVENT_64_SIZE * 2);
+        let (_, len_zero) = encode_rel_mouse_batch(0, 0);
+        assert_eq!(len_zero, 0);
     }
 }

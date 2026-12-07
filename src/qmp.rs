@@ -48,6 +48,19 @@ pub const DEFAULT_ACTIVITY_WINDOW: Duration = Duration::from_millis(400);
 /// Minimum interval between leading-edge boost wakes (dedup).
 pub const DEFAULT_BOOST_DEDUP: Duration = Duration::from_millis(3);
 
+/// Inter-frame threshold (ms) below which consecutive `UpdateMap`/`Update`
+/// frames prove the guest or QEMU is pushing frames natively faster than stock
+/// QEMU's 30 ms `GUI_REFRESH_INTERVAL_DEFAULT` polling timer.
+pub const NATIVE_PUSH_INTERVAL_MS: u64 = 25;
+
+/// Consecutive fast native updates required to suppress the QMP `screendump`
+/// pump in `QEMU_REFRESH_PUMP=auto` mode.
+pub const NATIVE_PUSH_STREAK: u64 = 3;
+
+/// Duration for which `QEMU_REFRESH_PUMP=auto` suppresses `screendump` after
+/// detecting active native push frames (re-armed on each fast native frame).
+pub const NATIVE_PUSH_SUPPRESS_WINDOW: Duration = Duration::from_secs(2);
+
 struct QmpInner {
     reader: BufReader<UnixStream>,
     next_id: u64,
@@ -467,6 +480,10 @@ pub struct RefreshPumpGate {
     epoch: Instant,
     active_until_ms: AtomicU64,
     last_boost_ms: AtomicU64,
+    last_update_ms: AtomicU64,
+    fast_update_streak: AtomicU64,
+    native_push_until_ms: AtomicU64,
+    auto_suppress_native: bool,
     stopped: AtomicBool,
     wake: Notify,
     activity_window: Duration,
@@ -475,10 +492,22 @@ pub struct RefreshPumpGate {
 
 impl RefreshPumpGate {
     pub fn new(activity_window: Duration, boost_dedup: Duration) -> Arc<Self> {
+        Self::with_native_auto_suppress(activity_window, boost_dedup, true)
+    }
+
+    pub fn with_native_auto_suppress(
+        activity_window: Duration,
+        boost_dedup: Duration,
+        auto_suppress_native: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             epoch: Instant::now(),
             active_until_ms: AtomicU64::new(0),
             last_boost_ms: AtomicU64::new(0),
+            last_update_ms: AtomicU64::new(0),
+            fast_update_streak: AtomicU64::new(0),
+            native_push_until_ms: AtomicU64::new(0),
+            auto_suppress_native,
             stopped: AtomicBool::new(false),
             wake: Notify::new(),
             activity_window,
@@ -488,6 +517,40 @@ impl RefreshPumpGate {
 
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// Observes an incoming display update (`UpdateMap`/`Update`/`UpdateDmabuf`)
+    /// without re-arming the activity window. If consecutive updates arrive
+    /// faster than stock QEMU's 30 ms poll interval (`<= 25 ms`), marks native
+    /// guest/QEMU frame pushing active so `QEMU_REFRESH_PUMP=auto` suppresses
+    /// redundant `screendump` BQL stalls.
+    pub fn observe_display_update(&self) {
+        if !self.auto_suppress_native {
+            return;
+        }
+        let now = self.now_ms().max(1);
+        let prev = self.last_update_ms.swap(now, Ordering::Relaxed);
+        let dt = now.saturating_sub(prev);
+        if prev > 0 && dt <= NATIVE_PUSH_INTERVAL_MS {
+            let streak = self.fast_update_streak.fetch_add(1, Ordering::Relaxed) + 1;
+            if streak >= NATIVE_PUSH_STREAK {
+                let until = now.saturating_add(NATIVE_PUSH_SUPPRESS_WINDOW.as_millis() as u64);
+                self.native_push_until_ms
+                    .fetch_max(until, Ordering::Relaxed);
+            }
+        } else {
+            self.fast_update_streak.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns `true` when `QEMU_REFRESH_PUMP=auto` has detected active native
+    /// display pushing and should skip `screendump` calls.
+    pub fn is_native_push_active(&self) -> bool {
+        if !self.auto_suppress_native {
+            return false;
+        }
+        let until = self.native_push_until_ms.load(Ordering::Relaxed);
+        until > 0 && self.now_ms() < until
     }
 
     /// Re-arms the activity window on guest display damage (`Update`/`UpdateMap`).
@@ -556,7 +619,7 @@ pub async fn run_audio_safe_pump(
             return;
         }
 
-        if viewers() == 0 || !gate.is_active() {
+        if viewers() == 0 || !gate.is_active() || gate.is_native_push_active() {
             tokio::select! {
                 _ = gate.wake.notified() => {}
                 _ = sleep(idle_poll) => {}
@@ -986,5 +1049,37 @@ mod tests {
         );
         drop(qmp);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_push_streak_suppresses_auto_pump_without_rearming_idle_gate() {
+        let auto_gate = RefreshPumpGate::with_native_auto_suppress(
+            Duration::from_millis(200),
+            Duration::from_millis(3),
+            true,
+        );
+        assert!(!auto_gate.is_active());
+        assert!(!auto_gate.is_native_push_active());
+
+        // Four rapid native updates (<= 25 ms apart) arm native push suppression
+        // without re-arming the idle activity window.
+        for _ in 0..4 {
+            auto_gate.observe_display_update();
+            sleep(Duration::from_millis(8)).await;
+        }
+        assert!(auto_gate.is_native_push_active());
+        assert!(!auto_gate.is_active());
+
+        // Explicit QEMU_REFRESH_PUMP=on disables auto-suppression.
+        let forced_gate = RefreshPumpGate::with_native_auto_suppress(
+            Duration::from_millis(200),
+            Duration::from_millis(3),
+            false,
+        );
+        for _ in 0..5 {
+            forced_gate.observe_display_update();
+            sleep(Duration::from_millis(8)).await;
+        }
+        assert!(!forced_gate.is_native_push_active());
     }
 }

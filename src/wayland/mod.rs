@@ -248,22 +248,42 @@ async fn run_session(
                     return Ok(SessionExit::Shutdown);
                 }
             }
+            // Prioritize incoming Wayland seat input (mouse/keyboard/touch) over
+            // display damage bursts so 60–120 Hz video or window dragging never
+            // starves interactive input.
+            readable = async_fd.readable() => {
+                let mut ready_guard = readable
+                    .map_err(|e| format!("wayland AsyncFd readable: {e}"))?;
+                match read_guard.read() {
+                    Ok(_) => {
+                        // Keep edge-triggered readiness armed until WouldBlock drains the socket.
+                    }
+                    Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
+                        ready_guard.clear_ready();
+                    }
+                    Err(e) => {
+                        return Err(format!("wayland socket read: {e}"));
+                    }
+                }
+            }
             maybe_ev = display_rx.recv() => {
                 drop(read_guard);
                 match maybe_ev {
                     Some(ev) => {
-                        state.handle_display_event(ev, &qh);
-                        // Drain queued display updates in one flush batch.
+                        state.handle_display_event_batched(ev, &qh);
+                        // Drain queued display updates in one flush batch, coalescing
+                        // consecutive damage rects per console into a single commit.
                         let mut batched = 0usize;
                         while batched < 32 {
                             match display_rx.try_recv() {
                                 Ok(more) => {
-                                    state.handle_display_event(more, &qh);
+                                    state.handle_display_event_batched(more, &qh);
                                     batched += 1;
                                 }
                                 Err(_) => break,
                             }
                         }
+                        state.flush_deferred_commits();
                         conn.flush().map_err(|e| format!("wayland flush after display event: {e}"))?;
                     }
                     None => {
@@ -281,21 +301,6 @@ async fn run_session(
                     None => {
                         // Guest clipboard sender closed; stop polling it.
                         *clipboard = None;
-                    }
-                }
-            }
-            readable = async_fd.readable() => {
-                let mut ready_guard = readable
-                    .map_err(|e| format!("wayland AsyncFd readable: {e}"))?;
-                match read_guard.read() {
-                    Ok(_) => {
-                        // Keep edge-triggered readiness armed until WouldBlock drains the socket.
-                    }
-                    Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
-                        ready_guard.clear_ready();
-                    }
-                    Err(e) => {
-                        return Err(format!("wayland socket read: {e}"));
                     }
                 }
             }

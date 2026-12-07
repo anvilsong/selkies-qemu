@@ -125,6 +125,30 @@ impl RdpCertMode {
     }
 }
 
+/// QMP `screendump /dev/null` refresh pump mode (`QEMU_REFRESH_PUMP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshPumpMode {
+    /// Suppress `screendump` automatically while native guest display pushes
+    /// (e.g. `virtio-gpu` `RESOURCE_FLUSH` or patched `-display dbus,refresh-rate`)
+    /// arrive faster than stock QEMU's 30 ms poll interval; keep audio-safe
+    /// pumping for polling-only devices like `vmware_vga` (default).
+    Auto,
+    /// Always run the audio-safe `screendump` pump when a viewer is connected.
+    On,
+    /// Disable the QMP `screendump` pump completely (0% BQL overhead).
+    Off,
+}
+
+impl RefreshPumpMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
 /// Guest audio ingestion mode for `BACKEND=dbus` (`QEMU_AUDIO_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QemuAudioMode {
@@ -279,6 +303,7 @@ pub struct Config {
     pub dbus_dmabuf: bool,
     pub dbus_keyring_dir: String,
     pub pump_file: String,
+    pub refresh_pump_mode: RefreshPumpMode,
     pub qemu_audio_mode: QemuAudioMode,
     pub dbus_display_server: DbusDisplayServer,
     pub enable_hw_cursor: bool,
@@ -347,6 +372,7 @@ impl fmt::Debug for Config {
             .field("dbus_dmabuf", &self.dbus_dmabuf)
             .field("dbus_keyring_dir", &self.dbus_keyring_dir)
             .field("pump_file", &self.pump_file)
+            .field("refresh_pump_mode", &self.refresh_pump_mode)
             .field("qemu_audio_mode", &self.qemu_audio_mode)
             .field("dbus_display_server", &self.dbus_display_server)
             .field("enable_hw_cursor", &self.enable_hw_cursor)
@@ -511,6 +537,20 @@ impl Config {
             }
         };
 
+        let pump_mode_raw = env_or(&get, "QEMU_REFRESH_PUMP", "auto")
+            .trim()
+            .to_ascii_lowercase();
+        let refresh_pump_mode = match pump_mode_raw.as_str() {
+            "" | "auto" => RefreshPumpMode::Auto,
+            "on" | "1" | "true" | "yes" => RefreshPumpMode::On,
+            "off" | "0" | "false" | "no" => RefreshPumpMode::Off,
+            other => {
+                return Err(format!(
+                    "QEMU_REFRESH_PUMP {other:?} must be auto, on, or off"
+                ));
+            }
+        };
+
         let dbus_ds_raw = env_or(&get, "DBUS_DISPLAY_SERVER", "wayland")
             .trim()
             .to_ascii_lowercase();
@@ -600,6 +640,7 @@ impl Config {
             dbus_dmabuf: parse_bool_env("QEMU_DBUS_DMABUF", &get("QEMU_DBUS_DMABUF"), true)?,
             dbus_keyring_dir: get("G_DBUS_COOKIE_SHA1_KEYRING_DIR").trim().to_string(),
             pump_file: "/dev/null".to_string(),
+            refresh_pump_mode,
             qemu_audio_mode,
             dbus_display_server,
             enable_hw_cursor: parse_bool_env("QEMU_HW_CURSOR", &get("QEMU_HW_CURSOR"), false)?,
@@ -1158,5 +1199,35 @@ mod tests {
         }
         assert!(validate_file_transfer_dir("/transfer").is_ok());
         assert!(validate_file_transfer_dir("/var/lib/selkies/transfer").is_ok());
+    }
+
+    #[test]
+    fn parses_qemu_refresh_pump_modes_and_rejects_invalid() {
+        let load =
+            |pairs: &[(&str, &str)]| Config::load_with_reader(map_env(pairs), |_| Ok(Vec::new()));
+        let def = load(&[("QMP_SOCKET", "/run/shm/qmp.sock")]).unwrap();
+        assert_eq!(def.refresh_pump_mode, RefreshPumpMode::Auto);
+
+        let on = load(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("QEMU_REFRESH_PUMP", "on"),
+        ])
+        .unwrap();
+        assert_eq!(on.refresh_pump_mode, RefreshPumpMode::On);
+
+        let off = load(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("QEMU_REFRESH_PUMP", "off"),
+        ])
+        .unwrap();
+        assert_eq!(off.refresh_pump_mode, RefreshPumpMode::Off);
+
+        assert!(
+            load(&[
+                ("QMP_SOCKET", "/run/shm/qmp.sock"),
+                ("QEMU_REFRESH_PUMP", "turbo"),
+            ])
+            .is_err()
+        );
     }
 }

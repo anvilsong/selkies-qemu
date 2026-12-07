@@ -422,17 +422,24 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     }
 
     // Bound glibc per-thread malloc arenas and thread pools on high-vCPU hosts
-    // so repeated client reconnects (x264/Smithay worker churn) return heap pages
-    // to the OS instead of retaining 64 MiB arenas indefinitely.
+    // so repeated client reconnects return heap pages to the OS while scaling
+    // Rayon's pixel CSC/encode pool smoothly across available cores (4..=16).
+    let rayon_default = default_rayon_threads().to_string();
     for (k, v) in [
         ("MALLOC_ARENA_MAX", "2"),
         ("MALLOC_TRIM_THRESHOLD_", "131072"),
         ("TOKIO_WORKER_THREADS", "4"),
-        ("RAYON_NUM_THREADS", "4"),
+        ("RAYON_NUM_THREADS", rayon_default.as_str()),
     ] {
         if !has_non_empty_env(base, k) {
             set.push((k.into(), v.into()));
         }
+    }
+
+    // On multi-core hosts (>= 8 vCPUs), unlock Selkies' multi-threaded CPU
+    // encoder by default unless the caller explicitly overrides it.
+    if default_cpu_encode_threading() && !has_non_empty_env(base, "SELKIES_CPU_ENCODE_THREADING") {
+        set.push(("SELKIES_CPU_ENCODE_THREADING".into(), "true".into()));
     }
 
     if cfg.uses_wayland() {
@@ -564,6 +571,20 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
 
 fn has_non_empty_env(env: &[(String, String)], key: &str) -> bool {
     env.iter().any(|(k, v)| k == key && !v.trim().is_empty())
+}
+
+pub(crate) fn default_rayon_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(4, 16)
+}
+
+pub(crate) fn default_cpu_encode_threading() -> bool {
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        >= 8
 }
 
 pub(crate) fn pulse_args_for_uid(euid: u32, enable_mic: bool) -> Vec<String> {
@@ -1409,11 +1430,17 @@ mod tests {
             env.get("TOKIO_WORKER_THREADS").map(String::as_str),
             Some("4")
         );
-        assert_eq!(env.get("RAYON_NUM_THREADS").map(String::as_str), Some("4"));
+        let expected_rayon = default_rayon_threads().to_string();
+        assert_eq!(
+            env.get("RAYON_NUM_THREADS").map(String::as_str),
+            Some(expected_rayon.as_str())
+        );
 
         let custom = vec![
             ("MALLOC_ARENA_MAX".into(), "4".into()),
             ("TOKIO_WORKER_THREADS".into(), "8".into()),
+            ("RAYON_NUM_THREADS".into(), "12".into()),
+            ("SELKIES_CONGESTION_CONTROL".into(), "false".into()),
         ];
         let env_custom = env_map(&selkies_env(&cfg, &custom));
         assert_eq!(
@@ -1425,8 +1452,32 @@ mod tests {
             Some("8")
         );
         assert_eq!(
+            env_custom.get("RAYON_NUM_THREADS").map(String::as_str),
+            Some("12")
+        );
+        assert_eq!(
+            env_custom
+                .get("SELKIES_CONGESTION_CONTROL")
+                .map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
             env_custom.get("MALLOC_TRIM_THRESHOLD_").map(String::as_str),
             Some("131072")
+        );
+
+        let expected_cpu_threading = default_cpu_encode_threading().then_some("true");
+        assert_eq!(
+            env.get("SELKIES_CPU_ENCODE_THREADING").map(String::as_str),
+            expected_cpu_threading
+        );
+        let override_off = vec![("SELKIES_CPU_ENCODE_THREADING".into(), "false".into())];
+        let env_off = env_map(&selkies_env(&cfg, &override_off));
+        assert_eq!(
+            env_off
+                .get("SELKIES_CPU_ENCODE_THREADING")
+                .map(String::as_str),
+            Some("false")
         );
     }
 

@@ -326,6 +326,13 @@ impl DisplaySurface {
     }
 
     fn commit_active_buffer(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        self.commit_active_buffer_rects(&[(x, y, width, height)]);
+    }
+
+    fn commit_active_buffer_rects(&mut self, rects: &[(i32, i32, i32, i32)]) {
+        if rects.is_empty() {
+            return;
+        }
         if !self.configured {
             self.needs_commit_on_configure = true;
             return;
@@ -334,7 +341,9 @@ impl DisplaySurface {
             return;
         };
         self.surface.attach(Some(active.wl_buffer()), 0, 0);
-        self.surface.damage_buffer(x, y, width, height);
+        for &(x, y, width, height) in rects {
+            self.surface.damage_buffer(x, y, width, height);
+        }
         self.surface.commit();
     }
 
@@ -371,6 +380,7 @@ pub(crate) struct WaylandState {
     pub(crate) secondary: Option<DisplaySurface>,
     secondary_output_name: Option<u32>,
     pending_secondary_buffer: Option<ActiveBuffer>,
+    deferred_damage: [Vec<(i32, i32, i32, i32)>; 2],
 
     // Initial dimensions, resize & multi-monitor toggles.
     initial_width: u32,
@@ -429,6 +439,7 @@ impl WaylandState {
             secondary: None,
             secondary_output_name: None,
             pending_secondary_buffer: None,
+            deferred_damage: [Vec::new(), Vec::new()],
             initial_width,
             initial_height,
             closed: false,
@@ -779,7 +790,39 @@ impl WaylandState {
         }
     }
 
-    pub(crate) fn handle_display_event(&mut self, ev: DisplayEvent, qh: &QueueHandle<Self>) {
+    /// Processes one [`DisplayEvent`] inside a drained batch, deferring
+    /// `UpdateMap`/`UpdateDmabuf`/`UpdateInline` `wl_surface.commit()` calls so
+    /// [`Self::flush_deferred_commits`] coalesces all damage rectangles for a
+    /// console into a single `attach + N*damage_buffer + commit`.
+    pub(crate) fn handle_display_event_batched(
+        &mut self,
+        ev: DisplayEvent,
+        qh: &QueueHandle<Self>,
+    ) {
+        self.handle_display_event_inner(ev, qh, true);
+    }
+
+    /// Flushes any accumulated damage rectangles queued by
+    /// [`Self::handle_display_event_batched`] as one `wl_surface.commit()` per
+    /// damaged console.
+    pub(crate) fn flush_deferred_commits(&mut self) {
+        for console_idx in 0u32..2 {
+            let rects = std::mem::take(&mut self.deferred_damage[console_idx as usize]);
+            if rects.is_empty() {
+                continue;
+            }
+            if let Some(ds) = self.surface_mut(console_idx) {
+                ds.commit_active_buffer_rects(&rects);
+            }
+        }
+    }
+
+    fn handle_display_event_inner(
+        &mut self,
+        ev: DisplayEvent,
+        qh: &QueueHandle<Self>,
+        defer_commit: bool,
+    ) {
         match ev {
             DisplayEvent::ScanoutMap {
                 console_idx,
@@ -789,23 +832,34 @@ impl WaylandState {
                 height,
                 stride,
                 pixman_format,
-            } => self.handle_scanout_map(
-                console_idx,
-                fd,
-                offset,
-                width,
-                height,
-                stride,
-                pixman_format,
-                qh,
-            ),
+            } => {
+                self.clear_deferred_damage(console_idx);
+                self.handle_scanout_map(
+                    console_idx,
+                    fd,
+                    offset,
+                    width,
+                    height,
+                    stride,
+                    pixman_format,
+                    qh,
+                );
+            }
             DisplayEvent::UpdateMap {
                 console_idx,
                 x,
                 y,
                 width,
                 height,
-            } => self.handle_update_active(console_idx, x, y, width, height, "scanout_map"),
+            } => self.handle_update_active(
+                console_idx,
+                x,
+                y,
+                width,
+                height,
+                "scanout_map",
+                defer_commit,
+            ),
             DisplayEvent::ScanoutInline {
                 console_idx,
                 width,
@@ -813,15 +867,18 @@ impl WaylandState {
                 stride,
                 pixman_format,
                 data,
-            } => self.handle_scanout_inline(
-                console_idx,
-                width,
-                height,
-                stride,
-                pixman_format,
-                &data,
-                qh,
-            ),
+            } => {
+                self.clear_deferred_damage(console_idx);
+                self.handle_scanout_inline(
+                    console_idx,
+                    width,
+                    height,
+                    stride,
+                    pixman_format,
+                    &data,
+                    qh,
+                );
+            }
             DisplayEvent::UpdateInline {
                 console_idx,
                 x,
@@ -840,6 +897,7 @@ impl WaylandState {
                 stride,
                 pixman_format,
                 &data,
+                defer_commit,
             ),
             DisplayEvent::ScanoutDmabuf {
                 console_idx,
@@ -851,25 +909,30 @@ impl WaylandState {
                 fourcc,
                 modifier,
                 y0_top,
-            } => self.handle_scanout_dmabuf(
-                console_idx,
-                fds,
-                offsets,
-                strides,
-                width,
-                height,
-                fourcc,
-                modifier,
-                y0_top,
-                qh,
-            ),
+            } => {
+                self.clear_deferred_damage(console_idx);
+                self.handle_scanout_dmabuf(
+                    console_idx,
+                    fds,
+                    offsets,
+                    strides,
+                    width,
+                    height,
+                    fourcc,
+                    modifier,
+                    y0_top,
+                    qh,
+                );
+            }
             DisplayEvent::UpdateDmabuf {
                 console_idx,
                 x,
                 y,
                 width,
                 height,
-            } => self.handle_update_active(console_idx, x, y, width, height, "dmabuf"),
+            } => {
+                self.handle_update_active(console_idx, x, y, width, height, "dmabuf", defer_commit)
+            }
             DisplayEvent::CursorDefine {
                 width,
                 height,
@@ -884,6 +947,7 @@ impl WaylandState {
                 }
             }
             DisplayEvent::Disable { console_idx } => {
+                self.clear_deferred_damage(console_idx);
                 if console_idx == 1 && self.secondary.is_none() {
                     if let Some(old) = self.pending_secondary_buffer.take() {
                         old.destroy();
@@ -900,6 +964,18 @@ impl WaylandState {
                     }
                 }
             }
+        }
+    }
+
+    fn clear_deferred_damage(&mut self, console_idx: u32) {
+        if let Some(slot) = self.deferred_damage.get_mut(console_idx as usize) {
+            slot.clear();
+        }
+    }
+
+    fn push_deferred_damage(&mut self, console_idx: u32, rect: (i32, i32, i32, i32)) {
+        if let Some(slot) = self.deferred_damage.get_mut(console_idx as usize) {
+            push_damage_rect(slot, rect);
         }
     }
 
@@ -1048,6 +1124,7 @@ impl WaylandState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_update_active(
         &mut self,
         console_idx: u32,
@@ -1056,6 +1133,7 @@ impl WaylandState {
         width: i32,
         height: i32,
         kind: &str,
+        defer_commit: bool,
     ) {
         let Some(ds) = self.surface_mut(console_idx) else {
             debug!(target: "wayland", console_idx, kind, "ignoring update for inactive surface");
@@ -1066,10 +1144,14 @@ impl WaylandState {
             return;
         };
         let (buf_w, buf_h) = active.dimensions();
-        let Some((cx, cy, cw, ch)) = clamp_damage_rect(x, y, width, height, buf_w, buf_h) else {
+        let Some(rect) = clamp_damage_rect(x, y, width, height, buf_w, buf_h) else {
             return;
         };
-        ds.commit_active_buffer(cx, cy, cw, ch);
+        if defer_commit {
+            self.push_deferred_damage(console_idx, rect);
+        } else {
+            ds.commit_active_buffer(rect.0, rect.1, rect.2, rect.3);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1159,6 +1241,7 @@ impl WaylandState {
         src_stride: u32,
         pixman_format: u32,
         data: &[u8],
+        defer_commit: bool,
     ) {
         let Some(ds) = self.surface_mut(console_idx) else {
             return;
@@ -1190,7 +1273,11 @@ impl WaylandState {
             cw as usize,
             ch as usize,
         );
-        ds.commit_active_buffer(cx, cy, cw, ch);
+        if defer_commit {
+            self.push_deferred_damage(console_idx, (cx, cy, cw, ch));
+        } else {
+            ds.commit_active_buffer(cx, cy, cw, ch);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1434,6 +1521,14 @@ pub(crate) fn compute_pool_size(offset: u32, height: u32, stride: u32) -> Option
     let body = height.checked_mul(stride)?;
     let total = offset.checked_add(body)?;
     i32::try_from(total).ok()
+}
+
+/// Appends a clamped damage rectangle into `rects`, skipping exact duplicates
+/// so batched `UpdateMap` bursts emit minimal redundant `damage_buffer` calls.
+pub(crate) fn push_damage_rect(rects: &mut Vec<(i32, i32, i32, i32)>, rect: (i32, i32, i32, i32)) {
+    if !rects.contains(&rect) {
+        rects.push(rect);
+    }
 }
 
 pub(crate) fn clamp_damage_rect(
@@ -2077,5 +2172,14 @@ mod tests {
             pri.on_scanout(1920, 1080, t5 + Duration::from_secs(5), false),
             (true, None)
         );
+    }
+
+    #[test]
+    fn push_damage_rect_deduplicates_identical_tiles_in_batch() {
+        let mut rects = Vec::new();
+        push_damage_rect(&mut rects, (0, 0, 100, 100));
+        push_damage_rect(&mut rects, (100, 0, 100, 100));
+        push_damage_rect(&mut rects, (0, 0, 100, 100));
+        assert_eq!(rects, vec![(0, 0, 100, 100), (100, 0, 100, 100)]);
     }
 }

@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, QemuAudioMode};
+use crate::config::{Config, QemuAudioMode, RefreshPumpMode};
 use crate::dbus::audio::{
     MicRingBuffer, PcmDropOldestQueue, try_register_dbus_audio, try_register_dbus_audio_in,
 };
@@ -539,6 +539,124 @@ impl DBusInputState {
     }
 }
 
+/// Drains immediately queued [`InputEvent`]s (up to `max_extra`) and coalesces
+/// consecutive pointer-motion events on the same console (`PointerMotionAbs`
+/// keeps latest `(x, y)`; `PointerMotionRel` sums `(dx, dy)`) while preserving
+/// every discrete event (`Key`, `PointerButton`, `PointerAxis`, `Touch`,
+/// `Resize`, `OutputDisable`, `ReleaseAll`) in exact chronological order.
+pub(crate) fn coalesce_input_batch(
+    first: InputEvent,
+    rx: &mut mpsc::Receiver<InputEvent>,
+    max_extra: usize,
+) -> Vec<InputEvent> {
+    let mut batch = Vec::with_capacity(4);
+    push_coalesced_input(&mut batch, first);
+    for _ in 0..max_extra {
+        match rx.try_recv() {
+            Ok(ev) => push_coalesced_input(&mut batch, ev),
+            Err(_) => break,
+        }
+    }
+    batch
+}
+
+fn push_coalesced_input(batch: &mut Vec<InputEvent>, ev: InputEvent) {
+    match (batch.last_mut(), ev) {
+        (
+            Some(InputEvent::PointerMotionAbs {
+                console_idx: prev_c,
+                x: px,
+                y: py,
+                surface_w: pw,
+                surface_h: ph,
+            }),
+            InputEvent::PointerMotionAbs {
+                console_idx,
+                x,
+                y,
+                surface_w,
+                surface_h,
+            },
+        ) if *prev_c == console_idx => {
+            *px = x;
+            *py = y;
+            *pw = surface_w;
+            *ph = surface_h;
+        }
+        (
+            Some(InputEvent::PointerMotionRel {
+                console_idx: prev_c,
+                dx: pdx,
+                dy: pdy,
+            }),
+            InputEvent::PointerMotionRel {
+                console_idx,
+                dx,
+                dy,
+            },
+        ) if *prev_c == console_idx => {
+            *pdx += dx;
+            *pdy += dy;
+        }
+        (_, ev) => batch.push(ev),
+    }
+}
+
+/// Dedicated async input forwarding loop decoupled from the D-Bus frame-reader
+/// task so `HID_KEY_GAP` pacing and `display_tx` backpressure never stall video
+/// frames or head-of-line block mouse/keyboard input.
+async fn run_dbus_input_loop(
+    mut input_state: DBusInputState,
+    mut input_rx: mpsc::Receiver<InputEvent>,
+    gate: Arc<RefreshPumpGate>,
+    mut stop: watch::Receiver<bool>,
+    err_tx: oneshot::Sender<Result<(), String>>,
+) -> mpsc::Receiver<InputEvent> {
+    let mut err_tx = Some(err_tx);
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    break;
+                }
+            }
+            maybe_input = input_rx.recv() => {
+                let Some(first) = maybe_input else {
+                    if let Some(tx) = err_tx.take() {
+                        let _ = tx.send(Ok(()));
+                    }
+                    break;
+                };
+                let batch = coalesce_input_batch(first, &mut input_rx, 64);
+                let mut kick_pump = false;
+                let mut fatal = None;
+                for ev in batch {
+                    match input_state.handle_event(ev).await {
+                        Ok(true) => kick_pump = true,
+                        Ok(false) => {}
+                        Err(err) => {
+                            fatal = Some(format!("dbus input: {err}"));
+                            break;
+                        }
+                    }
+                }
+                if kick_pump {
+                    gate.notify_input();
+                }
+                if let Some(err) = fatal {
+                    if let Some(tx) = err_tx.take() {
+                        let _ = tx.send(Err(err));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    input_state.release_all().await;
+    input_rx
+}
+
 /// Runs the resilient QEMU D-Bus display capture + input loop until `shutdown`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_dbus_display_loop(
@@ -554,18 +672,19 @@ pub async fn run_dbus_display_loop(
     let mut backoff = Duration::from_secs(1);
     while !*shutdown.borrow() {
         let started = Instant::now();
-        match run_dbus_session(
+        let (outcome, returned_rx) = run_dbus_session(
             &cfg,
             &display_tx,
-            &mut input_rx,
+            input_rx,
             audio_queue.as_ref(),
             mic_ring.as_ref(),
             clipboard.as_mut(),
             Arc::clone(&viewers),
             shutdown.clone(),
         )
-        .await
-        {
+        .await;
+        input_rx = returned_rx;
+        match outcome {
             Ok(()) => return,
             Err(err) => {
                 if *shutdown.borrow() {
@@ -597,22 +716,35 @@ pub async fn run_dbus_display_loop(
 async fn run_dbus_session(
     cfg: &Config,
     display_tx: &mpsc::Sender<DisplayEvent>,
-    input_rx: &mut mpsc::Receiver<InputEvent>,
+    input_rx: mpsc::Receiver<InputEvent>,
     audio_queue: Option<&Arc<PcmDropOldestQueue>>,
     mic_ring: Option<&Arc<MicRingBuffer>>,
     mut clipboard: Option<&mut DbusClipboardChannels>,
     viewers: ViewerCountFn,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<(), String> {
-    let qmp = Arc::new(QmpClient::connect(&cfg.qmp_socket).await?);
+) -> (Result<(), String>, mpsc::Receiver<InputEvent>) {
+    let qmp = match QmpClient::connect(&cfg.qmp_socket).await {
+        Ok(q) => Arc::new(q),
+        Err(e) => return (Err(e), input_rx),
+    };
 
     // 1. Hand over display p2p socketpair via QMP getfd + add_client @dbus-display.
-    let (our_display, qemu_display) = unix_socketpair_handover()?;
-    qmp.getfd("display", qemu_display.as_fd()).await?;
+    let (our_display, qemu_display) = match unix_socketpair_handover() {
+        Ok(pair) => pair,
+        Err(e) => return (Err(e), input_rx),
+    };
+    if let Err(e) = qmp.getfd("display", qemu_display.as_fd()).await {
+        return (Err(e), input_rx);
+    }
     drop(qemu_display);
-    qmp.add_dbus_display("display").await?;
+    if let Err(e) = qmp.add_dbus_display("display").await {
+        return (Err(e), input_rx);
+    }
 
-    let mut client = DBusConn::connect(our_display, true, &cfg.dbus_keyring_dir).await?;
+    let mut client = match DBusConn::connect(our_display, true, &cfg.dbus_keyring_dir).await {
+        Ok(c) => c,
+        Err(e) => return (Err(e), input_rx),
+    };
 
     // 2. Optional xHCI USB tablet heal + fast FD-free D-Bus probes BEFORE
     // `Console_0.RegisterListener`! Once `RegisterListener` runs, QEMU's main
@@ -638,8 +770,11 @@ async fn run_dbus_session(
     // 3. Register primary display listener (`Console_0`) via SCM_RIGHTS. Keep
     // `qemu_listener` alive until `DBusConn::connect` succeeds (proving QEMU
     // already `recvmsg`'d it) so an in-flight FD is never collected early.
-    let (our_listener, qemu_listener) = unix_socketpair_handover()?;
-    client
+    let (our_listener, qemu_listener) = match unix_socketpair_handover() {
+        Ok(pair) => pair,
+        Err(e) => return (Err(e), input_rx),
+    };
+    if let Err(e) = client
         .call(
             DBUS_CONSOLE_OBJ,
             DBUS_CONSOLE_IFACE,
@@ -648,9 +783,15 @@ async fn run_dbus_session(
             &[DBusVal::UnixFd(0)],
             Some(qemu_listener.as_fd()),
         )
-        .await?;
+        .await
+    {
+        return (Err(e), input_rx);
+    }
 
-    let mut listener = DBusConn::connect(our_listener, true, &cfg.dbus_keyring_dir).await?;
+    let mut listener = match DBusConn::connect(our_listener, true, &cfg.dbus_keyring_dir).await {
+        Ok(l) => l,
+        Err(e) => return (Err(e), input_rx),
+    };
     drop(qemu_listener);
 
     let (mut client_reader, client_writer) = client.into_split();
@@ -781,18 +922,37 @@ async fn run_dbus_session(
     );
     input_state.release_meta().await;
 
-    // 5. Launch audio-safe sync in-flight-1 screendump pump.
-    let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
+    // 5. Launch audio-safe sync in-flight-1 screendump pump (unless disabled by
+    //    `QEMU_REFRESH_PUMP=off`; in `auto` mode, fast native pushes suppress it).
+    let auto_suppress_native = cfg.refresh_pump_mode == RefreshPumpMode::Auto;
+    let gate = RefreshPumpGate::with_native_auto_suppress(
+        DEFAULT_ACTIVITY_WINDOW,
+        DEFAULT_BOOST_DEDUP,
+        auto_suppress_native,
+    );
     // Arm initial window on connect so initial frame flushes promptly.
     gate.notify_dirty();
-    let pump_task = tokio::spawn(run_audio_safe_pump(
-        Arc::clone(&qmp),
-        cfg.pump_file.clone(),
-        cfg.fps,
-        DEFAULT_BQL_BREATHING_GAP,
-        viewers,
+    let pump_task = (cfg.refresh_pump_mode != RefreshPumpMode::Off).then(|| {
+        tokio::spawn(run_audio_safe_pump(
+            Arc::clone(&qmp),
+            cfg.pump_file.clone(),
+            cfg.fps,
+            DEFAULT_BQL_BREATHING_GAP,
+            viewers,
+            Arc::clone(&gate),
+            session_stop_rx.clone(),
+        ))
+    });
+
+    // 6. Spawn dedicated input task so mouse/keyboard events never block behind
+    //    `display_tx.send().await` or stall D-Bus frame reception on `HID_KEY_GAP`.
+    let (input_err_tx, mut input_err_rx) = oneshot::channel::<Result<(), String>>();
+    let input_task = tokio::spawn(run_dbus_input_loop(
+        input_state,
+        input_rx,
         Arc::clone(&gate),
         session_stop_rx.clone(),
+        input_err_tx,
     ));
 
     let res = loop {
@@ -858,16 +1018,11 @@ async fn run_dbus_session(
                     }
                 }
             }
-            maybe_input = input_rx.recv() => {
-                match maybe_input {
-                    Some(ev) => {
-                        match input_state.handle_event(ev).await {
-                            Ok(true) => gate.notify_input(),
-                            Ok(false) => {}
-                            Err(err) => break Err(format!("dbus input: {err}")),
-                        }
-                    }
-                    None => break Ok(()),
+            input_outcome = &mut input_err_rx => {
+                match input_outcome {
+                    Ok(Ok(())) => break Ok(()),
+                    Ok(Err(err)) => break Err(err),
+                    Err(_) => break Err("dbus input task exited unexpectedly".to_string()),
                 }
             }
             client_msg = client_reader.read_message() => {
@@ -909,10 +1064,18 @@ async fn run_dbus_session(
         }
     };
 
-    input_state.release_all().await;
     gate.stop();
     let _ = session_stop_tx.send(true);
-    pump_task.abort();
+    let returned_rx = match input_task.await {
+        Ok(rx) => rx,
+        Err(_) => {
+            let (_tx, rx) = mpsc::channel(1);
+            rx
+        }
+    };
+    if let Some(pump) = pump_task {
+        pump.abort();
+    }
     for h in bg_tasks {
         h.abort();
     }
@@ -926,7 +1089,7 @@ async fn run_dbus_session(
             h.abort();
         }
     }
-    res
+    (res, returned_rx)
 }
 
 /// Probes whether a QEMU D-Bus console object (e.g. `/org/qemu/Display1/Console_1`)
@@ -1159,6 +1322,9 @@ pub async fn dispatch_listener_msg(
                 // Do NOT re-arm `gate` on dirty rects: screendump itself (and
                 // cursor blinks) emit UpdateMap, which would keep the pump
                 // spinning forever and starve QEMU usb-audio BQL slices.
+                // Observe cadence so `QEMU_REFRESH_PUMP=auto` auto-suppresses
+                // `screendump` when native pushes arrive faster than 30 ms.
+                gate.observe_display_update();
                 let _ = display_tx
                     .send(DisplayEvent::UpdateMap {
                         console_idx,
@@ -1182,6 +1348,7 @@ pub async fn dispatch_listener_msg(
         }
         "Update" => {
             if let Some(ev) = parse_update_inline(&msg.body, console_idx) {
+                gate.observe_display_update();
                 let _ = display_tx.send(ev).await;
             }
         }
@@ -1233,6 +1400,7 @@ pub async fn dispatch_listener_msg(
                 let y = i32::from_le_bytes(msg.body[4..8].try_into().unwrap());
                 let width = i32::from_le_bytes(msg.body[8..12].try_into().unwrap());
                 let height = i32::from_le_bytes(msg.body[12..16].try_into().unwrap());
+                gate.observe_display_update();
                 let _ = display_tx
                     .send(DisplayEvent::UpdateDmabuf {
                         console_idx,
@@ -2181,5 +2349,70 @@ mod tests {
             }
             _ => panic!("expected ScanoutDmabuf"),
         }
+    }
+
+    #[test]
+    fn coalesce_input_batch_collapses_motion_and_preserves_discrete_order() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let first = InputEvent::PointerMotionAbs {
+            console_idx: 0,
+            x: 10.0,
+            y: 20.0,
+            surface_w: 1920,
+            surface_h: 1080,
+        };
+        tx.try_send(InputEvent::PointerMotionAbs {
+            console_idx: 0,
+            x: 30.0,
+            y: 40.0,
+            surface_w: 1920,
+            surface_h: 1080,
+        })
+        .unwrap();
+        tx.try_send(InputEvent::PointerButton {
+            console_idx: 0,
+            linux_button: 0x110,
+            pressed: true,
+        })
+        .unwrap();
+        tx.try_send(InputEvent::PointerMotionRel {
+            console_idx: 0,
+            dx: 5.0,
+            dy: -2.0,
+        })
+        .unwrap();
+        tx.try_send(InputEvent::PointerMotionRel {
+            console_idx: 0,
+            dx: 7.0,
+            dy: 4.5,
+        })
+        .unwrap();
+        tx.try_send(InputEvent::Key {
+            evdev_code: 17,
+            pressed: true,
+        })
+        .unwrap();
+
+        let batch = coalesce_input_batch(first, &mut rx, 64);
+        assert_eq!(batch.len(), 4);
+        assert!(matches!(
+            batch[0],
+            InputEvent::PointerMotionAbs { x, y, .. } if (x - 30.0).abs() < 1e-6 && (y - 40.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            batch[1],
+            InputEvent::PointerButton { pressed: true, .. }
+        ));
+        assert!(matches!(
+            batch[2],
+            InputEvent::PointerMotionRel { dx, dy, .. } if (dx - 12.0).abs() < 1e-6 && (dy - 2.5).abs() < 1e-6
+        ));
+        assert!(matches!(
+            batch[3],
+            InputEvent::Key {
+                evdev_code: 17,
+                pressed: true
+            }
+        ));
     }
 }

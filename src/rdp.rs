@@ -26,7 +26,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::config::{Config, RdpCertMode, RdpDisplayServer, RdpGfxMode};
+use crate::config::{Config, LogLevel, RdpCertMode, RdpDisplayServer, RdpGfxMode};
 use crate::selkies::{
     PULSE_MIC_SOURCE_NAME, PULSE_SINK_NAME, PULSE_SOCK, SELKIES_V4L2_INTERPOSER, cups_socket_path,
     display_unix_socket, read_tail_ring, sleep_or_shutdown, wait_pulse_ready, wait_shutdown,
@@ -248,7 +248,11 @@ pub(crate) fn rdp_extra_env(
     existing_ld_preload: Option<&str>,
     interposer_exists: bool,
 ) -> Vec<(String, String)> {
-    let mut env = vec![("PULSE_SERVER".to_string(), format!("unix:{PULSE_SOCK}"))];
+    let mut env = vec![
+        ("PULSE_SERVER".to_string(), format!("unix:{PULSE_SOCK}")),
+        ("MALLOC_ARENA_MAX".to_string(), "2".to_string()),
+        ("MALLOC_TRIM_THRESHOLD_".to_string(), "131072".to_string()),
+    ];
 
     match cfg.rdp_display_server {
         RdpDisplayServer::X11 => {
@@ -343,7 +347,7 @@ pub(crate) fn rdp_full_args(cfg: &Config) -> Vec<String> {
 pub(crate) fn rdp_full_args_with_size(cfg: &Config, live_size: Option<(u32, u32)>) -> Vec<String> {
     let mut args = rdp_base_args(cfg, live_size);
     args.extend(rdp_gfx_args(cfg.rdp_gfx_mode));
-    args.extend(rdp_sound_args());
+    args.extend(rdp_sound_args(cfg.log_level));
     args.extend(rdp_feature_args(cfg));
     args
 }
@@ -383,11 +387,14 @@ pub(crate) fn rdp_gfx_args(mode: RdpGfxMode) -> Vec<String> {
     }
 }
 
-pub(crate) fn rdp_sound_args() -> Vec<String> {
-    vec![
-        format!("/sound:sys:pulse,dev:{PULSE_SINK_NAME},format:1,quality:high,latency:30"),
-        "/log-filters:com.freerdp.channels.rdpsnd:DEBUG".to_string(),
-    ]
+pub(crate) fn rdp_sound_args(log_level: LogLevel) -> Vec<String> {
+    let mut args = vec![format!(
+        "/sound:sys:pulse,dev:{PULSE_SINK_NAME},format:1,quality:high,latency:30"
+    )];
+    if log_level == LogLevel::Debug {
+        args.push("/log-filters:com.freerdp.channels.rdpsnd:DEBUG".to_string());
+    }
+    args
 }
 
 pub(crate) fn rdp_feature_args(cfg: &Config) -> Vec<String> {
@@ -559,6 +566,36 @@ mod tests {
 
         let fallback_invalid = rdp_full_args_with_size(&cfg, Some((0, 0)));
         assert!(fallback_invalid.iter().any(|a| a == "/size:1920x1080"));
+    }
+
+    #[test]
+    fn rdp_gates_rdpsnd_debug_log_and_bounds_malloc_arenas() {
+        let info_cfg = load_cfg(&[("BACKEND", "rdp"), ("RDP_HOST", "vm-win")]);
+        let info_args = rdp_full_args(&info_cfg);
+        assert!(
+            !info_args.iter().any(|a| a.contains("rdpsnd:DEBUG")),
+            "rdpsnd:DEBUG must be omitted at default info log level"
+        );
+
+        let dbg_cfg = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("LOG_LEVEL", "debug"),
+        ]);
+        let dbg_args = rdp_full_args(&dbg_cfg);
+        assert!(
+            dbg_args
+                .iter()
+                .any(|a| a == "/log-filters:com.freerdp.channels.rdpsnd:DEBUG")
+        );
+
+        let env: HashMap<String, String> =
+            rdp_extra_env(&info_cfg, None, false).into_iter().collect();
+        assert_eq!(env.get("MALLOC_ARENA_MAX").map(String::as_str), Some("2"));
+        assert_eq!(
+            env.get("MALLOC_TRIM_THRESHOLD_").map(String::as_str),
+            Some("131072")
+        );
     }
 
     #[tokio::test]
