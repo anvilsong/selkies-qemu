@@ -1,6 +1,6 @@
 # selkies-qemu
 
-[![CI](https://github.com/selkies-qemu/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/selkies-qemu/selkies-qemu/actions/workflows/ci.yml)
+[![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.0](https://img.shields.io/badge/Selkies-2.3.0-6E56CF)](https://github.com/selkies-project/selkies)
@@ -98,7 +98,7 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
 
 3. Open `http://127.0.0.1:8080` in your browser and authenticate with your credentials. No `Xvfb` process runs — `selkies-qemu` attaches directly to `selkies --wayland`'s Smithay compositor (`wayland-0`).
 
-> **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. Leave `QEMU_HW_CURSOR=0` (default) for macOS EFI GOP guests so the Wayland client hides the host cursor (`wl_pointer::set_cursor(None)`) and macOS's composited cursor renders cleanly without duplicates. See [`examples/test-harness/`](examples/test-harness/README.md) for the complete golden-image `dockurr/macos` and `dockurr/windows` test harness.
+> **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. Leave `QEMU_HW_CURSOR=0` (default) for macOS EFI GOP guests so the Wayland client hides the host cursor (`wl_pointer::set_cursor(None)`) and macOS's composited cursor renders cleanly without duplicates.
 
 ---
 
@@ -124,8 +124,6 @@ Replace noVNC on a Windows QEMU container (`dockurr/windows`) with 60 fps Selkie
    ```
 
 3. Wait for Windows to boot and open `http://127.0.0.1:8080`. Neither port `8006` (noVNC) nor port `3389` (RDP) needs to be exposed on the host.
-
-> **Golden-image testing (`dockurr/windows` + `dockurr/macos`):** For sub-second Copy-on-Write Windows `qcow2` clones (`DISK_FMT=qcow2`, `DISK_TYPE=sata`, 0-byte `windows.boot`), sparse macOS clones, reset scripts, and E2E verification, see [`examples/test-harness/`](examples/test-harness/README.md).
 
 ---
 

@@ -47,17 +47,12 @@ jobs:
 
       - name: Syntax-check shell scripts
         run: |
-          bash -n examples/qemu-launch.sh \
-            examples/test-harness/*.sh \
-            examples/test-harness/lib/*.sh
+          bash -n examples/qemu-launch.sh
 
       - name: Lint shell scripts (shellcheck)
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck examples/qemu-launch.sh
-            shellcheck -x -P examples/test-harness \
-              examples/test-harness/*.sh \
-              examples/test-harness/lib/*.sh
           else
             echo "shellcheck not installed on runner; skipping lint"
           fi

@@ -17,7 +17,7 @@ Thank you for your interest in contributing to `selkies-qemu`!
 ### Prerequisites
 
 - Rust 1.89+ (`rustfmt` and `clippy` components)
-- `shellcheck` (for linting shell harness scripts)
+- `shellcheck` (for linting example shell scripts)
 - Docker with Buildx (for container builds on `linux/amd64`)
 
 ### Running Checks Locally
@@ -30,9 +30,8 @@ cargo test --locked
 cargo build --release --locked --bin selkies-qemu
 
 # Shell syntax and lint checks
-bash -n examples/qemu-launch.sh examples/test-harness/*.sh examples/test-harness/lib/*.sh
+bash -n examples/qemu-launch.sh
 shellcheck examples/qemu-launch.sh
-shellcheck -x -P examples/test-harness examples/test-harness/*.sh examples/test-harness/lib/*.sh
 
 # Container build
 docker build --platform linux/amd64 -t selkies-qemu:dev .
@@ -44,7 +43,7 @@ When bumping `SELKIES_VERSION` in `Dockerfile`:
 
 1. Fetch the official `SHA256SUMS` from the `selkies-project/selkies` GitHub release and update `SELKIES_VERSION` and `SELKIES_BUNDLE_SHA256` in `Dockerfile`.
 2. Verify a full `docker build` passes the build-time `selkies --version`, XLibre `Xvfb -glamor`, XKB, and supervised binary checks.
-3. Run the live golden-image harness (`examples/test-harness/verify.sh`) against both macOS (`--wayland`) and Windows (`xfreerdp3`).
+3. Verify live end-to-end streaming against both QEMU D-Bus (`--wayland`) and Windows FreeRDP (`xfreerdp3`) guests.
 
 ## Submitting Pull Requests
 

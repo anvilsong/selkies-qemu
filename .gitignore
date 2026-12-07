@@ -14,8 +14,28 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Local secrets & runtime sockets
+# Local secrets, credentials & runtime sockets
 .env
-.env.local
+.env.*
+*.env
+!.env.example
 *.sock
 secrets/
+*.key
+*.pem
+*.p12
+*.crt
+*creds*
+*password*
+dbus-keyrings/
+
+# Local test harness & VM/golden-image artifacts
+examples/test-harness/
+*.img
+*.qcow2
+*.raw
+*.dmg
+*.iso
+*.vars
+*.rom
+install.bat
