@@ -10,6 +10,37 @@ use std::path::Path;
 
 use tracing::Level;
 
+/// Default multi-codec encoder menu passed to `selkies 2.3.0` (`SELKIES_ENCODER`),
+/// selecting `h264enc` initially while unlocking all 6 software/hardware codecs in
+/// the sidebar `VIDEO SETTINGS` dropdown (matching `bp-linux-webtop`).
+pub const DEFAULT_SELKIES_ENCODER: &str = "h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg";
+
+/// Normalizes a comma-separated `SELKIES_ENCODER` list, mapping legacy `x264enc`
+/// entries to Selkies 2.3.0's canonical `h264enc` while preserving order and
+/// multi-codec menus. Returns [`DEFAULT_SELKIES_ENCODER`] when empty.
+pub fn normalize_selkies_encoder(raw: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for item in raw.split(',') {
+        let tok = item.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let canon = if tok.eq_ignore_ascii_case("x264enc") {
+            "h264enc"
+        } else {
+            tok
+        };
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    if out.is_empty() {
+        DEFAULT_SELKIES_ENCODER.to_string()
+    } else {
+        out.join(",")
+    }
+}
+
 /// Display/input backend mode (`BACKEND`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -203,6 +234,35 @@ impl FileTransferMode {
     }
 }
 
+/// Virtual gamepad hardware profile exposed over QEMU `virtio-input-host-pci`
+/// (`GAMEPAD_PROFILE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GamepadProfile {
+    /// Standard Linux Xbox 360 evdev layout (`BTN_A..BTN_THUMBR` `0x130..0x13E` +
+    /// 8 `EV_ABS` axes including `ABS_HAT0X/Y`, `VID=0x045e PID=0x028e`).
+    Xbox360,
+    /// Windows `virtio-win` `vioinput` (`HidJoystick.c:153`) compatible joystick
+    /// layout remapping `BTN_A..BTN_THUMBR` -> `BTN_JOYSTICK+0..10` (`0x120..0x12A`)
+    /// and D-pad `ABS_HAT0X/Y` -> `BTN_JOYSTICK+11..14` (`0x12B..0x12E`) + 6 analog
+    /// axes (`ABS_X/Y/Z/RX/RY/RZ`), enumerated natively as a Windows HID Game Controller.
+    WindowsJoystick,
+}
+
+impl GamepadProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xbox360 => "xbox360",
+            Self::WindowsJoystick => "windows-joystick",
+        }
+    }
+}
+
+impl fmt::Display for GamepadProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Validated runtime configuration for `selkies-qemu`.
 ///
 /// `Debug` intentionally redacts `rdp_password`, `selkies_auth_password`, and
@@ -264,6 +324,10 @@ pub struct Config {
     pub enable_webcam: bool,
     pub enable_printing: bool,
     pub enable_multitouch: bool,
+    pub enable_gamepad: bool,
+    pub gamepad_profile: GamepadProfile,
+    pub gamepad_pci_bus: String,
+    pub gamepad_slots: u8,
 
     // Logging.
     pub log_level: LogLevel,
@@ -338,6 +402,10 @@ impl fmt::Debug for Config {
             .field("enable_webcam", &self.enable_webcam)
             .field("enable_printing", &self.enable_printing)
             .field("enable_multitouch", &self.enable_multitouch)
+            .field("enable_gamepad", &self.enable_gamepad)
+            .field("gamepad_profile", &self.gamepad_profile)
+            .field("gamepad_pci_bus", &self.gamepad_pci_bus)
+            .field("gamepad_slots", &self.gamepad_slots)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -473,6 +541,27 @@ impl Config {
         };
         let file_transfers = parse_file_transfer_mode(&ft_raw)?;
 
+        let gamepad_profile_raw = env_or(&get, "GAMEPAD_PROFILE", "xbox360")
+            .trim()
+            .to_ascii_lowercase();
+        let gamepad_profile = match gamepad_profile_raw.as_str() {
+            "" | "xbox360" => GamepadProfile::Xbox360,
+            "windows-joystick" => GamepadProfile::WindowsJoystick,
+            other => {
+                return Err(format!(
+                    "GAMEPAD_PROFILE {other:?} must be xbox360 or windows-joystick"
+                ));
+            }
+        };
+
+        let gamepad_slots =
+            parse_positive_u32_env("GAMEPAD_SLOTS", &env_or(&get, "GAMEPAD_SLOTS", "1"), 4)? as u8;
+
+        let gamepad_pci_bus = match getenv("QEMU_GAMEPAD_BUS") {
+            Some(v) => v.trim().to_string(),
+            None => "sq-rp0".to_string(),
+        };
+
         let log_level_raw = env_or(&get, "LOG_LEVEL", "info")
             .trim()
             .to_ascii_lowercase();
@@ -549,9 +638,11 @@ impl Config {
                 .to_string(),
             selkies_auth_user: get("SELKIES_AUTH_USER"),
             selkies_auth_password: get("SELKIES_AUTH_PASSWORD"),
-            selkies_encoder: env_or(&get, "SELKIES_ENCODER", "x264enc")
-                .trim()
-                .to_string(),
+            selkies_encoder: normalize_selkies_encoder(&env_or(
+                &get,
+                "SELKIES_ENCODER",
+                DEFAULT_SELKIES_ENCODER,
+            )),
             selkies_bitrate: get("SELKIES_BITRATE").trim().to_string(),
             selkies_mode,
             enable_dual_mode: parse_bool_env(
@@ -590,6 +681,10 @@ impl Config {
                 &get("ENABLE_MULTITOUCH"),
                 false,
             )?,
+            enable_gamepad: parse_bool_env("ENABLE_GAMEPAD", &get("ENABLE_GAMEPAD"), false)?,
+            gamepad_profile,
+            gamepad_pci_bus,
+            gamepad_slots,
             log_level,
         };
 
@@ -680,7 +775,9 @@ impl Config {
             );
         }
         if self.selkies_encoder.is_empty() {
-            self.selkies_encoder = "x264enc".to_string();
+            self.selkies_encoder = DEFAULT_SELKIES_ENCODER.to_string();
+        } else {
+            self.selkies_encoder = normalize_selkies_encoder(&self.selkies_encoder);
         }
         if self.pump_file.is_empty() {
             self.pump_file = "/dev/null".to_string();
@@ -843,7 +940,19 @@ mod tests {
         assert_eq!(cfg.qemu_audio_mode, QemuAudioMode::Auto);
         assert!(cfg.uses_wayland());
         assert_eq!(cfg.size(), "1920x1080");
+        assert_eq!(cfg.selkies_encoder, DEFAULT_SELKIES_ENCODER);
         assert!(!cfg.auth_enabled());
+
+        // Legacy single-codec x264enc normalizes cleanly to h264enc.
+        let legacy = Config::load_with_reader(
+            map_env(&[
+                ("QMP_SOCKET", "/run/shm/qmp.sock"),
+                ("SELKIES_ENCODER", "x264enc"),
+            ]),
+            |_| unreachable!(),
+        )
+        .expect("valid legacy encoder config");
+        assert_eq!(legacy.selkies_encoder, "h264enc");
     }
 
     #[test]
@@ -942,6 +1051,10 @@ mod tests {
         assert!(!def.enable_webcam);
         assert!(!def.enable_printing);
         assert!(!def.enable_multitouch);
+        assert!(!def.enable_gamepad);
+        assert_eq!(def.gamepad_profile, GamepadProfile::Xbox360);
+        assert_eq!(def.gamepad_pci_bus, "sq-rp0");
+        assert_eq!(def.gamepad_slots, 1);
         assert!(!def.qemu_dbus_resize);
         assert!(!def.qemu_dbus_clipboard);
 
@@ -964,6 +1077,10 @@ mod tests {
                 ("ENABLE_WEBCAM", "true"),
                 ("ENABLE_PRINTING", "1"),
                 ("ENABLE_MULTITOUCH", "1"),
+                ("ENABLE_GAMEPAD", "1"),
+                ("GAMEPAD_PROFILE", "windows-joystick"),
+                ("QEMU_GAMEPAD_BUS", "pcie.0"),
+                ("GAMEPAD_SLOTS", "2"),
                 ("QEMU_DBUS_RESIZE", "1"),
                 ("QEMU_DBUS_CLIPBOARD", "true"),
             ]),
@@ -985,6 +1102,10 @@ mod tests {
         assert!(enabled.enable_webcam);
         assert!(enabled.enable_printing);
         assert!(enabled.enable_multitouch);
+        assert!(enabled.enable_gamepad);
+        assert_eq!(enabled.gamepad_profile, GamepadProfile::WindowsJoystick);
+        assert_eq!(enabled.gamepad_pci_bus, "pcie.0");
+        assert_eq!(enabled.gamepad_slots, 2);
         assert!(enabled.qemu_dbus_resize);
         assert!(enabled.qemu_dbus_clipboard);
         let dbg = format!("{enabled:?}");

@@ -305,6 +305,41 @@ impl QmpClient {
             "xhci usb-tablet heal failed — pointer input may not bind on this boot"
         );
     }
+
+    /// Hotplugs a Linux `/dev/input/eventN` node into QEMU as a
+    /// `virtio-input-host-pci` device via QMP `device_add`.
+    ///
+    /// When `bus` is non-empty (e.g. `"sq-rp0"` on Q35 machines where `pcie.0`
+    /// forbids hotplugging), attaches to that PCIe root port; when empty, omits
+    /// `bus` so QEMU selects its default hotpluggable PCI bus.
+    pub async fn hotplug_virtio_input(
+        &self,
+        id: &str,
+        evdev_path: &str,
+        bus: &str,
+    ) -> Result<(), String> {
+        let mut args = Map::new();
+        args.insert(
+            "driver".to_string(),
+            Value::String("virtio-input-host-pci".to_string()),
+        );
+        args.insert("id".to_string(), Value::String(id.to_string()));
+        args.insert("evdev".to_string(), Value::String(evdev_path.to_string()));
+        let bus = bus.trim();
+        if !bus.is_empty() {
+            args.insert("bus".to_string(), Value::String(bus.to_string()));
+        }
+        self.cmd("device_add", Some(args)).await?;
+        Ok(())
+    }
+
+    /// Removes a previously hotplugged QEMU device via QMP `device_del`.
+    pub async fn unplug_device(&self, id: &str) -> Result<(), String> {
+        let mut args = Map::new();
+        args.insert("id".to_string(), Value::String(id.to_string()));
+        self.cmd("device_del", Some(args)).await?;
+        Ok(())
+    }
 }
 
 fn tablet_already_present(err: &str) -> bool {
@@ -795,6 +830,57 @@ mod tests {
 
         let _ = tx.send(true);
         pump_task.await.unwrap();
+        drop(qmp);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hotplug_and_unplug_virtio_input_sends_expected_qmp_commands() {
+        let (client_end, server_end) = mock_qmp_pair().await;
+        let server = tokio::spawn(async move {
+            let mut r = BufReader::new(server_end);
+            r.get_mut().write_all(b"{\"QMP\":{}}\n").await.unwrap();
+            let mut line = String::new();
+            for step in 0..4 {
+                line.clear();
+                r.read_line(&mut line).await.unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                match step {
+                    0 => assert_eq!(req["execute"], "qmp_capabilities"),
+                    1 => {
+                        assert_eq!(req["execute"], "device_add");
+                        assert_eq!(req["arguments"]["driver"], "virtio-input-host-pci");
+                        assert_eq!(req["arguments"]["id"], "sq-pad0");
+                        assert_eq!(req["arguments"]["evdev"], "/dev/input/event7");
+                        assert_eq!(req["arguments"]["bus"], "sq-rp0");
+                    }
+                    2 => {
+                        assert_eq!(req["execute"], "device_add");
+                        assert_eq!(req["arguments"]["id"], "sq-pad1");
+                        assert!(req["arguments"].get("bus").is_none());
+                    }
+                    3 => {
+                        assert_eq!(req["execute"], "device_del");
+                        assert_eq!(req["arguments"]["id"], "sq-pad0");
+                    }
+                    _ => unreachable!(),
+                }
+                r.get_mut()
+                    .write_all(format!("{{\"return\":{{}},\"id\":{id}}}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let qmp = QmpClient::from_stream(client_end).await.unwrap();
+        qmp.hotplug_virtio_input("sq-pad0", "/dev/input/event7", "sq-rp0")
+            .await
+            .unwrap();
+        qmp.hotplug_virtio_input("sq-pad1", "/dev/input/event8", "")
+            .await
+            .unwrap();
+        qmp.unplug_device("sq-pad0").await.unwrap();
         drop(qmp);
         server.await.unwrap();
     }

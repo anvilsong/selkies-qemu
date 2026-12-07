@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod dbus;
+pub mod gamepad;
 pub mod keymap;
 pub mod qmp;
 pub mod rdp;

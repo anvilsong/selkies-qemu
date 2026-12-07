@@ -29,6 +29,7 @@ use crate::dbus::wire::{
     DBusVal, DBusWriter, align, encode_get_all_interfaces_reply, encode_ui_info_dict,
     encode_variant_string_array, parse_dbus_string, unix_socketpair_handover,
 };
+use crate::gamepad::spawn_gamepad_bridges;
 use crate::keymap::{
     QEMU_BTN_WHEEL_DOWN, QEMU_BTN_WHEEL_LEFT, QEMU_BTN_WHEEL_RIGHT, QEMU_BTN_WHEEL_UP,
     QEMU_KEY_META_LEFT, QEMU_KEY_META_RIGHT, evdev_to_qemu_key_number, linux_button_to_qemu,
@@ -470,10 +471,12 @@ async fn run_dbus_session(
 
     info!(qmp = %cfg.qmp_socket, "dbus capture connected");
 
-    // 4. Optional native QEMU D-Bus audio listeners (-audiodev dbus).
+    // 4. Optional native QEMU D-Bus audio listeners (-audiodev dbus) and
+    //    multi-VM-safe gamepad bridge (ENABLE_GAMEPAD=1 -> virtio-input-host-pci).
     // Probed asynchronously AFTER `dbus capture connected` with a short 500 ms
     // timeout in Auto mode so VMs without `-audiodev dbus` add 0 ms to startup.
     let (session_stop_tx, session_stop_rx) = watch::channel(false);
+    let gamepad_tasks = spawn_gamepad_bridges(cfg, Arc::clone(&qmp), session_stop_rx.clone());
     let mut bg_tasks = Vec::new();
     if let Some(q) = audio_queue
         && matches!(
@@ -651,6 +654,16 @@ async fn run_dbus_session(
     pump_task.abort();
     for h in bg_tasks {
         h.abort();
+    }
+    // Give gamepad slots a brief grace window to run QMP `device_del` and
+    // `UI_DEV_DESTROY` cleanly before aborting.
+    for mut h in gamepad_tasks {
+        if tokio::time::timeout(Duration::from_secs(2), &mut h)
+            .await
+            .is_err()
+        {
+            h.abort();
+        }
     }
     res
 }

@@ -14,11 +14,14 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{Level, debug, error, info, warn};
 
-use crate::config::{Backend, Config};
+use crate::config::{Backend, Config, DEFAULT_SELKIES_ENCODER, normalize_selkies_encoder};
 use crate::dbus::audio::{PULSE_PRIME_SILENCE_BYTES, pacat_args};
 use crate::types::ViewerCountFn;
 
 pub const DEFAULT_SELKIES_BIN: &str = "/usr/local/bin/selkies";
+/// Default `SELKIES_RATE_CONTROL_MODE` matching `bp-linux-webtop`: starts in
+/// CRF (unlocking Video CRF & Paint-Overs immediately) while allowing CBR too.
+pub const DEFAULT_SELKIES_RATE_CONTROL_MODE: &str = "crf,cbr";
 pub const PULSE_SOCK: &str = "/tmp/pulse-native";
 pub const PULSE_SINK_NAME: &str = "sq_audio";
 pub const PULSE_MIC_SINK_NAME: &str = "input";
@@ -137,7 +140,7 @@ pub async fn run_selkies_stack(
     cfg: &Config,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    if cfg.uses_wayland() || cfg.enable_printing || cfg.enable_webcam {
+    if cfg.uses_wayland() || cfg.enable_printing || cfg.enable_webcam || cfg.enable_gamepad {
         // Bundled cupsd drops privileges to user `lp` to execute
         // `$XDG_RUNTIME_DIR/selkies-cups/bin/backend/selkies`, requiring
         // traverse (+x, 0711) on XDG_RUNTIME_DIR when printing is enabled.
@@ -281,9 +284,9 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     };
     let fps = if cfg.fps == 0 { 60 } else { cfg.fps };
     let encoder = if cfg.selkies_encoder.is_empty() {
-        "x264enc"
+        DEFAULT_SELKIES_ENCODER.to_string()
     } else {
-        cfg.selkies_encoder.as_str()
+        normalize_selkies_encoder(&cfg.selkies_encoder)
     };
     let bind_host = if cfg.selkies_bind_host.is_empty() {
         "0.0.0.0"
@@ -310,8 +313,7 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
             "SELKIES_ENABLE_COLLAB".into(),
             opt_in_bool_env(cfg.enable_collab),
         ),
-        // Gamepads and shell command execution remain strictly locked off.
-        ("SELKIES_GAMEPAD_ENABLED".into(), "false|locked".into()),
+        // Shell command execution remains strictly locked off.
         ("SELKIES_COMMAND_ENABLED".into(), "false|locked".into()),
         (
             "SELKIES_MICROPHONE_ENABLED".into(),
@@ -329,10 +331,56 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
             "SELKIES_AUDIO_DEVICE_NAME".into(),
             format!("{PULSE_SINK_NAME}.monitor"),
         ),
-        ("SELKIES_ENCODER".into(), encoder.into()),
-        ("SELKIES_FRAMERATE".into(), fps.to_string()),
+        ("SELKIES_ENCODER".into(), encoder),
         ("SELKIES_BIND_HOST".into(), bind_host.into()),
     ];
+
+    // Unlock CRF + CBR rate control by default (starting in CRF so Video CRF and
+    // Paint-Overs controls appear immediately), while honoring caller overrides.
+    if !has_non_empty_env(base, "SELKIES_RATE_CONTROL_MODE") {
+        set.push((
+            "SELKIES_RATE_CONTROL_MODE".into(),
+            DEFAULT_SELKIES_RATE_CONTROL_MODE.into(),
+        ));
+    }
+
+    // Pass bare initial framerate (`"60"`) when caller hasn't supplied a custom
+    // `SELKIES_FRAMERATE` range (e.g. `"60,8-120"`), keeping Selkies 2.3.0's full
+    // `[8, 240]` FPS slider unlocked with `default = cfg.fps`.
+    if !has_non_empty_env(base, "SELKIES_FRAMERATE") {
+        set.push(("SELKIES_FRAMERATE".into(), fps.to_string()));
+    }
+
+    // Real multi-VM-safe gamepad support is available only on BACKEND=dbus
+    // (MS-RDP has no gamepad virtual channel). When opted in, Selkies runs with
+    // SELKIES_UINPUT_GAMEPAD=false so selkies-qemu owns the per-VM /dev/uinput
+    // node (avoiding host-global `virtual/input/selkies_ev*` collisions) and
+    // QMP-hotplugs `virtio-input-host-pci`.
+    if cfg.enable_gamepad && cfg.backend == Backend::DBus {
+        set.push(("SELKIES_GAMEPAD_ENABLED".into(), "true".into()));
+        set.push(("SELKIES_GAMEPAD_ON_START".into(), "true".into()));
+        set.push(("SELKIES_UINPUT_GAMEPAD".into(), "false".into()));
+        set.push((
+            "SELKIES_JS_SOCKET_PATH".into(),
+            cfg.wayland_runtime_dir.clone(),
+        ));
+        set.push(("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS".into(), "true".into()));
+        if cfg.gamepad_slots >= 2 {
+            set.push(("SELKIES_ENABLE_PLAYER2".into(), "true".into()));
+        }
+        if cfg.gamepad_slots >= 3 {
+            set.push(("SELKIES_ENABLE_PLAYER3".into(), "true".into()));
+        }
+        if cfg.gamepad_slots >= 4 {
+            set.push(("SELKIES_ENABLE_PLAYER4".into(), "true".into()));
+        }
+    } else {
+        set.push(("SELKIES_GAMEPAD_ENABLED".into(), "false|locked".into()));
+        set.push((
+            "SELKIES_UI_SIDEBAR_SHOW_GAMEPADS".into(),
+            "false|locked".into(),
+        ));
+    }
 
     if cfg.file_transfers.is_enabled() {
         set.push((
@@ -1350,6 +1398,149 @@ mod tests {
         assert_eq!(
             env_custom.get("MALLOC_TRIM_THRESHOLD_").map(String::as_str),
             Some("131072")
+        );
+    }
+
+    #[test]
+    fn gamepad_env_unlocks_on_dbus_with_uinput_disabled_and_stays_locked_on_rdp() {
+        let dbus_cfg = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("ENABLE_GAMEPAD", "1"),
+            ("GAMEPAD_PROFILE", "windows-joystick"),
+            ("GAMEPAD_SLOTS", "3"),
+        ]);
+        let dbus_env = env_map(&selkies_env(&dbus_cfg, &[]));
+        assert_eq!(
+            dbus_env.get("SELKIES_GAMEPAD_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            dbus_env.get("SELKIES_GAMEPAD_ON_START").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            dbus_env.get("SELKIES_UINPUT_GAMEPAD").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            dbus_env.get("SELKIES_JS_SOCKET_PATH").map(String::as_str),
+            Some("/tmp/selkies-runtime")
+        );
+        assert_eq!(
+            dbus_env
+                .get("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            dbus_env.get("SELKIES_ENABLE_PLAYER2").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            dbus_env.get("SELKIES_ENABLE_PLAYER3").map(String::as_str),
+            Some("true")
+        );
+        assert!(!dbus_env.contains_key("SELKIES_ENABLE_PLAYER4"));
+
+        // On BACKEND=rdp, gamepad MUST stay locked off even if ENABLE_GAMEPAD=1.
+        let rdp_cfg = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("ENABLE_GAMEPAD", "1"),
+        ]);
+        let rdp_env = env_map(&selkies_env(&rdp_cfg, &[]));
+        assert_eq!(
+            rdp_env.get("SELKIES_GAMEPAD_ENABLED").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            rdp_env
+                .get("SELKIES_UI_SIDEBAR_SHOW_GAMEPADS")
+                .map(String::as_str),
+            Some("false|locked")
+        );
+    }
+
+    #[test]
+    fn video_settings_defaults_unlock_all_codecs_crf_cbr_and_respect_overrides() {
+        let cfg = load_cfg(&[("QMP_SOCKET", "/run/shm/qmp.sock")]);
+        let env = env_map(&selkies_env(&cfg, &[]));
+        assert_eq!(
+            env.get("SELKIES_ENCODER").map(String::as_str),
+            Some("h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg")
+        );
+        assert_eq!(
+            env.get("SELKIES_RATE_CONTROL_MODE").map(String::as_str),
+            Some("crf,cbr")
+        );
+        assert_eq!(env.get("SELKIES_FRAMERATE").map(String::as_str), Some("60"));
+        assert!(!env.contains_key("SELKIES_VIDEO_BITRATE"));
+        assert!(!env.contains_key("SELKIES_VIDEO_STREAMING_MODE"));
+        assert!(!env.contains_key("SELKIES_VIDEO_FULLCOLOR"));
+        assert!(!env.contains_key("SELKIES_VIDEO_10BIT"));
+
+        // Single-codec legacy override & caller VIDEO SETTINGS pass-through.
+        let single = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("SELKIES_ENCODER", "x264enc"),
+            ("SELKIES_BITRATE", "6000"),
+        ]);
+        let base = vec![
+            ("SELKIES_RATE_CONTROL_MODE".into(), "cbr,crf".into()),
+            ("SELKIES_FRAMERATE".into(), "60,8-120".into()),
+            ("SELKIES_VIDEO_CRF".into(), "22".into()),
+            ("SELKIES_VIDEO_FULLCOLOR".into(), "true".into()),
+            ("SELKIES_VIDEO_10BIT".into(), "true".into()),
+            ("SELKIES_VIDEO_STREAMING_MODE".into(), "true".into()),
+            ("SELKIES_USE_PAINT_OVER_QUALITY".into(), "true".into()),
+            ("SELKIES_CPU_ENCODE_THREADING".into(), "true".into()),
+            ("SELKIES_WEBCAM_ENCODER".into(), "vp9".into()),
+        ];
+        let env2 = env_map(&selkies_env(&single, &base));
+        assert_eq!(
+            env2.get("SELKIES_ENCODER").map(String::as_str),
+            Some("h264enc")
+        );
+        assert_eq!(
+            env2.get("SELKIES_VIDEO_BITRATE").map(String::as_str),
+            Some("6000")
+        );
+        assert_eq!(
+            env2.get("SELKIES_RATE_CONTROL_MODE").map(String::as_str),
+            Some("cbr,crf")
+        );
+        assert_eq!(
+            env2.get("SELKIES_FRAMERATE").map(String::as_str),
+            Some("60,8-120")
+        );
+        assert_eq!(
+            env2.get("SELKIES_VIDEO_CRF").map(String::as_str),
+            Some("22")
+        );
+        assert_eq!(
+            env2.get("SELKIES_VIDEO_FULLCOLOR").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env2.get("SELKIES_VIDEO_10BIT").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env2.get("SELKIES_VIDEO_STREAMING_MODE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env2.get("SELKIES_USE_PAINT_OVER_QUALITY")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env2.get("SELKIES_CPU_ENCODE_THREADING").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env2.get("SELKIES_WEBCAM_ENCODER").map(String::as_str),
+            Some("vp9")
         );
     }
 

@@ -159,6 +159,10 @@ All configuration is environment-first for container deployments.
 | `ENABLE_WEBCAM` | `0` | No | Set `1` to enable browser webcam uplink via `selkies_v4l2_interposer.so` (`LD_PRELOAD`, zero kernel `v4l2loopback` required) + FreeRDP `/dvc:rdpecam` (`BACKEND=rdp`). |
 | `ENABLE_PRINTING` | `0` | No | Set `1` to enable bundled Selkies CUPS PDF print-to-browser (`SELKIES_PRINTING_ENABLED=true`) + FreeRDP `/printer:Selkies` (`BACKEND=rdp`). |
 | `ENABLE_MULTITOUCH` | `0` | No | Set `1` to enable multi-touch input (`+multitouch` on FreeRDP, `wl_touch` -> `org.qemu.Display1.MultiTouch` on QEMU D-Bus with `virtio-multitouch-pci`). |
+| `ENABLE_GAMEPAD` | `0` | No | Set `1` on `BACKEND=dbus` (Linux/Windows guests) to bridge Selkies private gamepad sockets (`selkies_event1000..1003.sock`) into per-VM `/dev/uinput` nodes and QMP-hotplug `virtio-input-host-pci` (requires `/dev/uinput` on sidecar and `/dev/input` + `c 13:* rwm` on QEMU). Always locked off on `BACKEND=rdp` and macOS. |
+| `GAMEPAD_PROFILE` | `xbox360` | No | Virtual gamepad profile when `ENABLE_GAMEPAD=1`: `xbox360` (Linux `virtio-input.ko`: `BTN_A..BTN_THUMBR` + 8 axes) or `windows-joystick` (Windows `vioinput` `HidJoystick.c`: 15 buttons in `0x120..0x12E` including D-pad + 6 axes). |
+| `QEMU_GAMEPAD_BUS` | `sq-rp0` | No | Q35 PCIe root-port `id` passed to QMP `device_add driver=virtio-input-host-pci,bus=<id>` (e.g. `-device pcie-root-port,id=sq-rp0,chassis=10`). Empty omits `bus=`. |
+| `GAMEPAD_SLOTS` | `1` | No | Number of virtual gamepad slots (`1`–`4`) exposed when `ENABLE_GAMEPAD=1`. |
 | `DISPLAY_NUM` | `:99` | No | XLibre `Xvfb` display number when running in X11 mode (must start with `:`). |
 | `DISPLAY_WIDTH` | `1920` | No | Virtual display width in pixels (`1`–`16384`). |
 | `DISPLAY_HEIGHT` | `1080` | No | Virtual display height in pixels (`1`–`16384`). |
@@ -173,8 +177,10 @@ All configuration is environment-first for container deployments.
 | `SELKIES_AUTH_USER` | _(empty)_ | Paired with password | Basic auth username for Selkies. Must be set together with `SELKIES_AUTH_PASSWORD`. |
 | `SELKIES_AUTH_PASSWORD` | _(empty)_ | Paired with user | Basic auth password for Selkies. Forces `SELKIES_MASTER_TOKEN=""` to prevent WS auth bypass. |
 | `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD` | _(empty)_ | No | Optional second Basic-auth password granting view-only access (also supports `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE`; fail-closed empty by default). |
-| `SELKIES_ENCODER` | `h264enc` | No | Video encoder passed to Selkies (`h264enc`, `h265enc`, `vp8enc`, `vp9enc`, `av1enc`, `jpeg`; legacy `x264enc` aliases to `h264enc`). |
-| `SELKIES_BITRATE` | _(empty)_ | No | Optional encoder bitrate cap in kbps. |
+| `SELKIES_ENCODER` | `h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg` | No | Comma-separated video encoders unlocked in the Selkies sidebar (first entry is the initial default; legacy `x264enc` tokens normalize to `h264enc`). |
+| `SELKIES_RATE_CONTROL_MODE` | `crf,cbr` | No | Rate-control modes offered in the sidebar (`crf,cbr` starts in CRF Constant Quality, unlocking Video CRF and Use Paint-Overs while still allowing CBR; single value locks). |
+| `SELKIES_FRAMERATE` | _(auto from `FPS`)_ | No | Optional Selkies framerate slider range override (default emits `FPS`, keeping `[8, 240]` unlocked with `default = FPS`; e.g. `60,8-120` or `60-60` to lock). |
+| `SELKIES_BITRATE` | _(empty)_ | No | Optional CBR encoder bitrate cap in kbps (`SELKIES_VIDEO_BITRATE`; omitted by default so CRF/CBR sliders stay unlocked). |
 | `LOG_LEVEL` | `info` | No | Log verbosity: `debug`, `info`, `warn`, or `error`. |
 
 ---
@@ -190,15 +196,15 @@ All optional guest capabilities default to **fail-closed (`0` / `none`)** so exi
 | **Dynamic Resize** | **Supported** (`+dynamic-resolution` + `SELKIES_ENABLE_RESIZE=true`) | **Opt-in** (`QEMU_DBUS_RESIZE=1` → `Console.SetUIInfo` / `UIInfo.Apply`) | Fixed (`QEMU_DBUS_RESIZE=0`; EFI GOP / `vmware_vga` fixed at boot) |
 | **Clipboard** | **Supported** (bidirectional `CLIPRDR`, `/clipboard:direction-to:all,files-to:off`) | **Opt-in** (`QEMU_DBUS_CLIPBOARD=1` → `org.qemu.Display1.Clipboard` UTF-8 via `qemu-vdagent`) | Not built-in (macOS has no `qemu-vdagent`; requires an out-of-band guest helper) |
 | **Files (`ENABLE_FILE_TRANSFERS`)** | **Opt-in** (`/transfer` ↔ `\\tsclient\Selkies` via `/drive:Selkies,/transfer`, strictly confined) | **Opt-in** (bind-mount `/transfer` to guest shared folder / `virtiofs` / Samba) | **Opt-in** (bind-mount `/transfer` to `/storage/shared` exposed via Samba `\\host.lan\Data`) |
-| **Microphone (`ENABLE_MICROPHONE`)** | **Opt-in** (`SelkiesVirtualMic` → `/microphone:sys:pulse,dev:SelkiesVirtualMic,format:1,rate:24000,channel:1`) | **Opt-in** (`SelkiesVirtualMic` → non-blocking `AudioInListener::Read` with `-device hda-duplex`) | Not supported (QEMU's `usb-audio` is output-only; stock macOS lacks virtual `AppleHDA`) |
-| **Webcam (`ENABLE_WEBCAM`)** | **Opt-in** (`/dvc:rdpecam` + `LD_PRELOAD` `selkies_v4l2_interposer.so`; **no host `v4l2loopback` needed**) | **Disabled** (QEMU 11.1 has no emulated USB UVC webcam device) | **Disabled** (QEMU 11.1 has no emulated USB UVC webcam device) |
+| **Microphone (`ENABLE_MICROPHONE`)** | **Opt-in** (`SelkiesVirtualMic` → `/microphone:sys:pulse`) | **Opt-in** (`SelkiesVirtualMic` → dynamic-rate `parec` → non-blocking `AudioInListener::Read` with `-device hda-duplex`) | **Locked Off** (QEMU `usb-audio` is playback-only; stock `dockurr/macos` lacks virtual `AppleHDA`/`AppleALC`) |
+| **Webcam (`ENABLE_WEBCAM`)** | **Opt-in** (`/dvc:rdpecam` + `LD_PRELOAD` `selkies_v4l2_interposer.so`; **no host `v4l2loopback` needed**) | **Locked Off** (QEMU 11.1 has no emulated USB UVC webcam device; use RDP for webcam) | **Locked Off** (no QEMU UVC device; macOS requires a signed in-guest `CMIOExtension`) |
 | **Printing (`ENABLE_PRINTING`)** | **Opt-in** (bundled Selkies CUPS PDF spool + `/printer:Selkies` → opens PDF in browser) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) |
 | **Multi-Touch (`ENABLE_MULTITOUCH`)** | **Opt-in** (`+multitouch` / MS-RDPEI) | **Opt-in** (`wl_touch` → `org.qemu.Display1.MultiTouch` with `-device virtio-multitouch-pci`) | N/A (macOS has no touchscreen HID stack) |
 | **WebRTC & Dual-Mode** | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) |
 | **Sharing & View-Only** | **Opt-in** (`SELKIES_ENABLE_SHARED=1`, `SELKIES_ENABLE_COLLAB=1`, `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD`) | **Opt-in** (`SELKIES_ENABLE_SHARED=1`, `SELKIES_ENABLE_COLLAB=1`, `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD`) | **Opt-in** (`SELKIES_ENABLE_SHARED=1`, `SELKIES_ENABLE_COLLAB=1`, `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD`) |
-| **Gamepads** | **Locked Off** (no standard RDP gamepad redirection channel) | **Locked Off** (QEMU 11.1 has no virtual USB HID gamepad device) | **Locked Off** (QEMU 11.1 has no virtual USB HID gamepad device) |
+| **Gamepads (`ENABLE_GAMEPAD`)** | **Locked Off** (no standard MS-RDP gamepad channel) | **Opt-in** (`selkies_event1000..1003.sock` → per-VM `/dev/uinput` → QMP hotplug `virtio-input-host-pci` on `pcie-root-port`; `xbox360` for Linux `virtio-input.ko`, `windows-joystick` for Windows `vioinput`) | **Locked Off** (macOS has no `virtio-input` driver and QEMU 11.1 has no emulated USB gamepad device) |
 
-> **Why Gamepads & QEMU UVC Webcams stay disabled:** `selkies-qemu` never exposes fake UI toggles that silently drop data. Standard RDP lacks a gamepad channel, and QEMU 11.1 does not ship an emulated USB HID gamepad or USB UVC webcam device — so `SELKIES_GAMEPAD_ENABLED=false|locked` remains enforced everywhere, and webcam redirection is wired exclusively through FreeRDP's native `MS-RDPECAM` (`/dvc:rdpecam`) backed by Selkies' userspace `selkies_v4l2_interposer.so`.
+> **Zero Fake Toggles:** Every capability defaults to fail-closed (`0` / `none`) and is only exposed where a real guest-visible transport exists. Windows RDP supports Microphone + Webcam (`rdpecam`); Windows/Linux QEMU D-Bus supports Microphone (`hda-duplex`) + Gamepads (`virtio-input-host-pci`); macOS honestly locks Microphone, Webcam, and Gamepads off (`false|locked`) because stock QEMU + `dockurr/macos` lacks guest drivers for those buses.
 
 ---
 

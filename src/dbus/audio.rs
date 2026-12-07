@@ -266,65 +266,104 @@ impl PcmDropOldestQueue {
 /// QEMU invokes `AudioInListener.Read(id, size)` synchronously inside its audio
 /// timer (`call_read_sync` in `audio/dbusaudio.c`). `drain_up_to` NEVER blocks:
 /// it immediately returns up to `max_bytes` currently queued PCM bytes (or an
-/// empty `Vec` on underrun).
+/// empty `Vec` on underrun). Tracks the negotiated [`PcmFormat`] via a watch
+/// channel so `run_parec_mic_source` dynamically adapts `parec --rate/--channels/--format`
+/// when `hda-duplex` opens at `44100` vs `48000` Hz.
 pub struct MicRingBuffer {
     cap: usize,
-    buf: Mutex<VecDeque<u8>>,
+    inner: Mutex<MicRingState>,
+    format_tx: watch::Sender<PcmFormat>,
+}
+
+struct MicRingState {
+    buf: VecDeque<u8>,
+    frame_bytes: usize,
 }
 
 impl MicRingBuffer {
     pub fn new(cap: usize) -> Arc<Self> {
         let aligned_cap = (cap.max(PCM_FRAME_BYTES) / PCM_FRAME_BYTES) * PCM_FRAME_BYTES;
+        let (format_tx, _) = watch::channel(PcmFormat::default());
         Arc::new(Self {
             cap: aligned_cap,
-            buf: Mutex::new(VecDeque::with_capacity(aligned_cap)),
+            inner: Mutex::new(MicRingState {
+                buf: VecDeque::with_capacity(aligned_cap),
+                frame_bytes: PCM_FRAME_BYTES,
+            }),
+            format_tx,
         })
     }
 
+    /// Updates the negotiated capture PCM format, clearing any queued bytes
+    /// from the prior format and updating the dynamic frame alignment.
+    pub fn set_format(&self, fmt: PcmFormat) {
+        if *self.format_tx.borrow() != fmt {
+            let mut g = self.inner.lock().unwrap();
+            g.buf.clear();
+            g.frame_bytes = fmt.frame_bytes.max(1);
+            drop(g);
+            let _ = self.format_tx.send(fmt);
+        }
+    }
+
+    /// Subscribes to capture PCM format updates from `AudioInListener.Init`.
+    pub fn subscribe_format(&self) -> watch::Receiver<PcmFormat> {
+        self.format_tx.subscribe()
+    }
+
+    /// Returns the currently active capture PCM format.
+    pub fn format(&self) -> PcmFormat {
+        *self.format_tx.borrow()
+    }
+
     /// Appends aligned PCM bytes, dropping the oldest bytes on overflow while
-    /// preserving `PCM_FRAME_BYTES` alignment.
+    /// preserving the active `frame_bytes` alignment.
     pub fn push(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let mut g = self.buf.lock().unwrap();
-        if bytes.len() >= self.cap {
-            g.clear();
-            let keep_from = bytes.len() - self.cap;
-            let aligned_from =
-                keep_from + ((PCM_FRAME_BYTES - (keep_from % PCM_FRAME_BYTES)) % PCM_FRAME_BYTES);
-            g.extend(&bytes[aligned_from..]);
+        let mut g = self.inner.lock().unwrap();
+        let fb = g.frame_bytes.max(1);
+        let eff_cap = (self.cap / fb).max(1) * fb;
+        if bytes.len() >= eff_cap {
+            g.buf.clear();
+            let keep_from = bytes.len() - eff_cap;
+            let aligned_from = keep_from + ((fb - (keep_from % fb)) % fb);
+            g.buf.extend(&bytes[aligned_from..]);
             return;
         }
-        let overflow = (g.len() + bytes.len()).saturating_sub(self.cap);
+        let overflow = (g.buf.len() + bytes.len()).saturating_sub(eff_cap);
         if overflow > 0 {
-            let drop_bytes = overflow.div_ceil(PCM_FRAME_BYTES) * PCM_FRAME_BYTES;
-            let drop_bytes = drop_bytes.min(g.len());
-            g.drain(..drop_bytes);
+            let drop_bytes = overflow.div_ceil(fb) * fb;
+            let drop_bytes = drop_bytes.min(g.buf.len());
+            g.buf.drain(..drop_bytes);
         }
-        g.extend(bytes);
+        g.buf.extend(bytes);
     }
 
-    /// Immediately drains up to `max_bytes` from the ring buffer without blocking.
+    /// Immediately drains up to `max_bytes` (aligned to `frame_bytes`) from
+    /// the ring buffer without blocking.
     pub fn drain_up_to(&self, max_bytes: usize) -> Vec<u8> {
         if max_bytes == 0 {
             return Vec::new();
         }
-        let mut g = self.buf.lock().unwrap();
-        let take = g.len().min(max_bytes);
-        g.drain(..take).collect()
+        let mut g = self.inner.lock().unwrap();
+        let fb = g.frame_bytes.max(1);
+        let raw_take = g.buf.len().min(max_bytes);
+        let take = (raw_take / fb) * fb;
+        g.buf.drain(..take).collect()
     }
 
     pub fn clear(&self) {
-        self.buf.lock().unwrap().clear();
+        self.inner.lock().unwrap().buf.clear();
     }
 
     pub fn len(&self) -> usize {
-        self.buf.lock().unwrap().len()
+        self.inner.lock().unwrap().buf.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buf.lock().unwrap().is_empty()
+        self.inner.lock().unwrap().buf.is_empty()
     }
 }
 
@@ -561,7 +600,27 @@ pub async fn try_register_dbus_audio_in(
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
                                     }
                                 }
-                                "Init" | "Fini" | "SetVolume" => {
+                                "Init" => {
+                                    if let Some(fmt) = parse_audio_init_format(&msg.body) {
+                                        info!(
+                                            rate = fmt.rate,
+                                            channels = fmt.channels,
+                                            format = fmt.pacat_format,
+                                            frame_bytes = fmt.frame_bytes,
+                                            "dbus audio in Init"
+                                        );
+                                        ring.set_format(fmt);
+                                    } else {
+                                        debug!(
+                                            body_len = msg.body.len(),
+                                            "dbus audio in Init (using default 48kHz s16le)"
+                                        );
+                                    }
+                                    if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                                        let _ = listener.reply_method_return(msg.serial, "", &[]).await;
+                                    }
+                                }
+                                "Fini" | "SetVolume" => {
                                     if msg.member == "Fini" {
                                         ring.clear();
                                     }
@@ -609,14 +668,14 @@ pub const PULSE_PROCESS_TIME_MSEC: u32 = 8;
 /// before any viewer connects.
 pub const PULSE_PRIME_SILENCE_BYTES: usize = (PCM_SAMPLE_RATE as usize / 100) * PCM_FRAME_BYTES;
 
-/// Builds the `parec` argv capturing 48 kHz `s16le` stereo PCM from
+/// Builds the `parec` argv capturing raw PCM in `fmt` from
 /// `SelkiesVirtualMic` for `org.qemu.Display1.AudioInListener`.
-pub fn parec_mic_args() -> Vec<String> {
+pub fn parec_mic_args_for_format(fmt: PcmFormat) -> Vec<String> {
     vec![
         "--raw".to_string(),
-        "--format=s16le".to_string(),
-        format!("--rate={PCM_SAMPLE_RATE}"),
-        format!("--channels={PCM_CHANNELS}"),
+        format!("--format={}", fmt.pacat_format),
+        format!("--rate={}", fmt.rate),
+        format!("--channels={}", fmt.channels),
         format!("--device={VIRTUAL_MIC_SOURCE}"),
         format!("--latency-msec={PULSE_LATENCY_MSEC}"),
         format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}"),
@@ -625,10 +684,19 @@ pub fn parec_mic_args() -> Vec<String> {
     ]
 }
 
+/// Builds the `parec` argv capturing default 48 kHz `s16le` stereo PCM from
+/// `SelkiesVirtualMic` for `org.qemu.Display1.AudioInListener`.
+pub fn parec_mic_args() -> Vec<String> {
+    parec_mic_args_for_format(PcmFormat::default())
+}
+
 /// Captures microphone PCM from PulseAudio's `SelkiesVirtualMic` into `ring`
-/// for QEMU `AudioInListener.Read`.
+/// for QEMU `AudioInListener.Read`, automatically respawning `parec` whenever
+/// `AudioInListener.Init` negotiates a new sample rate, channel count, or sample format.
 pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, mut shutdown: watch::Receiver<bool>) {
     let mut buf = vec![0u8; 4096];
+    let mut format_rx = ring.subscribe_format();
+
     while !*shutdown.borrow() {
         if !Path::new(PULSE_SOCK).exists() {
             tokio::select! {
@@ -638,8 +706,9 @@ pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, mut shutdown: watch:
             continue;
         }
 
+        let fmt = *format_rx.borrow_and_update();
         let mut child = match Command::new("parec")
-            .args(parec_mic_args())
+            .args(parec_mic_args_for_format(fmt))
             .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
             .env("MALLOC_ARENA_MAX", "2")
             .env("MALLOC_TRIM_THRESHOLD_", "131072")
@@ -665,6 +734,8 @@ pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, mut shutdown: watch:
         };
 
         let mut aligner = FrameAligner::default();
+        aligner.set_frame_bytes(fmt.frame_bytes);
+        let mut respawn_immediately = false;
         loop {
             tokio::select! {
                 res = stdout.read(&mut buf) => {
@@ -681,6 +752,19 @@ pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, mut shutdown: watch:
                         }
                     }
                 }
+                Ok(()) = format_rx.changed() => {
+                    let next_fmt = *format_rx.borrow();
+                    if next_fmt != fmt {
+                        info!(
+                            rate = next_fmt.rate,
+                            channels = next_fmt.channels,
+                            format = next_fmt.pacat_format,
+                            "parec respawning for negotiated guest mic format"
+                        );
+                        respawn_immediately = true;
+                        break;
+                    }
+                }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         let _ = child.kill().await;
@@ -692,9 +776,11 @@ pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, mut shutdown: watch:
 
         let _ = child.kill().await;
         let _ = child.wait().await;
-        tokio::select! {
-            _ = sleep(Duration::from_secs(1)) => {}
-            _ = shutdown.changed() => return,
+        if !respawn_immediately {
+            tokio::select! {
+                _ = sleep(Duration::from_secs(1)) => {}
+                _ = shutdown.changed() => return,
+            }
         }
     }
 }
@@ -1013,6 +1099,36 @@ mod tests {
         let f32_fmt = parse_audio_init_format(&f32_body).expect("valid f32le Init");
         assert_eq!(f32_fmt.pacat_format, "float32le");
         assert_eq!(f32_fmt.frame_bytes, 8);
+    }
+
+    #[test]
+    fn mic_ring_buffer_updates_format_and_parec_args_dynamically() {
+        let ring = MicRingBuffer::new(32);
+        let mut rx = ring.subscribe_format();
+        ring.push(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(ring.len(), 8);
+
+        let mono_44100 = PcmFormat {
+            rate: 44_100,
+            channels: 1,
+            pacat_format: "s16le",
+            frame_bytes: 2,
+        };
+        ring.set_format(mono_44100);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), mono_44100);
+        assert!(ring.is_empty(), "format change must clear stale PCM bytes");
+
+        // Dynamic 2-byte frame alignment preserved on push & drain.
+        ring.push(&[10, 11, 12, 13, 14, 15]);
+        assert_eq!(ring.drain_up_to(5), vec![10, 11, 12, 13]);
+        assert_eq!(ring.drain_up_to(4), vec![14, 15]);
+
+        let args = parec_mic_args_for_format(mono_44100);
+        assert!(args.contains(&"--rate=44100".to_string()));
+        assert!(args.contains(&"--channels=1".to_string()));
+        assert!(args.contains(&"--format=s16le".to_string()));
+        assert!(args.contains(&format!("--device={VIRTUAL_MIC_SOURCE}")));
     }
 
     #[tokio::test]
