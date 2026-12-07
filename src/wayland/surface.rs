@@ -1383,11 +1383,16 @@ impl Drop for WaylandState {
 /// Wayland `wl_shm::Format::Argb8888`, eliminating white-halo artifacts on
 /// semi-transparent or fully transparent Windows/Linux hardware cursors.
 pub(crate) fn premultiply_argb8888(src: &[u8], dst: &mut [u8]) {
-    for (sp, dp) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (sp, dp) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
         let a = u16::from(sp[3]);
         match a {
-            255 => dp.copy_from_slice(sp),
-            0 => dp.copy_from_slice(&[0, 0, 0, 0]),
+            255 => *dp = *sp,
+            0 => *dp = [0, 0, 0, 0],
             _ => {
                 dp[0] = ((u16::from(sp[0]) * a + 127) / 255) as u8;
                 dp[1] = ((u16::from(sp[1]) * a + 127) / 255) as u8;
@@ -1493,7 +1498,12 @@ pub(crate) fn blit_rows_to_xrgb(
 }
 
 fn swizzle_row_to_xrgb(pixman_format: u32, src: &[u8], dst: &mut [u8]) {
-    for (sp, dp) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (sp, dp) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
         // Target little-endian Xrgb8888 memory order: [B, G, R, A/X].
         match pixman_format {
             PIXMAN_B8G8R8X8 | PIXMAN_B8G8R8A8 => {
@@ -1511,7 +1521,7 @@ fn swizzle_row_to_xrgb(pixman_format: u32, src: &[u8], dst: &mut [u8]) {
                 dp[3] = 0xFF;
             }
             _ => {
-                dp.copy_from_slice(sp);
+                *dp = *sp;
             }
         }
     }
@@ -1545,11 +1555,8 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     state.wm_base =
                         Some(registry.bind::<XdgWmBase, _, _>(name, version.min(7), qh, ()));
                 }
-                "wl_seat" => {
-                    if state.seat.is_none() {
-                        state.seat =
-                            Some(registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
-                    }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
                 }
                 "wl_output" => {
                     let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
@@ -1569,28 +1576,25 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                             (),
                         ));
                 }
-                "zwp_relative_pointer_manager_v1" => {
-                    if state.relative_pointer_mgr.is_none() {
-                        state.relative_pointer_mgr =
-                            Some(registry.bind::<ZwpRelativePointerManagerV1, _, _>(
-                                name,
-                                version.min(1),
-                                qh,
-                                (),
-                            ));
-                        state.ensure_relative_pointer(qh);
-                    }
+                "zwp_relative_pointer_manager_v1" if state.relative_pointer_mgr.is_none() => {
+                    state.relative_pointer_mgr =
+                        Some(registry.bind::<ZwpRelativePointerManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    state.ensure_relative_pointer(qh);
                 }
-                "ext_data_control_manager_v1" => {
-                    if state.clipboard_tx.is_some() && state.data_control_mgr.is_none() {
-                        state.data_control_mgr =
-                            Some(registry.bind::<ExtDataControlManagerV1, _, _>(
-                                name,
-                                version.min(1),
-                                qh,
-                                (),
-                            ));
-                    }
+                "ext_data_control_manager_v1"
+                    if state.clipboard_tx.is_some() && state.data_control_mgr.is_none() =>
+                {
+                    state.data_control_mgr = Some(registry.bind::<ExtDataControlManagerV1, _, _>(
+                        name,
+                        version.min(1),
+                        qh,
+                        (),
+                    ));
                 }
                 _ => {}
             },
