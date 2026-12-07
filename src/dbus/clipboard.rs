@@ -96,7 +96,7 @@ impl DBusClipboard {
                     DBUS_CLIPBOARD_OBJ,
                     DBUS_CLIPBOARD_IFACE,
                     "Grab",
-                    "uas",
+                    "uuas",
                     &body,
                 )
                 .await
@@ -126,13 +126,16 @@ impl DBusClipboard {
             DBUS_TYPE_METHOD_RETURN => {
                 if let Some(selection) = self.pending_requests.remove(&msg.reply_serial)
                     && let Some((mime, data)) = parse_request_reply(&msg.body)
-                    && mime == CLIPBOARD_MIME_UTF8
-                    && let Ok(text) = String::from_utf8(data.to_vec())
+                    && is_utf8_text_mime(&mime)
                 {
-                    let _ = self
-                        .to_wayland
-                        .send(ClipboardEvent::Grab { selection, text })
-                        .await;
+                    // Windows spice-vdagent / qemu-vdagent may include a trailing NUL byte.
+                    let trimmed = data.strip_suffix(b"\0").unwrap_or(data);
+                    if let Ok(text) = String::from_utf8(trimmed.to_vec()) {
+                        let _ = self
+                            .to_wayland
+                            .send(ClipboardEvent::Grab { selection, text })
+                            .await;
+                    }
                 }
             }
             DBUS_TYPE_ERROR => {
@@ -152,6 +155,23 @@ impl DBusClipboard {
                         &encode_get_all_interfaces_reply(&[]),
                     )
                     .await?;
+                    return Ok(());
+                }
+                if msg.member == "Get" {
+                    let mut w = self.writer.lock().await;
+                    w.reply_error(
+                        msg.serial,
+                        "org.freedesktop.DBus.Error.UnknownProperty",
+                        "unknown property",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                if msg.member == "Ping" {
+                    if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                        let mut w = self.writer.lock().await;
+                        w.reply_method_return(msg.serial, "", &[]).await?;
+                    }
                     return Ok(());
                 }
                 if msg.iface != DBUS_CLIPBOARD_IFACE && msg.path != DBUS_CLIPBOARD_OBJ {
@@ -176,6 +196,7 @@ impl DBusClipboard {
                         }
                     }
                     "Grab" => {
+                        let mut request_sel_mime: Option<(u32, String)> = None;
                         if let Some((selection, serial, mimes)) = parse_grab_body(&msg.body) {
                             let cur_owner = self
                                 .owners
@@ -191,23 +212,8 @@ impl DBusClipboard {
                                 self.serial = serial;
                                 self.owners.insert(selection, ClipboardOwner::Guest);
                                 self.local_text.remove(&selection);
-                                if mimes.iter().any(|m| m == CLIPBOARD_MIME_UTF8) {
-                                    let mut req_body = Vec::new();
-                                    enc_basic(&mut req_body, &DBusVal::Uint32(selection), 0);
-                                    enc_string_array(&mut req_body, &[CLIPBOARD_MIME_UTF8], 0);
-                                    let req_serial = {
-                                        let mut w = self.writer.lock().await;
-                                        w.call_raw(
-                                            DBUS_CLIPBOARD_OBJ,
-                                            DBUS_CLIPBOARD_IFACE,
-                                            "Request",
-                                            "uas",
-                                            &req_body,
-                                            None,
-                                        )
-                                        .await?
-                                    };
-                                    self.pending_requests.insert(req_serial, selection);
+                                if let Some(mime) = pick_utf8_text_mime(&mimes) {
+                                    request_sel_mime = Some((selection, mime.to_string()));
                                 }
                             } else {
                                 debug!(
@@ -218,9 +224,30 @@ impl DBusClipboard {
                                 );
                             }
                         }
+                        // Reply to QEMU's Grab BEFORE issuing our Request call so a
+                        // synchronous GLib caller never deadlocks waiting for Grab's
+                        // METHOD_RETURN before servicing Request.
                         if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                             let mut w = self.writer.lock().await;
                             w.reply_method_return(msg.serial, "", &[]).await?;
+                        }
+                        if let Some((selection, mime)) = request_sel_mime {
+                            let mut req_body = Vec::new();
+                            enc_basic(&mut req_body, &DBusVal::Uint32(selection), 0);
+                            enc_string_array(&mut req_body, &[mime.as_str()], 0);
+                            let req_serial = {
+                                let mut w = self.writer.lock().await;
+                                w.call_raw(
+                                    DBUS_CLIPBOARD_OBJ,
+                                    DBUS_CLIPBOARD_IFACE,
+                                    "Request",
+                                    "uas",
+                                    &req_body,
+                                    None,
+                                )
+                                .await?
+                            };
+                            self.pending_requests.insert(req_serial, selection);
                         }
                     }
                     "Release" => {
@@ -247,14 +274,13 @@ impl DBusClipboard {
                             {
                                 return None;
                             }
-                            if !mimes.iter().any(|m| m == CLIPBOARD_MIME_UTF8) {
-                                return None;
-                            }
-                            self.local_text.get(&selection).cloned()
+                            let mime = pick_utf8_text_mime(&mimes)?.to_string();
+                            let text = self.local_text.get(&selection)?.clone();
+                            Some((mime, text))
                         });
                         let mut w = self.writer.lock().await;
-                        if let Some(text) = reply {
-                            let body = encode_request_reply(CLIPBOARD_MIME_UTF8, text.as_bytes());
+                        if let Some((mime, text)) = reply {
+                            let body = encode_request_reply(&mime, text.as_bytes());
                             w.reply_method_return(msg.serial, "say", &body).await?;
                         } else {
                             w.reply_error(
@@ -278,6 +304,25 @@ impl DBusClipboard {
         }
         Ok(())
     }
+}
+
+fn is_utf8_text_mime(mime: &str) -> bool {
+    mime.eq_ignore_ascii_case(CLIPBOARD_MIME_UTF8)
+        || mime.eq_ignore_ascii_case("UTF8_STRING")
+        || mime.eq_ignore_ascii_case("text/plain")
+        || mime.to_ascii_lowercase().starts_with("text/plain;")
+}
+
+fn pick_utf8_text_mime(mimes: &[String]) -> Option<&str> {
+    for preferred in [CLIPBOARD_MIME_UTF8, "UTF8_STRING", "text/plain"] {
+        if let Some(found) = mimes.iter().find(|m| m.eq_ignore_ascii_case(preferred)) {
+            return Some(found.as_str());
+        }
+    }
+    mimes
+        .iter()
+        .find(|m| is_utf8_text_mime(m))
+        .map(String::as_str)
 }
 
 fn parse_grab_body(body: &[u8]) -> Option<(u32, u32, Vec<String>)> {
@@ -339,6 +384,7 @@ mod tests {
         .unwrap();
         let grab = qemu.read_message().await.unwrap();
         assert_eq!(grab.member, "Grab");
+        assert_eq!(grab.signature, "uuas");
         let (sel, ser, mimes) = parse_grab_body(&grab.body).unwrap();
         assert_eq!(sel, CLIPBOARD_SELECTION_CLIPBOARD);
         assert_eq!(ser, 1);
@@ -420,7 +466,8 @@ mod tests {
         .unwrap();
         assert!(clip.pending_requests.is_empty());
 
-        // Guest sends newer serial=2 -> client accepts and sends Request!
+        // Guest sends newer serial=2 WITH reply expected -> client MUST send Grab's
+        // METHOD_RETURN before issuing Request, and strip trailing NUL from Windows vdagent.
         let mut newer_body = Vec::new();
         enc_basic(
             &mut newer_body,
@@ -431,7 +478,7 @@ mod tests {
         enc_string_array(&mut newer_body, &[CLIPBOARD_MIME_UTF8], 0);
         clip.handle_dbus_message(DBusMessage {
             msg_type: DBUS_TYPE_METHOD_CALL,
-            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            flags: 0,
             serial: 11,
             reply_serial: 0,
             unix_fds: 0,
@@ -439,18 +486,23 @@ mod tests {
             iface: DBUS_CLIPBOARD_IFACE.to_string(),
             member: "Grab".to_string(),
             error_name: String::new(),
-            signature: "uas".to_string(),
+            signature: "uuas".to_string(),
             body: newer_body,
             fds: Vec::new(),
         })
         .await
         .unwrap();
 
+        let grab_reply = qemu.read_message().await.unwrap();
+        assert_eq!(grab_reply.msg_type, DBUS_TYPE_METHOD_RETURN);
+        assert_eq!(grab_reply.reply_serial, 11);
+
         let req = qemu.read_message().await.unwrap();
         assert_eq!(req.member, "Request");
+        assert_eq!(req.signature, "uas");
 
-        // Feed QEMU's METHOD_RETURN back into clip -> emits ClipboardEvent::Grab to Wayland!
-        let reply_body = encode_request_reply(CLIPBOARD_MIME_UTF8, b"GUEST_COPIED_99");
+        // Feed QEMU's METHOD_RETURN back with Windows vdagent trailing NUL -> trimmed cleanly!
+        let reply_body = encode_request_reply(CLIPBOARD_MIME_UTF8, b"GUEST_COPIED_99\0");
         clip.handle_dbus_message(DBusMessage {
             msg_type: DBUS_TYPE_METHOD_RETURN,
             flags: 0,

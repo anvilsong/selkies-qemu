@@ -236,6 +236,8 @@ pub(crate) struct WaylandState {
     pub(crate) pending_width: u32,
     pub(crate) pending_height: u32,
     pub(crate) scale_120: u32,
+    pub(crate) enable_resize: bool,
+    last_requested_resize: Option<(u32, u32, u32)>,
     needs_commit_on_configure: bool,
 
     // Active framebuffer.
@@ -270,6 +272,7 @@ impl WaylandState {
         initial_width: u32,
         initial_height: u32,
         enable_hw_cursor: bool,
+        enable_resize: bool,
         input_tx: mpsc::Sender<InputEvent>,
         clipboard_tx: Option<mpsc::Sender<ClipboardEvent>>,
     ) -> Self {
@@ -293,6 +296,8 @@ impl WaylandState {
             pending_width: initial_width,
             pending_height: initial_height,
             scale_120: 120,
+            enable_resize,
+            last_requested_resize: None,
             needs_commit_on_configure: false,
             active_buffer: None,
             dmabuf_warned: false,
@@ -325,6 +330,17 @@ impl WaylandState {
 
     pub(crate) fn has_data_control(&self) -> bool {
         self.data_control_device.is_some()
+    }
+
+    /// Returns the dimensions of the currently attached Wayland surface buffer
+    /// (falling back to configured surface dimensions before first scanout) so
+    /// pointer and touch coordinates remain pixel-exact even mid-resize or when
+    /// `virtio-gpu` rounds odd widths.
+    pub(crate) fn active_surface_dimensions(&self) -> (u32, u32) {
+        self.active_buffer
+            .as_ref()
+            .map(ActiveBuffer::dimensions)
+            .unwrap_or((self.surface_width, self.surface_height))
     }
 
     pub(crate) fn init_toplevel(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
@@ -897,7 +913,7 @@ impl WaylandState {
                 return;
             }
         };
-        mapping.as_mut_slice().copy_from_slice(&data[..total]);
+        premultiply_argb8888(&data[..total], mapping.as_mut_slice());
 
         let pool = shm.create_pool(mapping.as_fd(), total as i32, qh, ());
         let buffer = pool.create_buffer(
@@ -961,6 +977,26 @@ impl Drop for WaylandState {
         }
         self.data_offers.clear();
         self.owned_texts.clear();
+    }
+}
+
+/// Converts straight (non-premultiplied) little-endian ARGB8888 (`[B, G, R, A]`,
+/// as delivered by QEMU `CursorDefine`) into premultiplied ARGB8888 required by
+/// Wayland `wl_shm::Format::Argb8888`, eliminating white-halo artifacts on
+/// semi-transparent or fully transparent Windows/Linux hardware cursors.
+pub(crate) fn premultiply_argb8888(src: &[u8], dst: &mut [u8]) {
+    for (sp, dp) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let a = u16::from(sp[3]);
+        match a {
+            255 => dp.copy_from_slice(sp),
+            0 => dp.copy_from_slice(&[0, 0, 0, 0]),
+            _ => {
+                dp[0] = ((u16::from(sp[0]) * a + 127) / 255) as u8;
+                dp[1] = ((u16::from(sp[1]) * a + 127) / 255) as u8;
+                dp[2] = ((u16::from(sp[2]) * a + 127) / 255) as u8;
+                dp[3] = sp[3];
+            }
+        }
     }
 }
 
@@ -1279,11 +1315,15 @@ impl Dispatch<XdgSurface, ()> for WaylandState {
             if resized {
                 state.surface_width = state.pending_width;
                 state.surface_height = state.pending_height;
-                state.emit_input(InputEvent::Resize {
-                    width: state.surface_width,
-                    height: state.surface_height,
-                    scale_120: state.scale_120,
-                });
+                let req = (state.surface_width, state.surface_height, state.scale_120);
+                if state.enable_resize && state.last_requested_resize != Some(req) {
+                    state.last_requested_resize = Some(req);
+                    state.emit_input(InputEvent::Resize {
+                        width: state.surface_width,
+                        height: state.surface_height,
+                        scale_120: state.scale_120,
+                    });
+                }
             }
 
             if (!was_configured || state.needs_commit_on_configure)
@@ -1336,12 +1376,16 @@ impl Dispatch<WpFractionalScaleV1, ()> for WaylandState {
             && scale != state.scale_120
         {
             state.scale_120 = scale;
-            if state.configured {
-                state.emit_input(InputEvent::Resize {
-                    width: state.surface_width,
-                    height: state.surface_height,
-                    scale_120: state.scale_120,
-                });
+            if state.configured && state.enable_resize {
+                let req = (state.surface_width, state.surface_height, state.scale_120);
+                if state.last_requested_resize != Some(req) {
+                    state.last_requested_resize = Some(req);
+                    state.emit_input(InputEvent::Resize {
+                        width: state.surface_width,
+                        height: state.surface_height,
+                        scale_120: state.scale_120,
+                    });
+                }
             }
         }
     }
@@ -1485,5 +1529,20 @@ mod tests {
         );
         // Written at (x=1, y=1) -> byte offset 8 + 4 = 12 as [B, G, R, 0xFF].
         assert_eq!(&shm.as_mut_slice()[12..16], &[0x33, 0x22, 0x11, 0xFF]);
+    }
+
+    #[test]
+    fn premultiplies_straight_argb8888_cursor_pixels() {
+        // 3 pixels: transparent white (halo risk), 50% gray-red, opaque blue.
+        let src = [
+            0xFF, 0xFF, 0xFF, 0x00, // A=0 -> must become [0, 0, 0, 0]
+            0x00, 0x00, 0xFF, 0x80, // A=128 -> R = (255*128+127)/255 = 128
+            0xAA, 0xBB, 0xCC, 0xFF, // A=255 -> untouched
+        ];
+        let mut dst = [0xEEu8; 12];
+        premultiply_argb8888(&src, &mut dst);
+        assert_eq!(&dst[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&dst[4..8], &[0, 0, 128, 128]);
+        assert_eq!(&dst[8..12], &[0xAA, 0xBB, 0xCC, 0xFF]);
     }
 }

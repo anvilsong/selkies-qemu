@@ -47,14 +47,106 @@ pub const PCM_QUEUE_CAPACITY: usize = 8;
 /// non-blocking `AudioInListener` ring buffer.
 pub const MIC_RING_CAPACITY: usize = 48_000 * PCM_FRAME_BYTES / 2;
 
-/// Accumulates arbitrary PCM byte chunks and emits strictly 4-byte-aligned
-/// stereo `s16le` chunks.
-#[derive(Default)]
+/// PCM stream format negotiated via `org.qemu.Display1.AudioOutListener.Init`
+/// (defaults to 48 kHz stereo `s16le` for `AUDIO_SOCKET` and initial boot prime).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub rate: u32,
+    pub channels: u32,
+    pub pacat_format: &'static str,
+    pub frame_bytes: usize,
+}
+
+impl Default for PcmFormat {
+    fn default() -> Self {
+        Self {
+            rate: PCM_SAMPLE_RATE,
+            channels: PCM_CHANNELS,
+            pacat_format: "s16le",
+            frame_bytes: PCM_FRAME_BYTES,
+        }
+    }
+}
+
+impl PcmFormat {
+    /// Returns a 10 ms silence buffer size aligned to `frame_bytes`.
+    pub fn prime_silence_bytes(self) -> usize {
+        let frames = (self.rate as usize / 100).max(1);
+        frames.saturating_mul(self.frame_bytes.max(1))
+    }
+}
+
+/// Parses `org.qemu.Display1.AudioOutListener.Init(id: t, bits: y, is_signed: b,
+/// is_float: b, freq: u, nchannels: y, bytes_per_frame: u, bytes_per_second: u,
+/// be: b)` (40-byte aligned D-Bus body) into a validated [`PcmFormat`].
+pub fn parse_audio_init_format(body: &[u8]) -> Option<PcmFormat> {
+    if body.len() < 40 {
+        return None;
+    }
+    let bits = body[8];
+    let is_signed = u32::from_le_bytes(body[12..16].try_into().ok()?) != 0;
+    let is_float = u32::from_le_bytes(body[16..20].try_into().ok()?) != 0;
+    let freq = u32::from_le_bytes(body[20..24].try_into().ok()?);
+    let nchannels = u32::from(body[24]);
+    let bytes_per_frame = u32::from_le_bytes(body[28..32].try_into().ok()?) as usize;
+    let be = u32::from_le_bytes(body[36..40].try_into().ok()?) != 0;
+
+    if !(8_000..=192_000).contains(&freq) || !(1..=8).contains(&nchannels) {
+        return None;
+    }
+
+    let pacat_format = match (bits, is_signed, is_float, be) {
+        (32, _, true, false) => "float32le",
+        (32, _, true, true) => "float32be",
+        (16, true, false, false) => "s16le",
+        (16, true, false, true) => "s16be",
+        (32, true, false, false) => "s32le",
+        (32, true, false, true) => "s32be",
+        (24, true, false, false) => "s24le",
+        (24, true, false, true) => "s24be",
+        (8, false, false, _) => "u8",
+        _ => return None,
+    };
+
+    let expected_frame = (usize::from(bits) / 8).saturating_mul(nchannels as usize);
+    let frame_bytes = if bytes_per_frame > 0 && bytes_per_frame <= 64 {
+        bytes_per_frame
+    } else {
+        expected_frame.max(1)
+    };
+
+    Some(PcmFormat {
+        rate: freq,
+        channels: nchannels,
+        pacat_format,
+        frame_bytes,
+    })
+}
+
+/// Accumulates arbitrary PCM byte chunks and emits strictly frame-aligned chunks.
 pub struct FrameAligner {
+    frame_bytes: usize,
     rem: Vec<u8>,
 }
 
+impl Default for FrameAligner {
+    fn default() -> Self {
+        Self {
+            frame_bytes: PCM_FRAME_BYTES,
+            rem: Vec::new(),
+        }
+    }
+}
+
 impl FrameAligner {
+    pub fn set_frame_bytes(&mut self, frame_bytes: usize) {
+        let fb = frame_bytes.max(1);
+        if self.frame_bytes != fb {
+            self.frame_bytes = fb;
+            self.rem.clear();
+        }
+    }
+
     pub fn push(&mut self, incoming: &[u8]) -> Option<Vec<u8>> {
         if incoming.is_empty() {
             return None;
@@ -62,7 +154,7 @@ impl FrameAligner {
         let mut combined = Vec::with_capacity(self.rem.len() + incoming.len());
         combined.extend_from_slice(&self.rem);
         combined.extend_from_slice(incoming);
-        let whole = (combined.len() / PCM_FRAME_BYTES) * PCM_FRAME_BYTES;
+        let whole = (combined.len() / self.frame_bytes) * self.frame_bytes;
         self.rem.clear();
         self.rem.extend_from_slice(&combined[whole..]);
         if whole == 0 {
@@ -77,11 +169,14 @@ impl FrameAligner {
     }
 }
 
-/// Bounded drop-oldest async queue for aligned PCM chunks.
+/// Bounded drop-oldest async queue for aligned PCM chunks, plus an optional
+/// negotiated [`PcmFormat`] watch channel for dynamic `AudioOutListener.Init`
+/// sample-rate/format changes (e.g. `hda-duplex` 44.1 kHz vs 48 kHz).
 pub struct PcmDropOldestQueue {
     cap: usize,
     inner: Mutex<QueueState>,
     notify: Notify,
+    format_tx: watch::Sender<PcmFormat>,
 }
 
 struct QueueState {
@@ -92,6 +187,7 @@ struct QueueState {
 
 impl PcmDropOldestQueue {
     pub fn new(cap: usize) -> Arc<Self> {
+        let (format_tx, _) = watch::channel(PcmFormat::default());
         Arc::new(Self {
             cap: cap.max(1),
             inner: Mutex::new(QueueState {
@@ -100,7 +196,22 @@ impl PcmDropOldestQueue {
                 dropped: 0,
             }),
             notify: Notify::new(),
+            format_tx,
         })
+    }
+
+    /// Updates the negotiated playback PCM format (clearing any queued chunks
+    /// from the prior format so `pacat` never receives mismatched frames).
+    pub fn set_format(&self, fmt: PcmFormat) {
+        if *self.format_tx.borrow() != fmt {
+            self.inner.lock().unwrap().buf.clear();
+            let _ = self.format_tx.send(fmt);
+        }
+    }
+
+    /// Subscribes to playback PCM format updates.
+    pub fn subscribe_format(&self) -> watch::Receiver<PcmFormat> {
+        self.format_tx.subscribe()
     }
 
     /// Enqueues `chunk`, dropping the oldest queued chunk if already at capacity.
@@ -299,7 +410,28 @@ pub async fn try_register_dbus_audio(
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
                                     }
                                 }
-                                "Init" | "Fini" | "SetEnabled" | "SetVolume" => {
+                                "Init" => {
+                                    if let Some(fmt) = parse_audio_init_format(&msg.body) {
+                                        info!(
+                                            rate = fmt.rate,
+                                            channels = fmt.channels,
+                                            format = fmt.pacat_format,
+                                            frame_bytes = fmt.frame_bytes,
+                                            "dbus audio out Init"
+                                        );
+                                        aligner.set_frame_bytes(fmt.frame_bytes);
+                                        queue.set_format(fmt);
+                                    } else {
+                                        debug!(
+                                            body_len = msg.body.len(),
+                                            "dbus audio out Init (using default 48kHz s16le)"
+                                        );
+                                    }
+                                    if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                                        let _ = listener.reply_method_return(msg.serial, "", &[]).await;
+                                    }
+                                }
+                                "Fini" | "SetEnabled" | "SetVolume" => {
                                     debug!(member = %msg.member, "dbus audio listener event");
                                     if msg.member == "Fini" {
                                         aligner.clear();
@@ -641,14 +773,14 @@ pub async fn run_socket_audio_feeder(
     }
 }
 
-/// Builds the exact `pacat` argv for raw 48 kHz `s16le` stereo playback into `sq_audio`.
-pub fn pacat_args() -> Vec<String> {
+/// Builds the exact `pacat` argv for raw playback into `sq_audio` using `fmt`.
+pub fn pacat_args_for_format(fmt: PcmFormat) -> Vec<String> {
     vec![
         "--playback".to_string(),
         "--raw".to_string(),
-        "--format=s16le".to_string(),
-        format!("--rate={PCM_SAMPLE_RATE}"),
-        format!("--channels={PCM_CHANNELS}"),
+        format!("--format={}", fmt.pacat_format),
+        format!("--rate={}", fmt.rate),
+        format!("--channels={}", fmt.channels),
         format!("--device={PULSE_SINK_NAME}"),
         format!("--latency-msec={PULSE_LATENCY_MSEC}"),
         format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}"),
@@ -657,8 +789,14 @@ pub fn pacat_args() -> Vec<String> {
     ]
 }
 
+/// Builds the exact `pacat` argv for default 48 kHz `s16le` stereo playback into `sq_audio`.
+pub fn pacat_args() -> Vec<String> {
+    pacat_args_for_format(PcmFormat::default())
+}
+
 /// Drains aligned PCM chunks from `queue` into `pacat` connected to PulseAudio's
-/// `sq_audio` null-sink, respawning `pacat` cleanly on transient exit.
+/// `sq_audio` null-sink, respawning `pacat` cleanly on transient exit or when
+/// `AudioOutListener.Init` negotiates a new sample rate / channel format.
 ///
 /// Spawns `pacat` eagerly as soon as `PULSE_SOCK` is ready and writes a 10 ms
 /// zero-PCM prime so PulseAudio's `module-null-sink` transitions `IDLE -> RUNNING`
@@ -666,7 +804,7 @@ pub fn pacat_args() -> Vec<String> {
 /// keeping `sq_audio` pinned to `configured 4 ms` (`0%` idle `pacat` CPU, silence
 /// gate closed on zeros).
 pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch::Receiver<bool>) {
-    let prime_silence = [0u8; PULSE_PRIME_SILENCE_BYTES];
+    let mut format_rx = queue.subscribe_format();
 
     while !*shutdown.borrow() {
         // Wait until PulseAudio Unix socket exists before spawning pacat.
@@ -678,8 +816,11 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch:
             continue;
         }
 
+        let fmt = *format_rx.borrow_and_update();
+        let prime_silence = vec![0u8; fmt.prime_silence_bytes()];
+
         let mut child = match Command::new("pacat")
-            .args(pacat_args())
+            .args(pacat_args_for_format(fmt))
             .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
             .env("MALLOC_ARENA_MAX", "2")
             .env("MALLOC_TRIM_THRESHOLD_", "131072")
@@ -717,6 +858,7 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch:
             continue;
         }
 
+        let mut respawn_immediately = false;
         loop {
             tokio::select! {
                 maybe = queue.pop() => {
@@ -732,6 +874,19 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch:
                             let _ = child.kill().await;
                             return;
                         }
+                    }
+                }
+                Ok(()) = format_rx.changed() => {
+                    let next_fmt = *format_rx.borrow();
+                    if next_fmt != fmt {
+                        info!(
+                            rate = next_fmt.rate,
+                            channels = next_fmt.channels,
+                            format = next_fmt.pacat_format,
+                            "pacat respawning for negotiated guest audio format"
+                        );
+                        respawn_immediately = true;
+                        break;
                     }
                 }
                 status = child.wait() => {
@@ -751,9 +906,11 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch:
         drop(stdin);
         let _ = child.kill().await;
         let _ = child.wait().await;
-        tokio::select! {
-            _ = sleep(Duration::from_millis(500)) => {}
-            _ = shutdown.changed() => return,
+        if !respawn_immediately {
+            tokio::select! {
+                _ = sleep(Duration::from_millis(500)) => {}
+                _ = shutdown.changed() => return,
+            }
         }
     }
 }
@@ -801,6 +958,61 @@ mod tests {
         let mic_args = parec_mic_args();
         assert!(mic_args.contains(&format!("--latency-msec={PULSE_LATENCY_MSEC}")));
         assert!(mic_args.contains(&format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}")));
+    }
+
+    #[test]
+    fn parses_qemu_audio_out_init_format_for_44100_and_float32() {
+        use crate::dbus::wire::enc_basic;
+
+        // QEMU AudioOutListener.Init(t, y, b, b, u, y, u, u, b) for 44.1 kHz stereo s16le (hda-duplex default).
+        let mut body = Vec::new();
+        for v in [
+            DBusVal::Uint64(1),
+            DBusVal::Byte(16),
+            DBusVal::Bool(true),
+            DBusVal::Bool(false),
+            DBusVal::Uint32(44_100),
+            DBusVal::Byte(2),
+            DBusVal::Uint32(4),
+            DBusVal::Uint32(176_400),
+            DBusVal::Bool(false),
+        ] {
+            enc_basic(&mut body, &v, 0);
+        }
+        assert_eq!(body.len(), 40);
+        let fmt = parse_audio_init_format(&body).expect("valid 44.1kHz s16le Init");
+        assert_eq!(
+            fmt,
+            PcmFormat {
+                rate: 44_100,
+                channels: 2,
+                pacat_format: "s16le",
+                frame_bytes: 4,
+            }
+        );
+        let args = pacat_args_for_format(fmt);
+        assert!(args.contains(&"--rate=44100".to_string()));
+        assert!(args.contains(&"--format=s16le".to_string()));
+        assert!(args.contains(&"--channels=2".to_string()));
+
+        // Float32le stereo 48 kHz (frame_bytes = 8).
+        let mut f32_body = Vec::new();
+        for v in [
+            DBusVal::Uint64(2),
+            DBusVal::Byte(32),
+            DBusVal::Bool(true),
+            DBusVal::Bool(true),
+            DBusVal::Uint32(48_000),
+            DBusVal::Byte(2),
+            DBusVal::Uint32(8),
+            DBusVal::Uint32(384_000),
+            DBusVal::Bool(false),
+        ] {
+            enc_basic(&mut f32_body, &v, 0);
+        }
+        let f32_fmt = parse_audio_init_format(&f32_body).expect("valid f32le Init");
+        assert_eq!(f32_fmt.pacat_format, "float32le");
+        assert_eq!(f32_fmt.frame_bytes, 8);
     }
 
     #[tokio::test]

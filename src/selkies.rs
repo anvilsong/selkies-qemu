@@ -410,7 +410,13 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
             ));
         }
         if !has_non_empty_env(base, "CAPTURE_CURSOR") {
-            set.push(("CAPTURE_CURSOR".into(), "0".into()));
+            // When QEMU_HW_CURSOR=1 (e.g. Windows virtio-gpu), QEMU omits the
+            // pointer from the scanout and provides CursorDefine/MouseSet via
+            // wl_pointer::set_cursor, so Selkies must capture the Wayland cursor.
+            // When QEMU_HW_CURSOR=0 (e.g. macOS vmware_vga), QEMU bakes the
+            // cursor into the scanout, so suppress cursor capture to avoid doubles.
+            let capture = if cfg.enable_hw_cursor { "1" } else { "0" };
+            set.push(("CAPTURE_CURSOR".into(), capture.into()));
         }
         if cfg.heal_xhci_tablet {
             set.push(("SELKIES_MAC_CMD_AS_CTRL".into(), "false|locked".into()));
@@ -1304,6 +1310,13 @@ mod tests {
         let base = vec![("CAPTURE_CURSOR".into(), "1".into())];
         let env = env_map(&selkies_env(&cfg, &base));
         assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
+
+        // QEMU_HW_CURSOR=1 enables Selkies cursor capture by default (virtio-gpu hw cursor).
+        let hw_cfg = load_cfg(&[("QMP_SOCKET", "/run/shm/qmp.sock"), ("QEMU_HW_CURSOR", "1")]);
+        let hw_env = env_map(&selkies_env(&hw_cfg, &[]));
+        assert_eq!(hw_env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
+        // Windows (QEMU_HEAL_XHCI_TABLET=0) must NOT lock SELKIES_MAC_CMD_AS_CTRL.
+        assert!(!hw_env.contains_key("SELKIES_MAC_CMD_AS_CTRL"));
     }
 
     #[test]

@@ -606,13 +606,19 @@ async fn run_dbus_session(
                     None => break Ok(()),
                 }
             }
-            clip_msg = client_reader.read_message(), if clip_state.is_some() => {
-                match clip_msg {
+            client_msg = client_reader.read_message() => {
+                match client_msg {
                     Ok(msg) => {
-                        if let Some(ref mut st) = clip_state
-                            && let Err(err) = st.handle_dbus_message(msg).await
-                        {
-                            debug!(err = %err, "dbus clipboard dispatch failed");
+                        if let Some(ref mut st) = clip_state {
+                            if let Err(err) = st.handle_dbus_message(msg).await {
+                                debug!(err = %err, "dbus clipboard dispatch failed");
+                            }
+                        } else if msg.msg_type == DBUS_TYPE_ERROR {
+                            debug!(
+                                error_name = %msg.error_name,
+                                reply_serial = msg.reply_serial,
+                                "dbus client reply error"
+                            );
                         }
                     }
                     Err(err) => break Err(format!("dbus client read: {err}")),

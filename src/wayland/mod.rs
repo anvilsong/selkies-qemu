@@ -165,6 +165,7 @@ async fn run_session(
         cfg.display_width,
         cfg.display_height,
         cfg.enable_hw_cursor,
+        cfg.qemu_dbus_resize,
         input_tx.clone(),
         clip_tx,
     );

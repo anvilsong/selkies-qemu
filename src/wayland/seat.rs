@@ -227,10 +227,8 @@ impl Dispatch<WlSeat, ()> for WaylandState {
             if has_touch && state.touch.is_none() {
                 state.touch = Some(seat.get_touch(qh, ()));
             } else if !has_touch && let Some(touch) = state.touch.take() {
-                for ev in state
-                    .seat_state
-                    .on_touch_cancel(state.surface_width, state.surface_height)
-                {
+                let (surface_w, surface_h) = state.active_surface_dimensions();
+                for ev in state.seat_state.on_touch_cancel(surface_w, surface_h) {
                     state.emit_input(ev);
                 }
                 touch.release();
@@ -296,11 +294,12 @@ impl Dispatch<WlPointer, ()> for WaylandState {
             } => {
                 state.pointer_enter_serial = Some(serial);
                 state.apply_cursor();
+                let (surface_w, surface_h) = state.active_surface_dimensions();
                 state.emit_input(InputEvent::PointerMotionAbs {
                     x: surface_x,
                     y: surface_y,
-                    surface_w: state.surface_width,
-                    surface_h: state.surface_height,
+                    surface_w,
+                    surface_h,
                 });
             }
             wl_pointer::Event::Motion {
@@ -308,11 +307,12 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 surface_y,
                 ..
             } => {
+                let (surface_w, surface_h) = state.active_surface_dimensions();
                 state.emit_input(InputEvent::PointerMotionAbs {
                     x: surface_x,
                     y: surface_y,
-                    surface_w: state.surface_width,
-                    surface_h: state.surface_height,
+                    surface_w,
+                    surface_h,
                 });
             }
             wl_pointer::Event::Button {
@@ -375,37 +375,27 @@ impl Dispatch<WlTouch, ()> for WaylandState {
     ) {
         match event {
             wl_touch::Event::Down { id, x, y, .. } => {
-                let ev = state.seat_state.on_touch_down(
-                    id,
-                    x,
-                    y,
-                    state.surface_width,
-                    state.surface_height,
-                );
+                let (surface_w, surface_h) = state.active_surface_dimensions();
+                let ev = state
+                    .seat_state
+                    .on_touch_down(id, x, y, surface_w, surface_h);
                 state.emit_input(ev);
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
-                let ev = state.seat_state.on_touch_motion(
-                    id,
-                    x,
-                    y,
-                    state.surface_width,
-                    state.surface_height,
-                );
+                let (surface_w, surface_h) = state.active_surface_dimensions();
+                let ev = state
+                    .seat_state
+                    .on_touch_motion(id, x, y, surface_w, surface_h);
                 state.emit_input(ev);
             }
             wl_touch::Event::Up { id, .. } => {
-                let ev =
-                    state
-                        .seat_state
-                        .on_touch_up(id, state.surface_width, state.surface_height);
+                let (surface_w, surface_h) = state.active_surface_dimensions();
+                let ev = state.seat_state.on_touch_up(id, surface_w, surface_h);
                 state.emit_input(ev);
             }
             wl_touch::Event::Cancel => {
-                for ev in state
-                    .seat_state
-                    .on_touch_cancel(state.surface_width, state.surface_height)
-                {
+                let (surface_w, surface_h) = state.active_surface_dimensions();
+                for ev in state.seat_state.on_touch_cancel(surface_w, surface_h) {
                     state.emit_input(ev);
                 }
             }
