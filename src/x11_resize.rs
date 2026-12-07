@@ -1,0 +1,1322 @@
+//! Pure-Rust X11 root-resize watcher for `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`).
+//!
+//! `selkies-qemu` runs XLibre `Xvfb` with no window manager so there is zero
+//! desktop chrome or extra package bloat. When Selkies resizes `Xvfb` via
+//! RandR (e.g. browser viewport resize or toggling HiDPI / Pixel Perfect from
+//! `1920x1080` to `3236x2016`), unmanaged top-level X11 windows such as
+//! `xfreerdp3` stay pinned at their initial `/size:` geometry unless a client
+//! issues `ConfigureWindow` to match the new root geometry — which in turn
+//! triggers FreeRDP's `+dynamic-resolution` (`MS-RDPEDISP`) resize PDU to
+//! Windows.
+//!
+//! This module speaks minimal X11 core + RANDR 1.2 wire protocol directly over
+//! `/tmp/.X11-unix/X<display>` with zero external crate dependencies.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
+
+use crate::selkies::{display_unix_socket, sleep_or_shutdown, wait_shutdown};
+
+// X11 core request opcodes.
+const OP_CHANGE_WINDOW_ATTRIBUTES: u8 = 2;
+const OP_GET_WINDOW_ATTRIBUTES: u8 = 3;
+const OP_CONFIGURE_WINDOW: u8 = 12;
+const OP_GET_GEOMETRY: u8 = 14;
+const OP_QUERY_TREE: u8 = 15;
+const OP_QUERY_EXTENSION: u8 = 98;
+
+// X11 RANDR minor opcodes & masks.
+const RANDR_OP_QUERY_VERSION: u8 = 0;
+const RANDR_OP_SELECT_INPUT: u8 = 4;
+const RANDR_SCREEN_CHANGE_NOTIFY_MASK: u16 = 0x0001;
+
+// X11 packet response types & event codes.
+const PACKET_ERROR: u8 = 0;
+const PACKET_REPLY: u8 = 1;
+const EVENT_DESTROY_NOTIFY: u8 = 17;
+const EVENT_UNMAP_NOTIFY: u8 = 18;
+const EVENT_MAP_NOTIFY: u8 = 19;
+const EVENT_CONFIGURE_NOTIFY: u8 = 22;
+const EVENT_GENERIC: u8 = 35;
+
+// ChangeWindowAttributes / ConfigureWindow bitmasks.
+const CW_EVENT_MASK: u32 = 0x0000_0800;
+const EVENT_MASK_STRUCTURE_NOTIFY: u32 = 0x0002_0000;
+const EVENT_MASK_SUBSTRUCTURE_NOTIFY: u32 = 0x0008_0000;
+const CONFIGURE_MASK_XYWH: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008;
+
+// GetWindowAttributes constants.
+const WINDOW_CLASS_INPUT_ONLY: u16 = 2;
+const MAP_STATE_UNMAPPED: u8 = 0;
+
+// Upper bound for additional reply/event payload words (4 MiB) to guard against
+// malformed frames on the Unix socket.
+const MAX_EXTRA_WORDS: u32 = 1_048_576;
+
+/// Parsed root window & initial screen geometry from an X11 setup reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SetupInfo {
+    pub(crate) root: u32,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+}
+
+/// Parsed `QueryExtension` reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExtensionInfo {
+    pub(crate) present: bool,
+    pub(crate) major_opcode: u8,
+    pub(crate) first_event: u8,
+}
+
+/// Relevant fields from a `GetWindowAttributes` reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowAttrs {
+    pub(crate) class: u16,
+    pub(crate) map_state: u8,
+    pub(crate) override_redirect: bool,
+}
+
+impl WindowAttrs {
+    /// Returns `true` when the window is a normal mapped `InputOutput`
+    /// top-level window that should track the Xvfb root geometry.
+    pub(crate) fn is_resizable_toplevel(self) -> bool {
+        !self.override_redirect
+            && self.class != WINDOW_CLASS_INPUT_ONLY
+            && self.map_state != MAP_STATE_UNMAPPED
+    }
+}
+
+/// Decoded X11 events relevant to root/top-level geometry tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum X11Event {
+    MapNotify {
+        window: u32,
+        override_redirect: bool,
+    },
+    UnmapNotify {
+        window: u32,
+    },
+    DestroyNotify {
+        window: u32,
+    },
+    ConfigureNotify {
+        window: u32,
+        width: u16,
+        height: u16,
+    },
+    RandrScreenChange {
+        root: u32,
+        width: u16,
+        height: u16,
+    },
+    Other(u8),
+}
+
+enum Packet {
+    Error {
+        code: u8,
+        seq: u16,
+        resource: u32,
+        minor: u16,
+        major: u8,
+    },
+    Reply {
+        seq: u16,
+        header: [u8; 32],
+        extra: Vec<u8>,
+    },
+    Event([u8; 32]),
+}
+
+enum ReplyOutcome {
+    Reply { header: [u8; 32], extra: Vec<u8> },
+    Error { code: u8, resource: u32 },
+}
+
+fn pad4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+/// Encodes a little-endian X11R11.0 zero-auth connection setup request.
+pub(crate) fn encode_setup_request() -> [u8; 12] {
+    let mut buf = [0u8; 12];
+    buf[0] = b'l';
+    buf[2..4].copy_from_slice(&11u16.to_le_bytes());
+    buf[4..6].copy_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+/// Parses the X11 connection setup reply header + body to extract screen 0's
+/// root window ID and initial pixel dimensions.
+pub(crate) fn parse_setup_reply(header: &[u8; 8], body: &[u8]) -> Result<SetupInfo, String> {
+    match header[0] {
+        1 => {}
+        0 => {
+            let reason_len = usize::from(header[1]).min(body.len());
+            let reason = String::from_utf8_lossy(&body[..reason_len]);
+            return Err(format!("X11 connection refused: {reason}"));
+        }
+        2 => return Err("X11 server requires authentication".to_string()),
+        other => return Err(format!("unexpected X11 setup status {other}")),
+    }
+
+    if body.len() < 32 {
+        return Err(format!("truncated X11 setup body ({} bytes)", body.len()));
+    }
+
+    let vendor_len = usize::from(read_u16_le(body, 16));
+    let num_screens = usize::from(body[20]);
+    let num_formats = usize::from(body[21]);
+    if num_screens == 0 {
+        return Err("X11 setup reply contained 0 screens".to_string());
+    }
+
+    let screen_off = 32usize
+        .checked_add(pad4(vendor_len))
+        .and_then(|v| v.checked_add(num_formats * 8))
+        .ok_or_else(|| "X11 setup offset overflow".to_string())?;
+    let min_end = screen_off
+        .checked_add(40)
+        .ok_or_else(|| "X11 setup screen offset overflow".to_string())?;
+    if body.len() < min_end {
+        return Err(format!(
+            "truncated X11 setup screen block ({} < {min_end})",
+            body.len()
+        ));
+    }
+
+    let root = read_u32_le(body, screen_off);
+    let width = read_u16_le(body, screen_off + 20);
+    let height = read_u16_le(body, screen_off + 22);
+    Ok(SetupInfo {
+        root,
+        width,
+        height,
+    })
+}
+
+/// Encodes `QueryExtension(name)`.
+pub(crate) fn encode_query_extension(name: &str) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let padded = pad4(name_bytes.len());
+    let total_len = 8 + padded;
+    let words = (total_len / 4) as u16;
+    let mut buf = vec![0u8; total_len];
+    buf[0] = OP_QUERY_EXTENSION;
+    buf[2..4].copy_from_slice(&words.to_le_bytes());
+    buf[4..6].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    buf[8..8 + name_bytes.len()].copy_from_slice(name_bytes);
+    buf
+}
+
+/// Parses a `QueryExtension` reply header.
+pub(crate) fn parse_query_extension_reply(header: &[u8; 32]) -> ExtensionInfo {
+    ExtensionInfo {
+        present: header[8] != 0,
+        major_opcode: header[9],
+        first_event: header[10],
+    }
+}
+
+/// Encodes `RRQueryVersion(major, minor)`.
+pub(crate) fn encode_rr_query_version(randr_opcode: u8, major: u32, minor: u32) -> [u8; 12] {
+    let mut buf = [0u8; 12];
+    buf[0] = randr_opcode;
+    buf[1] = RANDR_OP_QUERY_VERSION;
+    buf[2..4].copy_from_slice(&3u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&major.to_le_bytes());
+    buf[8..12].copy_from_slice(&minor.to_le_bytes());
+    buf
+}
+
+/// Encodes `RRSelectInput(window, enable_mask)`.
+pub(crate) fn encode_rr_select_input(randr_opcode: u8, window: u32, enable_mask: u16) -> [u8; 12] {
+    let mut buf = [0u8; 12];
+    buf[0] = randr_opcode;
+    buf[1] = RANDR_OP_SELECT_INPUT;
+    buf[2..4].copy_from_slice(&3u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&window.to_le_bytes());
+    buf[8..10].copy_from_slice(&enable_mask.to_le_bytes());
+    buf
+}
+
+/// Encodes `ChangeWindowAttributes(window, CWEventMask, event_mask)`.
+pub(crate) fn encode_change_window_attributes_event_mask(window: u32, event_mask: u32) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0] = OP_CHANGE_WINDOW_ATTRIBUTES;
+    buf[2..4].copy_from_slice(&4u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&window.to_le_bytes());
+    buf[8..12].copy_from_slice(&CW_EVENT_MASK.to_le_bytes());
+    buf[12..16].copy_from_slice(&event_mask.to_le_bytes());
+    buf
+}
+
+/// Encodes `GetWindowAttributes(window)`.
+pub(crate) fn encode_get_window_attributes(window: u32) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    buf[0] = OP_GET_WINDOW_ATTRIBUTES;
+    buf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&window.to_le_bytes());
+    buf
+}
+
+/// Parses a `GetWindowAttributes` reply header.
+pub(crate) fn parse_get_window_attributes_reply(header: &[u8; 32]) -> WindowAttrs {
+    WindowAttrs {
+        class: read_u16_le(header, 12),
+        map_state: header[26],
+        override_redirect: header[27] != 0,
+    }
+}
+
+/// Encodes `GetGeometry(drawable)`.
+pub(crate) fn encode_get_geometry(drawable: u32) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    buf[0] = OP_GET_GEOMETRY;
+    buf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&drawable.to_le_bytes());
+    buf
+}
+
+/// Parses `(width, height)` from a `GetGeometry` reply header.
+pub(crate) fn parse_get_geometry_reply(header: &[u8; 32]) -> (u16, u16) {
+    (read_u16_le(header, 16), read_u16_le(header, 18))
+}
+
+/// Encodes `QueryTree(window)`.
+pub(crate) fn encode_query_tree(window: u32) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    buf[0] = OP_QUERY_TREE;
+    buf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&window.to_le_bytes());
+    buf
+}
+
+/// Parses the child window IDs from a `QueryTree` reply header + extra payload.
+pub(crate) fn parse_query_tree_reply(header: &[u8; 32], extra: &[u8]) -> Vec<u32> {
+    let declared = usize::from(read_u16_le(header, 16));
+    let (chunks, _) = extra.as_chunks::<4>();
+    chunks
+        .iter()
+        .take(declared)
+        .map(|b| u32::from_le_bytes(*b))
+        .collect()
+}
+
+/// Encodes `ConfigureWindow(window, x, y, width, height)`.
+pub(crate) fn encode_configure_window_geometry(
+    window: u32,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+) -> [u8; 28] {
+    let mut buf = [0u8; 28];
+    buf[0] = OP_CONFIGURE_WINDOW;
+    buf[2..4].copy_from_slice(&7u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&window.to_le_bytes());
+    buf[8..10].copy_from_slice(&CONFIGURE_MASK_XYWH.to_le_bytes());
+    buf[12..16].copy_from_slice(&(i32::from(x) as u32).to_le_bytes());
+    buf[16..20].copy_from_slice(&(i32::from(y) as u32).to_le_bytes());
+    buf[20..24].copy_from_slice(&u32::from(width).to_le_bytes());
+    buf[24..28].copy_from_slice(&u32::from(height).to_le_bytes());
+    buf
+}
+
+/// Decodes a 32-byte X11 event packet into a typed [`X11Event`].
+pub(crate) fn parse_event(packet: &[u8; 32], randr_event_base: Option<u8>) -> X11Event {
+    let code = packet[0] & 0x7F;
+    if let Some(base) = randr_event_base
+        && code == base
+    {
+        return X11Event::RandrScreenChange {
+            root: read_u32_le(packet, 12),
+            width: read_u16_le(packet, 24),
+            height: read_u16_le(packet, 26),
+        };
+    }
+    match code {
+        EVENT_MAP_NOTIFY => X11Event::MapNotify {
+            window: read_u32_le(packet, 8),
+            override_redirect: packet[12] != 0,
+        },
+        EVENT_UNMAP_NOTIFY => X11Event::UnmapNotify {
+            window: read_u32_le(packet, 8),
+        },
+        EVENT_DESTROY_NOTIFY => X11Event::DestroyNotify {
+            window: read_u32_le(packet, 8),
+        },
+        EVENT_CONFIGURE_NOTIFY => X11Event::ConfigureNotify {
+            window: read_u32_le(packet, 8),
+            width: read_u16_le(packet, 20),
+            height: read_u16_le(packet, 22),
+        },
+        other => X11Event::Other(other),
+    }
+}
+
+struct X11Conn<S> {
+    stream: S,
+    seq: u16,
+    pending_events: VecDeque<[u8; 32]>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> X11Conn<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            seq: 0,
+            pending_events: VecDeque::new(),
+        }
+    }
+
+    async fn read_exact_or_shutdown(
+        &mut self,
+        buf: &mut [u8],
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<bool, String> {
+        if *shutdown.borrow() {
+            return Ok(false);
+        }
+        tokio::select! {
+            res = self.stream.read_exact(buf) => {
+                res.map_err(|e| format!("X11 read failed: {e}"))?;
+                Ok(true)
+            }
+            _ = wait_shutdown(shutdown) => Ok(false),
+        }
+    }
+
+    async fn handshake(
+        &mut self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<SetupInfo>, String> {
+        let req = encode_setup_request();
+        self.stream
+            .write_all(&req)
+            .await
+            .map_err(|e| format!("X11 setup write failed: {e}"))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|e| format!("X11 setup flush failed: {e}"))?;
+
+        let mut header = [0u8; 8];
+        if !self.read_exact_or_shutdown(&mut header, shutdown).await? {
+            return Ok(None);
+        }
+        let extra_bytes = usize::from(read_u16_le(&header, 6)) * 4;
+        let mut body = vec![0u8; extra_bytes];
+        if extra_bytes > 0 && !self.read_exact_or_shutdown(&mut body, shutdown).await? {
+            return Ok(None);
+        }
+        Ok(Some(parse_setup_reply(&header, &body)?))
+    }
+
+    async fn send_request(&mut self, bytes: &[u8]) -> Result<u16, String> {
+        self.seq = self.seq.wrapping_add(1);
+        self.stream
+            .write_all(bytes)
+            .await
+            .map_err(|e| format!("X11 request write failed: {e}"))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|e| format!("X11 request flush failed: {e}"))?;
+        Ok(self.seq)
+    }
+
+    async fn read_packet(
+        &mut self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Packet>, String> {
+        let mut header = [0u8; 32];
+        if !self.read_exact_or_shutdown(&mut header, shutdown).await? {
+            return Ok(None);
+        }
+        let raw_type = header[0];
+        if raw_type == PACKET_ERROR {
+            return Ok(Some(Packet::Error {
+                code: header[1],
+                seq: read_u16_le(&header, 2),
+                resource: read_u32_le(&header, 4),
+                minor: read_u16_le(&header, 8),
+                major: header[10],
+            }));
+        }
+        if raw_type == PACKET_REPLY {
+            let seq = read_u16_le(&header, 2);
+            let extra_words = read_u32_le(&header, 4);
+            if extra_words > MAX_EXTRA_WORDS {
+                return Err(format!("X11 reply too large ({extra_words} words)"));
+            }
+            let extra_len = (extra_words as usize) * 4;
+            let mut extra = vec![0u8; extra_len];
+            if extra_len > 0 && !self.read_exact_or_shutdown(&mut extra, shutdown).await? {
+                return Ok(None);
+            }
+            return Ok(Some(Packet::Reply { seq, header, extra }));
+        }
+
+        // XGE GenericEvent (opcode 35) carries an additional `extra_words * 4`
+        // bytes after the 32-byte header that must be drained to keep framing.
+        if (raw_type & 0x7F) == EVENT_GENERIC {
+            let extra_words = read_u32_le(&header, 4);
+            if extra_words > MAX_EXTRA_WORDS {
+                return Err(format!("X11 generic event too large ({extra_words} words)"));
+            }
+            let extra_len = (extra_words as usize) * 4;
+            if extra_len > 0 {
+                let mut discard = vec![0u8; extra_len];
+                if !self.read_exact_or_shutdown(&mut discard, shutdown).await? {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(Packet::Event(header)))
+    }
+
+    async fn wait_reply(
+        &mut self,
+        expected_seq: u16,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<ReplyOutcome>, String> {
+        loop {
+            let Some(pkt) = self.read_packet(shutdown).await? else {
+                return Ok(None);
+            };
+            match pkt {
+                Packet::Event(ev) => self.pending_events.push_back(ev),
+                Packet::Error {
+                    code,
+                    seq,
+                    resource,
+                    minor,
+                    major,
+                } => {
+                    if seq == expected_seq {
+                        return Ok(Some(ReplyOutcome::Error { code, resource }));
+                    }
+                    debug!(
+                        target: "x11-resize",
+                        code,
+                        seq,
+                        major,
+                        minor,
+                        resource = format_args!("{resource:#x}"),
+                        "ignoring async X11 error"
+                    );
+                }
+                Packet::Reply { seq, header, extra } => {
+                    if seq == expected_seq {
+                        return Ok(Some(ReplyOutcome::Reply { header, extra }));
+                    }
+                    debug!(
+                        target: "x11-resize",
+                        got_seq = seq,
+                        expected_seq,
+                        "ignoring out-of-order X11 reply"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn next_event(
+        &mut self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<[u8; 32]>, String> {
+        if let Some(ev) = self.pending_events.pop_front() {
+            return Ok(Some(ev));
+        }
+        loop {
+            let Some(pkt) = self.read_packet(shutdown).await? else {
+                return Ok(None);
+            };
+            match pkt {
+                Packet::Event(ev) => return Ok(Some(ev)),
+                Packet::Error {
+                    code,
+                    seq,
+                    resource,
+                    minor,
+                    major,
+                } => {
+                    debug!(
+                        target: "x11-resize",
+                        code,
+                        seq,
+                        major,
+                        minor,
+                        resource = format_args!("{resource:#x}"),
+                        "ignoring X11 error in event loop"
+                    );
+                }
+                Packet::Reply { seq, .. } => {
+                    debug!(target: "x11-resize", seq, "ignoring unexpected X11 reply");
+                }
+            }
+        }
+    }
+
+    async fn query_extension(
+        &mut self,
+        name: &str,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<ExtensionInfo>, String> {
+        let req = encode_query_extension(name);
+        let seq = self.send_request(&req).await?;
+        match self.wait_reply(seq, shutdown).await? {
+            Some(ReplyOutcome::Reply { header, .. }) => {
+                Ok(Some(parse_query_extension_reply(&header)))
+            }
+            Some(ReplyOutcome::Error { .. }) | None => Ok(None),
+        }
+    }
+
+    async fn get_geometry(
+        &mut self,
+        drawable: u32,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<(u16, u16)>, String> {
+        let req = encode_get_geometry(drawable);
+        let seq = self.send_request(&req).await?;
+        match self.wait_reply(seq, shutdown).await? {
+            Some(ReplyOutcome::Reply { header, .. }) => Ok(Some(parse_get_geometry_reply(&header))),
+            Some(ReplyOutcome::Error { .. }) | None => Ok(None),
+        }
+    }
+
+    async fn query_tree(
+        &mut self,
+        window: u32,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Vec<u32>>, String> {
+        let req = encode_query_tree(window);
+        let seq = self.send_request(&req).await?;
+        match self.wait_reply(seq, shutdown).await? {
+            Some(ReplyOutcome::Reply { header, extra }) => {
+                Ok(Some(parse_query_tree_reply(&header, &extra)))
+            }
+            Some(ReplyOutcome::Error { .. }) | None => Ok(None),
+        }
+    }
+
+    async fn get_window_attributes(
+        &mut self,
+        window: u32,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<WindowAttrs>, String> {
+        let req = encode_get_window_attributes(window);
+        let seq = self.send_request(&req).await?;
+        match self.wait_reply(seq, shutdown).await? {
+            Some(ReplyOutcome::Reply { header, .. }) => {
+                Ok(Some(parse_get_window_attributes_reply(&header)))
+            }
+            Some(ReplyOutcome::Error { code, resource }) => {
+                debug!(
+                    target: "x11-resize",
+                    code,
+                    window = format_args!("{resource:#x}"),
+                    "GetWindowAttributes error (transient window)"
+                );
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+struct WatcherState {
+    root: u32,
+    root_w: u16,
+    root_h: u16,
+    last_configured: HashMap<u32, (u16, u16)>,
+}
+
+impl WatcherState {
+    fn new(setup: SetupInfo) -> Self {
+        Self {
+            root: setup.root,
+            root_w: setup.width,
+            root_h: setup.height,
+            last_configured: HashMap::new(),
+        }
+    }
+
+    async fn refresh_root_geometry<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        conn: &mut X11Conn<S>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<bool, String> {
+        if *shutdown.borrow() {
+            return Ok(false);
+        }
+        if let Some((w, h)) = conn.get_geometry(self.root, shutdown).await?
+            && w > 0
+            && h > 0
+        {
+            self.root_w = w;
+            self.root_h = h;
+        }
+        Ok(!*shutdown.borrow())
+    }
+
+    async fn maybe_configure_window<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        conn: &mut X11Conn<S>,
+        window: u32,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        if window == self.root || self.root_w == 0 || self.root_h == 0 {
+            return Ok(());
+        }
+        let target = (self.root_w, self.root_h);
+        if self.last_configured.get(&window) == Some(&target) {
+            return Ok(());
+        }
+        let Some(attrs) = conn.get_window_attributes(window, shutdown).await? else {
+            return Ok(());
+        };
+        if !attrs.is_resizable_toplevel() {
+            debug!(
+                target: "x11-resize",
+                window = format_args!("{window:#x}"),
+                override_redirect = attrs.override_redirect,
+                class = attrs.class,
+                map_state = attrs.map_state,
+                "skipping non-toplevel or override-redirect X11 window"
+            );
+            return Ok(());
+        }
+
+        let req = encode_configure_window_geometry(window, 0, 0, self.root_w, self.root_h);
+        let _ = conn.send_request(&req).await?;
+        self.last_configured.insert(window, target);
+        info!(
+            target: "x11-resize",
+            window = format_args!("{window:#x}"),
+            width = self.root_w,
+            height = self.root_h,
+            "resized top-level X11 window to match root geometry"
+        );
+        Ok(())
+    }
+
+    async fn sync_all_children<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        conn: &mut X11Conn<S>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        if !self.refresh_root_geometry(conn, shutdown).await? {
+            return Ok(());
+        }
+        let Some(children) = conn.query_tree(self.root, shutdown).await? else {
+            return Ok(());
+        };
+        let live: HashSet<u32> = children.iter().copied().collect();
+        self.last_configured.retain(|win, _| live.contains(win));
+        for child in children {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            self.maybe_configure_window(conn, child, shutdown).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Runs one connected X11 root-resize watcher session over `stream` until EOF,
+/// protocol error, or `shutdown`.
+pub(crate) async fn watch_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut conn = X11Conn::new(stream);
+    let Some(setup) = conn.handshake(shutdown).await? else {
+        return Ok(());
+    };
+    let mut state = WatcherState::new(setup);
+
+    // Subscribe to RANDR RRScreenChangeNotify if the server advertises RANDR.
+    let mut randr_event_base = None;
+    if let Some(ext) = conn.query_extension("RANDR", shutdown).await?
+        && ext.present
+    {
+        let qv = encode_rr_query_version(ext.major_opcode, 1, 2);
+        let seq = conn.send_request(&qv).await?;
+        if let Some(ReplyOutcome::Reply { .. }) = conn.wait_reply(seq, shutdown).await? {
+            let sel = encode_rr_select_input(
+                ext.major_opcode,
+                state.root,
+                RANDR_SCREEN_CHANGE_NOTIFY_MASK,
+            );
+            let _ = conn.send_request(&sel).await?;
+            randr_event_base = Some(ext.first_event);
+        }
+    }
+
+    // Subscribe to StructureNotify (root ConfigureNotify) and
+    // SubstructureNotify (child MapNotify / UnmapNotify / DestroyNotify).
+    let attr_req = encode_change_window_attributes_event_mask(
+        state.root,
+        EVENT_MASK_STRUCTURE_NOTIFY | EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+    );
+    let _ = conn.send_request(&attr_req).await?;
+
+    info!(
+        target: "x11-resize",
+        root = format_args!("{:#x}", state.root),
+        width = state.root_w,
+        height = state.root_h,
+        randr = randr_event_base.is_some(),
+        "X11 root-resize watcher attached"
+    );
+
+    // Resize any top-level window already mapped before we connected.
+    state.sync_all_children(&mut conn, shutdown).await?;
+
+    while !*shutdown.borrow() {
+        let Some(raw) = conn.next_event(shutdown).await? else {
+            return Ok(());
+        };
+        match parse_event(&raw, randr_event_base) {
+            X11Event::MapNotify {
+                window,
+                override_redirect,
+            } => {
+                if override_redirect || window == state.root {
+                    continue;
+                }
+                state.last_configured.remove(&window);
+                if !state.refresh_root_geometry(&mut conn, shutdown).await? {
+                    return Ok(());
+                }
+                state
+                    .maybe_configure_window(&mut conn, window, shutdown)
+                    .await?;
+            }
+            X11Event::UnmapNotify { window } | X11Event::DestroyNotify { window } => {
+                state.last_configured.remove(&window);
+            }
+            X11Event::ConfigureNotify {
+                window,
+                width,
+                height,
+            } if window == state.root => {
+                if width > 0 && height > 0 {
+                    state.root_w = width;
+                    state.root_h = height;
+                }
+                state.sync_all_children(&mut conn, shutdown).await?;
+            }
+            X11Event::RandrScreenChange {
+                root,
+                width,
+                height,
+            } if root == 0 || root == state.root => {
+                if width > 0 && height > 0 {
+                    state.root_w = width;
+                    state.root_h = height;
+                }
+                state.sync_all_children(&mut conn, shutdown).await?;
+            }
+            X11Event::ConfigureNotify { .. }
+            | X11Event::RandrScreenChange { .. }
+            | X11Event::Other(_) => {}
+        }
+    }
+
+    Ok(())
+}
+
+/// Performs a one-shot X11 handshake + `GetGeometry(root)` query against
+/// `display_num` (e.g. `":99"`) to return the live Xvfb root `(width, height)`.
+///
+/// Used before spawning `xfreerdp3` so reconnects/cold-starts while a HiDPI or
+/// resized browser is already connected negotiate the exact live desktop size
+/// in `TS_UD_CS_CORE` without waiting for `MS-RDPEDISP` to open.
+pub async fn current_root_size(display_num: &str) -> Option<(u32, u32)> {
+    let sock_path = display_unix_socket(display_num);
+    current_root_size_on_path(&sock_path).await
+}
+
+/// One-shot live root `(width, height)` query against an explicit X11 Unix
+/// socket path (bounded to 500 ms so FreeRDP startup can never stall).
+pub async fn current_root_size_on_path(sock_path: &Path) -> Option<(u32, u32)> {
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let stream = UnixStream::connect(sock_path).await.ok()?;
+        let mut conn = X11Conn::new(stream);
+        let (_tx, mut rx) = watch::channel(false);
+        let setup = conn.handshake(&mut rx).await.ok()??;
+        let (w, h) = conn
+            .get_geometry(setup.root, &mut rx)
+            .await
+            .ok()
+            .flatten()
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .unwrap_or((setup.width, setup.height));
+        if w >= 64 && h >= 64 {
+            Some((u32::from(w), u32::from(h)))
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Supervises the pure-Rust X11 root-resize watcher against `display_num`
+/// (e.g. `":99"`), automatically reconnecting if `Xvfb` restarts until
+/// `shutdown` fires.
+pub async fn run_x11_resize_watcher(display_num: String, shutdown: watch::Receiver<bool>) {
+    let sock_path = display_unix_socket(&display_num);
+    run_x11_resize_watcher_on_path(&sock_path, shutdown).await;
+}
+
+/// Supervises the X11 root-resize watcher against an explicit Unix socket path.
+pub async fn run_x11_resize_watcher_on_path(sock_path: &Path, mut shutdown: watch::Receiver<bool>) {
+    let mut backoff = Duration::from_millis(200);
+    while !*shutdown.borrow() {
+        match UnixStream::connect(sock_path).await {
+            Ok(stream) => {
+                backoff = Duration::from_millis(200);
+                if let Err(e) = watch_connection(stream, &mut shutdown).await
+                    && !*shutdown.borrow()
+                {
+                    warn!(
+                        target: "x11-resize",
+                        sock = %sock_path.display(),
+                        err = %e,
+                        "X11 root-resize watcher disconnected — reconnecting"
+                    );
+                }
+                if !sleep_or_shutdown(Duration::from_millis(500), &mut shutdown).await {
+                    return;
+                }
+            }
+            Err(e) => {
+                debug!(
+                    target: "x11-resize",
+                    sock = %sock_path.display(),
+                    err = %e,
+                    "waiting for X11 socket"
+                );
+                if !sleep_or_shutdown(backoff, &mut shutdown).await {
+                    return;
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    fn build_setup_reply(root: u32, width: u16, height: u16, vendor: &[u8]) -> ([u8; 8], Vec<u8>) {
+        let vendor_pad = pad4(vendor.len());
+        let num_formats = 1usize;
+        let screen_off = 32 + vendor_pad + num_formats * 8;
+        let mut body = vec![0u8; screen_off + 40];
+        body[16..18].copy_from_slice(&(vendor.len() as u16).to_le_bytes());
+        body[20] = 1; // 1 screen
+        body[21] = num_formats as u8;
+        body[32..32 + vendor.len()].copy_from_slice(vendor);
+        body[screen_off..screen_off + 4].copy_from_slice(&root.to_le_bytes());
+        body[screen_off + 20..screen_off + 22].copy_from_slice(&width.to_le_bytes());
+        body[screen_off + 22..screen_off + 24].copy_from_slice(&height.to_le_bytes());
+
+        let mut header = [0u8; 8];
+        header[0] = 1; // success
+        header[2..4].copy_from_slice(&11u16.to_le_bytes());
+        header[6..8].copy_from_slice(&((body.len() / 4) as u16).to_le_bytes());
+        (header, body)
+    }
+
+    #[test]
+    fn handshake_request_and_reply_roundtrip() {
+        let req = encode_setup_request();
+        assert_eq!(req[0], b'l');
+        assert_eq!(read_u16_le(&req, 2), 11);
+        assert_eq!(read_u16_le(&req, 4), 0);
+
+        let (hdr, body) = build_setup_reply(0x0000_029a, 1920, 1080, b"XLibre");
+        let info = parse_setup_reply(&hdr, &body).expect("valid setup reply");
+        assert_eq!(
+            info,
+            SetupInfo {
+                root: 0x0000_029a,
+                width: 1920,
+                height: 1080,
+            }
+        );
+
+        let mut err_hdr = [0u8; 8];
+        err_hdr[0] = 0;
+        err_hdr[1] = 6;
+        let err = parse_setup_reply(&err_hdr, b"denied\0\0").unwrap_err();
+        assert!(err.contains("denied"));
+    }
+
+    #[test]
+    fn query_extension_tree_and_configure_window_framing() {
+        let qext = encode_query_extension("RANDR");
+        assert_eq!(qext.len(), 16);
+        assert_eq!(qext[0], OP_QUERY_EXTENSION);
+        assert_eq!(read_u16_le(&qext, 2), 4);
+        assert_eq!(read_u16_le(&qext, 4), 5);
+        assert_eq!(&qext[8..13], b"RANDR");
+        assert_eq!(&qext[13..16], &[0, 0, 0]);
+
+        let mut ext_reply = [0u8; 32];
+        ext_reply[0] = PACKET_REPLY;
+        ext_reply[8] = 1;
+        ext_reply[9] = 140;
+        ext_reply[10] = 89;
+        assert_eq!(
+            parse_query_extension_reply(&ext_reply),
+            ExtensionInfo {
+                present: true,
+                major_opcode: 140,
+                first_event: 89,
+            }
+        );
+
+        let mut tree_hdr = [0u8; 32];
+        tree_hdr[0] = PACKET_REPLY;
+        tree_hdr[4..8].copy_from_slice(&2u32.to_le_bytes());
+        tree_hdr[16..18].copy_from_slice(&2u16.to_le_bytes());
+        let mut tree_extra = Vec::new();
+        tree_extra.extend_from_slice(&0x0080_0002u32.to_le_bytes());
+        tree_extra.extend_from_slice(&0x0080_0005u32.to_le_bytes());
+        assert_eq!(
+            parse_query_tree_reply(&tree_hdr, &tree_extra),
+            vec![0x0080_0002, 0x0080_0005]
+        );
+
+        let cfg = encode_configure_window_geometry(0x0080_0002, 0, 0, 3236, 2016);
+        assert_eq!(cfg.len(), 28);
+        assert_eq!(cfg[0], OP_CONFIGURE_WINDOW);
+        assert_eq!(read_u16_le(&cfg, 2), 7);
+        assert_eq!(read_u32_le(&cfg, 4), 0x0080_0002);
+        assert_eq!(read_u16_le(&cfg, 8), CONFIGURE_MASK_XYWH);
+        assert_eq!(read_u32_le(&cfg, 12), 0);
+        assert_eq!(read_u32_le(&cfg, 16), 0);
+        assert_eq!(read_u32_le(&cfg, 20), 3236);
+        assert_eq!(read_u32_le(&cfg, 24), 2016);
+    }
+
+    #[test]
+    fn event_decoding_handles_randr_configure_and_map_notify() {
+        let mut rr = [0u8; 32];
+        rr[0] = 89; // randr_event_base + 0
+        rr[12..16].copy_from_slice(&0x29au32.to_le_bytes());
+        rr[24..26].copy_from_slice(&3236u16.to_le_bytes());
+        rr[26..28].copy_from_slice(&2016u16.to_le_bytes());
+        assert_eq!(
+            parse_event(&rr, Some(89)),
+            X11Event::RandrScreenChange {
+                root: 0x29a,
+                width: 3236,
+                height: 2016,
+            }
+        );
+
+        let mut cn = [0u8; 32];
+        cn[0] = EVENT_CONFIGURE_NOTIFY | 0x80; // synthetic SendEvent bit masked off
+        cn[8..12].copy_from_slice(&0x29au32.to_le_bytes());
+        cn[20..22].copy_from_slice(&1618u16.to_le_bytes());
+        cn[22..24].copy_from_slice(&1008u16.to_le_bytes());
+        assert_eq!(
+            parse_event(&cn, Some(89)),
+            X11Event::ConfigureNotify {
+                window: 0x29a,
+                width: 1618,
+                height: 1008,
+            }
+        );
+
+        let mut mn = [0u8; 32];
+        mn[0] = EVENT_MAP_NOTIFY;
+        mn[8..12].copy_from_slice(&0x0080_0002u32.to_le_bytes());
+        mn[12] = 0;
+        assert_eq!(
+            parse_event(&mn, Some(89)),
+            X11Event::MapNotify {
+                window: 0x0080_0002,
+                override_redirect: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_unix_x11_server_resizes_initial_map_randr_and_skips_override_redirect() {
+        let sock_path =
+            std::env::temp_dir().join(format!("sq-x11-resize-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock X11 socket");
+
+        const ROOT: u32 = 0x0000_029a;
+        const WIN_EXISTING: u32 = 0x0080_0002;
+        const WIN_POPUP: u32 = 0x0080_0003;
+        const WIN_LATE_MAP: u32 = 0x0080_0004;
+        const WIN_VANISHED: u32 = 0x0080_0005;
+        const RANDR_OPCODE: u8 = 140;
+        const RANDR_EVENT_BASE: u8 = 89;
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept watcher");
+
+            // 1. Handshake
+            let mut setup_req = [0u8; 12];
+            sock.read_exact(&mut setup_req).await.expect("read setup");
+            assert_eq!(setup_req[0], b'l');
+            let (hdr, body) = build_setup_reply(ROOT, 1920, 1080, b"MockXvfb");
+            sock.write_all(&hdr).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let mut root_size: (u16, u16) = (1920, 1080);
+            let mut children = vec![WIN_EXISTING, WIN_POPUP, WIN_VANISHED];
+            let mut seq: u16 = 0;
+            let mut configured: Vec<(u32, u16, u16)> = Vec::new();
+            let mut stage = 0u8;
+            let mut stage1_trees = 0u8;
+
+            loop {
+                let mut req_hdr = [0u8; 4];
+                if sock.read_exact(&mut req_hdr).await.is_err() {
+                    break;
+                }
+                seq = seq.wrapping_add(1);
+                let op = req_hdr[0];
+                let minor = req_hdr[1];
+                let words = read_u16_le(&req_hdr, 2) as usize;
+                let mut payload = vec![0u8; words * 4 - 4];
+                if !payload.is_empty() {
+                    sock.read_exact(&mut payload).await.unwrap();
+                }
+
+                match op {
+                    OP_QUERY_EXTENSION => {
+                        let mut reply = [0u8; 32];
+                        reply[0] = PACKET_REPLY;
+                        reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                        reply[8] = 1; // present
+                        reply[9] = RANDR_OPCODE;
+                        reply[10] = RANDR_EVENT_BASE;
+                        sock.write_all(&reply).await.unwrap();
+                    }
+                    RANDR_OPCODE if minor == RANDR_OP_QUERY_VERSION => {
+                        let mut reply = [0u8; 32];
+                        reply[0] = PACKET_REPLY;
+                        reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                        reply[8..12].copy_from_slice(&1u32.to_le_bytes());
+                        reply[12..16].copy_from_slice(&5u32.to_le_bytes());
+                        sock.write_all(&reply).await.unwrap();
+                    }
+                    RANDR_OPCODE if minor == RANDR_OP_SELECT_INPUT => {
+                        assert_eq!(read_u32_le(&payload, 0), ROOT);
+                        assert_eq!(read_u16_le(&payload, 4), RANDR_SCREEN_CHANGE_NOTIFY_MASK);
+                    }
+                    OP_CHANGE_WINDOW_ATTRIBUTES => {
+                        assert_eq!(read_u32_le(&payload, 0), ROOT);
+                    }
+                    OP_GET_GEOMETRY => {
+                        let mut reply = [0u8; 32];
+                        reply[0] = PACKET_REPLY;
+                        reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                        reply[16..18].copy_from_slice(&root_size.0.to_le_bytes());
+                        reply[18..20].copy_from_slice(&root_size.1.to_le_bytes());
+                        sock.write_all(&reply).await.unwrap();
+                    }
+                    OP_QUERY_TREE => {
+                        let mut reply = [0u8; 32];
+                        reply[0] = PACKET_REPLY;
+                        reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                        reply[4..8].copy_from_slice(&(children.len() as u32).to_le_bytes());
+                        reply[16..18].copy_from_slice(&(children.len() as u16).to_le_bytes());
+                        sock.write_all(&reply).await.unwrap();
+                        for &c in &children {
+                            sock.write_all(&c.to_le_bytes()).await.unwrap();
+                        }
+                        if stage == 1 {
+                            stage1_trees += 1;
+                            if stage1_trees == 2 {
+                                // Both RRScreenChangeNotify and duplicate root ConfigureNotify
+                                // have queried the tree (with only 1 ConfigureWindow emitted).
+                                // Now emit a GenericEvent (XGE) with extra words + late MapNotify!
+                                stage = 2;
+                                let mut xge = [0u8; 40];
+                                xge[0] = EVENT_GENERIC;
+                                xge[4..8].copy_from_slice(&2u32.to_le_bytes()); // 8 extra bytes
+                                sock.write_all(&xge).await.unwrap();
+
+                                children.push(WIN_LATE_MAP);
+                                let mut mn = [0u8; 32];
+                                mn[0] = EVENT_MAP_NOTIFY;
+                                mn[8..12].copy_from_slice(&WIN_LATE_MAP.to_le_bytes());
+                                mn[12] = 0;
+                                sock.write_all(&mn).await.unwrap();
+                            }
+                        }
+                    }
+                    OP_GET_WINDOW_ATTRIBUTES => {
+                        let win = read_u32_le(&payload, 0);
+                        if win == WIN_VANISHED {
+                            // Simulate X11 BadWindow error (code 3) for a transient window.
+                            let mut err = [0u8; 32];
+                            err[0] = PACKET_ERROR;
+                            err[1] = 3; // BadWindow
+                            err[2..4].copy_from_slice(&seq.to_le_bytes());
+                            err[4..8].copy_from_slice(&win.to_le_bytes());
+                            err[10] = OP_GET_WINDOW_ATTRIBUTES;
+                            sock.write_all(&err).await.unwrap();
+                        } else {
+                            let mut reply = [0u8; 44];
+                            reply[0] = PACKET_REPLY;
+                            reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                            reply[4..8].copy_from_slice(&3u32.to_le_bytes()); // 12 extra bytes
+                            reply[12..14].copy_from_slice(&1u16.to_le_bytes()); // InputOutput
+                            reply[26] = 2; // Viewable
+                            reply[27] = u8::from(win == WIN_POPUP); // override_redirect for popup
+                            sock.write_all(&reply).await.unwrap();
+                        }
+                    }
+                    OP_CONFIGURE_WINDOW => {
+                        let win = read_u32_le(&payload, 0);
+                        let w = read_u32_le(&payload, 16) as u16;
+                        let h = read_u32_le(&payload, 20) as u16;
+                        configured.push((win, w, h));
+
+                        if stage == 0 && configured.len() == 1 {
+                            // Stage 1: HiDPI RRScreenChangeNotify to 3236x2016 + duplicate root ConfigureNotify
+                            stage = 1;
+                            root_size = (3236, 2016);
+                            let mut rr = [0u8; 32];
+                            rr[0] = RANDR_EVENT_BASE;
+                            rr[12..16].copy_from_slice(&ROOT.to_le_bytes());
+                            rr[24..26].copy_from_slice(&3236u16.to_le_bytes());
+                            rr[26..28].copy_from_slice(&2016u16.to_le_bytes());
+                            sock.write_all(&rr).await.unwrap();
+
+                            // Immediately also emit root ConfigureNotify for same size -> must dedupe!
+                            let mut cn = [0u8; 32];
+                            cn[0] = EVENT_CONFIGURE_NOTIFY;
+                            cn[8..12].copy_from_slice(&ROOT.to_le_bytes());
+                            cn[20..22].copy_from_slice(&3236u16.to_le_bytes());
+                            cn[22..24].copy_from_slice(&2016u16.to_le_bytes());
+                            sock.write_all(&cn).await.unwrap();
+                        } else if stage == 2 && configured.len() == 3 {
+                            // Stage 3: shrink via root ConfigureNotify to 1618x1008
+                            stage = 3;
+                            root_size = (1618, 1008);
+                            let mut cn = [0u8; 32];
+                            cn[0] = EVENT_CONFIGURE_NOTIFY;
+                            cn[8..12].copy_from_slice(&ROOT.to_le_bytes());
+                            cn[20..22].copy_from_slice(&1618u16.to_le_bytes());
+                            cn[22..24].copy_from_slice(&1008u16.to_le_bytes());
+                            sock.write_all(&cn).await.unwrap();
+                        } else if stage == 3 && configured.len() == 5 {
+                            sock.flush().await.unwrap();
+                            break;
+                        }
+                    }
+                    other => panic!("unexpected X11 opcode {other}"),
+                }
+                sock.flush().await.unwrap();
+            }
+            configured
+        });
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let watcher_path = sock_path.clone();
+        let watcher_task = tokio::spawn(async move {
+            run_x11_resize_watcher_on_path(&watcher_path, sd_rx).await;
+        });
+
+        let configured = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("mock X11 server timed out")
+            .expect("mock X11 server panicked");
+
+        let _ = sd_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), watcher_task).await;
+        let _ = std::fs::remove_file(&sock_path);
+
+        assert_eq!(
+            configured,
+            vec![
+                (WIN_EXISTING, 1920, 1080),
+                (WIN_EXISTING, 3236, 2016),
+                (WIN_LATE_MAP, 3236, 2016),
+                (WIN_EXISTING, 1618, 1008),
+                (WIN_LATE_MAP, 1618, 1008),
+            ],
+            "expected initial sync, deduped HiDPI resize, late MapNotify resize, shrink resize, and zero override-redirect popup resizes"
+        );
+    }
+
+    #[tokio::test]
+    async fn current_root_size_reads_live_get_geometry_and_falls_back_on_missing_socket() {
+        let missing = std::env::temp_dir().join(format!(
+            "sq-x11-root-size-missing-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(current_root_size_on_path(&missing).await, None);
+
+        let sock_path =
+            std::env::temp_dir().join(format!("sq-x11-root-size-live-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock X11 socket");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept query client");
+            let mut setup_req = [0u8; 12];
+            sock.read_exact(&mut setup_req).await.unwrap();
+            // Setup advertises initial 1920x1080 while live GetGeometry reflects RandR 3240x2016.
+            let (hdr, body) = build_setup_reply(0x49, 1920, 1080, b"MockXvfb");
+            sock.write_all(&hdr).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let mut req = [0u8; 8];
+            sock.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[0], OP_GET_GEOMETRY);
+            assert_eq!(read_u32_le(&req, 4), 0x49);
+
+            let mut reply = [0u8; 32];
+            reply[0] = PACKET_REPLY;
+            reply[2..4].copy_from_slice(&1u16.to_le_bytes());
+            reply[16..18].copy_from_slice(&3240u16.to_le_bytes());
+            reply[18..20].copy_from_slice(&2016u16.to_le_bytes());
+            sock.write_all(&reply).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let got = current_root_size_on_path(&sock_path).await;
+        server.await.unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        assert_eq!(got, Some((3240, 2016)));
+    }
+}

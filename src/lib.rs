@@ -9,3 +9,4 @@ pub mod rdp;
 pub mod selkies;
 pub mod types;
 pub mod wayland;
+pub mod x11_resize;

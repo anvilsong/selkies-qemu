@@ -79,7 +79,33 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
         }
     }
 
-    if let Err(e) = wait_pulse_ready(&mut shutdown).await {
+    // In X11 mode, Selkies resizes Xvfb via RandR with no window manager.
+    // Spawn our pure-Rust X11 root-resize watcher so xfreerdp3's top-level
+    // window always tracks Xvfb's live geometry (including HiDPI toggles) and
+    // triggers FreeRDP `+dynamic-resolution` (`MS-RDPEDISP`).
+    let mut x11_watcher = (cfg.rdp_display_server == RdpDisplayServer::X11).then(|| {
+        tokio::spawn(crate::x11_resize::run_x11_resize_watcher(
+            cfg.display_num.clone(),
+            shutdown.clone(),
+        ))
+    });
+
+    let res = run_rdp_supervisor(cfg, &mut shutdown).await;
+    if let Some(handle) = x11_watcher.take() {
+        if *shutdown.borrow() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        } else {
+            handle.abort();
+        }
+    }
+    res
+}
+
+async fn run_rdp_supervisor(
+    cfg: &Config,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    if let Err(e) = wait_pulse_ready(shutdown).await {
         if *shutdown.borrow() {
             return Ok(());
         }
@@ -103,8 +129,7 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
     while !*shutdown.borrow() {
         if cfg.enable_printing {
             let cups_sock = cups_socket_path(cfg);
-            if let Err(e) = wait_cups_ready(&cups_sock, Duration::from_secs(5), &mut shutdown).await
-            {
+            if let Err(e) = wait_cups_ready(&cups_sock, Duration::from_secs(5), shutdown).await {
                 if *shutdown.borrow() {
                     return Ok(());
                 }
@@ -116,7 +141,13 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
                 );
             }
         }
-        let args = rdp_full_args(cfg);
+        let live_size = if cfg.rdp_display_server == RdpDisplayServer::X11 {
+            crate::x11_resize::current_root_size(&cfg.display_num).await
+        } else {
+            None
+        };
+        let effective_size = effective_rdp_size(cfg, live_size);
+        let args = rdp_full_args_with_size(cfg, live_size);
         let existing_preload = std::env::var("LD_PRELOAD").ok();
         let extra_env = rdp_extra_env(cfg, existing_preload.as_deref(), interposer_exists);
 
@@ -140,7 +171,7 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
             display_server = cfg.rdp_display_server.as_str(),
             host = %cfg.rdp_host,
             port = cfg.rdp_port,
-            size = %cfg.size(),
+            size = %effective_size,
             gfx = cfg.rdp_gfx_mode.as_str(),
             cert = cfg.rdp_cert_mode.as_str(),
             files = cfg.file_transfers.is_enabled(),
@@ -156,7 +187,7 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
             Ok(c) => c,
             Err(e) => {
                 warn!(target: "rdp", bin = %bin, err = %e, "freerdp start failed — respawning in 2s");
-                if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+                if !sleep_or_shutdown(Duration::from_secs(2), shutdown).await {
                     return Ok(());
                 }
                 continue;
@@ -181,7 +212,7 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
 
         let exited = tokio::select! {
             res = child.wait() => Some(res),
-            _ = wait_shutdown(&mut shutdown) => {
+            _ = wait_shutdown(shutdown) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 None
@@ -203,7 +234,7 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
             warn!(target: "rdp", bin = %bin, result = ?res, stderr = %tail, "freerdp exited — respawning in 2s");
         }
 
-        if !sleep_or_shutdown(Duration::from_secs(2), &mut shutdown).await {
+        if !sleep_or_shutdown(Duration::from_secs(2), shutdown).await {
             return Ok(());
         }
     }
@@ -293,16 +324,31 @@ fn join_host_port(host: &str, port: u16) -> String {
     }
 }
 
+fn effective_rdp_size(cfg: &Config, live_size: Option<(u32, u32)>) -> String {
+    match live_size {
+        Some((w, h)) if w >= 64 && h >= 64 => format!("{w}x{h}"),
+        _ => cfg.size(),
+    }
+}
+
 /// Builds the full FreeRDP 3.x argument vector (never contains `/p:` or secrets).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn rdp_full_args(cfg: &Config) -> Vec<String> {
-    let mut args = rdp_base_args(cfg);
+    rdp_full_args_with_size(cfg, None)
+}
+
+/// Builds the full FreeRDP 3.x argument vector, optionally overriding `/size:`
+/// with the live Xvfb root geometry so cold-start/respawn connects directly at
+/// the current HiDPI/viewport resolution.
+pub(crate) fn rdp_full_args_with_size(cfg: &Config, live_size: Option<(u32, u32)>) -> Vec<String> {
+    let mut args = rdp_base_args(cfg, live_size);
     args.extend(rdp_gfx_args(cfg.rdp_gfx_mode));
     args.extend(rdp_sound_args());
     args.extend(rdp_feature_args(cfg));
     args
 }
 
-pub(crate) fn rdp_base_args(cfg: &Config) -> Vec<String> {
+pub(crate) fn rdp_base_args(cfg: &Config, live_size: Option<(u32, u32)>) -> Vec<String> {
     let mut args = vec![format!(
         "/v:{}",
         join_host_port(&cfg.rdp_host, cfg.rdp_port)
@@ -317,7 +363,7 @@ pub(crate) fn rdp_base_args(cfg: &Config) -> Vec<String> {
     args.extend([
         "/from-stdin".to_string(),
         "/d:.".to_string(),
-        format!("/size:{}", cfg.size()),
+        format!("/size:{}", effective_rdp_size(cfg, live_size)),
         "+dynamic-resolution".to_string(),
         cert_arg.to_string(),
         "/network:lan".to_string(),
@@ -499,6 +545,20 @@ mod tests {
         assert!(args.iter().any(|a| a == "/cert:ignore"));
         assert!(args.iter().any(|a| a == "+rfx"));
         assert!(args.iter().any(|a| a == "/rfx-mode:image"));
+    }
+
+    #[test]
+    fn rdp_live_size_override_and_fallback() {
+        let cfg = load_cfg(&[("BACKEND", "rdp"), ("RDP_HOST", "vm-win")]);
+        let hidpi = rdp_full_args_with_size(&cfg, Some((3240, 2016)));
+        assert!(hidpi.iter().any(|a| a == "/size:3240x2016"));
+        assert!(!hidpi.iter().any(|a| a == "/size:1920x1080"));
+
+        let fallback_none = rdp_full_args_with_size(&cfg, None);
+        assert!(fallback_none.iter().any(|a| a == "/size:1920x1080"));
+
+        let fallback_invalid = rdp_full_args_with_size(&cfg, Some((0, 0)));
+        assert!(fallback_invalid.iter().any(|a| a == "/size:1920x1080"));
     }
 
     #[tokio::test]
