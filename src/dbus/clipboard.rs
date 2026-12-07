@@ -179,6 +179,19 @@ impl DBusClipboard {
                 }
                 match msg.member.as_str() {
                     "Register" => {
+                        // QEMU calls `Register` back whenever `qemu_clipboard_reset_serial()`
+                        // runs — including when guest `spice-vdagent` first boots or reconnects
+                        // after an in-guest reboot (`ui/dbus-clipboard.c:104-126`).
+                        // Snapshot any client-owned selections before resetting so text copied
+                        // during UEFI boot auto-syncs to the guest the moment vdagent connects.
+                        let reannounce: Vec<(u32, String)> = self
+                            .owners
+                            .iter()
+                            .filter(|&(_, &owner)| owner == ClipboardOwner::Client)
+                            .filter_map(|(&sel, _)| {
+                                self.local_text.get(&sel).map(|txt| (sel, txt.clone()))
+                            })
+                            .collect();
                         self.serial = 0;
                         self.owners.clear();
                         self.pending_requests.clear();
@@ -186,9 +199,14 @@ impl DBusClipboard {
                             let mut w = self.writer.lock().await;
                             w.reply_method_return(msg.serial, "", &[]).await?;
                         }
+                        for (selection, text) in reannounce {
+                            self.handle_wayland_event(ClipboardEvent::Grab { selection, text })
+                                .await?;
+                        }
                     }
                     "Unregister" => {
                         self.owners.clear();
+                        self.local_text.clear();
                         self.pending_requests.clear();
                         if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                             let mut w = self.writer.lock().await;
@@ -527,5 +545,53 @@ mod tests {
                 text: "GUEST_COPIED_99".to_string(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn clipboard_reannounces_preboot_client_selection_on_guest_register_reset() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let (to_wl_tx, _to_wl_rx) = mpsc::channel(8);
+
+        let mut clip = DBusClipboard::new(Arc::new(Mutex::new(writer)), to_wl_tx);
+        // User copies text while guest is still in UEFI boot (before spice-vdagent connects).
+        clip.handle_wayland_event(ClipboardEvent::Grab {
+            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+            text: "PREBOOT_CLIP_TEXT".to_string(),
+        })
+        .await
+        .unwrap();
+        let _initial_grab = qemu.read_message().await.unwrap();
+
+        // Guest spice-vdagent finishes booting -> QEMU calls Register() to reset serial.
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: 0,
+            serial: 77,
+            reply_serial: 0,
+            unix_fds: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Register".to_string(),
+            error_name: String::new(),
+            signature: String::new(),
+            body: Vec::new(),
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        // Client replies to Register() AND immediately re-announces Grab(sel=0, serial=1).
+        let reg_reply = qemu.read_message().await.unwrap();
+        assert_eq!(reg_reply.msg_type, DBUS_TYPE_METHOD_RETURN);
+        assert_eq!(reg_reply.reply_serial, 77);
+
+        let regrab = qemu.read_message().await.unwrap();
+        assert_eq!(regrab.member, "Grab");
+        let (sel, ser, mimes) = parse_grab_body(&regrab.body).unwrap();
+        assert_eq!(sel, CLIPBOARD_SELECTION_CLIPBOARD);
+        assert_eq!(ser, 1);
+        assert_eq!(mimes, vec![CLIPBOARD_MIME_UTF8]);
     }
 }

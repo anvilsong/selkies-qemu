@@ -364,6 +364,17 @@ pub fn spawn_relative_mouse_bridge(
     Some((handle, task))
 }
 
+/// Returns `true` for permanent `/dev/uinput` open failures (`ENOENT`, `EACCES`,
+/// `EPERM`) where retrying hotplug would spin fruitlessly.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_non_retryable_uinput_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("open /dev/uinput:")
+        && (low.contains("no such file")
+            || low.contains("permission denied")
+            || low.contains("operation not permitted"))
+}
+
 async fn run_relative_mouse_loop(
     bus: String,
     qmp: Arc<QmpClient>,
@@ -373,16 +384,42 @@ async fn run_relative_mouse_loop(
 ) {
     #[cfg(target_os = "linux")]
     {
-        if let Err(err) =
-            run_linux_rel_mouse_session(&bus, &qmp, &mut rx, &ready, &mut shutdown).await
-            && !*shutdown.borrow()
-        {
-            warn!(
-                bus = %bus,
-                qmp_id = REL_MOUSE_QMP_ID,
-                err = %err,
-                "raw pointer uinput bridge inactive — falling back to clamped absolute integration"
-            );
+        let mut backoff = Duration::from_secs(1);
+        while !*shutdown.borrow() {
+            let started = std::time::Instant::now();
+            match run_linux_rel_mouse_session(&bus, &qmp, &mut rx, &ready, &mut shutdown).await {
+                Ok(()) => break,
+                Err(err) => {
+                    ready.store(false, Ordering::Release);
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    if is_non_retryable_uinput_error(&err) {
+                        warn!(
+                            bus = %bus,
+                            qmp_id = REL_MOUSE_QMP_ID,
+                            err = %err,
+                            "raw pointer uinput bridge unavailable — falling back to clamped absolute integration"
+                        );
+                        break;
+                    }
+                    if started.elapsed() > Duration::from_secs(10) {
+                        backoff = Duration::from_secs(1);
+                    }
+                    warn!(
+                        bus = %bus,
+                        qmp_id = REL_MOUSE_QMP_ID,
+                        retry_in_secs = backoff.as_secs(),
+                        err = %err,
+                        "raw pointer uinput bridge failed — retrying"
+                    );
+                    tokio::select! {
+                        _ = sleep(backoff) => {}
+                        _ = shutdown.changed() => break,
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                }
+            }
         }
         ready.store(false, Ordering::Release);
     }
@@ -414,8 +451,9 @@ async fn run_linux_rel_mouse_session(
     if let Err(ref err) = hotplug_res {
         let low = err.to_ascii_lowercase();
         if low.contains("duplicate") {
-            let _ = qmp.unplug_device(REL_MOUSE_QMP_ID).await;
-            sleep(Duration::from_millis(300)).await;
+            let _ = qmp
+                .unplug_and_wait(REL_MOUSE_QMP_ID, Duration::from_secs(2))
+                .await;
             hotplug_res = qmp
                 .hotplug_virtio_input(REL_MOUSE_QMP_ID, &evdev_path, &attached_bus)
                 .await;
@@ -620,11 +658,11 @@ async fn run_linux_slot_session(
     let evdev_path = dev.wait_event_node(Duration::from_secs(2)).await?;
 
     // Hotplug into QEMU via QMP `device_add driver=virtio-input-host-pci`.
-    // If a stale `sq-padN` remains from an earlier sidecar restart, unplug and retry once.
+    // If a stale `sq-padN` remains from an earlier sidecar restart, unplug and
+    // wait for QEMU's async PCIe hot-unplug to complete before re-adding.
     if let Err(err) = qmp.hotplug_virtio_input(qmp_id, &evdev_path, bus).await {
         if err.to_ascii_lowercase().contains("duplicate") {
-            let _ = qmp.unplug_device(qmp_id).await;
-            sleep(Duration::from_millis(300)).await;
+            let _ = qmp.unplug_and_wait(qmp_id, Duration::from_secs(2)).await;
             qmp.hotplug_virtio_input(qmp_id, &evdev_path, bus).await?;
         } else {
             return Err(format!("qmp hotplug_virtio_input ({qmp_id}): {err}"));
@@ -1029,6 +1067,25 @@ mod tests {
         let ready = RelativeMouseHandle::new_for_test(tx, true);
         assert!(ready.send_delta(5, -3));
         assert_eq!(rx.try_recv().unwrap(), (5, -3));
+    }
+
+    #[test]
+    fn classifies_non_retryable_uinput_open_errors() {
+        assert!(is_non_retryable_uinput_error(
+            "open /dev/uinput: No such file or directory (os error 2)"
+        ));
+        assert!(is_non_retryable_uinput_error(
+            "open /dev/uinput: Permission denied (os error 13)"
+        ));
+        assert!(is_non_retryable_uinput_error(
+            "open /dev/uinput: Operation not permitted (os error 1)"
+        ));
+        assert!(!is_non_retryable_uinput_error(
+            "qmp hotplug_virtio_input (sq-relmouse): Duplicate ID 'sq-relmouse'"
+        ));
+        assert!(!is_non_retryable_uinput_error(
+            "timed out waiting for event* under /sys/devices/virtual/input/input9"
+        ));
     }
 
     #[test]

@@ -21,6 +21,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -31,6 +32,36 @@ use crate::selkies::{
     display_unix_socket, read_tail_ring, sleep_or_shutdown, wait_pulse_ready, wait_shutdown,
     wayland_socket_path,
 };
+
+/// Waits up to `max_wait` for Selkies' bundled `cupsd` Unix socket to actually
+/// accept connections (`UnixStream::connect`), eliminating the cold-boot race
+/// where `xfreerdp3 /printer:Selkies,...` connects before `cupsd` finishes
+/// binding its listening socket.
+pub async fn wait_cups_ready(
+    cups_sock: &Path,
+    max_wait: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if *shutdown.borrow() {
+            return Err("shutdown requested".to_string());
+        }
+        if UnixStream::connect(cups_sock).await.is_ok() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "bundled Selkies CUPS socket {} did not accept connections within {}s",
+                cups_sock.display(),
+                max_wait.as_secs()
+            ));
+        }
+        if !sleep_or_shutdown(Duration::from_millis(200), shutdown).await {
+            return Err("shutdown requested".to_string());
+        }
+    }
+}
 
 /// Supervises `xfreerdp3` or `wlfreerdp3` for the lifetime of `shutdown`,
 /// waiting for the display server socket, PulseAudio readiness, and optional
@@ -59,23 +90,6 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
         );
     }
 
-    if cfg.enable_printing {
-        let cups_sock = cups_socket_path(cfg);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !cups_sock.exists() && Instant::now() < deadline {
-            if !sleep_or_shutdown(Duration::from_millis(200), &mut shutdown).await {
-                return Ok(());
-            }
-        }
-        if !cups_sock.exists() {
-            warn!(
-                target: "rdp",
-                sock = %cups_sock.display(),
-                "bundled Selkies CUPS socket not yet ready before FreeRDP; printer redirection may retry"
-            );
-        }
-    }
-
     let bin = resolve_freerdp_bin(cfg.rdp_display_server);
     let interposer_exists = cfg.enable_webcam && Path::new(SELKIES_V4L2_INTERPOSER).is_file();
     if cfg.enable_webcam && !interposer_exists {
@@ -87,6 +101,21 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
     }
 
     while !*shutdown.borrow() {
+        if cfg.enable_printing {
+            let cups_sock = cups_socket_path(cfg);
+            if let Err(e) = wait_cups_ready(&cups_sock, Duration::from_secs(5), &mut shutdown).await
+            {
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
+                warn!(
+                    target: "rdp",
+                    sock = %cups_sock.display(),
+                    err = %e,
+                    "bundled Selkies CUPS socket not accepting before FreeRDP respawn"
+                );
+            }
+        }
         let args = rdp_full_args(cfg);
         let existing_preload = std::env::var("LD_PRELOAD").ok();
         let extra_env = rdp_extra_env(cfg, existing_preload.as_deref(), interposer_exists);
@@ -470,5 +499,30 @@ mod tests {
         assert!(args.iter().any(|a| a == "/cert:ignore"));
         assert!(args.iter().any(|a| a == "+rfx"));
         assert!(args.iter().any(|a| a == "/rfx-mode:image"));
+    }
+
+    #[tokio::test]
+    async fn wait_cups_ready_verifies_listening_unix_socket_and_times_out_cleanly() {
+        let sock_path =
+            std::env::temp_dir().join(format!("sq-cups-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+
+        let (_sd_tx, mut sd_rx) = watch::channel(false);
+        // Non-existent socket -> bounded timeout returns Err cleanly.
+        assert!(
+            wait_cups_ready(&sock_path, Duration::from_millis(120), &mut sd_rx)
+                .await
+                .is_err()
+        );
+
+        // Bind a real listening Unix socket -> wait_cups_ready returns Ok immediately!
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind mock cups.sock");
+        assert!(
+            wait_cups_ready(&sock_path, Duration::from_secs(1), &mut sd_rx)
+                .await
+                .is_ok()
+        );
+        drop(listener);
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

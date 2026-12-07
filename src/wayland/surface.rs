@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::ptr::NonNull;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fs::ftruncate;
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
@@ -63,6 +63,94 @@ use crate::wayland::seat::SeatInputState;
 
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Minimum cooldown between `UIInfo.Apply` resize replays on guest scanout
+/// transitions (e.g. UEFI `640x480` -> `viogpudo` boot `1280x800`), preventing
+/// redundant replays during normal interactive resizes or guest width rounding.
+pub(crate) const RESIZE_REPLAY_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Tracks the compositor's desired viewport separately from QEMU's current
+/// scanout resolution so `UIInfo.Apply` / `SetUIInfo` automatically replays
+/// after UEFI -> OS GPU driver boot transitions or in-guest reboots without
+/// ever resize-looping.
+#[derive(Debug, Default)]
+pub(crate) struct ResizeReplayTracker {
+    desired_viewport: Option<(u32, u32, u32)>,
+    last_scanout_size: Option<(u32, u32)>,
+    replayed_for_scanout: Option<(u32, u32)>,
+    last_replay_at: Option<Instant>,
+}
+
+impl ResizeReplayTracker {
+    /// Records the compositor's latest desired `(width, height, scale_120)`
+    /// from `xdg_surface::configure` or `wp_fractional_scale_v1`.
+    pub(crate) fn record_desired(&mut self, width: u32, height: u32, scale_120: u32, now: Instant) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.desired_viewport = Some((width, height, scale_120));
+        self.replayed_for_scanout = None;
+        self.last_replay_at = Some(now);
+    }
+
+    /// Evaluates a new guest scanout resolution `(scanout_w, scanout_h)` and
+    /// returns `(scanout_changed, Option<replay_request>)`.
+    ///
+    /// Guarantees at most one replay per distinct scanout-size transition and
+    /// enforces [`RESIZE_REPLAY_COOLDOWN`] so rounded guest widths never loop.
+    pub(crate) fn on_scanout(
+        &mut self,
+        scanout_w: u32,
+        scanout_h: u32,
+        now: Instant,
+        allow_resize: bool,
+    ) -> (bool, Option<(u32, u32, u32)>) {
+        let changed = self.last_scanout_size != Some((scanout_w, scanout_h));
+        self.last_scanout_size = Some((scanout_w, scanout_h));
+
+        if !allow_resize || !changed {
+            return (changed, None);
+        }
+
+        let Some((dw, dh, scale_120)) = self.desired_viewport else {
+            return (changed, None);
+        };
+        if (scanout_w, scanout_h) == (dw, dh) {
+            self.replayed_for_scanout = None;
+            return (changed, None);
+        }
+        if self.replayed_for_scanout == Some((scanout_w, scanout_h)) {
+            return (changed, None);
+        }
+        if self
+            .last_replay_at
+            .is_some_and(|t| now.saturating_duration_since(t) < RESIZE_REPLAY_COOLDOWN)
+        {
+            return (changed, None);
+        }
+
+        self.replayed_for_scanout = Some((scanout_w, scanout_h));
+        self.last_replay_at = Some(now);
+        (changed, Some((dw, dh, scale_120)))
+    }
+
+    /// Replays a configured secondary monitor's (`Console_1`) desired viewport
+    /// when `Console_0` transitions scanout size (e.g., `viogpudo` just loaded
+    /// after UEFI boot) and `Console_1` has not yet matched its desired size.
+    pub(crate) fn on_primary_transition(&mut self, now: Instant) -> Option<(u32, u32, u32)> {
+        let (dw, dh, scale_120) = self.desired_viewport?;
+        if self.last_scanout_size == Some((dw, dh)) {
+            return None;
+        }
+        if self
+            .last_replay_at
+            .is_some_and(|t| now.saturating_duration_since(t) < RESIZE_REPLAY_COOLDOWN)
+        {
+            return None;
+        }
+        self.last_replay_at = Some(now);
+        Some((dw, dh, scale_120))
+    }
+}
 
 /// Owned read-write shared-memory mapping backed by `memfd_create` (Linux) or
 /// an unlinked temporary file (macOS/other Unix) for inline scanout & cursor
@@ -224,6 +312,7 @@ pub(crate) struct DisplaySurface {
     pub(crate) pending_height: u32,
     pub(crate) scale_120: u32,
     pub(crate) last_requested_resize: Option<(u32, u32, u32)>,
+    pub(crate) resize_replay: ResizeReplayTracker,
     pub(crate) needs_commit_on_configure: bool,
     active_buffer: Option<ActiveBuffer>,
 }
@@ -478,6 +567,7 @@ impl WaylandState {
             pending_height: self.initial_height,
             scale_120: 120,
             last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
             needs_commit_on_configure: false,
             active_buffer: None,
         });
@@ -537,6 +627,7 @@ impl WaylandState {
             pending_height: init_h,
             scale_120: 120,
             last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
             needs_commit_on_configure: needs_commit,
             active_buffer: pending_buf,
         });
@@ -813,6 +904,11 @@ impl WaylandState {
     }
 
     fn install_buffer(&mut self, console_idx: u32, buf: ActiveBuffer, width: u32, height: u32) {
+        let now = Instant::now();
+        let allow_resize = self.enable_resize || console_idx > 0;
+        let mut replays: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut primary_transitioned = false;
+
         if let Some(ds) = self.surface_mut(console_idx) {
             if let Some(old) = ds.active_buffer.replace(buf) {
                 old.destroy();
@@ -820,12 +916,53 @@ impl WaylandState {
             ds.surface_width = width;
             ds.surface_height = height;
             ds.commit_active_buffer(0, 0, width as i32, height as i32);
+            let (changed, maybe_replay) =
+                ds.resize_replay
+                    .on_scanout(width, height, now, ds.configured && allow_resize);
+            if console_idx == 0 && changed {
+                primary_transitioned = true;
+            }
+            if let Some((dw, dh, scale_120)) = maybe_replay {
+                ds.last_requested_resize = Some((dw, dh, scale_120));
+                replays.push((console_idx, dw, dh, scale_120));
+            }
         } else if console_idx == 1 && self.enable_second_screen {
             if let Some(old) = self.pending_secondary_buffer.replace(buf) {
                 old.destroy();
             }
         } else {
             buf.destroy();
+        }
+
+        // If `Console_0` transitioned scanout resolution (e.g. UEFI 640x480 ->
+        // Windows `viogpudo` desktop) while `display2` was already opened,
+        // replay `Console_1`'s desired `SetUIInfo`/`UIInfo.Apply` so Monitor 2
+        // auto-activates post-boot with zero manual close/reopen.
+        if primary_transitioned
+            && let Some(sec) = self.secondary.as_mut()
+            && sec.configured
+            && let Some((dw, dh, scale_120)) = sec.resize_replay.on_primary_transition(now)
+        {
+            sec.last_requested_resize = Some((dw, dh, scale_120));
+            replays.push((1, dw, dh, scale_120));
+        }
+
+        for (idx, rw, rh, scale_120) in replays {
+            info!(
+                target: "wayland",
+                console_idx = idx,
+                scanout_w = width,
+                scanout_h = height,
+                desired_w = rw,
+                desired_h = rh,
+                "replaying UIInfo resize after guest scanout transition"
+            );
+            self.emit_input(InputEvent::Resize {
+                console_idx: idx,
+                width: rw,
+                height: rh,
+                scale_120,
+            });
         }
     }
 
@@ -1607,13 +1744,26 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
                     ds.surface_height = ds.pending_height;
                 }
 
+                // Always remember the compositor's latest configured viewport
+                // separately from QEMU's scanout dimensions so post-boot scanout
+                // transitions can replay `UIInfo.Apply` cleanly.
+                let now = Instant::now();
+                if allow_resize {
+                    ds.resize_replay.record_desired(
+                        ds.pending_width,
+                        ds.pending_height,
+                        ds.scale_120,
+                        now,
+                    );
+                }
+
                 // Secondary consoles (`Console_1`) MUST always send initial
                 // `SetUIInfo` on first configure so QEMU `virtio-gpu` enables
                 // `pmodes[1]` and hotplugs Display 2 inside the guest.
                 let should_notify =
                     allow_resize && (resized || (console_idx > 0 && !was_configured));
                 if should_notify {
-                    let req = (ds.surface_width, ds.surface_height, ds.scale_120);
+                    let req = (ds.pending_width, ds.pending_height, ds.scale_120);
                     if ds.last_requested_resize != Some(req) {
                         ds.last_requested_resize = Some(req);
                         resize_to_emit = Some(req);
@@ -1693,7 +1843,9 @@ impl Dispatch<WpFractionalScaleV1, u32> for WaylandState {
             {
                 ds.scale_120 = scale;
                 if ds.configured && allow_resize {
-                    let req = (ds.surface_width, ds.surface_height, ds.scale_120);
+                    let req = (ds.pending_width, ds.pending_height, ds.scale_120);
+                    ds.resize_replay
+                        .record_desired(req.0, req.1, req.2, Instant::now());
                     if ds.last_requested_resize != Some(req) {
                         ds.last_requested_resize = Some(req);
                         resize_to_emit = Some(req);
@@ -1866,5 +2018,60 @@ mod tests {
         assert_eq!(&dst[0..4], &[0, 0, 0, 0]);
         assert_eq!(&dst[4..8], &[0, 0, 128, 128]);
         assert_eq!(&dst[8..12], &[0xAA, 0xBB, 0xCC, 0xFF]);
+    }
+
+    #[test]
+    fn resize_replay_tracker_replays_once_after_uefi_to_desktop_without_looping() {
+        let t0 = Instant::now();
+        let mut pri = ResizeReplayTracker::default();
+        let mut sec = ResizeReplayTracker::default();
+
+        // Browser connects during UEFI (640x480) requesting 1600x900 on primary & 1024x768 on Console_1.
+        pri.record_desired(1600, 900, 120, t0);
+        sec.record_desired(1024, 768, 120, t0);
+
+        // Within 1s cooldown (normal in-flight frame), NO redundant replay fires.
+        let (changed, replay) = pri.on_scanout(640, 480, t0 + Duration::from_millis(50), true);
+        assert!(changed);
+        assert_eq!(replay, None);
+        assert_eq!(
+            sec.on_primary_transition(t0 + Duration::from_millis(50)),
+            None
+        );
+
+        // 5s later, Windows viogpudo loads and switches Console_0 to 1280x800 -> replays BOTH!
+        let t1 = t0 + Duration::from_secs(5);
+        let (changed, replay) = pri.on_scanout(1280, 800, t1, true);
+        assert!(changed);
+        assert_eq!(replay, Some((1600, 900, 120)));
+        assert_eq!(sec.on_primary_transition(t1), Some((1024, 768, 120)));
+
+        // Repeated 1280x800 scanout (or rounded width that stays stable) NEVER loops!
+        let t2 = t1 + Duration::from_secs(2);
+        assert_eq!(pri.on_scanout(1280, 800, t2, true), (false, None));
+
+        // Guest honors 1600x900 on primary and 1024x768 on secondary -> no replay.
+        let t3 = t2 + Duration::from_secs(2);
+        assert_eq!(pri.on_scanout(1600, 900, t3, true), (true, None));
+        assert_eq!(sec.on_scanout(1024, 768, t3, true), (true, None));
+        assert_eq!(sec.on_primary_transition(t3 + Duration::from_secs(2)), None);
+
+        // In-guest reboot drops back to UEFI 640x480, then back to 1280x800 -> replays again cleanly!
+        let t4 = t3 + Duration::from_secs(5);
+        assert_eq!(
+            pri.on_scanout(640, 480, t4, true),
+            (true, Some((1600, 900, 120)))
+        );
+        let t5 = t4 + Duration::from_secs(5);
+        assert_eq!(
+            pri.on_scanout(1280, 800, t5, true),
+            (true, Some((1600, 900, 120)))
+        );
+
+        // Disabled resize (e.g. macOS vmware_vga) NEVER replays.
+        assert_eq!(
+            pri.on_scanout(1920, 1080, t5 + Duration::from_secs(5), false),
+            (true, None)
+        );
     }
 }

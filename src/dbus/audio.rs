@@ -256,6 +256,13 @@ impl PcmDropOldestQueue {
         self.notify.notify_waiters();
     }
 
+    /// Discards any buffered PCM chunks (e.g. on `AudioOutListener.Fini` during
+    /// guest reboot) without closing the queue or disturbing `pacat`'s active
+    /// PulseAudio sink prime.
+    pub fn clear(&self) {
+        self.inner.lock().unwrap().buf.clear();
+    }
+
     pub fn dropped_count(&self) -> u64 {
         self.inner.lock().unwrap().dropped
     }
@@ -474,6 +481,7 @@ pub async fn try_register_dbus_audio(
                                     debug!(member = %msg.member, "dbus audio listener event");
                                     if msg.member == "Fini" {
                                         aligner.clear();
+                                        queue.clear();
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
@@ -601,6 +609,9 @@ pub async fn try_register_dbus_audio_in(
                                     }
                                 }
                                 "Init" => {
+                                    // Reset enabled state on a fresh guest voice Init so a
+                                    // pre-reboot SetEnabled(false) can never mute post-reboot capture.
+                                    enabled = true;
                                     if let Some(fmt) = parse_audio_init_format(&msg.body) {
                                         info!(
                                             rate = fmt.rate,
@@ -1332,6 +1343,82 @@ mod tests {
         let pcm_reply = qemu_in.read_message().await.unwrap();
         let (got, _) = parse_dbus_byte_array(&pcm_reply.body, 0).unwrap();
         assert_eq!(got, &sample);
+
+        // 3. Simulate guest reboot: SetEnabled(false) -> Fini -> fresh Init -> Read MUST resume!
+        let mut disable_body = Vec::new();
+        enc_basic(&mut disable_body, &DBusVal::Uint64(1), 0);
+        enc_basic(&mut disable_body, &DBusVal::Bool(false), 0);
+        qemu_in
+            .call_raw(
+                "/org/qemu/Display1/AudioInListener",
+                "org.qemu.Display1.AudioInListener",
+                "SetEnabled",
+                "tb",
+                &disable_body,
+                None,
+            )
+            .await
+            .unwrap();
+        let _ = qemu_in.read_message().await.unwrap();
+
+        let mut fini_body = Vec::new();
+        enc_basic(&mut fini_body, &DBusVal::Uint64(1), 0);
+        qemu_in
+            .call_raw(
+                "/org/qemu/Display1/AudioInListener",
+                "org.qemu.Display1.AudioInListener",
+                "Fini",
+                "t",
+                &fini_body,
+                None,
+            )
+            .await
+            .unwrap();
+        let _ = qemu_in.read_message().await.unwrap();
+
+        let mut init_body = Vec::new();
+        for v in [
+            DBusVal::Uint64(1),
+            DBusVal::Byte(16),
+            DBusVal::Bool(true),
+            DBusVal::Bool(false),
+            DBusVal::Uint32(48_000),
+            DBusVal::Byte(2),
+            DBusVal::Uint32(4),
+            DBusVal::Uint32(192_000),
+            DBusVal::Bool(false),
+        ] {
+            enc_basic(&mut init_body, &v, 0);
+        }
+        qemu_in
+            .call_raw(
+                "/org/qemu/Display1/AudioInListener",
+                "org.qemu.Display1.AudioInListener",
+                "Init",
+                "tybbuyuub",
+                &init_body,
+                None,
+            )
+            .await
+            .unwrap();
+        let _ = qemu_in.read_message().await.unwrap();
+
+        let post_reboot = [0x11, 0x22, 0x33, 0x44];
+        ring.push(&post_reboot);
+        qemu_in
+            .call_raw(
+                "/org/qemu/Display1/AudioInListener",
+                "org.qemu.Display1.AudioInListener",
+                "Read",
+                "tt",
+                &body,
+                None,
+            )
+            .await
+            .unwrap();
+        let resumed_reply = qemu_in.read_message().await.unwrap();
+        let (got2, _) = parse_dbus_byte_array(&resumed_reply.body, 0).unwrap();
+        assert_eq!(got2, &post_reboot);
 
         let _ = stop_tx.send(true);
         audio_in_handle.abort();

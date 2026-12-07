@@ -340,6 +340,51 @@ impl QmpClient {
         self.cmd("device_del", Some(args)).await?;
         Ok(())
     }
+
+    /// Returns `true` if a named peripheral device `id` currently exists under
+    /// `/machine/peripheral`.
+    pub async fn has_peripheral_device(&self, id: &str) -> bool {
+        let mut list_args = Map::new();
+        list_args.insert(
+            "path".to_string(),
+            Value::String("/machine/peripheral".to_string()),
+        );
+        let Ok(raw) = self.cmd("qom-list", Some(list_args)).await else {
+            return false;
+        };
+        let Some(items) = raw.as_array() else {
+            return false;
+        };
+        items.iter().any(|item| {
+            item.as_object()
+                .and_then(|o| o.get("name"))
+                .and_then(Value::as_str)
+                == Some(id)
+        })
+    }
+
+    /// Unplugs `id` via `device_del` and polls `/machine/peripheral` until QEMU
+    /// finishes asynchronous PCIe/ACPI hot-unplug (or `max_wait` elapses).
+    /// Returns `Ok(true)` once the device is gone, `Ok(false)` if still pending.
+    pub async fn unplug_and_wait(&self, id: &str, max_wait: Duration) -> Result<bool, String> {
+        if let Err(err) = self.unplug_device(id).await {
+            let low = err.to_ascii_lowercase();
+            if low.contains("not found") {
+                return Ok(true);
+            }
+            return Err(err);
+        }
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if !self.has_peripheral_device(id).await {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 fn tablet_already_present(err: &str) -> bool {
@@ -881,6 +926,64 @@ mod tests {
             .await
             .unwrap();
         qmp.unplug_device("sq-pad0").await.unwrap();
+        drop(qmp);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unplug_and_wait_polls_until_async_pcie_removal_completes() {
+        let (client_end, server_end) = mock_qmp_pair().await;
+        let server = tokio::spawn(async move {
+            let mut r = BufReader::new(server_end);
+            r.get_mut().write_all(b"{\"QMP\":{}}\n").await.unwrap();
+            let mut line = String::new();
+            let mut list_calls = 0usize;
+            for _ in 0..5 {
+                line.clear();
+                let n = r.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let reply = match req["execute"].as_str().unwrap() {
+                    "qmp_capabilities" => json!({"return": {}, "id": id}),
+                    "device_del" => {
+                        if req["arguments"]["id"] == "sq-missing" {
+                            json!({"error": {"class": "DeviceNotFound", "desc": "Device 'sq-missing' not found"}, "id": id})
+                        } else {
+                            json!({"return": {}, "id": id})
+                        }
+                    }
+                    "qom-list" => {
+                        list_calls += 1;
+                        if list_calls == 1 {
+                            json!({"return": [{"name": "sq-pad0", "type": "child<virtio-input-host-pci>"}], "id": id})
+                        } else {
+                            json!({"return": [], "id": id})
+                        }
+                    }
+                    other => panic!("unexpected QMP cmd: {other}"),
+                };
+                let mut out = serde_json::to_vec(&reply).unwrap();
+                out.push(b'\n');
+                r.get_mut().write_all(&out).await.unwrap();
+            }
+        });
+
+        let qmp = QmpClient::from_stream(client_end).await.unwrap();
+        // First qom-list sees sq-pad0 still ejecting, second sees it gone -> Ok(true).
+        assert!(
+            qmp.unplug_and_wait("sq-pad0", Duration::from_secs(2))
+                .await
+                .unwrap()
+        );
+        // Missing device is treated idempotently as already removed -> Ok(true).
+        assert!(
+            qmp.unplug_and_wait("sq-missing", Duration::from_secs(1))
+                .await
+                .unwrap()
+        );
         drop(qmp);
         server.await.unwrap();
     }
