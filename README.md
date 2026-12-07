@@ -188,6 +188,35 @@ All configuration is environment-first for container deployments.
 
 ---
 
+## Benchmarks & Stock Linux Selkies Parity
+
+Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
+
+- **Sustained 60 Hz Motion FPS:** **`58.2 FPS`** on single-encode Windows 11 D-Bus (`virtio-vga` + `RAM_BACKEND=memfd`, 0 `Xvfb`/RDP) — ahead of Stock Linux Selkies 1080p (`55.2 FPS`) and **2.3×** Stock QEMU VNC (`25.2 FPS`); Windows 11 RDP (`rfx`) sustains `51.5 FPS`.
+- **Input → Video Latency (`p50`):** **`52.2 ms`** on Windows 11 D-Bus (**1.9×** faster than Stock VNC `97.7 ms`, `-13 ms` vs. RDP `65.2 ms`) and **`56.2 ms`** on macOS 14 Wayland (Stock Linux host floor: `18.5 ms`).
+- **Audio Onset (`p50`):** **`3.1 ms`** PulseAudio sink floor (`P0`) and **`126 ms`** end-to-end on Windows 11 D-Bus `hda-duplex` (**1.9×** faster than warm RDP `238.8 ms`, **3.6×** faster than cold RDP `457.7 ms`).
+- **Sidecar Memory Footprint:** **`30.5 MiB`** idle / **`51.6 MiB`** active on macOS 14 Wayland (flat across 15 reconnects, `0 Xvfb`) and **`56.0 MiB`** idle / **`76.6 MiB`** active on Windows 11 D-Bus (**2.1×** lower active RAM than `rfx` RDP `158.4 MiB`).
+- **Full Codec & Streaming Mode Parity:** **48/48** live matrix combinations verified with zero crashes across `H.264`/`H.265`/`VP8`/`VP9`/`AV1`/`JPEG`, `CRF`/`CBR`, true `4:4:4` (`I444`), `10-bit`, `Turbo`, `Paint-Overs`, `Multithreaded CPU` (`2.28×` faster encode), `FPS [8–240]`, Dual-Mode WebRTC, and all 7 Webcam Encoders.
+
+![Stock Linux Selkies vs. selkies-qemu Performance Scorecard](docs/benchmarks/05_stock_linux_vs_selkies_qemu_perf.png)
+
+![Stock Linux Selkies vs. selkies-qemu Feature and Codec Parity Heatmap](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
+
+<details>
+<summary>Detailed latency, FPS/TTFF/bandwidth, audio &amp; memory charts</summary>
+
+![Input-to-Video Latency Breakdown](docs/benchmarks/01_input_to_video_latency.png)
+
+![Sustained FPS, Time-to-First-Frame, and Bandwidth](docs/benchmarks/02_fps_ttff_bandwidth.png)
+
+![Audio Onset Latency and Jitter](docs/benchmarks/03_audio_latency_and_jitter.png)
+
+![Sidecar Resources and Frontier Roadmap](docs/benchmarks/04_resources_and_frontier_roadmap.png)
+
+</details>
+
+---
+
 ## Feature Matrix
 
 All optional guest capabilities default to **fail-closed (`0` / `none`)** so existing deployments remain locked down unless explicitly opted in.

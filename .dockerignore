@@ -4,6 +4,7 @@
 .dockerignore
 README.md
 CONTRIBUTING.md
+docs/
 examples/
 target/
 dist/
