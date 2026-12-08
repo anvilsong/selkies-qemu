@@ -2,11 +2,13 @@
 
 pub mod config;
 pub mod dbus;
+pub mod fastframe;
 pub mod gamepad;
 pub mod keymap;
 pub mod qmp;
 pub mod rdp;
 pub mod selkies;
 pub mod types;
+pub mod usbredir;
 pub mod wayland;
 pub mod x11_resize;

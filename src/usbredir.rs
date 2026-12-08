@@ -1,0 +1,3723 @@
+//! Pure-Rust host-side SPICE `usbredir` engine exposing virtual USB devices to
+//! QEMU's `usb-redir` device (`hw/usb/redirect.c`) over a Unix chardev socket.
+//!
+//! QEMU side (QEMU is the chardev *server*, `selkies-qemu` connects as the
+//! `usbredir` **usb-host** peer, reconnecting with backoff):
+//!
+//! ```text
+//! -device qemu-xhci,id=xhci
+//! -chardev socket,id=usbredir0,path=/run/sq/usbredir0.sock,server=on,wait=off
+//! -device usb-redir,chardev=usbredir0,bus=xhci.0
+//! ```
+//!
+//! # Wire protocol (`usbredirproto.h`, protocol version 0.7+)
+//!
+//! Every packet starts with a little-endian `usb_redir_header`:
+//! `type: u32, length: u32, id: u32|u64`. The `id` is 32-bit (12-byte header)
+//! until **both** peers advertised `usb_redir_cap_64bits_ids` in their `hello`,
+//! after which every packet uses the 16-byte header. `hello` itself is therefore
+//! always sent and parsed with the 12-byte header; its payload is
+//! `version: [u8; 64]` followed by `caps: [u32; USB_REDIR_CAPS_SIZE = 1]` (68
+//! bytes).
+//!
+//! Capability bit positions (verified against `usbredirproto.h`, whose enum
+//! starts with `usb_redir_cap_bulk_streams = 0`): `connect_device_version` = 1,
+//! `filter` = 2, `device_disconnect_ack` = 3, `ep_info_max_packet_size` = 4,
+//! `64bits_ids` = 5, `32bits_bulk_length` = 6. QEMU's xHCI attach path
+//! (`usbredir_do_attach`) rejects a host lacking bits 4, 5 and 6, so all three
+//! are advertised.
+//!
+//! After `hello`, the host announces the device with `interface_info`,
+//! `ep_info` (with per-endpoint `max_packet_size`) and `device_connect` (with
+//! `device_version_bcd`), mirroring `usbredirhost`. QEMU then forwards guest
+//! control transfers as `control_packet`s, interrupt IN polling as
+//! `start_interrupt_receiving`, interrupt OUT as `interrupt_packet`s and bulk
+//! IN reads as data-less `bulk_packet` requests that the host completes later.
+//!
+//! # Devices ([`UsbRedirDevice`])
+//!
+//! * `gamepad` — Sony DualShock 4 v2 (`054C:09CC`, full speed, single HID
+//!   interface, EP `0x84` IN / `0x03` OUT, 64-byte input report `0x01`,
+//!   32-byte output report `0x05`, feature reports `0x02`/`0x12`/`0x81`/`0xA3`).
+//!   The real pad also exposes USB-audio interfaces; they are omitted (Linux
+//!   `hid-playstation`, SDL/Steam and macOS `GCController` only use the HID
+//!   interface).
+//! * `mouse` — boot-compatible 5-button relative mouse (`1D6B:0106`) with
+//!   16-bit signed `X`/`Y`, vertical wheel and horizontal AC Pan.
+//! * `webcam` — UVC 1.1 MJPEG camera (`1D6B:0107`, high speed, bulk streaming
+//!   EP `0x81`, `640x480` and `1280x720` @ 30 fps).
+//! * `all` — high-speed composite (`1D6B:0108`): mouse (interface 0), a
+//!   DS4-layout HID gamepad (interface 1) and the UVC camera (interfaces 2-3
+//!   behind an IAD). Because the composite cannot carry Sony's VID/PID, the
+//!   guest binds the gamepad with its generic HID driver; use dedicated
+//!   per-socket devices (`USBREDIR_SOCKET=gamepad=/a.sock,mouse=/b.sock`) when
+//!   native DS4 identification matters.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tracing::{debug, info, warn};
+
+use crate::config::{Config, UsbRedirDevice};
+use crate::gamepad::{
+    ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_A, BTN_B, BTN_MODE,
+    BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR, BTN_TL, BTN_TR, BTN_X, BTN_Y, EV_ABS, EV_KEY,
+    EV_SYN, INPUT_EVENT_64_SIZE, INTERPOSER_CONFIG_SIZE, SYN_REPORT, evdev_socket_path,
+    parse_evdev_event_64,
+};
+
+// ---------------------------------------------------------------------------
+// Protocol constants (`usbredirproto.h`)
+// ---------------------------------------------------------------------------
+
+/// Version string advertised in our `hello` packet.
+pub const USBREDIR_VERSION_STRING: &str =
+    concat!("selkies-qemu usbredir-host ", env!("CARGO_PKG_VERSION"));
+
+pub const PKT_HELLO: u32 = 0;
+pub const PKT_DEVICE_CONNECT: u32 = 1;
+pub const PKT_DEVICE_DISCONNECT: u32 = 2;
+pub const PKT_RESET: u32 = 3;
+pub const PKT_INTERFACE_INFO: u32 = 4;
+pub const PKT_EP_INFO: u32 = 5;
+pub const PKT_SET_CONFIGURATION: u32 = 6;
+pub const PKT_GET_CONFIGURATION: u32 = 7;
+pub const PKT_CONFIGURATION_STATUS: u32 = 8;
+pub const PKT_SET_ALT_SETTING: u32 = 9;
+pub const PKT_GET_ALT_SETTING: u32 = 10;
+pub const PKT_ALT_SETTING_STATUS: u32 = 11;
+pub const PKT_START_ISO_STREAM: u32 = 12;
+pub const PKT_STOP_ISO_STREAM: u32 = 13;
+pub const PKT_ISO_STREAM_STATUS: u32 = 14;
+pub const PKT_START_INTERRUPT_RECEIVING: u32 = 15;
+pub const PKT_STOP_INTERRUPT_RECEIVING: u32 = 16;
+pub const PKT_INTERRUPT_RECEIVING_STATUS: u32 = 17;
+pub const PKT_ALLOC_BULK_STREAMS: u32 = 18;
+pub const PKT_FREE_BULK_STREAMS: u32 = 19;
+pub const PKT_BULK_STREAMS_STATUS: u32 = 20;
+pub const PKT_CANCEL_DATA_PACKET: u32 = 21;
+pub const PKT_FILTER_REJECT: u32 = 22;
+pub const PKT_FILTER_FILTER: u32 = 23;
+pub const PKT_DEVICE_DISCONNECT_ACK: u32 = 24;
+pub const PKT_START_BULK_RECEIVING: u32 = 25;
+pub const PKT_STOP_BULK_RECEIVING: u32 = 26;
+pub const PKT_BULK_RECEIVING_STATUS: u32 = 27;
+pub const PKT_CONTROL_PACKET: u32 = 100;
+pub const PKT_BULK_PACKET: u32 = 101;
+pub const PKT_ISO_PACKET: u32 = 102;
+pub const PKT_INTERRUPT_PACKET: u32 = 103;
+pub const PKT_BUFFERED_BULK_PACKET: u32 = 104;
+
+pub const CAP_BULK_STREAMS: u32 = 0;
+pub const CAP_CONNECT_DEVICE_VERSION: u32 = 1;
+pub const CAP_FILTER: u32 = 2;
+pub const CAP_DEVICE_DISCONNECT_ACK: u32 = 3;
+pub const CAP_EP_INFO_MAX_PACKET_SIZE: u32 = 4;
+pub const CAP_64BITS_IDS: u32 = 5;
+pub const CAP_32BITS_BULK_LENGTH: u32 = 6;
+pub const CAP_BULK_RECEIVING: u32 = 7;
+
+/// Capabilities advertised by our usb-host `hello` (bits 1..=6 = `0x7E`).
+pub const HOST_CAPS: u32 = (1 << CAP_CONNECT_DEVICE_VERSION)
+    | (1 << CAP_FILTER)
+    | (1 << CAP_DEVICE_DISCONNECT_ACK)
+    | (1 << CAP_EP_INFO_MAX_PACKET_SIZE)
+    | (1 << CAP_64BITS_IDS)
+    | (1 << CAP_32BITS_BULK_LENGTH);
+
+pub const STATUS_SUCCESS: u8 = 0;
+pub const STATUS_CANCELLED: u8 = 1;
+pub const STATUS_INVAL: u8 = 2;
+pub const STATUS_IOERROR: u8 = 3;
+pub const STATUS_STALL: u8 = 4;
+pub const STATUS_TIMEOUT: u8 = 5;
+pub const STATUS_BABBLE: u8 = 6;
+
+pub const EP_TYPE_CONTROL: u8 = 0;
+pub const EP_TYPE_ISO: u8 = 1;
+pub const EP_TYPE_BULK: u8 = 2;
+pub const EP_TYPE_INTERRUPT: u8 = 3;
+pub const EP_TYPE_INVALID: u8 = 255;
+
+pub const SPEED_LOW: u8 = 0;
+pub const SPEED_FULL: u8 = 1;
+pub const SPEED_HIGH: u8 = 2;
+pub const SPEED_SUPER: u8 = 3;
+
+/// `usb_redir_header` length before `64bits_ids` is negotiated (and for `hello`).
+pub const HEADER_LEN_32BIT_IDS: usize = 12;
+/// `usb_redir_header` length once both peers advertise `64bits_ids`.
+pub const HEADER_LEN_64BIT_IDS: usize = 16;
+/// `usb_redir_hello_header.version` length.
+pub const HELLO_VERSION_LEN: usize = 64;
+/// `hello` payload: `version[64]` + `caps[1]`.
+pub const HELLO_PAYLOAD_LEN: usize = HELLO_VERSION_LEN + 4;
+/// `usb_redir_interface_info_header` length.
+pub const INTERFACE_INFO_LEN: usize = 4 + 4 * 32;
+/// `usb_redir_ep_info_header` length with `max_packet_size` (no bulk streams).
+pub const EP_INFO_LEN: usize = 3 * 32 + 2 * 32;
+/// `usb_redir_ep_info_header` length without `max_packet_size`.
+pub const EP_INFO_LEN_NO_MAX_PKTSZ: usize = 3 * 32;
+/// `usb_redir_control_packet_header` length.
+pub const CONTROL_HEADER_LEN: usize = 10;
+
+const MAX_PACKET_PAYLOAD: usize = 16 << 20;
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCONNECT_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Maps a USB endpoint address to `usbredir`'s 32-entry endpoint index
+/// (`EP2I`: OUT `0x00..0x0F` -> `0..15`, IN `0x80..0x8F` -> `16..31`).
+pub fn ep_to_index(ep: u8) -> usize {
+    usize::from(((ep & 0x80) >> 3) | (ep & 0x0f))
+}
+
+// ---------------------------------------------------------------------------
+// Packet framing
+// ---------------------------------------------------------------------------
+
+/// Capabilities negotiated with the peer's `hello`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Negotiated {
+    /// Peer capability word (`0` until the peer's `hello` arrives).
+    pub peer_caps: u32,
+}
+
+impl Negotiated {
+    /// Returns `true` when both we and the peer advertise `cap`.
+    pub fn both(self, cap: u32) -> bool {
+        HOST_CAPS & (1 << cap) != 0 && self.peer_caps & (1 << cap) != 0
+    }
+
+    /// Returns `true` once 16-byte headers with 64-bit ids are in effect.
+    pub fn ids64(self) -> bool {
+        self.both(CAP_64BITS_IDS)
+    }
+
+    /// Returns the active `usb_redir_header` length.
+    pub fn header_len(self) -> usize {
+        if self.ids64() {
+            HEADER_LEN_64BIT_IDS
+        } else {
+            HEADER_LEN_32BIT_IDS
+        }
+    }
+
+    /// `usb_redir_device_connect_header` length (`device_version_bcd` optional).
+    pub fn device_connect_len(self) -> usize {
+        if self.both(CAP_CONNECT_DEVICE_VERSION) {
+            10
+        } else {
+            8
+        }
+    }
+
+    /// `usb_redir_ep_info_header` length.
+    pub fn ep_info_len(self) -> usize {
+        if self.both(CAP_EP_INFO_MAX_PACKET_SIZE) {
+            EP_INFO_LEN
+        } else {
+            EP_INFO_LEN_NO_MAX_PKTSZ
+        }
+    }
+
+    /// `usb_redir_bulk_packet_header` length (`length_high` optional).
+    pub fn bulk_header_len(self) -> usize {
+        if self.both(CAP_32BITS_BULK_LENGTH) {
+            10
+        } else {
+            8
+        }
+    }
+}
+
+/// Appends a little-endian `usb_redir_header` (12 or 16 bytes) to `out`.
+pub fn encode_header(out: &mut Vec<u8>, ptype: u32, length: u32, id: u64, ids64: bool) {
+    out.extend_from_slice(&ptype.to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
+    if ids64 {
+        out.extend_from_slice(&id.to_le_bytes());
+    } else {
+        out.extend_from_slice(&(id as u32).to_le_bytes());
+    }
+}
+
+/// Encodes a complete packet (`header` + `payload`).
+pub fn encode_packet(ptype: u32, id: u64, payload: &[u8], ids64: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN_64BIT_IDS + payload.len());
+    encode_header(&mut out, ptype, payload.len() as u32, id, ids64);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decodes `(type, length, id)` from the start of `buf`, or `None` if short.
+pub fn decode_header(buf: &[u8], ids64: bool) -> Option<(u32, u32, u64)> {
+    let need = if ids64 {
+        HEADER_LEN_64BIT_IDS
+    } else {
+        HEADER_LEN_32BIT_IDS
+    };
+    if buf.len() < need {
+        return None;
+    }
+    let ptype = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let length = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let id = if ids64 {
+        u64::from_le_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ])
+    } else {
+        u64::from(u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]))
+    };
+    Some((ptype, length, id))
+}
+
+/// Encodes our `hello` packet (always with the 12-byte 32-bit-id header).
+pub fn encode_hello(version: &str, caps: u32) -> Vec<u8> {
+    let mut payload = [0u8; HELLO_PAYLOAD_LEN];
+    let v = version.as_bytes();
+    let n = v.len().min(HELLO_VERSION_LEN - 1);
+    payload[..n].copy_from_slice(&v[..n]);
+    payload[HELLO_VERSION_LEN..].copy_from_slice(&caps.to_le_bytes());
+    encode_packet(PKT_HELLO, 0, &payload, false)
+}
+
+/// Parses a `hello` payload into `(version, caps[0])`.
+pub fn parse_hello(payload: &[u8]) -> Option<(String, u32)> {
+    if payload.len() < HELLO_VERSION_LEN {
+        return None;
+    }
+    let raw = &payload[..HELLO_VERSION_LEN];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let version = String::from_utf8_lossy(&raw[..end]).into_owned();
+    let caps = payload
+        .get(HELLO_VERSION_LEN..HELLO_VERSION_LEN + 4)
+        .map_or(0, |c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    Some((version, caps))
+}
+
+fn le16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn le32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Outgoing packet accumulator bound to the negotiated header format.
+#[derive(Debug, Default)]
+struct Wire {
+    buf: Vec<u8>,
+    neg: Negotiated,
+}
+
+impl Wire {
+    fn packet(&mut self, ptype: u32, id: u64, hdr: &[u8], data: &[u8]) {
+        encode_header(
+            &mut self.buf,
+            ptype,
+            (hdr.len() + data.len()) as u32,
+            id,
+            self.neg.ids64(),
+        );
+        self.buf.extend_from_slice(hdr);
+        self.buf.extend_from_slice(data);
+    }
+
+    fn interrupt(&mut self, id: u64, ep: u8, status: u8, length: u16, data: &[u8]) {
+        let l = length.to_le_bytes();
+        self.packet(PKT_INTERRUPT_PACKET, id, &[ep, status, l[0], l[1]], data);
+    }
+
+    fn bulk(&mut self, id: u64, ep: u8, status: u8, length: u32, data: &[u8]) {
+        let lo = (length as u16).to_le_bytes();
+        let hi = ((length >> 16) as u16).to_le_bytes();
+        let hdr = [ep, status, lo[0], lo[1], 0, 0, 0, 0, hi[0], hi[1]];
+        let n = self.neg.bulk_header_len();
+        self.packet(PKT_BULK_PACKET, id, &hdr[..n], data);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device descriptors
+// ---------------------------------------------------------------------------
+
+pub const DS4_VENDOR_ID: u16 = 0x054C;
+pub const DS4_PRODUCT_ID: u16 = 0x09CC;
+pub const SELKIES_USB_VENDOR_ID: u16 = 0x1D6B;
+pub const MOUSE_PRODUCT_ID: u16 = 0x0106;
+pub const WEBCAM_PRODUCT_ID: u16 = 0x0107;
+pub const COMPOSITE_PRODUCT_ID: u16 = 0x0108;
+
+const DT_DEVICE: u8 = 0x01;
+const DT_CONFIG: u8 = 0x02;
+const DT_STRING: u8 = 0x03;
+const DT_INTERFACE: u8 = 0x04;
+const DT_ENDPOINT: u8 = 0x05;
+const DT_IAD: u8 = 0x0B;
+const DT_HID: u8 = 0x21;
+const DT_HID_REPORT: u8 = 0x22;
+const CS_INTERFACE: u8 = 0x24;
+
+/// DualShock 4 v2 HID report descriptor: input `0x01` (63 B payload), output
+/// `0x05` (31 B), and the DS4 feature reports queried by guest drivers.
+pub const DS4_REPORT_DESCRIPTOR: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x05, // Usage (Game Pad)
+    0xA1, 0x01, // Collection (Application)
+    0x85, 0x01, //   Report ID (1)
+    0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, // X, Y, Z, Rz
+    0x15, 0x00, 0x26, 0xFF, 0x00, // Logical 0..255
+    0x75, 0x08, 0x95, 0x04, 0x81, 0x02, // 4 x 8-bit Input (Data,Var,Abs)
+    0x09, 0x39, // Usage (Hat switch)
+    0x15, 0x00, 0x25, 0x07, 0x35, 0x00, 0x46, 0x3B, 0x01, 0x65, 0x14, // 0..7, 0..315 deg
+    0x75, 0x04, 0x95, 0x01, 0x81, 0x42, // 4-bit Input (Null state)
+    0x65, 0x00, // Unit (None)
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x0E, // Buttons 1..14
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x0E, 0x81, 0x02, //
+    0x06, 0x00, 0xFF, 0x09, 0x20, // Vendor counter
+    0x75, 0x06, 0x95, 0x01, 0x15, 0x00, 0x25, 0x7F, 0x81, 0x02, //
+    0x05, 0x01, 0x09, 0x33, 0x09, 0x34, // Rx, Ry (L2/R2)
+    0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02, //
+    0x06, 0x00, 0xFF, 0x09, 0x21, 0x95, 0x36, 0x81, 0x02, // 54 B vendor (IMU/touch)
+    0x85, 0x05, 0x09, 0x22, 0x95, 0x1F, 0x91, 0x02, // Output 0x05 (31 B)
+    0x85, 0x04, 0x09, 0x23, 0x95, 0x24, 0xB1, 0x02, // Feature 0x04 (36 B)
+    0x85, 0x02, 0x09, 0x24, 0x95, 0x24, 0xB1, 0x02, // Feature 0x02 (36 B)
+    0x85, 0x08, 0x09, 0x25, 0x95, 0x03, 0xB1, 0x02, // Feature 0x08
+    0x85, 0x10, 0x09, 0x26, 0x95, 0x04, 0xB1, 0x02, // Feature 0x10
+    0x85, 0x11, 0x09, 0x27, 0x95, 0x02, 0xB1, 0x02, // Feature 0x11
+    0x85, 0x12, 0x06, 0x02, 0xFF, 0x09, 0x21, 0x95, 0x0F, 0xB1, 0x02, // Feature 0x12 (15 B)
+    0x85, 0x13, 0x09, 0x22, 0x95, 0x16, 0xB1, 0x02, // Feature 0x13
+    0x85, 0x14, 0x06, 0x05, 0xFF, 0x09, 0x20, 0x95, 0x10, 0xB1, 0x02, // Feature 0x14
+    0x85, 0x15, 0x09, 0x21, 0x95, 0x2C, 0xB1, 0x02, // Feature 0x15
+    0x06, 0x80, 0xFF, // Usage Page (Vendor 0xFF80)
+    0x85, 0x80, 0x09, 0x20, 0x95, 0x06, 0xB1, 0x02, // Feature 0x80
+    0x85, 0x81, 0x09, 0x21, 0x95, 0x06, 0xB1, 0x02, // Feature 0x81 (MAC)
+    0x85, 0xA3, 0x09, 0x25, 0x95, 0x30, 0xB1, 0x02, // Feature 0xA3 (48 B)
+    0xC0, // End Collection
+];
+
+/// `(report_id, total_len_including_id)` for every declared DS4 feature report.
+const DS4_FEATURE_REPORTS: &[(u8, usize)] = &[
+    (0x02, 37),
+    (0x04, 37),
+    (0x08, 4),
+    (0x10, 5),
+    (0x11, 3),
+    (0x12, 16),
+    (0x13, 23),
+    (0x14, 17),
+    (0x15, 45),
+    (0x80, 7),
+    (0x81, 7),
+    (0xA3, 49),
+];
+
+/// Locally administered MAC reported by the virtual DS4 (`02:53:4B:00:00:01`).
+const DS4_MAC: [u8; 6] = [0x02, 0x53, 0x4B, 0x00, 0x00, 0x01];
+
+/// 5-button, 16-bit relative mouse with wheel + AC Pan (7-byte report, no ID).
+pub const MOUSE_REPORT_DESCRIPTOR: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x02, // Usage (Mouse)
+    0xA1, 0x01, // Collection (Application)
+    0x09, 0x01, //   Usage (Pointer)
+    0xA1, 0x00, //   Collection (Physical)
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, // Buttons 1..5
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, //
+    0x95, 0x01, 0x75, 0x03, 0x81, 0x03, // 3-bit padding
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, // X, Y
+    0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, // Logical -32767..32767
+    0x75, 0x10, 0x95, 0x02, 0x81, 0x06, // 2 x 16-bit Input (Data,Var,Rel)
+    0x09, 0x38, // Usage (Wheel)
+    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, //
+    0x05, 0x0C, 0x0A, 0x38, 0x02, // Usage Page (Consumer), Usage (AC Pan)
+    0x95, 0x01, 0x81, 0x06, //
+    0xC0, //   End Collection
+    0xC0, // End Collection
+];
+
+/// Length of a report-protocol mouse input report.
+pub const MOUSE_REPORT_LEN: usize = 7;
+
+/// UVC frame sizes exposed by the webcam (`bFrameIndex` = position + 1).
+pub const UVC_FRAME_SIZES: [(u16, u16); 2] = [(640, 480), (1280, 720)];
+/// 30 fps in 100 ns units.
+pub const UVC_FRAME_INTERVAL: u32 = 333_333;
+/// `dwMaxPayloadTransferSize` offered for bulk streaming.
+pub const UVC_MAX_PAYLOAD_TRANSFER: u32 = 16 * 1024;
+const UVC_CLOCK_HZ: u32 = 48_000_000;
+const UVC_BULK_MAX_PACKET: u16 = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Func {
+    Ds4 {
+        iface: u8,
+        ep_in: u8,
+        ep_out: u8,
+    },
+    Mouse {
+        iface: u8,
+        ep_in: u8,
+    },
+    Uvc {
+        vc_iface: u8,
+        vs_iface: u8,
+        ep_in: u8,
+    },
+}
+
+/// One `interface_info` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterfaceInfo {
+    pub number: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+}
+
+/// One non-control `ep_info` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointInfo {
+    pub address: u8,
+    pub ep_type: u8,
+    pub interval: u8,
+    pub max_packet_size: u16,
+    pub interface: u8,
+}
+
+/// Complete static description of one virtual USB device.
+#[derive(Debug, Clone)]
+pub struct DeviceModel {
+    pub kind: UsbRedirDevice,
+    pub speed: u8,
+    pub device_descriptor: Vec<u8>,
+    pub config_descriptor: Vec<u8>,
+    /// String descriptors `1..=strings.len()` (index 0 is the LANGID table).
+    pub strings: Vec<&'static str>,
+    pub interfaces: Vec<InterfaceInfo>,
+    pub endpoints: Vec<EndpointInfo>,
+    funcs: Vec<Func>,
+}
+
+fn hid_class_descriptor(report_len: usize) -> [u8; 9] {
+    let l = (report_len as u16).to_le_bytes();
+    [9, DT_HID, 0x11, 0x01, 0x00, 0x01, DT_HID_REPORT, l[0], l[1]]
+}
+
+impl DeviceModel {
+    /// Builds the model for `kind`.
+    pub fn for_device(kind: UsbRedirDevice) -> Self {
+        match kind {
+            UsbRedirDevice::Gamepad => Self::build(
+                kind,
+                SPEED_FULL,
+                DS4_VENDOR_ID,
+                DS4_PRODUCT_ID,
+                vec![
+                    "Sony Interactive Entertainment",
+                    "Wireless Controller",
+                    "selkies-ds4-0001",
+                ],
+                vec![Func::Ds4 {
+                    iface: 0,
+                    ep_in: 0x84,
+                    ep_out: 0x03,
+                }],
+            ),
+            UsbRedirDevice::Mouse => Self::build(
+                kind,
+                SPEED_FULL,
+                SELKIES_USB_VENDOR_ID,
+                MOUSE_PRODUCT_ID,
+                vec!["Selkies", "Selkies USB Relative Mouse", "SQ-MOUSE-0001"],
+                vec![Func::Mouse {
+                    iface: 0,
+                    ep_in: 0x81,
+                }],
+            ),
+            UsbRedirDevice::Webcam => Self::build(
+                kind,
+                SPEED_HIGH,
+                SELKIES_USB_VENDOR_ID,
+                WEBCAM_PRODUCT_ID,
+                vec!["Selkies", "Selkies UVC Webcam", "SQ-UVC-0001"],
+                vec![Func::Uvc {
+                    vc_iface: 0,
+                    vs_iface: 1,
+                    ep_in: 0x81,
+                }],
+            ),
+            UsbRedirDevice::All => Self::build(
+                kind,
+                SPEED_HIGH,
+                SELKIES_USB_VENDOR_ID,
+                COMPOSITE_PRODUCT_ID,
+                vec!["Selkies", "Selkies USB Composite", "SQ-COMBO-0001"],
+                vec![
+                    Func::Mouse {
+                        iface: 0,
+                        ep_in: 0x81,
+                    },
+                    Func::Ds4 {
+                        iface: 1,
+                        ep_in: 0x82,
+                        ep_out: 0x02,
+                    },
+                    Func::Uvc {
+                        vc_iface: 2,
+                        vs_iface: 3,
+                        ep_in: 0x83,
+                    },
+                ],
+            ),
+        }
+    }
+
+    fn build(
+        kind: UsbRedirDevice,
+        speed: u8,
+        vid: u16,
+        pid: u16,
+        strings: Vec<&'static str>,
+        funcs: Vec<Func>,
+    ) -> Self {
+        let high = speed == SPEED_HIGH;
+        let has_iad = funcs.iter().any(|f| matches!(f, Func::Uvc { .. }));
+        let mut cfg = vec![9, DT_CONFIG, 0, 0, 0, 1, 0, 0x80, 0xFA];
+        let mut interfaces = Vec::new();
+        let mut endpoints = Vec::new();
+
+        let mut ep = |cfg: &mut Vec<u8>, iface: u8, addr: u8, ep_type: u8, mps: u16, ival: u8| {
+            let m = mps.to_le_bytes();
+            cfg.extend_from_slice(&[7, DT_ENDPOINT, addr, ep_type, m[0], m[1], ival]);
+            endpoints.push(EndpointInfo {
+                address: addr,
+                ep_type,
+                interval: ival,
+                max_packet_size: mps,
+                interface: iface,
+            });
+        };
+
+        for f in &funcs {
+            match *f {
+                Func::Ds4 {
+                    iface,
+                    ep_in,
+                    ep_out,
+                } => {
+                    // Full speed: 5 ms (genuine DS4). High speed: 2^(6-1) uframes = 4 ms.
+                    let ival = if high { 6 } else { 5 };
+                    cfg.extend_from_slice(&[9, DT_INTERFACE, iface, 0, 2, 0x03, 0x00, 0x00, 0]);
+                    cfg.extend_from_slice(&hid_class_descriptor(DS4_REPORT_DESCRIPTOR.len()));
+                    ep(&mut cfg, iface, ep_in, EP_TYPE_INTERRUPT, 64, ival);
+                    ep(&mut cfg, iface, ep_out, EP_TYPE_INTERRUPT, 64, ival);
+                    interfaces.push(InterfaceInfo {
+                        number: iface,
+                        class: 0x03,
+                        subclass: 0,
+                        protocol: 0,
+                    });
+                }
+                Func::Mouse { iface, ep_in } => {
+                    // 1 ms polling at either speed (HS: 2^(4-1) uframes).
+                    let ival = if high { 4 } else { 1 };
+                    cfg.extend_from_slice(&[9, DT_INTERFACE, iface, 0, 1, 0x03, 0x01, 0x02, 0]);
+                    cfg.extend_from_slice(&hid_class_descriptor(MOUSE_REPORT_DESCRIPTOR.len()));
+                    ep(&mut cfg, iface, ep_in, EP_TYPE_INTERRUPT, 8, ival);
+                    interfaces.push(InterfaceInfo {
+                        number: iface,
+                        class: 0x03,
+                        subclass: 0x01,
+                        protocol: 0x02,
+                    });
+                }
+                Func::Uvc {
+                    vc_iface,
+                    vs_iface,
+                    ep_in,
+                } => {
+                    push_uvc_descriptors(&mut cfg, vc_iface, vs_iface, ep_in);
+                    ep(
+                        &mut cfg,
+                        vs_iface,
+                        ep_in,
+                        EP_TYPE_BULK,
+                        UVC_BULK_MAX_PACKET,
+                        0,
+                    );
+                    interfaces.push(InterfaceInfo {
+                        number: vc_iface,
+                        class: 0x0E,
+                        subclass: 0x01,
+                        protocol: 0,
+                    });
+                    interfaces.push(InterfaceInfo {
+                        number: vs_iface,
+                        class: 0x0E,
+                        subclass: 0x02,
+                        protocol: 0,
+                    });
+                }
+            }
+        }
+        let total = (cfg.len() as u16).to_le_bytes();
+        cfg[2] = total[0];
+        cfg[3] = total[1];
+        cfg[4] = interfaces.len() as u8;
+
+        let (class, subclass, protocol) = if has_iad {
+            (0xEF, 0x02, 0x01)
+        } else {
+            (0, 0, 0)
+        };
+        let v = vid.to_le_bytes();
+        let p = pid.to_le_bytes();
+        let device_descriptor = vec![
+            18, DT_DEVICE, 0x00, 0x02, // bcdUSB 2.00
+            class, subclass, protocol, 64, // bMaxPacketSize0
+            v[0], v[1], p[0], p[1], 0x00, 0x01, // bcdDevice 1.00
+            1, 2, 3, 1,
+        ];
+        Self {
+            kind,
+            speed,
+            device_descriptor,
+            config_descriptor: cfg,
+            strings,
+            interfaces,
+            endpoints,
+            funcs,
+        }
+    }
+
+    pub fn vendor_id(&self) -> u16 {
+        le16(&self.device_descriptor, 8)
+    }
+
+    pub fn product_id(&self) -> u16 {
+        le16(&self.device_descriptor, 10)
+    }
+
+    /// Returns string descriptor `index` (0 = LANGID `0x0409`).
+    pub fn string_descriptor(&self, index: u8) -> Option<Vec<u8>> {
+        if index == 0 {
+            return Some(vec![4, DT_STRING, 0x09, 0x04]);
+        }
+        let s = self.strings.get(usize::from(index) - 1)?;
+        let mut out = vec![0, DT_STRING];
+        for u in s.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out[0] = out.len() as u8;
+        Some(out)
+    }
+
+    fn func_for_iface(&self, iface: u8) -> Option<Func> {
+        self.funcs.iter().copied().find(|f| match *f {
+            Func::Ds4 { iface: i, .. } | Func::Mouse { iface: i, .. } => i == iface,
+            Func::Uvc {
+                vc_iface, vs_iface, ..
+            } => vc_iface == iface || vs_iface == iface,
+        })
+    }
+
+    fn hid_report_descriptor(&self, iface: u8) -> Option<&'static [u8]> {
+        match self.func_for_iface(iface)? {
+            Func::Ds4 { .. } => Some(DS4_REPORT_DESCRIPTOR),
+            Func::Mouse { .. } => Some(MOUSE_REPORT_DESCRIPTOR),
+            Func::Uvc { .. } => None,
+        }
+    }
+
+    fn has_interface(&self, iface: u8) -> bool {
+        self.interfaces.iter().any(|i| i.number == iface)
+    }
+
+    fn endpoint(&self, addr: u8) -> Option<EndpointInfo> {
+        self.endpoints.iter().copied().find(|e| e.address == addr)
+    }
+
+    /// Minimum spacing between interrupt reports matching the endpoint's
+    /// polling interval (full speed: ms; high speed: `2^(b-1)` x 125 us).
+    fn poll_interval(&self, ep: u8) -> Duration {
+        let ival = self.endpoint(ep).map_or(1, |e| e.interval.max(1));
+        if self.speed == SPEED_HIGH {
+            Duration::from_micros(125u64 << (ival.min(16) - 1))
+        } else {
+            Duration::from_millis(u64::from(ival))
+        }
+    }
+
+    /// Encodes the `interface_info` packet payload.
+    pub fn interface_info_payload(&self) -> Vec<u8> {
+        let mut out = vec![0u8; INTERFACE_INFO_LEN];
+        out[..4].copy_from_slice(&(self.interfaces.len() as u32).to_le_bytes());
+        for (i, intf) in self.interfaces.iter().enumerate().take(32) {
+            out[4 + i] = intf.number;
+            out[36 + i] = intf.class;
+            out[68 + i] = intf.subclass;
+            out[100 + i] = intf.protocol;
+        }
+        out
+    }
+
+    /// Encodes the `ep_info` packet payload (`len` = 96 or 160 bytes).
+    pub fn ep_info_payload(&self, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; EP_INFO_LEN];
+        out[..32].fill(EP_TYPE_INVALID);
+        for idx in [0usize, 16] {
+            out[idx] = EP_TYPE_CONTROL;
+            out[96 + idx * 2..98 + idx * 2].copy_from_slice(&64u16.to_le_bytes());
+        }
+        for e in &self.endpoints {
+            let i = ep_to_index(e.address);
+            out[i] = e.ep_type;
+            out[32 + i] = e.interval;
+            out[64 + i] = e.interface;
+            out[96 + i * 2..98 + i * 2].copy_from_slice(&e.max_packet_size.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// Encodes the `device_connect` payload (`len` = 8 or 10 bytes).
+    pub fn device_connect_payload(&self, len: usize) -> Vec<u8> {
+        let d = &self.device_descriptor;
+        let mut out = vec![
+            self.speed, d[4], d[5], d[6], d[8], d[9], d[10], d[11], d[12], d[13],
+        ];
+        out.truncate(len);
+        out
+    }
+}
+
+fn push_uvc_descriptors(cfg: &mut Vec<u8>, vc: u8, vs: u8, ep: u8) {
+    // Interface Association: Video Interface Collection.
+    cfg.extend_from_slice(&[8, DT_IAD, vc, 2, 0x0E, 0x03, 0x00, 2]);
+    // Standard VideoControl interface.
+    cfg.extend_from_slice(&[9, DT_INTERFACE, vc, 0, 0, 0x0E, 0x01, 0x00, 2]);
+    // Class-specific VC header (UVC 1.10) covering CT + PU + OT.
+    let vc_total = (13u16 + 18 + 11 + 9).to_le_bytes();
+    cfg.extend_from_slice(&[13, CS_INTERFACE, 0x01, 0x10, 0x01, vc_total[0], vc_total[1]]);
+    cfg.extend_from_slice(&UVC_CLOCK_HZ.to_le_bytes());
+    cfg.extend_from_slice(&[1, vs]);
+    // Input Terminal: camera (ITT_CAMERA 0x0201), no controls.
+    cfg.extend_from_slice(&[
+        18,
+        CS_INTERFACE,
+        0x02,
+        1,
+        0x01,
+        0x02,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        3,
+        0,
+        0,
+        0,
+    ]);
+    // Processing Unit 2 (source 1), no controls.
+    cfg.extend_from_slice(&[11, CS_INTERFACE, 0x05, 2, 1, 0, 0, 2, 0, 0, 0]);
+    // Output Terminal 3: USB streaming (TT_STREAMING 0x0101), source 2.
+    cfg.extend_from_slice(&[9, CS_INTERFACE, 0x03, 3, 0x01, 0x01, 0, 2, 0]);
+    // Standard VideoStreaming interface (alt 0, one bulk endpoint).
+    cfg.extend_from_slice(&[9, DT_INTERFACE, vs, 0, 1, 0x0E, 0x02, 0x00, 0]);
+    // VS input header: 1 format, terminal link 3.
+    let n_frames = UVC_FRAME_SIZES.len() as u16;
+    let vs_total = (14u16 + 11 + 30 * n_frames + 6).to_le_bytes();
+    cfg.extend_from_slice(&[
+        14,
+        CS_INTERFACE,
+        0x01,
+        1,
+        vs_total[0],
+        vs_total[1],
+        ep,
+        0,
+        3,
+        0,
+        0,
+        0,
+        1,
+        0,
+    ]);
+    // MJPEG format: index 1, N frames, fixed-size samples, default frame 1.
+    cfg.extend_from_slice(&[
+        11,
+        CS_INTERFACE,
+        0x06,
+        1,
+        n_frames as u8,
+        0x01,
+        1,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    for (i, &(w, h)) in UVC_FRAME_SIZES.iter().enumerate() {
+        let max_frame = u32::from(w) * u32::from(h) * 2;
+        let bitrate = max_frame * 8 * 30;
+        cfg.extend_from_slice(&[30, CS_INTERFACE, 0x07, i as u8 + 1, 0]);
+        cfg.extend_from_slice(&w.to_le_bytes());
+        cfg.extend_from_slice(&h.to_le_bytes());
+        cfg.extend_from_slice(&bitrate.to_le_bytes());
+        cfg.extend_from_slice(&bitrate.to_le_bytes());
+        cfg.extend_from_slice(&max_frame.to_le_bytes());
+        cfg.extend_from_slice(&UVC_FRAME_INTERVAL.to_le_bytes());
+        cfg.push(1);
+        cfg.extend_from_slice(&UVC_FRAME_INTERVAL.to_le_bytes());
+    }
+    // Color matching: BT.709 primaries/transfer, SMPTE 170M matrix.
+    cfg.extend_from_slice(&[6, CS_INTERFACE, 0x0D, 1, 1, 4]);
+}
+
+// ---------------------------------------------------------------------------
+// DualShock 4
+// ---------------------------------------------------------------------------
+
+/// Logical DualShock 4 controller state encoded into input report `0x01`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ds4State {
+    pub lx: u8,
+    pub ly: u8,
+    pub rx: u8,
+    pub ry: u8,
+    pub l2: u8,
+    pub r2: u8,
+    /// D-pad hat: `0` = N, clockwise to `7` = NW, `8` = released.
+    pub hat: u8,
+    /// Button bitmask (see the `Ds4State::*` button constants).
+    pub buttons: u32,
+    /// 6-bit report counter (set by the engine).
+    pub counter: u8,
+    /// Sensor timestamp in 5.33 us units (set by the engine).
+    pub timestamp: u16,
+}
+
+impl Default for Ds4State {
+    fn default() -> Self {
+        Self {
+            lx: 128,
+            ly: 128,
+            rx: 128,
+            ry: 128,
+            l2: 0,
+            r2: 0,
+            hat: 8,
+            buttons: 0,
+            counter: 0,
+            timestamp: 0,
+        }
+    }
+}
+
+impl Ds4State {
+    pub const SQUARE: u32 = 1 << 4;
+    pub const CROSS: u32 = 1 << 5;
+    pub const CIRCLE: u32 = 1 << 6;
+    pub const TRIANGLE: u32 = 1 << 7;
+    pub const L1: u32 = 1 << 8;
+    pub const R1: u32 = 1 << 9;
+    pub const L2: u32 = 1 << 10;
+    pub const R2: u32 = 1 << 11;
+    pub const SHARE: u32 = 1 << 12;
+    pub const OPTIONS: u32 = 1 << 13;
+    pub const L3: u32 = 1 << 14;
+    pub const R3: u32 = 1 << 15;
+    pub const PS: u32 = 1 << 16;
+    pub const TOUCHPAD: u32 = 1 << 17;
+
+    /// Returns `true` if the input-relevant fields differ (ignores counters).
+    fn same_input(&self, other: &Self) -> bool {
+        Self {
+            counter: 0,
+            timestamp: 0,
+            ..*self
+        } == Self {
+            counter: 0,
+            timestamp: 0,
+            ..*other
+        }
+    }
+}
+
+/// Encodes the 64-byte DS4 USB input report `0x01` (`hid-playstation`
+/// `struct dualshock4_input_report_usb` layout).
+pub fn encode_ds4_input_report(st: &Ds4State) -> [u8; 64] {
+    let mut r = [0u8; 64];
+    r[0] = 0x01;
+    r[1] = st.lx;
+    r[2] = st.ly;
+    r[3] = st.rx;
+    r[4] = st.ry;
+    r[5] = (st.hat.min(8) & 0x0F) | (st.buttons & 0xF0) as u8;
+    r[6] = (st.buttons >> 8) as u8;
+    r[7] = ((st.buttons >> 16) & 0x03) as u8 | (st.counter << 2);
+    r[8] = st.l2;
+    r[9] = st.r2;
+    r[10..12].copy_from_slice(&st.timestamp.to_le_bytes());
+    // Gyro (13..19) at rest; accelerometer (19..25) reports +1 g on Y.
+    r[21..23].copy_from_slice(&8192i16.to_le_bytes());
+    // Status: cable connected (0x10) + battery full (0x0B).
+    r[30] = 0x1B;
+    // One touch report with both contacts inactive (bit 7 set).
+    r[33] = 1;
+    for contact in [35, 39, 44, 48, 53, 57] {
+        r[contact] = 0x80;
+    }
+    r
+}
+
+/// Rumble + lightbar state decoded from DS4 output report `0x05`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RumbleState {
+    /// Weak / high-frequency (right) motor, `report[4]`.
+    pub weak: u8,
+    /// Strong / low-frequency (left) motor, `report[5]`.
+    pub strong: u8,
+    /// Lightbar RGB, `report[6..9]`.
+    pub led: [u8; 3],
+    /// `valid_flag0` (`0x01` motors, `0x02` lightbar, `0x04` blink).
+    pub flags: u8,
+}
+
+/// Decodes a DS4 USB output report `0x05` (32 bytes on the wire).
+pub fn decode_ds4_rumble(report: &[u8]) -> Option<RumbleState> {
+    if report.len() < 9 || report[0] != 0x05 {
+        return None;
+    }
+    Some(RumbleState {
+        weak: report[4],
+        strong: report[5],
+        led: [report[6], report[7], report[8]],
+        flags: report[1],
+    })
+}
+
+/// Builds the DS4 feature report `id` (including the leading ID byte).
+pub fn ds4_feature_report(id: u8) -> Option<Vec<u8>> {
+    let len = DS4_FEATURE_REPORTS
+        .iter()
+        .find(|(rid, _)| *rid == id)
+        .map(|(_, l)| *l)?;
+    let mut r = vec![0u8; len];
+    r[0] = id;
+    let mut put = |off: usize, v: i16| r[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    match id {
+        0x02 => {
+            // IMU calibration: zero bias, symmetric +/- ranges (USB layout).
+            for off in [7, 11, 15] {
+                put(off, 8800);
+                put(off + 2, -8800);
+            }
+            put(19, 540);
+            put(21, 540);
+            for off in [23, 27, 31] {
+                put(off, 8192);
+                put(off + 2, -8192);
+            }
+        }
+        0xA3 => {
+            r[1..12].copy_from_slice(b"Sep 21 2018");
+            r[17..25].copy_from_slice(b"04:50:51");
+            r[35..37].copy_from_slice(&0xB400u16.to_le_bytes());
+            r[41..43].copy_from_slice(&0x0702u16.to_le_bytes());
+        }
+        0x12 => {
+            for (i, b) in DS4_MAC.iter().rev().enumerate() {
+                r[1 + i] = *b;
+            }
+            r[7..10].copy_from_slice(&[0x08, 0x25, 0x00]);
+        }
+        0x81 => {
+            for (i, b) in DS4_MAC.iter().rev().enumerate() {
+                r[1 + i] = *b;
+            }
+        }
+        _ => {}
+    }
+    Some(r)
+}
+
+const BTN_TL2: u16 = 0x138;
+const BTN_TR2: u16 = 0x139;
+
+/// Translates Selkies' Xbox 360 evdev stream (`EV_KEY`/`EV_ABS`, axes
+/// `-32767..=32767`, triggers released at `-32767`) into [`Ds4State`].
+#[derive(Debug, Clone, Default)]
+pub struct EvdevDs4Translator {
+    state: Ds4State,
+    hat_x: i32,
+    hat_y: i32,
+}
+
+fn abs_to_u8(v: i32) -> u8 {
+    let x = i64::from(v.clamp(-32767, 32767)) + 32767;
+    ((x * 255 + 32767) / 65534) as u8
+}
+
+fn hat_from_axes(x: i32, y: i32) -> u8 {
+    match (x.signum(), y.signum()) {
+        (0, -1) => 0,
+        (1, -1) => 1,
+        (1, 0) => 2,
+        (1, 1) => 3,
+        (0, 1) => 4,
+        (-1, 1) => 5,
+        (-1, 0) => 6,
+        (-1, -1) => 7,
+        _ => 8,
+    }
+}
+
+impl EvdevDs4Translator {
+    /// Applies one evdev event; returns the new state on `SYN_REPORT`.
+    pub fn apply(&mut self, ev_type: u16, code: u16, value: i32) -> Option<Ds4State> {
+        match ev_type {
+            EV_SYN if code == SYN_REPORT => return Some(self.state),
+            EV_KEY => {
+                let bit = match code {
+                    BTN_A => Ds4State::CROSS,
+                    BTN_B => Ds4State::CIRCLE,
+                    BTN_X => Ds4State::SQUARE,
+                    BTN_Y => Ds4State::TRIANGLE,
+                    BTN_TL => Ds4State::L1,
+                    BTN_TR => Ds4State::R1,
+                    BTN_TL2 => Ds4State::L2,
+                    BTN_TR2 => Ds4State::R2,
+                    BTN_SELECT => Ds4State::SHARE,
+                    BTN_START => Ds4State::OPTIONS,
+                    BTN_MODE => Ds4State::PS,
+                    BTN_THUMBL => Ds4State::L3,
+                    BTN_THUMBR => Ds4State::R3,
+                    _ => return None,
+                };
+                if value != 0 {
+                    self.state.buttons |= bit;
+                } else {
+                    self.state.buttons &= !bit;
+                }
+            }
+            EV_ABS => match code {
+                ABS_X => self.state.lx = abs_to_u8(value),
+                ABS_Y => self.state.ly = abs_to_u8(value),
+                ABS_RX => self.state.rx = abs_to_u8(value),
+                ABS_RY => self.state.ry = abs_to_u8(value),
+                ABS_Z | ABS_RZ => {
+                    let v = abs_to_u8(value);
+                    let (analog, bit) = if code == ABS_Z {
+                        (&mut self.state.l2, Ds4State::L2)
+                    } else {
+                        (&mut self.state.r2, Ds4State::R2)
+                    };
+                    *analog = v;
+                    if v > 0 {
+                        self.state.buttons |= bit;
+                    } else {
+                        self.state.buttons &= !bit;
+                    }
+                }
+                ABS_HAT0X | ABS_HAT0Y => {
+                    if code == ABS_HAT0X {
+                        self.hat_x = value;
+                    } else {
+                        self.hat_y = value;
+                    }
+                    self.state.hat = hat_from_axes(self.hat_x, self.hat_y);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relative mouse
+// ---------------------------------------------------------------------------
+
+/// Encodes a report-protocol mouse input report.
+pub fn encode_mouse_report(buttons: u8, dx: i16, dy: i16, wheel: i8, pan: i8) -> [u8; 7] {
+    let x = dx.to_le_bytes();
+    let y = dy.to_le_bytes();
+    [
+        buttons & 0x1F,
+        x[0],
+        x[1],
+        y[0],
+        y[1],
+        wheel as u8,
+        pan as u8,
+    ]
+}
+
+#[derive(Debug, Default)]
+struct MouseAccum {
+    dx: i64,
+    dy: i64,
+    wheel: i64,
+    pan: i64,
+    buttons: u8,
+    buttons_dirty: bool,
+}
+
+impl MouseAccum {
+    fn pending(&self) -> bool {
+        self.dx != 0 || self.dy != 0 || self.wheel != 0 || self.pan != 0 || self.buttons_dirty
+    }
+
+    /// Pops one coalesced report, carrying any overflow beyond the 16-bit /
+    /// 8-bit report ranges into the next report.
+    fn take_report(&mut self, boot: bool) -> Option<Vec<u8>> {
+        if !self.pending() {
+            return None;
+        }
+        let lim = if boot { 127 } else { 32767 };
+        let x = self.dx.clamp(-lim, lim);
+        let y = self.dy.clamp(-lim, lim);
+        self.dx -= x;
+        self.dy -= y;
+        self.buttons_dirty = false;
+        if boot {
+            self.wheel = 0;
+            self.pan = 0;
+            return Some(vec![self.buttons & 0x07, x as i8 as u8, y as i8 as u8]);
+        }
+        let w = self.wheel.clamp(-127, 127);
+        let p = self.pan.clamp(-127, 127);
+        self.wheel -= w;
+        self.pan -= p;
+        Some(encode_mouse_report(self.buttons, x as i16, y as i16, w as i8, p as i8).to_vec())
+    }
+}
+
+#[derive(Debug, Default)]
+struct MouseShared {
+    accum: Mutex<MouseAccum>,
+    notify: Notify,
+    ready: AtomicBool,
+}
+
+impl MouseShared {
+    fn with<R>(&self, f: impl FnOnce(&mut MouseAccum) -> R) -> R {
+        let mut g = self.accum.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut g)
+    }
+}
+
+/// Non-blocking handle feeding the virtual USB relative mouse. Deltas are
+/// coalesced and flushed as interrupt IN reports at the endpoint poll rate.
+#[derive(Clone, Debug)]
+pub struct UsbRedirMouseHandle {
+    shared: Arc<MouseShared>,
+}
+
+impl UsbRedirMouseHandle {
+    /// Returns `true` while QEMU is connected and the guest polls the mouse.
+    pub fn is_ready(&self) -> bool {
+        self.shared.ready.load(Ordering::Acquire)
+    }
+
+    /// Queues a relative motion delta. Returns `false` (dropping the delta)
+    /// when the guest is not polling, so callers can fall back.
+    pub fn send_delta(&self, dx: i32, dy: i32) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        if dx != 0 || dy != 0 {
+            self.shared.with(|a| {
+                a.dx = a.dx.saturating_add(i64::from(dx));
+                a.dy = a.dy.saturating_add(i64::from(dy));
+            });
+            self.shared.notify.notify_one();
+        }
+        true
+    }
+
+    /// Sets the 5-button mask (bit 0 = left, 1 = right, 2 = middle, 3/4 = side).
+    pub fn send_button(&self, mask: u8) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        let changed = self.shared.with(|a| {
+            let m = mask & 0x1F;
+            let changed = a.buttons != m;
+            a.buttons = m;
+            a.buttons_dirty |= changed;
+            changed
+        });
+        if changed {
+            self.shared.notify.notify_one();
+        }
+        true
+    }
+
+    /// Queues vertical / horizontal wheel detents.
+    pub fn send_wheel(&self, vertical: i32, horizontal: i32) -> bool {
+        if !self.is_ready() {
+            return false;
+        }
+        if vertical != 0 || horizontal != 0 {
+            self.shared.with(|a| {
+                a.wheel = a.wheel.saturating_add(i64::from(vertical));
+                a.pan = a.pan.saturating_add(i64::from(horizontal));
+            });
+            self.shared.notify.notify_one();
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gamepad / webcam handles
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct GamepadShared {
+    tx: watch::Sender<Ds4State>,
+    ready: AtomicBool,
+}
+
+/// Handle publishing the latest [`Ds4State`] to the virtual DS4.
+#[derive(Clone, Debug)]
+pub struct UsbRedirGamepadHandle {
+    shared: Arc<GamepadShared>,
+}
+
+impl UsbRedirGamepadHandle {
+    /// Publishes `state` (no-op if unchanged).
+    pub fn set_state(&self, state: Ds4State) {
+        self.shared.tx.send_if_modified(|cur| {
+            if cur.same_input(&state) {
+                false
+            } else {
+                *cur = state;
+                true
+            }
+        });
+    }
+
+    /// Returns the last published state.
+    pub fn state(&self) -> Ds4State {
+        *self.shared.tx.borrow()
+    }
+
+    /// Returns `true` while the guest polls the DS4 interrupt IN endpoint.
+    pub fn is_ready(&self) -> bool {
+        self.shared.ready.load(Ordering::Acquire)
+    }
+}
+
+type FrameSlot = Option<Arc<Vec<u8>>>;
+
+#[derive(Debug)]
+struct WebcamShared {
+    tx: watch::Sender<FrameSlot>,
+    streaming: AtomicBool,
+    resolution: AtomicU32,
+}
+
+/// Handle feeding MJPEG frames to the virtual UVC webcam.
+#[derive(Clone, Debug)]
+pub struct UsbRedirWebcamHandle {
+    shared: Arc<WebcamShared>,
+}
+
+impl UsbRedirWebcamHandle {
+    /// Publishes the latest MJPEG frame; it should match
+    /// [`Self::negotiated_resolution`]. The engine repeats the last frame at
+    /// 30 fps and shows a neutral grey placeholder until the first push.
+    pub fn push_mjpeg_frame(&self, frame: Vec<u8>) {
+        self.shared.tx.send_replace(Some(Arc::new(frame)));
+    }
+
+    /// Returns `true` while the guest has a committed, running stream.
+    pub fn is_streaming(&self) -> bool {
+        self.shared.streaming.load(Ordering::Acquire)
+    }
+
+    /// Returns the `(width, height)` committed by the guest, if streaming.
+    pub fn negotiated_resolution(&self) -> Option<(u16, u16)> {
+        let v = self.shared.resolution.load(Ordering::Acquire);
+        (self.is_streaming() && v != 0).then_some(((v >> 16) as u16, v as u16))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UVC
+// ---------------------------------------------------------------------------
+
+/// UVC 1.1 video probe & commit control (26 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UvcProbe {
+    pub hint: u16,
+    pub format_index: u8,
+    pub frame_index: u8,
+    pub frame_interval: u32,
+    pub key_frame_rate: u16,
+    pub p_frame_rate: u16,
+    pub comp_quality: u16,
+    pub comp_window_size: u16,
+    pub delay: u16,
+    pub max_video_frame_size: u32,
+    pub max_payload_transfer_size: u32,
+}
+
+/// UVC 1.1 probe/commit control length.
+pub const UVC_PROBE_LEN: usize = 26;
+
+impl UvcProbe {
+    /// Returns the device's preferred settings for `frame_index` (1-based).
+    pub fn for_frame(frame_index: u8) -> Self {
+        let idx = if (1..=UVC_FRAME_SIZES.len() as u8).contains(&frame_index) {
+            frame_index
+        } else {
+            1
+        };
+        let (w, h) = UVC_FRAME_SIZES[usize::from(idx) - 1];
+        Self {
+            hint: 0x0001,
+            format_index: 1,
+            frame_index: idx,
+            frame_interval: UVC_FRAME_INTERVAL,
+            max_video_frame_size: u32::from(w) * u32::from(h) * 2,
+            max_payload_transfer_size: UVC_MAX_PAYLOAD_TRANSFER,
+            ..Self::default()
+        }
+    }
+
+    /// Clamps a host proposal onto supported values (format 1, known frame,
+    /// 30 fps) keeping host-chosen hints.
+    pub fn negotiate(proposed: &Self) -> Self {
+        Self {
+            hint: proposed.hint,
+            key_frame_rate: proposed.key_frame_rate,
+            p_frame_rate: proposed.p_frame_rate,
+            comp_quality: proposed.comp_quality,
+            comp_window_size: proposed.comp_window_size,
+            ..Self::for_frame(proposed.frame_index)
+        }
+    }
+
+    pub fn resolution(&self) -> (u16, u16) {
+        UVC_FRAME_SIZES[usize::from(self.frame_index.clamp(1, UVC_FRAME_SIZES.len() as u8)) - 1]
+    }
+
+    pub fn encode(&self) -> [u8; UVC_PROBE_LEN] {
+        let mut o = [0u8; UVC_PROBE_LEN];
+        o[0..2].copy_from_slice(&self.hint.to_le_bytes());
+        o[2] = self.format_index;
+        o[3] = self.frame_index;
+        o[4..8].copy_from_slice(&self.frame_interval.to_le_bytes());
+        o[8..10].copy_from_slice(&self.key_frame_rate.to_le_bytes());
+        o[10..12].copy_from_slice(&self.p_frame_rate.to_le_bytes());
+        o[12..14].copy_from_slice(&self.comp_quality.to_le_bytes());
+        o[14..16].copy_from_slice(&self.comp_window_size.to_le_bytes());
+        o[16..18].copy_from_slice(&self.delay.to_le_bytes());
+        o[18..22].copy_from_slice(&self.max_video_frame_size.to_le_bytes());
+        o[22..26].copy_from_slice(&self.max_payload_transfer_size.to_le_bytes());
+        o
+    }
+
+    /// Decodes up to 26 bytes (missing trailing fields read as zero).
+    pub fn decode(data: &[u8]) -> Self {
+        let mut b = [0u8; UVC_PROBE_LEN];
+        let n = data.len().min(UVC_PROBE_LEN);
+        b[..n].copy_from_slice(&data[..n]);
+        Self {
+            hint: le16(&b, 0),
+            format_index: b[2],
+            frame_index: b[3],
+            frame_interval: le32(&b, 4),
+            key_frame_rate: le16(&b, 8),
+            p_frame_rate: le16(&b, 10),
+            comp_quality: le16(&b, 12),
+            comp_window_size: le16(&b, 14),
+            delay: le16(&b, 16),
+            max_video_frame_size: le32(&b, 18),
+            max_payload_transfer_size: le32(&b, 22),
+        }
+    }
+}
+
+/// UVC payload header length used by this device (PTS + SCR present).
+pub const UVC_PAYLOAD_HEADER_LEN: usize = 12;
+pub const UVC_BFH_FID: u8 = 0x01;
+pub const UVC_BFH_EOF: u8 = 0x02;
+pub const UVC_BFH_PTS: u8 = 0x04;
+pub const UVC_BFH_SCR: u8 = 0x08;
+pub const UVC_BFH_EOH: u8 = 0x80;
+
+/// Splits one MJPEG frame into UVC payloads of at most `max_payload` bytes,
+/// each prefixed by a 12-byte header carrying `fid` and, on the last
+/// payload, the EOF bit.
+pub fn frame_uvc_mjpeg_packets(mjpeg: &[u8], fid: bool, max_payload: usize) -> Vec<Vec<u8>> {
+    frame_uvc_mjpeg_packets_at(mjpeg, fid, max_payload, 0, 0, 0)
+}
+
+fn frame_uvc_mjpeg_packets_at(
+    mjpeg: &[u8],
+    fid: bool,
+    max_payload: usize,
+    pts: u32,
+    stc: u32,
+    sof: u16,
+) -> Vec<Vec<u8>> {
+    let body = max_payload.max(UVC_PAYLOAD_HEADER_LEN + 1) - UVC_PAYLOAD_HEADER_LEN;
+    let base = UVC_BFH_EOH | UVC_BFH_PTS | UVC_BFH_SCR | if fid { UVC_BFH_FID } else { 0 };
+    let mut chunks: Vec<&[u8]> = mjpeg.chunks(body).collect();
+    if chunks.is_empty() {
+        chunks.push(&[]);
+    }
+    let last = chunks.len() - 1;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut p = Vec::with_capacity(UVC_PAYLOAD_HEADER_LEN + c.len());
+            let flags = if i == last { base | UVC_BFH_EOF } else { base };
+            p.extend_from_slice(&[UVC_PAYLOAD_HEADER_LEN as u8, flags]);
+            p.extend_from_slice(&pts.to_le_bytes());
+            p.extend_from_slice(&stc.to_le_bytes());
+            p.extend_from_slice(&sof.to_le_bytes());
+            p.extend_from_slice(c);
+            p
+        })
+        .collect()
+}
+
+/// Builds a valid baseline 4:2:0 YCbCr JPEG of a uniform mid-grey frame
+/// (single-code Huffman tables: every 8x8 block is DC-diff 0 + EOB).
+pub fn placeholder_mjpeg(width: u16, height: u16) -> Vec<u8> {
+    let mut j = vec![0xFF, 0xD8];
+    // DQT: table 0, all ones.
+    j.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    j.extend_from_slice(&[1u8; 64]);
+    // SOF0: 8-bit, 3 components, Y 2x2, Cb/Cr 1x1, all quant table 0.
+    let h = height.to_be_bytes();
+    let w = width.to_be_bytes();
+    j.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x11, 0x08, h[0], h[1], w[0], w[1], 0x03, 0x01, 0x22, 0x00, 0x02, 0x11,
+        0x00, 0x03, 0x11, 0x00,
+    ]);
+    // DHT: DC table 0 and AC table 0, each a single 1-bit code for symbol 0.
+    j.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x26]);
+    for class in [0x00u8, 0x10] {
+        j.push(class);
+        let mut counts = [0u8; 16];
+        counts[0] = 1;
+        j.extend_from_slice(&counts);
+        j.push(0x00);
+    }
+    // SOS: 3 components, all using table pair 0, full spectral range.
+    j.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3F, 0x00,
+    ]);
+    let mcus = usize::from(width).div_ceil(16) * usize::from(height).div_ceil(16);
+    let bits = mcus * 6 * 2;
+    let mut data = vec![0u8; bits.div_ceil(8)];
+    let rem = bits % 8;
+    if rem != 0
+        && let Some(last) = data.last_mut()
+    {
+        *last = 0xFF >> rem;
+    }
+    j.extend_from_slice(&data);
+    j.extend_from_slice(&[0xFF, 0xD9]);
+    j
+}
+
+// ---------------------------------------------------------------------------
+// Session state machine
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Setup {
+    request_type: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+    length: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ctrl {
+    In(Vec<u8>),
+    Out,
+    Stall,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BulkRequest {
+    id: u64,
+    ep: u8,
+    len: u32,
+}
+
+#[derive(Debug)]
+struct Ds4Session {
+    iface: u8,
+    ep_in: u8,
+    ep_out: u8,
+    interval: Duration,
+    next_at: Instant,
+    dirty: bool,
+    state: Ds4State,
+    counter: u8,
+    epoch: Instant,
+}
+
+#[derive(Debug)]
+struct MouseSession {
+    iface: u8,
+    ep_in: u8,
+    interval: Duration,
+    next_at: Instant,
+}
+
+#[derive(Debug)]
+struct UvcSession {
+    vs_iface: u8,
+    ep_in: u8,
+    probe: UvcProbe,
+    commit: UvcProbe,
+    streaming: bool,
+    fid: bool,
+    chunks: VecDeque<Vec<u8>>,
+    offset: usize,
+    next_frame_at: Instant,
+    epoch: Instant,
+    frame_rx: watch::Receiver<FrameSlot>,
+    last_frame: FrameSlot,
+    placeholder: Option<(u8, Arc<Vec<u8>>)>,
+}
+
+impl UvcSession {
+    fn stop(&mut self) {
+        self.streaming = false;
+        self.chunks.clear();
+        self.offset = 0;
+    }
+
+    fn load_next_frame(&mut self, now: Instant) {
+        if let Some(f) = self.frame_rx.borrow_and_update().clone() {
+            self.last_frame = Some(f);
+        }
+        let frame = match &self.last_frame {
+            Some(f) => Arc::clone(f),
+            None => {
+                let idx = self.commit.frame_index;
+                match &self.placeholder {
+                    Some((i, f)) if *i == idx => Arc::clone(f),
+                    _ => {
+                        let (w, h) = self.commit.resolution();
+                        let f = Arc::new(placeholder_mjpeg(w, h));
+                        self.placeholder = Some((idx, Arc::clone(&f)));
+                        f
+                    }
+                }
+            }
+        };
+        let elapsed = now.saturating_duration_since(self.epoch);
+        let stc = (elapsed.as_nanos() * u128::from(UVC_CLOCK_HZ) / 1_000_000_000) as u32;
+        let sof = (elapsed.as_millis() & 0x7FF) as u16;
+        let max_payload = self.commit.max_payload_transfer_size.max(512) as usize;
+        self.chunks.extend(frame_uvc_mjpeg_packets_at(
+            &frame,
+            self.fid,
+            max_payload,
+            stc,
+            stc,
+            sof,
+        ));
+        self.fid = !self.fid;
+        let interval = Duration::from_nanos(u64::from(self.commit.frame_interval.max(1)) * 100);
+        self.next_frame_at = (self.next_frame_at + interval).max(now);
+    }
+}
+
+/// Per-device state shared across reconnects.
+#[derive(Debug)]
+struct DeviceRuntime {
+    model: DeviceModel,
+    gamepad: Option<Arc<GamepadShared>>,
+    mouse: Option<Arc<MouseShared>>,
+    webcam: Option<Arc<WebcamShared>>,
+    rumble_tx: Option<mpsc::Sender<RumbleState>>,
+}
+
+impl DeviceRuntime {
+    fn clear_ready(&self) {
+        if let Some(g) = &self.gamepad {
+            g.ready.store(false, Ordering::Release);
+        }
+        if let Some(m) = &self.mouse {
+            m.ready.store(false, Ordering::Release);
+        }
+        if let Some(w) = &self.webcam {
+            w.streaming.store(false, Ordering::Release);
+            w.resolution.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// One connected `usbredir` session (protocol state machine, no I/O).
+struct Session<'a> {
+    rt: &'a DeviceRuntime,
+    wire: Wire,
+    hello_done: bool,
+    hello_deadline: Instant,
+    peer_version: String,
+    configuration: u8,
+    alt: [u8; 8],
+    hid_idle: [u8; 8],
+    hid_protocol: [u8; 8],
+    irq_active: u16,
+    next_irq_id: u64,
+    pending_bulk: VecDeque<BulkRequest>,
+    disconnect_acked: bool,
+    ds4: Option<Ds4Session>,
+    mouse: Option<MouseSession>,
+    uvc: Option<UvcSession>,
+}
+
+impl<'a> Session<'a> {
+    fn new(rt: &'a DeviceRuntime, now: Instant) -> Self {
+        let mut ds4 = None;
+        let mut mouse = None;
+        let mut uvc = None;
+        for f in &rt.model.funcs {
+            match *f {
+                Func::Ds4 {
+                    iface,
+                    ep_in,
+                    ep_out,
+                } => {
+                    let state = rt
+                        .gamepad
+                        .as_ref()
+                        .map_or_else(Ds4State::default, |g| *g.tx.borrow());
+                    ds4 = Some(Ds4Session {
+                        iface,
+                        ep_in,
+                        ep_out,
+                        interval: rt.model.poll_interval(ep_in),
+                        next_at: now,
+                        dirty: false,
+                        state,
+                        counter: 0,
+                        epoch: now,
+                    });
+                }
+                Func::Mouse { iface, ep_in } => {
+                    mouse = Some(MouseSession {
+                        iface,
+                        ep_in,
+                        interval: rt.model.poll_interval(ep_in),
+                        next_at: now,
+                    });
+                }
+                Func::Uvc {
+                    vc_iface: _,
+                    vs_iface,
+                    ep_in,
+                } => {
+                    let frame_rx = rt.webcam.as_ref().map_or_else(
+                        || watch::channel(None).1,
+                        |w| {
+                            let mut rx = w.tx.subscribe();
+                            rx.mark_changed();
+                            rx
+                        },
+                    );
+                    uvc = Some(UvcSession {
+                        vs_iface,
+                        ep_in,
+                        probe: UvcProbe::for_frame(1),
+                        commit: UvcProbe::for_frame(1),
+                        streaming: false,
+                        fid: false,
+                        chunks: VecDeque::new(),
+                        offset: 0,
+                        next_frame_at: now,
+                        epoch: now,
+                        frame_rx,
+                        last_frame: None,
+                        placeholder: None,
+                    });
+                }
+            }
+        }
+        let mut wire = Wire::default();
+        wire.buf
+            .extend_from_slice(&encode_hello(USBREDIR_VERSION_STRING, HOST_CAPS));
+        Self {
+            rt,
+            wire,
+            hello_done: false,
+            hello_deadline: now + HELLO_TIMEOUT,
+            peer_version: String::new(),
+            configuration: 0,
+            alt: [0; 8],
+            hid_idle: [0; 8],
+            hid_protocol: [1; 8],
+            irq_active: 0,
+            next_irq_id: 1,
+            pending_bulk: VecDeque::new(),
+            disconnect_acked: false,
+            ds4,
+            mouse,
+            uvc,
+        }
+    }
+
+    fn model(&self) -> &DeviceModel {
+        &self.rt.model
+    }
+
+    fn irq_is_active(&self, ep: u8) -> bool {
+        self.irq_active & (1 << (ep & 0x0F)) != 0
+    }
+
+    fn set_irq_active(&mut self, ep: u8, on: bool) {
+        let bit = 1u16 << (ep & 0x0F);
+        if on {
+            self.irq_active |= bit;
+        } else {
+            self.irq_active &= !bit;
+        }
+        if let (Some(d), Some(g)) = (&mut self.ds4, &self.rt.gamepad)
+            && d.ep_in == ep
+        {
+            g.ready.store(on, Ordering::Release);
+            if on {
+                d.dirty = true;
+            }
+        }
+        if let (Some(m), Some(shared)) = (&self.mouse, &self.rt.mouse)
+            && m.ep_in == ep
+        {
+            shared.ready.store(on, Ordering::Release);
+            if !on {
+                shared.with(|a| *a = MouseAccum::default());
+            }
+        }
+    }
+
+    fn set_uvc_streaming(&mut self, on: bool, now: Instant) {
+        let Some(u) = &mut self.uvc else { return };
+        if on {
+            u.stop();
+            u.streaming = true;
+            u.next_frame_at = now;
+        } else {
+            u.stop();
+        }
+        if let Some(w) = &self.rt.webcam {
+            let (width, height) = u.commit.resolution();
+            w.resolution.store(
+                (u32::from(width) << 16) | u32::from(height),
+                Ordering::Release,
+            );
+            w.streaming.store(on, Ordering::Release);
+        }
+    }
+
+    fn stop_all_streams(&mut self, now: Instant) {
+        let eps: Vec<u8> = (0..16u8)
+            .filter(|i| self.irq_active & (1 << i) != 0)
+            .map(|i| 0x80 | i)
+            .collect();
+        for ep in eps {
+            self.set_irq_active(ep, false);
+        }
+        self.set_uvc_streaming(false, now);
+    }
+
+    fn set_ds4_state(&mut self, st: Ds4State) {
+        if let Some(d) = &mut self.ds4 {
+            d.state = st;
+            d.dirty = true;
+        }
+    }
+
+    fn announce_device(&mut self) {
+        let neg = self.wire.neg;
+        let intf = self.model().interface_info_payload();
+        let ep = self.model().ep_info_payload(neg.ep_info_len());
+        let conn = self
+            .model()
+            .device_connect_payload(neg.device_connect_len());
+        self.wire.packet(PKT_INTERFACE_INFO, 0, &intf, &[]);
+        self.wire.packet(PKT_EP_INFO, 0, &ep, &[]);
+        self.wire.packet(PKT_DEVICE_CONNECT, 0, &conn, &[]);
+    }
+
+    fn handle_packet(&mut self, ptype: u32, id: u64, p: &[u8], now: Instant) -> Result<(), String> {
+        if !self.hello_done {
+            if ptype != PKT_HELLO {
+                return Err(format!("expected usbredir hello, got packet type {ptype}"));
+            }
+            let (version, caps) = parse_hello(p).ok_or("malformed usbredir hello")?;
+            self.wire.neg = Negotiated { peer_caps: caps };
+            self.hello_done = true;
+            let neg = self.wire.neg;
+            for (cap, name) in [
+                (CAP_EP_INFO_MAX_PACKET_SIZE, "ep_info_max_packet_size"),
+                (CAP_64BITS_IDS, "64bits_ids"),
+                (CAP_32BITS_BULK_LENGTH, "32bits_bulk_length"),
+            ] {
+                if !neg.both(cap) {
+                    warn!(peer = %version, cap = name, "usbredir peer lacks capability required by xHCI");
+                }
+            }
+            debug!(peer = %version, peer_caps = format_args!("{caps:#x}"), "usbredir hello received");
+            self.peer_version = version;
+            self.announce_device();
+            return Ok(());
+        }
+
+        let short = |what: &str| {
+            warn!(
+                packet = what,
+                len = p.len(),
+                "short usbredir packet ignored"
+            )
+        };
+        match ptype {
+            PKT_HELLO => warn!("duplicate usbredir hello ignored"),
+            PKT_RESET => {
+                self.set_uvc_streaming(false, now);
+                self.hid_protocol = [1; 8];
+                self.hid_idle = [0; 8];
+            }
+            PKT_SET_CONFIGURATION => {
+                let Some(&cfg) = p.first() else {
+                    short("set_configuration");
+                    return Ok(());
+                };
+                let status = if cfg <= 1 {
+                    self.stop_all_streams(now);
+                    self.configuration = cfg;
+                    self.alt = [0; 8];
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_STALL
+                };
+                self.wire.packet(
+                    PKT_CONFIGURATION_STATUS,
+                    id,
+                    &[status, self.configuration],
+                    &[],
+                );
+            }
+            PKT_GET_CONFIGURATION => {
+                self.wire.packet(
+                    PKT_CONFIGURATION_STATUS,
+                    id,
+                    &[STATUS_SUCCESS, self.configuration],
+                    &[],
+                );
+            }
+            PKT_SET_ALT_SETTING => {
+                if p.len() < 2 {
+                    short("set_alt_setting");
+                    return Ok(());
+                }
+                let (iface, alt) = (p[0], p[1]);
+                let ok = self.model().has_interface(iface) && alt == 0;
+                if ok {
+                    self.alt[usize::from(iface & 7)] = 0;
+                    if self.uvc.as_ref().is_some_and(|u| u.vs_iface == iface) {
+                        self.set_uvc_streaming(false, now);
+                    }
+                }
+                let status = if ok { STATUS_SUCCESS } else { STATUS_STALL };
+                let cur = if ok { 0 } else { 0xFF };
+                self.wire
+                    .packet(PKT_ALT_SETTING_STATUS, id, &[status, iface, cur], &[]);
+            }
+            PKT_GET_ALT_SETTING => {
+                let Some(&iface) = p.first() else {
+                    short("get_alt_setting");
+                    return Ok(());
+                };
+                let (status, alt) = if self.model().has_interface(iface) {
+                    (STATUS_SUCCESS, self.alt[usize::from(iface & 7)])
+                } else {
+                    (STATUS_INVAL, 0xFF)
+                };
+                self.wire
+                    .packet(PKT_ALT_SETTING_STATUS, id, &[status, iface, alt], &[]);
+            }
+            PKT_START_ISO_STREAM | PKT_STOP_ISO_STREAM => {
+                let ep = p.first().copied().unwrap_or(0);
+                let status = if ptype == PKT_START_ISO_STREAM {
+                    STATUS_STALL
+                } else {
+                    STATUS_SUCCESS
+                };
+                self.wire
+                    .packet(PKT_ISO_STREAM_STATUS, id, &[status, ep], &[]);
+            }
+            PKT_START_INTERRUPT_RECEIVING => {
+                let Some(&ep) = p.first() else {
+                    short("start_interrupt_receiving");
+                    return Ok(());
+                };
+                let valid = ep & 0x80 != 0
+                    && self
+                        .model()
+                        .endpoint(ep)
+                        .is_some_and(|e| e.ep_type == EP_TYPE_INTERRUPT);
+                if valid {
+                    self.set_irq_active(ep, true);
+                }
+                let status = if valid { STATUS_SUCCESS } else { STATUS_INVAL };
+                self.wire
+                    .packet(PKT_INTERRUPT_RECEIVING_STATUS, id, &[status, ep], &[]);
+            }
+            PKT_STOP_INTERRUPT_RECEIVING => {
+                let Some(&ep) = p.first() else {
+                    short("stop_interrupt_receiving");
+                    return Ok(());
+                };
+                self.set_irq_active(ep, false);
+                self.wire.packet(
+                    PKT_INTERRUPT_RECEIVING_STATUS,
+                    id,
+                    &[STATUS_SUCCESS, ep],
+                    &[],
+                );
+            }
+            PKT_ALLOC_BULK_STREAMS | PKT_FREE_BULK_STREAMS => {
+                // Not advertised (no `bulk_streams` cap): `bulk_streams_status`
+                // = {endpoints: u32, no_streams: u32, status: u8} with a failure.
+                let mut hdr = [0u8; 9];
+                if let Some(eps) = p.get(..4) {
+                    hdr[..4].copy_from_slice(eps);
+                }
+                hdr[8] = STATUS_STALL;
+                self.wire.packet(PKT_BULK_STREAMS_STATUS, id, &hdr, &[]);
+            }
+            PKT_CANCEL_DATA_PACKET => {
+                if let Some(pos) = self.pending_bulk.iter().position(|r| r.id == id) {
+                    let req = self.pending_bulk.remove(pos).expect("index in range");
+                    self.wire.bulk(req.id, req.ep, STATUS_CANCELLED, 0, &[]);
+                }
+            }
+            PKT_FILTER_REJECT => warn!("QEMU usb-redir filter rejected the virtual device"),
+            PKT_FILTER_FILTER => debug!("usbredir peer filter rules received"),
+            PKT_DEVICE_DISCONNECT_ACK => self.disconnect_acked = true,
+            PKT_START_BULK_RECEIVING | PKT_STOP_BULK_RECEIVING => {
+                debug!(
+                    ptype,
+                    "bulk receiving not supported (capability not advertised)"
+                );
+            }
+            PKT_CONTROL_PACKET => self.on_control(id, p, now),
+            PKT_BULK_PACKET => self.on_bulk(id, p),
+            PKT_ISO_PACKET => debug!("iso packet ignored (no iso endpoints)"),
+            PKT_INTERRUPT_PACKET => self.on_interrupt(id, p),
+            other => debug!(ptype = other, "unhandled usbredir packet ignored"),
+        }
+        Ok(())
+    }
+
+    fn on_control(&mut self, id: u64, p: &[u8], now: Instant) {
+        if p.len() < CONTROL_HEADER_LEN {
+            warn!(len = p.len(), "short usbredir control packet ignored");
+            return;
+        }
+        let setup = Setup {
+            request_type: p[2],
+            request: p[1],
+            value: le16(p, 4),
+            index: le16(p, 6),
+            length: le16(p, 8),
+        };
+        let data = &p[CONTROL_HEADER_LEN..];
+        let result = self.handle_control(&setup, data, now);
+        let v = setup.value.to_le_bytes();
+        let i = setup.index.to_le_bytes();
+        let mut hdr = [
+            0,
+            setup.request,
+            setup.request_type,
+            STATUS_SUCCESS,
+            v[0],
+            v[1],
+            i[0],
+            i[1],
+            0,
+            0,
+        ];
+        match result {
+            Ctrl::In(mut d) => {
+                d.truncate(usize::from(setup.length));
+                hdr[0] = 0x80;
+                hdr[8..10].copy_from_slice(&(d.len() as u16).to_le_bytes());
+                self.wire.packet(PKT_CONTROL_PACKET, id, &hdr, &d);
+            }
+            Ctrl::Out => {
+                hdr[8..10].copy_from_slice(&(data.len() as u16).to_le_bytes());
+                self.wire.packet(PKT_CONTROL_PACKET, id, &hdr, &[]);
+            }
+            Ctrl::Stall => {
+                hdr[0] = setup.request_type & 0x80;
+                hdr[3] = STATUS_STALL;
+                self.wire.packet(PKT_CONTROL_PACKET, id, &hdr, &[]);
+            }
+        }
+    }
+
+    fn handle_control(&mut self, s: &Setup, data: &[u8], now: Instant) -> Ctrl {
+        let dir_in = s.request_type & 0x80 != 0;
+        let kind = (s.request_type >> 5) & 0x03;
+        let recipient = s.request_type & 0x1F;
+        match (kind, s.request) {
+            (0, 0x06) if dir_in => self.get_descriptor(recipient, s.value, s.index),
+            (0, 0x00) if dir_in => Ctrl::In(vec![0, 0]),
+            (0, 0x01) => {
+                // CLEAR_FEATURE(ENDPOINT_HALT) on the UVC endpoint stops bulk video.
+                if recipient == 2
+                    && s.value == 0
+                    && self.uvc.as_ref().is_some_and(|u| u.ep_in == s.index as u8)
+                {
+                    self.set_uvc_streaming(false, now);
+                }
+                Ctrl::Out
+            }
+            (0, 0x03) | (0, 0x05) => Ctrl::Out,
+            (0, 0x08) if dir_in => Ctrl::In(vec![self.configuration]),
+            (0, 0x09) if s.value <= 1 => {
+                self.stop_all_streams(now);
+                self.configuration = s.value as u8;
+                Ctrl::Out
+            }
+            (0, 0x0A) if dir_in && self.model().has_interface(s.index as u8) => {
+                Ctrl::In(vec![self.alt[usize::from(s.index & 7)]])
+            }
+            (0, 0x0B) if s.value == 0 && self.model().has_interface(s.index as u8) => Ctrl::Out,
+            (1, _) if recipient == 1 => self.class_interface_request(s, data, now),
+            _ => Ctrl::Stall,
+        }
+    }
+
+    fn get_descriptor(&self, recipient: u8, value: u16, index: u16) -> Ctrl {
+        let dtype = (value >> 8) as u8;
+        let didx = value as u8;
+        let m = self.model();
+        let out = match (recipient, dtype) {
+            (0, DT_DEVICE) => Some(m.device_descriptor.clone()),
+            (0, DT_CONFIG) if didx == 0 => Some(m.config_descriptor.clone()),
+            (0, DT_STRING) => m.string_descriptor(didx),
+            (1, DT_HID_REPORT) => m.hid_report_descriptor(index as u8).map(<[u8]>::to_vec),
+            (1, DT_HID) => m
+                .hid_report_descriptor(index as u8)
+                .map(|d| hid_class_descriptor(d.len()).to_vec()),
+            _ => None,
+        };
+        out.map_or(Ctrl::Stall, Ctrl::In)
+    }
+
+    fn class_interface_request(&mut self, s: &Setup, data: &[u8], now: Instant) -> Ctrl {
+        let iface = s.index as u8;
+        match self.model().func_for_iface(iface) {
+            Some(Func::Ds4 { .. }) | Some(Func::Mouse { .. }) => self.hid_request(s, data),
+            Some(Func::Uvc { vs_iface, .. }) if vs_iface == iface => self.uvc_request(s, data, now),
+            _ => Ctrl::Stall,
+        }
+    }
+
+    fn hid_request(&mut self, s: &Setup, data: &[u8]) -> Ctrl {
+        let iface = s.index as u8;
+        let slot = usize::from(iface & 7);
+        let is_ds4 = self.ds4.as_ref().is_some_and(|d| d.iface == iface);
+        let report_type = (s.value >> 8) as u8;
+        let report_id = s.value as u8;
+        match s.request {
+            0x01 => match (is_ds4, report_type) {
+                (true, 1) => {
+                    let st = self.ds4.as_ref().map(|d| d.state).unwrap_or_default();
+                    Ctrl::In(encode_ds4_input_report(&st).to_vec())
+                }
+                (true, 3) => ds4_feature_report(report_id).map_or(Ctrl::Stall, Ctrl::In),
+                (false, 1) => {
+                    let buttons = self.rt.mouse.as_ref().map_or(0, |m| m.with(|a| a.buttons));
+                    if self.hid_protocol[slot] == 0 {
+                        Ctrl::In(vec![buttons & 0x07, 0, 0])
+                    } else {
+                        Ctrl::In(encode_mouse_report(buttons, 0, 0, 0, 0).to_vec())
+                    }
+                }
+                _ => Ctrl::Stall,
+            },
+            0x02 => Ctrl::In(vec![self.hid_idle[slot]]),
+            0x03 => Ctrl::In(vec![self.hid_protocol[slot]]),
+            0x09 => {
+                if is_ds4 && report_type == 2 {
+                    self.forward_rumble(data);
+                }
+                Ctrl::Out
+            }
+            0x0A => {
+                self.hid_idle[slot] = (s.value >> 8) as u8;
+                Ctrl::Out
+            }
+            0x0B => {
+                self.hid_protocol[slot] = (s.value & 1) as u8;
+                Ctrl::Out
+            }
+            _ => Ctrl::Stall,
+        }
+    }
+
+    fn uvc_request(&mut self, s: &Setup, data: &[u8], now: Instant) -> Ctrl {
+        const SET_CUR: u8 = 0x01;
+        const GET_CUR: u8 = 0x81;
+        const GET_MIN: u8 = 0x82;
+        const GET_MAX: u8 = 0x83;
+        const GET_RES: u8 = 0x84;
+        const GET_LEN: u8 = 0x85;
+        const GET_INFO: u8 = 0x86;
+        const GET_DEF: u8 = 0x87;
+        const VS_PROBE_CONTROL: u8 = 0x01;
+        const VS_COMMIT_CONTROL: u8 = 0x02;
+
+        let selector = (s.value >> 8) as u8;
+        let Some(u) = &mut self.uvc else {
+            return Ctrl::Stall;
+        };
+        match (selector, s.request) {
+            (VS_PROBE_CONTROL | VS_COMMIT_CONTROL, GET_LEN) => {
+                Ctrl::In((UVC_PROBE_LEN as u16).to_le_bytes().to_vec())
+            }
+            (VS_PROBE_CONTROL | VS_COMMIT_CONTROL, GET_INFO) => Ctrl::In(vec![0x03]),
+            (VS_PROBE_CONTROL, SET_CUR) => {
+                u.probe = UvcProbe::negotiate(&UvcProbe::decode(data));
+                Ctrl::Out
+            }
+            (VS_PROBE_CONTROL, GET_CUR) => Ctrl::In(u.probe.encode().to_vec()),
+            (VS_PROBE_CONTROL, GET_MIN | GET_DEF) => {
+                Ctrl::In(UvcProbe::for_frame(1).encode().to_vec())
+            }
+            (VS_PROBE_CONTROL, GET_MAX) => Ctrl::In(
+                UvcProbe::for_frame(UVC_FRAME_SIZES.len() as u8)
+                    .encode()
+                    .to_vec(),
+            ),
+            (VS_PROBE_CONTROL, GET_RES) => Ctrl::In(vec![0; UVC_PROBE_LEN]),
+            (VS_COMMIT_CONTROL, SET_CUR) => {
+                u.commit = UvcProbe::negotiate(&UvcProbe::decode(data));
+                u.probe = u.commit;
+                self.set_uvc_streaming(true, now);
+                Ctrl::Out
+            }
+            (VS_COMMIT_CONTROL, GET_CUR) => Ctrl::In(u.commit.encode().to_vec()),
+            _ => Ctrl::Stall,
+        }
+    }
+
+    fn forward_rumble(&self, report: &[u8]) {
+        if let (Some(r), Some(tx)) = (decode_ds4_rumble(report), &self.rt.rumble_tx) {
+            let _ = tx.try_send(r);
+        }
+    }
+
+    fn on_interrupt(&mut self, id: u64, p: &[u8]) {
+        if p.len() < 4 {
+            warn!(len = p.len(), "short usbredir interrupt packet ignored");
+            return;
+        }
+        let ep = p[0];
+        let len = le16(p, 2);
+        let data = &p[4..];
+        if ep & 0x80 != 0 {
+            debug!(ep, "unexpected interrupt IN packet from usb-guest ignored");
+            return;
+        }
+        let is_ds4_out = self.ds4.as_ref().is_some_and(|d| d.ep_out == ep);
+        if is_ds4_out {
+            self.forward_rumble(data);
+        }
+        let status = if is_ds4_out {
+            STATUS_SUCCESS
+        } else {
+            STATUS_STALL
+        };
+        self.wire.interrupt(id, ep, status, len, &[]);
+    }
+
+    fn on_bulk(&mut self, id: u64, p: &[u8]) {
+        if p.len() < 8 {
+            warn!(len = p.len(), "short usbredir bulk packet ignored");
+            return;
+        }
+        let ep = p[0];
+        let mut len = u32::from(le16(p, 2));
+        if self.wire.neg.both(CAP_32BITS_BULK_LENGTH) && p.len() >= 10 {
+            len |= u32::from(le16(p, 8)) << 16;
+        }
+        let is_uvc = self.uvc.as_ref().is_some_and(|u| u.ep_in == ep);
+        if is_uvc {
+            self.pending_bulk.push_back(BulkRequest { id, ep, len });
+        } else {
+            self.wire.bulk(id, ep, STATUS_STALL, 0, &[]);
+        }
+    }
+
+    /// Emits due interrupt/bulk data; returns the next wake-up deadline.
+    fn service(&mut self, now: Instant) -> Option<Instant> {
+        let mut deadline: Option<Instant> = None;
+        let mut want = |t: Instant| {
+            deadline = Some(deadline.map_or(t, |d| d.min(t)));
+        };
+        if !self.hello_done {
+            want(self.hello_deadline);
+            return deadline;
+        }
+
+        // DualShock 4 input report.
+        let ds4_active = self
+            .ds4
+            .as_ref()
+            .is_some_and(|d| self.irq_is_active(d.ep_in));
+        if ds4_active
+            && let Some(d) = &mut self.ds4
+            && d.dirty
+        {
+            if now >= d.next_at {
+                let elapsed = now.saturating_duration_since(d.epoch);
+                let st = Ds4State {
+                    counter: d.counter,
+                    timestamp: (elapsed.as_micros() * 3 / 16) as u16,
+                    ..d.state
+                };
+                d.counter = (d.counter + 1) & 0x3F;
+                d.dirty = false;
+                d.next_at = now + d.interval;
+                let report = encode_ds4_input_report(&st);
+                let rid = self.next_irq_id;
+                self.next_irq_id += 1;
+                self.wire
+                    .interrupt(rid, d.ep_in, STATUS_SUCCESS, 64, &report);
+            } else {
+                want(d.next_at);
+            }
+        }
+
+        // Relative mouse report (coalesced).
+        let mouse_active = self
+            .mouse
+            .as_ref()
+            .is_some_and(|m| self.irq_is_active(m.ep_in));
+        if mouse_active
+            && let (Some(m), Some(shared)) = (&mut self.mouse, &self.rt.mouse)
+            && shared.with(|a| a.pending())
+        {
+            if now >= m.next_at {
+                let boot = self.hid_protocol[usize::from(m.iface & 7)] == 0;
+                if let Some(report) = shared.with(|a| a.take_report(boot)) {
+                    let rid = self.next_irq_id;
+                    self.next_irq_id += 1;
+                    self.wire
+                        .interrupt(rid, m.ep_in, STATUS_SUCCESS, report.len() as u16, &report);
+                }
+                m.next_at = now + m.interval;
+                if shared.with(|a| a.pending()) {
+                    want(m.next_at);
+                }
+            } else {
+                want(m.next_at);
+            }
+        }
+
+        // UVC bulk video payloads.
+        if let Some(u) = &mut self.uvc
+            && u.streaming
+        {
+            while !self.pending_bulk.is_empty() {
+                if u.chunks.is_empty() {
+                    if now < u.next_frame_at {
+                        want(u.next_frame_at);
+                        break;
+                    }
+                    u.load_next_frame(now);
+                }
+                let Some(req) = self.pending_bulk.pop_front() else {
+                    break;
+                };
+                let Some(chunk) = u.chunks.front() else {
+                    break;
+                };
+                let rest = &chunk[u.offset..];
+                let n = rest.len().min(req.len as usize);
+                self.wire
+                    .bulk(req.id, req.ep, STATUS_SUCCESS, n as u32, &rest[..n]);
+                u.offset += n;
+                if u.offset >= chunk.len() {
+                    u.chunks.pop_front();
+                    u.offset = 0;
+                }
+            }
+        }
+        deadline
+    }
+}
+
+/// Parses all complete packets in `rbuf`, honouring the header-size switch
+/// that happens right after `hello`.
+fn drain_packets(sess: &mut Session<'_>, rbuf: &mut Vec<u8>, now: Instant) -> Result<(), String> {
+    let mut pos = 0;
+    loop {
+        let neg = sess.wire.neg;
+        let hl = neg.header_len();
+        let Some((ptype, len, id)) = decode_header(&rbuf[pos..], neg.ids64()) else {
+            break;
+        };
+        let len = len as usize;
+        if len > MAX_PACKET_PAYLOAD {
+            return Err(format!(
+                "usbredir packet type {ptype} too large ({len} bytes)"
+            ));
+        }
+        if rbuf.len() - pos < hl + len {
+            break;
+        }
+        let start = pos + hl;
+        sess.handle_packet(ptype, id, &rbuf[start..start + len], now)?;
+        pos = start + len;
+    }
+    rbuf.drain(..pos);
+    Ok(())
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn watch_changed<T>(rx: &mut Option<watch::Receiver<T>>) -> bool {
+    match rx {
+        Some(r) => r.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn notified_opt(shared: &Option<Arc<MouseShared>>) {
+    match shared {
+        Some(s) => s.notify.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Drives one `usbredir` connection until shutdown (`Ok`) or I/O error.
+async fn run_session<S>(
+    stream: S,
+    rt: &DeviceRuntime,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let mut sess = Session::new(rt, Instant::now());
+    let mut ds4_rx = rt.gamepad.as_ref().map(|g| g.tx.subscribe());
+    let mouse = rt.mouse.clone();
+    let mut rbuf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut deadline: Option<Instant> = None;
+
+    loop {
+        if !sess.wire.buf.is_empty() {
+            wr.write_all(&sess.wire.buf)
+                .await
+                .map_err(|e| format!("usbredir write: {e}"))?;
+            sess.wire.buf.clear();
+        }
+        tokio::select! {
+            r = rd.read(&mut chunk) => {
+                let n = r.map_err(|e| format!("usbredir read: {e}"))?;
+                if n == 0 {
+                    return Err("QEMU closed the usbredir socket".to_string());
+                }
+                rbuf.extend_from_slice(&chunk[..n]);
+                drain_packets(&mut sess, &mut rbuf, Instant::now())?;
+            }
+            changed = watch_changed(&mut ds4_rx) => {
+                match ds4_rx.as_mut() {
+                    Some(rx) if changed => {
+                        let st = *rx.borrow_and_update();
+                        sess.set_ds4_state(st);
+                    }
+                    _ => ds4_rx = None,
+                }
+            }
+            () = notified_opt(&mouse) => {}
+            () = sleep_until_opt(deadline) => {}
+            r = shutdown.changed() => {
+                if r.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+        let now = Instant::now();
+        if !sess.hello_done && now >= sess.hello_deadline {
+            return Err("timed out waiting for usbredir hello from QEMU".to_string());
+        }
+        deadline = sess.service(now);
+    }
+
+    // Graceful shutdown: detach the device and await QEMU's ack.
+    if !sess.hello_done {
+        return Ok(());
+    }
+    sess.wire.packet(PKT_DEVICE_DISCONNECT, 0, &[], &[]);
+    wr.write_all(&sess.wire.buf)
+        .await
+        .map_err(|e| format!("usbredir write: {e}"))?;
+    sess.wire.buf.clear();
+    if sess.wire.neg.both(CAP_DEVICE_DISCONNECT_ACK) {
+        let wait_ack = async {
+            while !sess.disconnect_acked {
+                let n = rd.read(&mut chunk).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                rbuf.extend_from_slice(&chunk[..n]);
+                drain_packets(&mut sess, &mut rbuf, Instant::now())?;
+            }
+            Ok::<(), String>(())
+        };
+        match timeout(DISCONNECT_ACK_TIMEOUT, wait_ack).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => debug!(err = %e, "usbredir disconnect ack read failed"),
+            Err(_) => debug!("usbredir device_disconnect_ack timed out"),
+        }
+    }
+    let _ = wr.shutdown().await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Socket specs, supervision and spawning
+// ---------------------------------------------------------------------------
+
+/// One `USBREDIR_SOCKET` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbRedirSpec {
+    pub device: UsbRedirDevice,
+    pub path: PathBuf,
+}
+
+/// Parses `USBREDIR_SOCKET`: either a single path (device `default_device`)
+/// or comma-separated `path` / `kind=path` entries. Each function (gamepad,
+/// mouse, webcam) and each path may appear at most once.
+pub fn parse_socket_specs(
+    raw: &str,
+    default_device: UsbRedirDevice,
+) -> Result<Vec<UsbRedirSpec>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut specs: Vec<UsbRedirSpec> = Vec::new();
+    for entry in raw.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(format!("empty entry in {raw:?}"));
+        }
+        let (device, path) = match entry.split_once('=') {
+            Some((kind, path)) => {
+                let kind = kind.trim();
+                if kind.is_empty() {
+                    return Err(format!("missing device kind in {entry:?}"));
+                }
+                (UsbRedirDevice::parse(kind)?, path.trim())
+            }
+            None => (default_device, entry),
+        };
+        if path.is_empty() {
+            return Err(format!("missing socket path in {entry:?}"));
+        }
+        let path = PathBuf::from(path);
+        if specs.iter().any(|s| s.path == path) {
+            return Err(format!("socket path {} listed twice", path.display()));
+        }
+        for (has, name) in [
+            (
+                UsbRedirDevice::has_gamepad as fn(UsbRedirDevice) -> bool,
+                "gamepad",
+            ),
+            (UsbRedirDevice::has_mouse, "mouse"),
+            (UsbRedirDevice::has_webcam, "webcam"),
+        ] {
+            if has(device) && specs.iter().any(|s| has(s.device)) {
+                return Err(format!(
+                    "{name} function configured on more than one socket"
+                ));
+            }
+        }
+        specs.push(UsbRedirSpec { device, path });
+    }
+    Ok(specs)
+}
+
+/// Handles and tasks for all spawned `usbredir` devices.
+#[derive(Debug, Default)]
+pub struct UsbRedirRuntime {
+    pub gamepad: Option<UsbRedirGamepadHandle>,
+    pub mouse: Option<UsbRedirMouseHandle>,
+    pub webcam: Option<UsbRedirWebcamHandle>,
+    pub tasks: Vec<JoinHandle<()>>,
+}
+
+impl UsbRedirRuntime {
+    /// Waits up to `grace` for tasks to finish after shutdown, then aborts.
+    pub async fn shutdown(self, grace: Duration) {
+        let deadline = Instant::now() + grace;
+        for mut t in self.tasks {
+            if timeout(deadline.saturating_duration_since(Instant::now()), &mut t)
+                .await
+                .is_err()
+            {
+                t.abort();
+            }
+        }
+    }
+}
+
+/// Spawns one supervised `usbredir` client per spec. `rumble_tx` receives
+/// DS4 output reports (`0x05`) written by the guest.
+pub fn spawn_usbredir(
+    specs: &[UsbRedirSpec],
+    rumble_tx: Option<mpsc::Sender<RumbleState>>,
+    shutdown: watch::Receiver<bool>,
+) -> UsbRedirRuntime {
+    let mut out = UsbRedirRuntime::default();
+    for spec in specs {
+        let gamepad = spec.device.has_gamepad().then(|| {
+            Arc::new(GamepadShared {
+                tx: watch::channel(Ds4State::default()).0,
+                ready: AtomicBool::new(false),
+            })
+        });
+        let mouse = spec
+            .device
+            .has_mouse()
+            .then(|| Arc::new(MouseShared::default()));
+        let webcam = spec.device.has_webcam().then(|| {
+            Arc::new(WebcamShared {
+                tx: watch::channel(None).0,
+                streaming: AtomicBool::new(false),
+                resolution: AtomicU32::new(0),
+            })
+        });
+        if let Some(g) = &gamepad {
+            out.gamepad = Some(UsbRedirGamepadHandle {
+                shared: Arc::clone(g),
+            });
+        }
+        if let Some(m) = &mouse {
+            out.mouse = Some(UsbRedirMouseHandle {
+                shared: Arc::clone(m),
+            });
+        }
+        if let Some(w) = &webcam {
+            out.webcam = Some(UsbRedirWebcamHandle {
+                shared: Arc::clone(w),
+            });
+        }
+        let rt = Arc::new(DeviceRuntime {
+            model: DeviceModel::for_device(spec.device),
+            gamepad,
+            mouse,
+            webcam,
+            rumble_tx: rumble_tx.clone(),
+        });
+        let path = spec.path.clone();
+        let sd = shutdown.clone();
+        out.tasks
+            .push(tokio::spawn(async move { run_device(path, rt, sd).await }));
+    }
+    out
+}
+
+async fn run_device(path: PathBuf, rt: Arc<DeviceRuntime>, mut shutdown: watch::Receiver<bool>) {
+    let kind = rt.model.kind;
+    let mut backoff = Duration::from_millis(250);
+    let mut waiting_logged = false;
+    while !*shutdown.borrow() {
+        match UnixStream::connect(&path).await {
+            Ok(stream) => {
+                waiting_logged = false;
+                info!(
+                    socket = %path.display(),
+                    device = %kind,
+                    vid = format_args!("{:04x}", rt.model.vendor_id()),
+                    pid = format_args!("{:04x}", rt.model.product_id()),
+                    "usbredir connected to QEMU usb-redir chardev"
+                );
+                let started = Instant::now();
+                let res = run_session(stream, &rt, &mut shutdown).await;
+                rt.clear_ready();
+                match res {
+                    Ok(()) => {
+                        info!(socket = %path.display(), device = %kind, "usbredir device detached");
+                        return;
+                    }
+                    Err(err) => warn!(
+                        socket = %path.display(),
+                        device = %kind,
+                        err = %err,
+                        "usbredir session ended — reconnecting"
+                    ),
+                }
+                if started.elapsed() > Duration::from_secs(10) {
+                    backoff = Duration::from_millis(250);
+                }
+            }
+            Err(err) => {
+                if !waiting_logged {
+                    info!(
+                        socket = %path.display(),
+                        device = %kind,
+                        err = %err,
+                        "waiting for QEMU usb-redir chardev socket"
+                    );
+                    waiting_logged = true;
+                }
+            }
+        }
+        tokio::select! {
+            () = sleep(backoff) => {}
+            r = shutdown.changed() => {
+                if r.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(5));
+    }
+}
+
+/// Feeds the virtual DS4 from Selkies' `selkies_event1000.sock` evdev
+/// interposer (Xbox 360 layout), releasing all inputs on disconnect.
+pub async fn run_selkies_gamepad_feeder(
+    sock_path: PathBuf,
+    handle: UsbRedirGamepadHandle,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    while !*shutdown.borrow() {
+        if !sock_path.exists() {
+            tokio::select! {
+                () = sleep(Duration::from_millis(250)) => {}
+                _ = shutdown.changed() => return,
+            }
+            continue;
+        }
+        let session = async {
+            let mut stream = UnixStream::connect(&sock_path).await?;
+            let mut hdr = vec![0u8; INTERPOSER_CONFIG_SIZE];
+            stream.read_exact(&mut hdr).await?;
+            stream.write_all(&[8u8]).await?;
+            debug!(socket = %sock_path.display(), "usbredir DS4 feeder attached to Selkies gamepad");
+            let mut tr = EvdevDs4Translator::default();
+            let mut raw = [0u8; INPUT_EVENT_64_SIZE];
+            loop {
+                stream.read_exact(&mut raw).await?;
+                let (t, c, v) = parse_evdev_event_64(&raw);
+                if let Some(st) = tr.apply(t, c, v) {
+                    handle.set_state(st);
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), std::io::Error>(())
+        };
+        tokio::select! {
+            r = session => {
+                if let Err(err) = r {
+                    debug!(socket = %sock_path.display(), err = %err, "usbredir DS4 feeder disconnected — retrying");
+                }
+            }
+            _ = shutdown.changed() => return,
+        }
+        handle.set_state(Ds4State::default());
+        tokio::select! {
+            () = sleep(Duration::from_secs(1)) => {}
+            _ = shutdown.changed() => return,
+        }
+    }
+}
+
+/// Spawns the configured `usbredir` devices plus the Selkies gamepad feeder
+/// (slot 0) and a rumble logger. Returns `Ok(None)` when `USBREDIR_SOCKET`
+/// is empty (zero overhead).
+pub fn spawn_from_config(
+    cfg: &Config,
+    shutdown: watch::Receiver<bool>,
+) -> Result<Option<UsbRedirRuntime>, String> {
+    let specs = parse_socket_specs(&cfg.usbredir_socket, cfg.usbredir_device)?;
+    if specs.is_empty() {
+        return Ok(None);
+    }
+    let has_gamepad = specs.iter().any(|s| s.device.has_gamepad());
+    let rumble_tx = has_gamepad.then(|| {
+        let (tx, mut rx) = mpsc::channel::<RumbleState>(32);
+        tokio::spawn(async move {
+            let mut last = None;
+            while let Some(r) = rx.recv().await {
+                if last != Some(r) {
+                    debug!(
+                        weak = r.weak,
+                        strong = r.strong,
+                        led = ?r.led,
+                        flags = r.flags,
+                        "usbredir DS4 rumble/lightbar output report"
+                    );
+                    last = Some(r);
+                }
+            }
+        });
+        tx
+    });
+    let mut rt = spawn_usbredir(&specs, rumble_tx, shutdown.clone());
+    if let Some(g) = rt.gamepad.clone() {
+        if !cfg.enable_gamepad {
+            warn!(
+                "usbredir gamepad configured but ENABLE_GAMEPAD=0: Selkies will not expose selkies_event1000.sock"
+            );
+        }
+        if cfg.gamepad_slots > 1 {
+            warn!(
+                slots = cfg.gamepad_slots,
+                "usbredir DS4 replaces gamepad slot 0 only; uinput bridges for other slots are disabled"
+            );
+        }
+        let sock = evdev_socket_path(&cfg.wayland_runtime_dir, 0);
+        rt.tasks.push(tokio::spawn(run_selkies_gamepad_feeder(
+            sock,
+            g,
+            shutdown.clone(),
+        )));
+    }
+    for s in &specs {
+        info!(socket = %s.path.display(), device = %s.device, "usbredir virtual USB device enabled");
+    }
+    Ok(Some(rt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- helpers -----------------------------------------------------------
+
+    /// Minimal HID report-descriptor walker: returns `(main_tag, report_id, bits)`.
+    fn hid_report_bits(desc: &[u8]) -> Vec<(u8, u8, u32)> {
+        let mut out: Vec<(u8, u8, u32)> = Vec::new();
+        let (mut size, mut count, mut id) = (0u32, 0u32, 0u8);
+        let mut i = 0;
+        while i < desc.len() {
+            let prefix = desc[i];
+            let n = match prefix & 0x03 {
+                3 => 4,
+                s => usize::from(s),
+            };
+            let mut val = 0u32;
+            for k in 0..n {
+                val |= u32::from(desc[i + 1 + k]) << (8 * k);
+            }
+            match prefix & 0xFC {
+                0x74 => size = val,
+                0x94 => count = val,
+                0x84 => id = val as u8,
+                tag @ (0x80 | 0x90 | 0xB0) => {
+                    match out.iter_mut().find(|(t, r, _)| *t == tag && *r == id) {
+                        Some(e) => e.2 += size * count,
+                        None => out.push((tag, id, size * count)),
+                    }
+                }
+                _ => {}
+            }
+            i += 1 + n;
+        }
+        out
+    }
+
+    fn rt_for(kind: UsbRedirDevice) -> (DeviceRuntime, mpsc::Receiver<RumbleState>) {
+        let (tx, rx) = mpsc::channel(8);
+        let rt = DeviceRuntime {
+            model: DeviceModel::for_device(kind),
+            gamepad: kind.has_gamepad().then(|| {
+                Arc::new(GamepadShared {
+                    tx: watch::channel(Ds4State::default()).0,
+                    ready: AtomicBool::new(false),
+                })
+            }),
+            mouse: kind.has_mouse().then(|| Arc::new(MouseShared::default())),
+            webcam: kind.has_webcam().then(|| {
+                Arc::new(WebcamShared {
+                    tx: watch::channel(None).0,
+                    streaming: AtomicBool::new(false),
+                    resolution: AtomicU32::new(0),
+                })
+            }),
+            rumble_tx: Some(tx),
+        };
+        (rt, rx)
+    }
+
+    const PEER_CAPS: u32 = 0xFE; // QEMU usb-guest: bits 1..=7
+
+    /// Parses every packet in `buf` with the given header format.
+    fn parse_all(buf: &[u8], ids64: bool) -> Vec<(u32, u64, Vec<u8>)> {
+        let hl = if ids64 { 16 } else { 12 };
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while let Some((t, l, id)) = decode_header(&buf[pos..], ids64) {
+            let l = l as usize;
+            out.push((t, id, buf[pos + hl..pos + hl + l].to_vec()));
+            pos += hl + l;
+        }
+        assert_eq!(pos, buf.len(), "trailing bytes");
+        out
+    }
+
+    fn handshake(sess: &mut Session<'_>, now: Instant) {
+        sess.wire.buf.clear();
+        let mut hello = [0u8; HELLO_PAYLOAD_LEN];
+        hello[..9].copy_from_slice(b"qemu 10.1");
+        hello[64..].copy_from_slice(&PEER_CAPS.to_le_bytes());
+        sess.handle_packet(PKT_HELLO, 0, &hello, now).unwrap();
+        sess.wire.buf.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn control(
+        sess: &mut Session<'_>,
+        id: u64,
+        rt: u8,
+        req: u8,
+        value: u16,
+        index: u16,
+        length: u16,
+        data: &[u8],
+        now: Instant,
+    ) -> (u8, Vec<u8>) {
+        let mut p = vec![rt & 0x80, req, rt, 0];
+        p.extend_from_slice(&value.to_le_bytes());
+        p.extend_from_slice(&index.to_le_bytes());
+        p.extend_from_slice(&length.to_le_bytes());
+        p.extend_from_slice(data);
+        sess.handle_packet(PKT_CONTROL_PACKET, id, &p, now).unwrap();
+        let pkts = parse_all(&std::mem::take(&mut sess.wire.buf), true);
+        assert_eq!(pkts.len(), 1);
+        let (t, rid, payload) = &pkts[0];
+        assert_eq!((*t, *rid), (PKT_CONTROL_PACKET, id));
+        let len = le16(payload, 8) as usize;
+        let body = payload[CONTROL_HEADER_LEN..].to_vec();
+        if rt & 0x80 != 0 {
+            assert_eq!(body.len(), len, "IN data length must equal header length");
+        } else {
+            assert!(body.is_empty(), "OUT replies carry no data");
+        }
+        (payload[3], body)
+    }
+
+    // -- protocol ----------------------------------------------------------
+
+    #[test]
+    fn hello_uses_32bit_header_then_switches_to_64bit_ids_with_xhci_caps() {
+        assert_eq!(HOST_CAPS, 0x7E);
+        for cap in [
+            CAP_EP_INFO_MAX_PACKET_SIZE,
+            CAP_64BITS_IDS,
+            CAP_32BITS_BULK_LENGTH,
+        ] {
+            assert_ne!(HOST_CAPS & (1 << cap), 0);
+        }
+        assert_eq!(HOST_CAPS & (1 << CAP_BULK_STREAMS), 0);
+
+        let hello = encode_hello(USBREDIR_VERSION_STRING, HOST_CAPS);
+        assert_eq!(hello.len(), HEADER_LEN_32BIT_IDS + HELLO_PAYLOAD_LEN);
+        assert_eq!(
+            decode_header(&hello, false),
+            Some((PKT_HELLO, HELLO_PAYLOAD_LEN as u32, 0))
+        );
+        let (ver, caps) = parse_hello(&hello[12..]).unwrap();
+        assert!(ver.starts_with("selkies-qemu usbredir-host"));
+        assert_eq!(caps, HOST_CAPS);
+
+        // Negotiation: 32-bit until the peer also advertises 64bits_ids.
+        assert!(!Negotiated::default().ids64());
+        assert!(
+            !Negotiated {
+                peer_caps: 1 << CAP_FILTER
+            }
+            .ids64()
+        );
+        let neg = Negotiated {
+            peer_caps: PEER_CAPS,
+        };
+        assert!(neg.ids64());
+        assert_eq!(neg.header_len(), 16);
+        assert_eq!(neg.ep_info_len(), 160);
+        assert_eq!(neg.device_connect_len(), 10);
+        assert_eq!(neg.bulk_header_len(), 10);
+
+        let big_id = 0x1_0000_0002u64;
+        let pkt = encode_packet(PKT_RESET, big_id, &[], true);
+        assert_eq!(pkt.len(), 16);
+        assert_eq!(decode_header(&pkt, true), Some((PKT_RESET, 0, big_id)));
+        let pkt32 = encode_packet(PKT_RESET, 7, &[], false);
+        assert_eq!(pkt32.len(), 12);
+        assert_eq!(decode_header(&pkt32, false), Some((PKT_RESET, 0, 7)));
+
+        // Session: our hello first, then 16-byte-header announcements.
+        let (rt, _rx) = rt_for(UsbRedirDevice::Gamepad);
+        let now = Instant::now();
+        let mut sess = Session::new(&rt, now);
+        assert_eq!(sess.wire.buf, hello);
+        let mut qhello = [0u8; HELLO_PAYLOAD_LEN];
+        qhello[64..].copy_from_slice(&PEER_CAPS.to_le_bytes());
+        let mut rbuf = encode_packet(PKT_HELLO, 0, &qhello, false);
+        // A 64-bit-id packet coalesced in the same read must parse correctly.
+        rbuf.extend(encode_packet(PKT_GET_CONFIGURATION, big_id, &[], true));
+        sess.wire.buf.clear();
+        drain_packets(&mut sess, &mut rbuf, now).unwrap();
+        assert!(rbuf.is_empty());
+        let pkts = parse_all(&sess.wire.buf, true);
+        let types: Vec<u32> = pkts.iter().map(|p| p.0).collect();
+        assert_eq!(
+            types,
+            vec![
+                PKT_INTERFACE_INFO,
+                PKT_EP_INFO,
+                PKT_DEVICE_CONNECT,
+                PKT_CONFIGURATION_STATUS
+            ]
+        );
+        assert_eq!(pkts[0].2.len(), INTERFACE_INFO_LEN);
+        assert_eq!(pkts[1].2.len(), EP_INFO_LEN);
+        assert_eq!(pkts[2].2.len(), 10);
+        assert_eq!(pkts[3].1, big_id);
+    }
+
+    #[test]
+    fn ep_info_interface_info_and_device_connect_layouts() {
+        let m = DeviceModel::for_device(UsbRedirDevice::Gamepad);
+        let ep = m.ep_info_payload(EP_INFO_LEN);
+        let i_in = ep_to_index(0x84);
+        let i_out = ep_to_index(0x03);
+        assert_eq!((i_in, i_out), (20, 3));
+        assert_eq!(ep[0], EP_TYPE_CONTROL);
+        assert_eq!(ep[16], EP_TYPE_CONTROL);
+        assert_eq!(ep[i_in], EP_TYPE_INTERRUPT);
+        assert_eq!(ep[i_out], EP_TYPE_INTERRUPT);
+        assert_eq!(ep[1], EP_TYPE_INVALID);
+        assert_eq!(ep[32 + i_in], 5);
+        assert_eq!(le16(&ep, 96 + 2 * i_in), 64);
+        assert_eq!(le16(&ep, 96), 64);
+        assert_eq!(m.ep_info_payload(EP_INFO_LEN_NO_MAX_PKTSZ).len(), 96);
+
+        let intf = m.interface_info_payload();
+        assert_eq!(le32(&intf, 0), 1);
+        assert_eq!((intf[4], intf[36]), (0, 0x03));
+
+        let conn = m.device_connect_payload(10);
+        assert_eq!(conn[0], SPEED_FULL);
+        assert_eq!(le16(&conn, 4), DS4_VENDOR_ID);
+        assert_eq!(le16(&conn, 6), DS4_PRODUCT_ID);
+        assert_eq!(le16(&conn, 8), 0x0100);
+
+        let combo = DeviceModel::for_device(UsbRedirDevice::All);
+        assert_eq!(combo.speed, SPEED_HIGH);
+        assert_eq!(&combo.device_descriptor[4..7], &[0xEF, 0x02, 0x01]);
+        assert_eq!(le32(&combo.interface_info_payload(), 0), 4);
+        let cep = combo.ep_info_payload(EP_INFO_LEN);
+        assert_eq!(cep[ep_to_index(0x83)], EP_TYPE_BULK);
+        assert_eq!(le16(&cep, 96 + 2 * ep_to_index(0x83)), 512);
+        assert_eq!(combo.poll_interval(0x81), Duration::from_millis(1));
+        assert_eq!(combo.poll_interval(0x82), Duration::from_millis(4));
+    }
+
+    #[test]
+    fn config_descriptors_are_well_formed_for_every_device() {
+        for kind in [
+            UsbRedirDevice::Gamepad,
+            UsbRedirDevice::Mouse,
+            UsbRedirDevice::Webcam,
+            UsbRedirDevice::All,
+        ] {
+            let m = DeviceModel::for_device(kind);
+            let c = &m.config_descriptor;
+            assert_eq!(le16(c, 2) as usize, c.len(), "{kind}");
+            assert_eq!(usize::from(c[4]), m.interfaces.len(), "{kind}");
+            let mut pos = 0;
+            let mut n_ifaces = 0;
+            let mut n_eps = 0;
+            while pos < c.len() {
+                let l = usize::from(c[pos]);
+                assert!(l >= 2 && pos + l <= c.len(), "{kind} desc at {pos}");
+                match c[pos + 1] {
+                    DT_INTERFACE => n_ifaces += 1,
+                    DT_ENDPOINT => n_eps += 1,
+                    _ => {}
+                }
+                pos += l;
+            }
+            assert_eq!(n_ifaces, m.interfaces.len(), "{kind}");
+            assert_eq!(n_eps, m.endpoints.len(), "{kind}");
+            assert_eq!(m.device_descriptor.len(), 18);
+        }
+    }
+
+    // -- DS4 ---------------------------------------------------------------
+
+    #[test]
+    fn ds4_enumeration_descriptors_and_feature_reports() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Gamepad);
+        let now = Instant::now();
+        let mut s = Session::new(&rt, now);
+        handshake(&mut s, now);
+
+        let (st, dev) = control(&mut s, 1, 0x80, 0x06, 0x0100, 0, 64, &[], now);
+        assert_eq!(st, STATUS_SUCCESS);
+        assert_eq!(dev.len(), 18);
+        assert_eq!(le16(&dev, 8), 0x054C);
+        assert_eq!(le16(&dev, 10), 0x09CC);
+
+        let (_, cfg9) = control(&mut s, 2, 0x80, 0x06, 0x0200, 0, 9, &[], now);
+        assert_eq!(cfg9.len(), 9);
+        let total = le16(&cfg9, 2);
+        let (_, cfg) = control(&mut s, 3, 0x80, 0x06, 0x0200, 0, total, &[], now);
+        assert_eq!(cfg.len(), usize::from(total));
+        // Interface (HID) -> HID descriptor -> EP 0x84 IN / 0x03 OUT.
+        assert_eq!(&cfg[9..18], &[9, 4, 0, 0, 2, 3, 0, 0, 0]);
+        assert_eq!(&cfg[18..20], &[9, DT_HID]);
+        assert_eq!(le16(&cfg, 25) as usize, DS4_REPORT_DESCRIPTOR.len());
+        assert_eq!(&cfg[27..34], &[7, 5, 0x84, 3, 64, 0, 5]);
+        assert_eq!(&cfg[34..41], &[7, 5, 0x03, 3, 64, 0, 5]);
+
+        let (_, lang) = control(&mut s, 4, 0x80, 0x06, 0x0300, 0, 255, &[], now);
+        assert_eq!(lang, vec![4, 3, 0x09, 0x04]);
+        let (_, prod) = control(&mut s, 5, 0x80, 0x06, 0x0302, 0x0409, 255, &[], now);
+        let text: Vec<u16> = prod[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(String::from_utf16(&text).unwrap(), "Wireless Controller");
+        for idx in [1u16, 3] {
+            let (st, d) = control(&mut s, 6, 0x80, 0x06, 0x0300 | idx, 0x0409, 255, &[], now);
+            assert_eq!(st, STATUS_SUCCESS);
+            assert_eq!(usize::from(d[0]), d.len());
+        }
+        let (st, _) = control(&mut s, 7, 0x80, 0x06, 0x0304, 0x0409, 255, &[], now);
+        assert_eq!(st, STATUS_STALL);
+
+        let (_, hid) = control(&mut s, 8, 0x81, 0x06, 0x2200, 0, 1024, &[], now);
+        assert_eq!(hid, DS4_REPORT_DESCRIPTOR);
+        let (_, hdesc) = control(&mut s, 9, 0x81, 0x06, 0x2100, 0, 9, &[], now);
+        assert_eq!(hdesc[1], DT_HID);
+
+        // SET_ADDRESS / SET_IDLE are acknowledged.
+        assert_eq!(control(&mut s, 10, 0x00, 0x05, 3, 0, 0, &[], now).0, 0);
+        assert_eq!(control(&mut s, 11, 0x21, 0x0A, 0, 0, 0, &[], now).0, 0);
+
+        for (id, len) in [(0x02u8, 37usize), (0xA3, 49), (0x12, 16), (0x81, 7)] {
+            let (st, r) = control(
+                &mut s,
+                12,
+                0xA1,
+                0x01,
+                0x0300 | u16::from(id),
+                0,
+                64,
+                &[],
+                now,
+            );
+            assert_eq!(st, STATUS_SUCCESS);
+            assert_eq!((r.len(), r[0]), (len, id), "feature {id:#x}");
+        }
+        let (_, calib) = control(&mut s, 13, 0xA1, 0x01, 0x0302, 0, 37, &[], now);
+        assert_eq!(le16(&calib, 7) as i16, 8800);
+        assert_eq!(le16(&calib, 9) as i16, -8800);
+        assert_eq!(le16(&calib, 23) as i16, 8192);
+        let (_, mac) = control(&mut s, 14, 0xA1, 0x01, 0x0312, 0, 16, &[], now);
+        assert_eq!(&mac[1..7], &[0x01, 0x00, 0x00, 0x4B, 0x53, 0x02]);
+        let (_, fw) = control(&mut s, 15, 0xA1, 0x01, 0x03A3, 0, 49, &[], now);
+        assert_eq!(&fw[1..12], b"Sep 21 2018");
+        let (st, _) = control(&mut s, 16, 0xA1, 0x01, 0x0377, 0, 64, &[], now);
+        assert_eq!(st, STATUS_STALL);
+
+        // HID report descriptor sizes match the wire reports exactly.
+        let bits = hid_report_bits(DS4_REPORT_DESCRIPTOR);
+        assert!(bits.contains(&(0x80, 0x01, 63 * 8)));
+        assert!(bits.contains(&(0x90, 0x05, 31 * 8)));
+        for (id, len) in DS4_FEATURE_REPORTS {
+            assert!(
+                bits.contains(&(0xB0, *id, (*len as u32 - 1) * 8)),
+                "feature {id:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn ds4_input_report_encoding_and_rumble_decoding() {
+        let neutral = encode_ds4_input_report(&Ds4State::default());
+        assert_eq!(neutral.len(), 64);
+        assert_eq!(
+            &neutral[..10],
+            &[0x01, 128, 128, 128, 128, 0x08, 0, 0, 0, 0]
+        );
+        assert_eq!(neutral[30], 0x1B);
+        assert_eq!(neutral[35], 0x80);
+
+        let st = Ds4State {
+            lx: 0,
+            ly: 255,
+            rx: 10,
+            ry: 20,
+            l2: 200,
+            r2: 7,
+            hat: 2,
+            buttons: Ds4State::CROSS
+                | Ds4State::TRIANGLE
+                | Ds4State::L1
+                | Ds4State::OPTIONS
+                | Ds4State::R3
+                | Ds4State::PS
+                | Ds4State::TOUCHPAD,
+            counter: 0x2A,
+            timestamp: 0xBEEF,
+        };
+        let r = encode_ds4_input_report(&st);
+        assert_eq!(&r[1..5], &[0, 255, 10, 20]);
+        assert_eq!(r[5], 0x02 | 0x20 | 0x80);
+        assert_eq!(r[6], 0x01 | 0x20 | 0x80);
+        assert_eq!(r[7], 0x03 | (0x2A << 2));
+        assert_eq!((r[8], r[9]), (200, 7));
+        assert_eq!(le16(&r, 10), 0xBEEF);
+
+        let mut out = [0u8; 32];
+        out[0] = 0x05;
+        out[1] = 0x07;
+        out[4] = 0x40;
+        out[5] = 0xC0;
+        out[6..9].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            decode_ds4_rumble(&out),
+            Some(RumbleState {
+                weak: 0x40,
+                strong: 0xC0,
+                led: [1, 2, 3],
+                flags: 0x07
+            })
+        );
+        assert_eq!(decode_ds4_rumble(&out[..8]), None);
+        out[0] = 0x11;
+        assert_eq!(decode_ds4_rumble(&out), None);
+    }
+
+    #[test]
+    fn evdev_xbox_layout_translates_to_ds4_state() {
+        let mut tr = EvdevDs4Translator::default();
+        assert_eq!(tr.apply(EV_SYN, SYN_REPORT, 0), Some(Ds4State::default()));
+        tr.apply(EV_KEY, BTN_A, 1);
+        tr.apply(EV_KEY, BTN_Y, 1);
+        tr.apply(EV_KEY, BTN_START, 1);
+        tr.apply(EV_ABS, ABS_X, -32767);
+        tr.apply(EV_ABS, ABS_Y, 32767);
+        tr.apply(EV_ABS, ABS_RX, 0);
+        tr.apply(EV_ABS, ABS_Z, 32767);
+        tr.apply(EV_ABS, ABS_RZ, -32767);
+        tr.apply(EV_ABS, ABS_HAT0X, 1);
+        tr.apply(EV_ABS, ABS_HAT0Y, -1);
+        let st = tr.apply(EV_SYN, SYN_REPORT, 0).unwrap();
+        assert_eq!((st.lx, st.ly, st.rx, st.ry), (0, 255, 128, 128));
+        assert_eq!((st.l2, st.r2), (255, 0));
+        assert_eq!(st.hat, 1);
+        assert_eq!(
+            st.buttons,
+            Ds4State::CROSS | Ds4State::TRIANGLE | Ds4State::OPTIONS | Ds4State::L2
+        );
+        tr.apply(EV_KEY, BTN_A, 0);
+        tr.apply(EV_ABS, ABS_HAT0X, 0);
+        tr.apply(EV_ABS, ABS_HAT0Y, 0);
+        let st = tr.apply(EV_SYN, SYN_REPORT, 0).unwrap();
+        assert_eq!(st.hat, 8);
+        assert_eq!(st.buttons & Ds4State::CROSS, 0);
+    }
+
+    // -- Mouse -------------------------------------------------------------
+
+    #[test]
+    fn mouse_descriptor_and_coalesced_16bit_reports() {
+        let bits = hid_report_bits(MOUSE_REPORT_DESCRIPTOR);
+        assert_eq!(bits, vec![(0x80, 0, (MOUSE_REPORT_LEN * 8) as u32)]);
+        let m = DeviceModel::for_device(UsbRedirDevice::Mouse);
+        assert_eq!((m.vendor_id(), m.product_id()), (0x1D6B, 0x0106));
+        assert_eq!(m.endpoints[0].max_packet_size, 8);
+
+        assert_eq!(
+            encode_mouse_report(0x1F, -2, 300, -1, 1),
+            [0x1F, 0xFE, 0xFF, 0x2C, 0x01, 0xFF, 0x01]
+        );
+
+        let (rt, _rx) = rt_for(UsbRedirDevice::Mouse);
+        let h = UsbRedirMouseHandle {
+            shared: Arc::clone(rt.mouse.as_ref().unwrap()),
+        };
+        assert!(!h.send_delta(1, 1), "not ready before interrupt receiving");
+
+        let t0 = Instant::now();
+        let mut s = Session::new(&rt, t0);
+        handshake(&mut s, t0);
+        let (st, desc) = control(&mut s, 1, 0x81, 0x06, 0x2200, 0, 512, &[], t0);
+        assert_eq!(
+            (st, desc.as_slice()),
+            (STATUS_SUCCESS, MOUSE_REPORT_DESCRIPTOR)
+        );
+        s.handle_packet(PKT_START_INTERRUPT_RECEIVING, 0, &[0x81], t0)
+            .unwrap();
+        let p = parse_all(&std::mem::take(&mut s.wire.buf), true);
+        assert_eq!(p[0].0, PKT_INTERRUPT_RECEIVING_STATUS);
+        assert_eq!(p[0].2, vec![STATUS_SUCCESS, 0x81]);
+        assert!(h.is_ready());
+
+        assert!(h.send_delta(100, -50));
+        assert!(h.send_delta(40_000, 0));
+        assert!(h.send_button(0x01));
+        assert!(h.send_wheel(2, -1));
+        assert_eq!(s.service(t0), Some(t0 + Duration::from_millis(1)));
+        let p = parse_all(&std::mem::take(&mut s.wire.buf), true);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].0, PKT_INTERRUPT_PACKET);
+        assert_eq!(&p[0].2[..4], &[0x81, STATUS_SUCCESS, 7, 0]);
+        assert_eq!(&p[0].2[4..], &encode_mouse_report(0x01, 32767, -50, 2, -1));
+
+        // Rate-limited to the 1 ms poll interval, then the overflow follows.
+        assert_eq!(
+            s.service(t0 + Duration::from_micros(500)),
+            Some(t0 + Duration::from_millis(1))
+        );
+        assert!(s.wire.buf.is_empty());
+        assert_eq!(s.service(t0 + Duration::from_millis(1)), None);
+        let p = parse_all(&std::mem::take(&mut s.wire.buf), true);
+        assert_eq!(&p[0].2[4..], &encode_mouse_report(0x01, 7333, 0, 0, 0));
+
+        // Boot protocol produces 3-byte reports.
+        assert_eq!(control(&mut s, 2, 0x21, 0x0B, 0, 0, 0, &[], t0).0, 0);
+        assert!(h.send_delta(-300, 5));
+        s.service(t0 + Duration::from_millis(3));
+        let p = parse_all(&std::mem::take(&mut s.wire.buf), true);
+        assert_eq!(&p[0].2[4..], &[0x01, (-127i8) as u8, 5]);
+
+        s.handle_packet(PKT_STOP_INTERRUPT_RECEIVING, 0, &[0x81], t0)
+            .unwrap();
+        assert!(!h.is_ready());
+        assert!(!h.send_delta(1, 1));
+    }
+
+    // -- UVC ---------------------------------------------------------------
+
+    #[test]
+    fn uvc_probe_commit_negotiation_and_bulk_streaming() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Webcam);
+        let cam = UsbRedirWebcamHandle {
+            shared: Arc::clone(rt.webcam.as_ref().unwrap()),
+        };
+        let t0 = Instant::now();
+        let mut s = Session::new(&rt, t0);
+        handshake(&mut s, t0);
+
+        // Descriptor sanity: IAD + VC header + MJPEG format and frames.
+        let m = &rt.model;
+        assert_eq!(m.speed, SPEED_HIGH);
+        let c = &m.config_descriptor;
+        assert_eq!(&c[9..13], &[8, DT_IAD, 0, 2]);
+        let find = |sub: u8| {
+            let mut pos = 0;
+            let mut hits = Vec::new();
+            while pos < c.len() {
+                if c[pos + 1] == CS_INTERFACE && c[pos + 2] == sub {
+                    hits.push(pos);
+                }
+                pos += usize::from(c[pos]);
+            }
+            hits
+        };
+        // VS_FORMAT_MJPEG (0x06; no VC extension unit shares the subtype).
+        assert_eq!(find(0x06).len(), 1);
+        let frames = find(0x07);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(le16(c, frames[0] + 5), 640);
+        assert_eq!(le16(c, frames[1] + 7), 720);
+
+        // GET_DEF / GET_MAX / GET_LEN / GET_INFO on VS_PROBE_CONTROL.
+        let (_, def) = control(&mut s, 1, 0xA1, 0x87, 0x0100, 1, 26, &[], t0);
+        assert_eq!(UvcProbe::decode(&def).frame_index, 1);
+        let (_, max) = control(&mut s, 2, 0xA1, 0x83, 0x0100, 1, 26, &[], t0);
+        assert_eq!(UvcProbe::decode(&max).frame_index, 2);
+        let (_, len) = control(&mut s, 3, 0xA1, 0x85, 0x0100, 1, 2, &[], t0);
+        assert_eq!(len, vec![26, 0]);
+        let (_, info) = control(&mut s, 4, 0xA1, 0x86, 0x0200, 1, 1, &[], t0);
+        assert_eq!(info, vec![3]);
+
+        // SET_CUR probe with 1280x720 + bogus interval -> clamped.
+        let proposal = UvcProbe {
+            hint: 1,
+            format_index: 1,
+            frame_index: 2,
+            frame_interval: 1,
+            ..UvcProbe::default()
+        };
+        let (st, _) = control(&mut s, 5, 0x21, 0x01, 0x0100, 1, 26, &proposal.encode(), t0);
+        assert_eq!(st, STATUS_SUCCESS);
+        let (_, cur) = control(&mut s, 6, 0xA1, 0x81, 0x0100, 1, 26, &[], t0);
+        let cur = UvcProbe::decode(&cur);
+        assert_eq!(cur.frame_index, 2);
+        assert_eq!(cur.frame_interval, UVC_FRAME_INTERVAL);
+        assert_eq!(cur.max_video_frame_size, 1280 * 720 * 2);
+        assert_eq!(cur.max_payload_transfer_size, UVC_MAX_PAYLOAD_TRANSFER);
+
+        // Bulk IN before commit stays pending (device NAKs).
+        let bulk_req = |id: u64, len: u32| {
+            let l = len.to_le_bytes();
+            (id, vec![0x81, 0, l[0], l[1], 0, 0, 0, 0, l[2], l[3]])
+        };
+        let (id, p) = bulk_req(100, 16384);
+        s.handle_packet(PKT_BULK_PACKET, id, &p, t0).unwrap();
+        s.service(t0);
+        assert!(s.wire.buf.is_empty());
+
+        // Commit -> streaming. Pushed frame is framed with FID/EOF headers.
+        let (st, _) = control(&mut s, 7, 0x21, 0x01, 0x0200, 1, 26, &cur.encode(), t0);
+        assert_eq!(st, STATUS_SUCCESS);
+        assert!(cam.is_streaming());
+        assert_eq!(cam.negotiated_resolution(), Some((1280, 720)));
+        let (_, committed) = control(&mut s, 8, 0xA1, 0x81, 0x0200, 1, 26, &[], t0);
+        assert_eq!(UvcProbe::decode(&committed).frame_index, 2);
+
+        let frame: Vec<u8> = (0..20_000u32).map(|i| i as u8).collect();
+        cam.push_mjpeg_frame(frame.clone());
+        for (k, len) in [(101u64, 16384u32), (102, 100)] {
+            let (id, p) = bulk_req(k, len);
+            s.handle_packet(PKT_BULK_PACKET, id, &p, t0).unwrap();
+        }
+        let next_due = s.service(t0);
+        assert_eq!(
+            next_due,
+            Some(t0 + Duration::from_nanos(u64::from(UVC_FRAME_INTERVAL) * 100))
+        );
+        let mut pkts = parse_all(&std::mem::take(&mut s.wire.buf), true);
+        assert_eq!(pkts.len(), 2, "request 102 waits for the next 30 fps tick");
+        s.service(t0 + Duration::from_millis(34));
+        pkts.extend(parse_all(&std::mem::take(&mut s.wire.buf), true));
+        assert_eq!(pkts.len(), 3);
+        let hdr_len = 10;
+        let p0 = &pkts[0].2;
+        assert_eq!((pkts[0].0, pkts[0].1), (PKT_BULK_PACKET, 100));
+        let len0 = u32::from(le16(p0, 2)) | (u32::from(le16(p0, 8)) << 16);
+        assert_eq!(len0 as usize, 16384);
+        let pl0 = &p0[hdr_len..];
+        assert_eq!(pl0[0], 12);
+        assert_eq!(pl0[1] & (UVC_BFH_FID | UVC_BFH_EOF), 0);
+        assert_eq!(&pl0[12..], &frame[..16384 - 12]);
+        // Second request (16 KiB) gets the final payload with EOF.
+        let pl1 = &pkts[1].2[hdr_len..];
+        assert_eq!(pkts[1].1, 101);
+        assert_eq!(pl1[1] & UVC_BFH_EOF, UVC_BFH_EOF);
+        assert_eq!(pl1.len(), 12 + (20_000 - (16384 - 12)));
+        assert_eq!(&pl1[12..], &frame[16384 - 12..]);
+        // Request 102 (served at the next tick) starts the repeated frame
+        // with the FID bit toggled.
+        assert_eq!(pkts[2].1, 102);
+        assert_eq!(pkts[2].2[hdr_len + 1] & UVC_BFH_FID, UVC_BFH_FID);
+        assert_eq!(pkts[2].2.len(), hdr_len + 100);
+
+        // Cancel returns the request with status cancelled.
+        let (id, p) = bulk_req(103, 512);
+        s.handle_packet(PKT_BULK_PACKET, id, &p, t0).unwrap();
+        s.handle_packet(PKT_CANCEL_DATA_PACKET, 103, &[], t0)
+            .unwrap();
+        let pkts = parse_all(&std::mem::take(&mut s.wire.buf), true);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!((pkts[0].1, pkts[0].2[1]), (103, STATUS_CANCELLED));
+
+        // CLEAR_FEATURE(ENDPOINT_HALT) stops the stream.
+        assert_eq!(control(&mut s, 9, 0x02, 0x01, 0, 0x81, 0, &[], t0).0, 0);
+        assert!(!cam.is_streaming());
+    }
+
+    #[test]
+    fn uvc_payload_framing_toggles_fid_and_sets_eof_on_last_packet() {
+        let frame = vec![0xAB; 2500];
+        let a = frame_uvc_mjpeg_packets(&frame, false, 1024);
+        assert_eq!(a.len(), 3);
+        for (i, p) in a.iter().enumerate() {
+            assert_eq!(p[0], 12);
+            assert_eq!(p[1] & UVC_BFH_EOH, UVC_BFH_EOH);
+            assert_eq!(p[1] & UVC_BFH_FID, 0);
+            assert_eq!(p[1] & UVC_BFH_EOF != 0, i == 2);
+            assert!(p.len() <= 1024);
+        }
+        let body: Vec<u8> = a.iter().flat_map(|p| p[12..].to_vec()).collect();
+        assert_eq!(body, frame);
+        let b = frame_uvc_mjpeg_packets(&frame, true, 1024);
+        assert!(b.iter().all(|p| p[1] & UVC_BFH_FID != 0));
+        let empty = frame_uvc_mjpeg_packets(&[], true, 1024);
+        assert_eq!(empty.len(), 1);
+        assert_eq!(
+            empty[0][1],
+            UVC_BFH_EOH | UVC_BFH_PTS | UVC_BFH_SCR | UVC_BFH_FID | UVC_BFH_EOF
+        );
+    }
+
+    #[test]
+    fn placeholder_mjpeg_is_structurally_valid() {
+        let j = placeholder_mjpeg(640, 480);
+        assert_eq!(&j[..2], &[0xFF, 0xD8]);
+        assert_eq!(&j[j.len() - 2..], &[0xFF, 0xD9]);
+        let sof = j.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        assert_eq!(u16::from_be_bytes([j[sof + 5], j[sof + 6]]), 480);
+        assert_eq!(u16::from_be_bytes([j[sof + 7], j[sof + 8]]), 640);
+        let sos = j.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        // 1200 MCUs x 6 blocks x 2 bits = 1800 bytes of entropy data.
+        assert_eq!(j.len() - (sos + 14) - 2, 1800);
+        assert!(j[sos + 14..j.len() - 2].iter().all(|&b| b != 0xFF));
+    }
+
+    #[test]
+    fn socket_specs_parse_single_multi_and_reject_duplicates() {
+        let one = parse_socket_specs("/run/a.sock", UsbRedirDevice::Mouse).unwrap();
+        assert_eq!(
+            one,
+            vec![UsbRedirSpec {
+                device: UsbRedirDevice::Mouse,
+                path: PathBuf::from("/run/a.sock")
+            }]
+        );
+        let multi = parse_socket_specs(
+            " gamepad=/run/a.sock , mouse=/run/b.sock,webcam=/run/c.sock",
+            UsbRedirDevice::Gamepad,
+        )
+        .unwrap();
+        assert_eq!(multi.len(), 3);
+        assert_eq!(multi[2].device, UsbRedirDevice::Webcam);
+        assert!(
+            parse_socket_specs("", UsbRedirDevice::Gamepad)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_socket_specs("all=/a,gamepad=/b", UsbRedirDevice::Gamepad).is_err());
+        assert!(parse_socket_specs("/a,/a", UsbRedirDevice::Gamepad).is_err());
+        assert!(parse_socket_specs("=/a", UsbRedirDevice::Gamepad).is_err());
+    }
+
+    // -- async mock-QEMU integration ---------------------------------------
+
+    async fn read_pkt(s: &mut UnixStream, ids64: bool) -> (u32, u64, Vec<u8>) {
+        let fut = async {
+            let hl = if ids64 { 16 } else { 12 };
+            let mut h = vec![0u8; hl];
+            s.read_exact(&mut h).await.unwrap();
+            let (t, l, id) = decode_header(&h, ids64).unwrap();
+            let mut p = vec![0u8; l as usize];
+            s.read_exact(&mut p).await.unwrap();
+            (t, id, p)
+        };
+        timeout(Duration::from_secs(5), fut)
+            .await
+            .expect("timed out waiting for usbredir packet")
+    }
+
+    #[tokio::test]
+    async fn mock_qemu_full_ds4_handshake_input_rumble_and_shutdown() {
+        let dir = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = dir.join(format!("sq-usbredir-{}-{nanos}.sock", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let (rumble_tx, mut rumble_rx) = mpsc::channel(8);
+        let spec = UsbRedirSpec {
+            device: UsbRedirDevice::Gamepad,
+            path: path.clone(),
+        };
+        let rt = spawn_usbredir(&[spec], Some(rumble_tx), sd_rx);
+        let pad = rt.gamepad.clone().unwrap();
+
+        let (mut q, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. hello exchange (12-byte headers).
+        let (t, id, p) = read_pkt(&mut q, false).await;
+        assert_eq!((t, id, p.len()), (PKT_HELLO, 0, HELLO_PAYLOAD_LEN));
+        assert_eq!(parse_hello(&p).unwrap().1, HOST_CAPS);
+        let mut qh = [0u8; HELLO_PAYLOAD_LEN];
+        qh[..9].copy_from_slice(b"qemu 10.1");
+        qh[64..].copy_from_slice(&PEER_CAPS.to_le_bytes());
+        q.write_all(&encode_packet(PKT_HELLO, 0, &qh, false))
+            .await
+            .unwrap();
+
+        // 2. interface_info -> ep_info -> device_connect (16-byte headers).
+        let (t, _, p) = read_pkt(&mut q, true).await;
+        assert_eq!((t, p.len()), (PKT_INTERFACE_INFO, INTERFACE_INFO_LEN));
+        let (t, _, p) = read_pkt(&mut q, true).await;
+        assert_eq!((t, p.len()), (PKT_EP_INFO, EP_INFO_LEN));
+        assert_eq!(le16(&p, 96 + 2 * ep_to_index(0x84)), 64);
+        let (t, _, p) = read_pkt(&mut q, true).await;
+        assert_eq!(t, PKT_DEVICE_CONNECT);
+        assert_eq!(p[0], SPEED_FULL);
+        assert_eq!((le16(&p, 4), le16(&p, 6)), (DS4_VENDOR_ID, DS4_PRODUCT_ID));
+
+        // 3. GET_DESCRIPTOR(Device) with a >32-bit id.
+        let big = 0x2_0000_0001u64;
+        let mut ctl = vec![0x80, 0x06, 0x80, 0, 0x00, 0x01, 0, 0, 18, 0];
+        q.write_all(&encode_packet(PKT_CONTROL_PACKET, big, &ctl, true))
+            .await
+            .unwrap();
+        let (t, id, p) = read_pkt(&mut q, true).await;
+        assert_eq!((t, id), (PKT_CONTROL_PACKET, big));
+        assert_eq!((p[0], p[3], le16(&p, 8)), (0x80, STATUS_SUCCESS, 18));
+        assert_eq!(le16(&p[10..], 8), DS4_VENDOR_ID);
+
+        // 4. set_configuration(1).
+        q.write_all(&encode_packet(PKT_SET_CONFIGURATION, 9, &[1], true))
+            .await
+            .unwrap();
+        let (t, id, p) = read_pkt(&mut q, true).await;
+        assert_eq!((t, id, p), (PKT_CONFIGURATION_STATUS, 9, vec![0, 1]));
+
+        // 5. start_interrupt_receiving -> status + immediate neutral report.
+        q.write_all(&encode_packet(
+            PKT_START_INTERRUPT_RECEIVING,
+            0,
+            &[0x84],
+            true,
+        ))
+        .await
+        .unwrap();
+        let (t, _, p) = read_pkt(&mut q, true).await;
+        assert_eq!((t, p), (PKT_INTERRUPT_RECEIVING_STATUS, vec![0, 0x84]));
+        let (t, _, p) = read_pkt(&mut q, true).await;
+        assert_eq!(t, PKT_INTERRUPT_PACKET);
+        assert_eq!(&p[..4], &[0x84, STATUS_SUCCESS, 64, 0]);
+        assert_eq!(&p[4..10], &[0x01, 128, 128, 128, 128, 0x08]);
+        assert!(pad.is_ready());
+
+        // 6. Live input: Cross + L2 analog.
+        pad.set_state(Ds4State {
+            buttons: Ds4State::CROSS,
+            l2: 99,
+            ..Ds4State::default()
+        });
+        let (t, _, p) = read_pkt(&mut q, true).await;
+        assert_eq!(t, PKT_INTERRUPT_PACKET);
+        let report = &p[4..];
+        assert_eq!(report[5], 0x08 | 0x20);
+        assert_eq!(report[8], 99);
+        assert_eq!(report[7] >> 2, 1, "report counter advances");
+
+        // 7. Rumble via interrupt OUT (32-byte report 0x05).
+        let mut out = [0u8; 32];
+        out[0] = 0x05;
+        out[1] = 0x03;
+        out[4] = 0x11;
+        out[5] = 0xEE;
+        out[6..9].copy_from_slice(&[0, 0, 255]);
+        let mut ip = vec![0x03, 0, 32, 0];
+        ip.extend_from_slice(&out);
+        q.write_all(&encode_packet(PKT_INTERRUPT_PACKET, 42, &ip, true))
+            .await
+            .unwrap();
+        let (t, id, p) = read_pkt(&mut q, true).await;
+        assert_eq!((t, id, p), (PKT_INTERRUPT_PACKET, 42, vec![0x03, 0, 32, 0]));
+        let r = timeout(Duration::from_secs(2), rumble_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((r.weak, r.strong, r.led), (0x11, 0xEE, [0, 0, 255]));
+
+        // Rumble also via HID SET_REPORT(Output 0x05) on EP0.
+        ctl = vec![0x00, 0x09, 0x21, 0, 0x05, 0x02, 0, 0, 32, 0];
+        out[4] = 0x22;
+        ctl.extend_from_slice(&out);
+        q.write_all(&encode_packet(PKT_CONTROL_PACKET, 43, &ctl, true))
+            .await
+            .unwrap();
+        let (t, id, p) = read_pkt(&mut q, true).await;
+        assert_eq!(
+            (t, id, p.len(), le16(&p, 8)),
+            (PKT_CONTROL_PACKET, 43, 10, 32)
+        );
+        let r = timeout(Duration::from_secs(2), rumble_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.weak, 0x22);
+
+        // 8. Clean shutdown: device_disconnect -> ack -> task exits.
+        sd_tx.send(true).unwrap();
+        let (t, _, p) = read_pkt(&mut q, true).await;
+        assert_eq!((t, p.len()), (PKT_DEVICE_DISCONNECT, 0));
+        q.write_all(&encode_packet(PKT_DEVICE_DISCONNECT_ACK, 0, &[], true))
+            .await
+            .unwrap();
+        let tasks = rt.tasks;
+        for t in tasks {
+            timeout(Duration::from_secs(5), t).await.unwrap().unwrap();
+        }
+        assert!(!pad.is_ready());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn reconnects_after_qemu_drops_the_socket() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        let (rt, _rx) = rt_for(UsbRedirDevice::Mouse);
+        let (_sd_tx, mut sd_rx) = watch::channel(false);
+        let task = tokio::spawn(async move { run_session(b, &rt, &mut sd_rx).await });
+        let (t, _, _) = read_pkt(&mut a, false).await;
+        assert_eq!(t, PKT_HELLO);
+        drop(a);
+        let res = timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "peer close must surface as an error to trigger reconnect"
+        );
+    }
+}

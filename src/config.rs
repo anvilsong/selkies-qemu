@@ -49,6 +49,17 @@ pub const MIN_REFRESH_BREATHING_GAP_MS: u64 = 4;
 /// Maximum accepted `QEMU_REFRESH_BREATHING_GAP_MS`.
 pub const MAX_REFRESH_BREATHING_GAP_MS: u64 = 250;
 
+/// Default active `SQSH` poll cadence (`FASTFRAME_SHM_POLL_MS`).
+pub const FASTFRAME_SHM_POLL_MS_DEFAULT: u64 = 1;
+/// `FASTFRAME_SHM_POLL_MS` lower clamp.
+pub const FASTFRAME_SHM_POLL_MS_MIN: u64 = 1;
+/// `FASTFRAME_SHM_POLL_MS` upper clamp.
+pub const FASTFRAME_SHM_POLL_MS_MAX: u64 = 100;
+/// Minimum accepted `FASTFRAME_MAX_FRAME_BYTES` (1 MiB).
+pub const FASTFRAME_MAX_FRAME_BYTES_MIN: usize = 1024 * 1024;
+/// Maximum (and default) `FASTFRAME_MAX_FRAME_BYTES` (64 MiB).
+pub const FASTFRAME_MAX_FRAME_BYTES_MAX: usize = crate::fastframe::MAX_FRAME_BYTES;
+
 /// Display/input backend mode (`BACKEND`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -295,6 +306,68 @@ impl fmt::Display for GamepadProfile {
     }
 }
 
+/// Virtual USB device personality exposed by the opt-in host-side `usbredir`
+/// engine (`USBREDIR_DEVICE`, see [`crate::usbredir`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsbRedirDevice {
+    /// Sony DualShock 4 v2 USB HID gamepad (`054C:09CC`).
+    #[default]
+    Gamepad,
+    /// 5-button 16-bit relative HID mouse with vertical + horizontal wheel
+    /// (`1D6B:0106`).
+    Mouse,
+    /// UVC 1.1 MJPEG webcam (`1D6B:0107`, `640x480` / `1280x720` @ 30 fps).
+    Webcam,
+    /// High-speed composite device (`1D6B:0108`): relative mouse + DS4-layout
+    /// generic HID gamepad + UVC webcam on a single `usb-redir` chardev.
+    All,
+}
+
+impl UsbRedirDevice {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gamepad => "gamepad",
+            Self::Mouse => "mouse",
+            Self::Webcam => "webcam",
+            Self::All => "all",
+        }
+    }
+
+    /// Parses a case-insensitive `USBREDIR_DEVICE` value (empty = `gamepad`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "gamepad" | "ds4" => Ok(Self::Gamepad),
+            "mouse" => Ok(Self::Mouse),
+            "webcam" | "uvc" => Ok(Self::Webcam),
+            "all" | "composite" => Ok(Self::All),
+            other => Err(format!(
+                "USBREDIR_DEVICE {other:?} must be gamepad, mouse, webcam or all"
+            )),
+        }
+    }
+
+    /// Reports whether this personality includes the relative HID mouse.
+    pub fn has_mouse(self) -> bool {
+        matches!(self, Self::Mouse | Self::All)
+    }
+
+    /// Reports whether this personality includes the DS4 gamepad.
+    pub fn has_gamepad(self) -> bool {
+        matches!(self, Self::Gamepad | Self::All)
+    }
+
+    /// Reports whether this personality includes the UVC webcam.
+    pub fn has_webcam(self) -> bool {
+        matches!(self, Self::Webcam | Self::All)
+    }
+}
+
+impl fmt::Display for UsbRedirDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Validated runtime configuration for `selkies-qemu`.
 ///
 /// `Debug` intentionally redacts `rdp_password`, `selkies_auth_password`, and
@@ -367,6 +440,25 @@ pub struct Config {
     pub enable_second_screen: bool,
     pub enable_raw_pointer: bool,
     pub raw_pointer_pci_bus: String,
+
+    // Opt-in host-side `usbredir` virtual USB devices (empty socket = disabled).
+    /// QEMU `usb-redir` chardev Unix socket(s) (`USBREDIR_SOCKET`). Either a
+    /// single path (device from `USBREDIR_DEVICE`) or comma-separated
+    /// `kind=path` specs, e.g. `gamepad=/run/a.sock,mouse=/run/b.sock`.
+    pub usbredir_socket: String,
+    /// Default device personality for `USBREDIR_SOCKET` (`USBREDIR_DEVICE`).
+    pub usbredir_device: UsbRedirDevice,
+
+    // Opt-in `FastFrame` guest-agent fast path (both empty = disabled).
+    /// `SQFF` TCP listen address (`FASTFRAME_LISTEN`), e.g. `0.0.0.0:9001`.
+    pub fastframe_listen: String,
+    /// `SQSH` `ivshmem-plain` backing file (`FASTFRAME_SHM_PATH`), e.g.
+    /// `/dev/shm/looking-glass`.
+    pub fastframe_shm_path: String,
+    /// Active `SQSH` poll cadence in ms (`FASTFRAME_SHM_POLL_MS`, `1..=100`).
+    pub fastframe_shm_poll_ms: u64,
+    /// Per-message `SQFF` frame payload cap (`FASTFRAME_MAX_FRAME_BYTES`).
+    pub fastframe_max_frame_bytes: usize,
 
     // Logging.
     pub log_level: LogLevel,
@@ -450,6 +542,12 @@ impl fmt::Debug for Config {
             .field("enable_second_screen", &self.enable_second_screen)
             .field("enable_raw_pointer", &self.enable_raw_pointer)
             .field("raw_pointer_pci_bus", &self.raw_pointer_pci_bus)
+            .field("usbredir_socket", &self.usbredir_socket)
+            .field("usbredir_device", &self.usbredir_device)
+            .field("fastframe_listen", &self.fastframe_listen)
+            .field("fastframe_shm_path", &self.fastframe_shm_path)
+            .field("fastframe_shm_poll_ms", &self.fastframe_shm_poll_ms)
+            .field("fastframe_max_frame_bytes", &self.fastframe_max_frame_bytes)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -764,6 +862,24 @@ impl Config {
                 false,
             )?,
             raw_pointer_pci_bus: get("QEMU_RAW_POINTER_BUS").trim().to_string(),
+            usbredir_socket: get("USBREDIR_SOCKET").trim().to_string(),
+            usbredir_device: UsbRedirDevice::parse(&get("USBREDIR_DEVICE"))?,
+            fastframe_listen: get("FASTFRAME_LISTEN").trim().to_string(),
+            fastframe_shm_path: get("FASTFRAME_SHM_PATH").trim().to_string(),
+            fastframe_shm_poll_ms: parse_clamped_u64_env(
+                "FASTFRAME_SHM_POLL_MS",
+                &get("FASTFRAME_SHM_POLL_MS"),
+                FASTFRAME_SHM_POLL_MS_DEFAULT,
+                FASTFRAME_SHM_POLL_MS_MIN,
+                FASTFRAME_SHM_POLL_MS_MAX,
+            )?,
+            fastframe_max_frame_bytes: parse_ranged_u64_env(
+                "FASTFRAME_MAX_FRAME_BYTES",
+                &get("FASTFRAME_MAX_FRAME_BYTES"),
+                FASTFRAME_MAX_FRAME_BYTES_MAX as u64,
+                FASTFRAME_MAX_FRAME_BYTES_MIN as u64,
+                FASTFRAME_MAX_FRAME_BYTES_MAX as u64,
+            )? as usize,
             log_level,
         };
 
@@ -868,7 +984,32 @@ impl Config {
             self.wayland_socket = "wayland-0".to_string();
         }
         validate_file_transfer_dir(&self.file_transfer_dir)?;
+        if !self.usbredir_socket.is_empty() {
+            crate::usbredir::parse_socket_specs(&self.usbredir_socket, self.usbredir_device)
+                .map_err(|e| format!("USBREDIR_SOCKET: {e}"))?;
+        }
+        if !self.fastframe_listen.is_empty() {
+            validate_listen_addr("FASTFRAME_LISTEN", &self.fastframe_listen)?;
+        }
         Ok(())
+    }
+
+    /// True when at least one `FastFrame` transport (`FASTFRAME_LISTEN` or
+    /// `FASTFRAME_SHM_PATH`) is configured.
+    pub fn fastframe_enabled(&self) -> bool {
+        !self.fastframe_listen.is_empty() || !self.fastframe_shm_path.is_empty()
+    }
+
+    /// Builds the [`crate::fastframe::FastFrameConfig`] from the validated
+    /// `FASTFRAME_*` settings (so `std::env` is read exactly once, here).
+    pub fn fastframe_config(&self) -> crate::fastframe::FastFrameConfig {
+        crate::fastframe::FastFrameConfig {
+            listen_addr: (!self.fastframe_listen.is_empty()).then(|| self.fastframe_listen.clone()),
+            shm_path: (!self.fastframe_shm_path.is_empty())
+                .then(|| std::path::PathBuf::from(&self.fastframe_shm_path)),
+            max_frame_bytes: self.fastframe_max_frame_bytes,
+            shm_poll_interval: std::time::Duration::from_millis(self.fastframe_shm_poll_ms),
+        }
     }
 }
 
@@ -962,6 +1103,51 @@ fn parse_ranged_u64_env(
         Ok(v) if (min..=max).contains(&v) => Ok(v),
         _ => Err(format!(
             "{name} {raw:?} must be an integer between {min} and {max}"
+        )),
+    }
+}
+
+/// Parses an optional integer env var, returning `fallback` when unset/empty
+/// and clamping parsed values into `min..=max` (non-integers are rejected).
+fn parse_clamped_u64_env(
+    name: &str,
+    raw: &str,
+    fallback: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(fallback);
+    }
+    trimmed
+        .parse::<u64>()
+        .map(|v| v.clamp(min, max))
+        .map_err(|_| format!("{name} {raw:?} must be a non-negative integer"))
+}
+
+/// Validates a TCP listen address: a literal `SocketAddr` (`0.0.0.0:9001`,
+/// `[::1]:9001`) or `host:port` with a non-empty host and port `1..=65535`.
+fn validate_listen_addr(name: &str, raw: &str) -> Result<(), String> {
+    if let Ok(addr) = raw.parse::<std::net::SocketAddr>() {
+        if addr.port() == 0 {
+            return Err(format!(
+                "{name} {raw:?} must use a port between 1 and 65535"
+            ));
+        }
+        return Ok(());
+    }
+    match raw.rsplit_once(':') {
+        Some((host, port))
+            if !host.is_empty()
+                && !host.contains([':', '[', ']', '/'])
+                && !host.chars().any(char::is_whitespace)
+                && port.parse::<u16>().is_ok_and(|p| p != 0) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "{name} {raw:?} must be host:port (e.g. 0.0.0.0:9001 or 127.0.0.1:9001)"
         )),
     }
 }
@@ -1312,6 +1498,152 @@ mod tests {
                 ])
                 .is_err(),
                 "expected QEMU_REFRESH_BREATHING_GAP_MS={bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_usbredir_socket_and_device_and_rejects_invalid() {
+        let load =
+            |pairs: &[(&str, &str)]| Config::load_with_reader(map_env(pairs), |_| Ok(Vec::new()));
+        let def = load(&[("QMP_SOCKET", "/run/shm/qmp.sock")]).unwrap();
+        assert!(def.usbredir_socket.is_empty());
+        assert_eq!(def.usbredir_device, UsbRedirDevice::Gamepad);
+
+        for (raw, want) in [
+            ("", UsbRedirDevice::Gamepad),
+            ("gamepad", UsbRedirDevice::Gamepad),
+            ("DS4", UsbRedirDevice::Gamepad),
+            (" Mouse ", UsbRedirDevice::Mouse),
+            ("webcam", UsbRedirDevice::Webcam),
+            ("uvc", UsbRedirDevice::Webcam),
+            ("all", UsbRedirDevice::All),
+            ("COMPOSITE", UsbRedirDevice::All),
+        ] {
+            let cfg = load(&[
+                ("QMP_SOCKET", "/run/shm/qmp.sock"),
+                ("USBREDIR_SOCKET", " /run/shm/usbredir.sock "),
+                ("USBREDIR_DEVICE", raw),
+            ])
+            .unwrap();
+            assert_eq!(cfg.usbredir_device, want, "raw={raw:?}");
+            assert_eq!(cfg.usbredir_socket, "/run/shm/usbredir.sock");
+        }
+
+        let multi = load(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("USBREDIR_SOCKET", "gamepad=/run/a.sock,mouse=/run/b.sock"),
+        ])
+        .unwrap();
+        assert_eq!(
+            multi.usbredir_socket,
+            "gamepad=/run/a.sock,mouse=/run/b.sock"
+        );
+
+        for bad in ["keyboard", "1", "gamepad,mouse"] {
+            assert!(
+                load(&[
+                    ("QMP_SOCKET", "/run/shm/qmp.sock"),
+                    ("USBREDIR_DEVICE", bad),
+                ])
+                .is_err(),
+                "expected USBREDIR_DEVICE={bad:?} to be rejected"
+            );
+        }
+        for bad in [
+            "joystick=/run/a.sock",
+            "gamepad=",
+            "gamepad=/run/a.sock,gamepad=/run/b.sock",
+            "all=/run/a.sock,mouse=/run/b.sock",
+            "/run/a.sock,,",
+        ] {
+            assert!(
+                load(&[
+                    ("QMP_SOCKET", "/run/shm/qmp.sock"),
+                    ("USBREDIR_SOCKET", bad),
+                ])
+                .is_err(),
+                "expected USBREDIR_SOCKET={bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_fastframe_env_and_rejects_invalid() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+        let load =
+            |pairs: &[(&str, &str)]| Config::load_with_reader(map_env(pairs), |_| Ok(Vec::new()));
+
+        // Defaults: disabled, 1 ms poll, 64 MiB cap.
+        let def = load(&[qmp]).unwrap();
+        assert!(def.fastframe_listen.is_empty());
+        assert!(def.fastframe_shm_path.is_empty());
+        assert!(!def.fastframe_enabled());
+        assert_eq!(def.fastframe_shm_poll_ms, 1);
+        assert_eq!(def.fastframe_max_frame_bytes, 64 * 1024 * 1024);
+        assert!(!def.fastframe_config().is_enabled());
+
+        let cfg = load(&[
+            qmp,
+            ("FASTFRAME_LISTEN", " 0.0.0.0:9001 "),
+            ("FASTFRAME_SHM_PATH", " /dev/shm/looking-glass "),
+            ("FASTFRAME_SHM_POLL_MS", "4"),
+            ("FASTFRAME_MAX_FRAME_BYTES", "1048576"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.fastframe_listen, "0.0.0.0:9001");
+        assert_eq!(cfg.fastframe_shm_path, "/dev/shm/looking-glass");
+        assert!(cfg.fastframe_enabled());
+        let ff = cfg.fastframe_config();
+        assert_eq!(ff.listen_addr.as_deref(), Some("0.0.0.0:9001"));
+        assert_eq!(
+            ff.shm_path.as_deref(),
+            Some(std::path::Path::new("/dev/shm/looking-glass"))
+        );
+        assert_eq!(ff.shm_poll_interval, std::time::Duration::from_millis(4));
+        assert_eq!(ff.max_frame_bytes, 1024 * 1024);
+
+        // Either transport alone enables FastFrame.
+        assert!(
+            load(&[qmp, ("FASTFRAME_SHM_PATH", "/dev/shm/ff")])
+                .unwrap()
+                .fastframe_enabled()
+        );
+        for ok in [
+            "127.0.0.1:9001",
+            "[::1]:9001",
+            "localhost:9001",
+            "ff-host:65535",
+        ] {
+            let cfg = load(&[qmp, ("FASTFRAME_LISTEN", ok)]).unwrap();
+            assert_eq!(cfg.fastframe_listen, ok);
+            assert!(cfg.fastframe_enabled());
+        }
+
+        // Poll cadence clamps into 1..=100.
+        for (raw, want) in [("0", 1), ("1", 1), ("100", 100), ("5000", 100)] {
+            let cfg = load(&[qmp, ("FASTFRAME_SHM_POLL_MS", raw)]).unwrap();
+            assert_eq!(cfg.fastframe_shm_poll_ms, want, "raw={raw:?}");
+        }
+
+        let rejects: &[(&str, &str)] = &[
+            ("FASTFRAME_LISTEN", "9001"),
+            ("FASTFRAME_LISTEN", ":9001"),
+            ("FASTFRAME_LISTEN", "0.0.0.0:0"),
+            ("FASTFRAME_LISTEN", "0.0.0.0:70000"),
+            ("FASTFRAME_LISTEN", "0.0.0.0:port"),
+            ("FASTFRAME_LISTEN", "::1:9001"),
+            ("FASTFRAME_LISTEN", "bad host:9001"),
+            ("FASTFRAME_SHM_POLL_MS", "-1"),
+            ("FASTFRAME_SHM_POLL_MS", "fast"),
+            ("FASTFRAME_MAX_FRAME_BYTES", "1048575"),
+            ("FASTFRAME_MAX_FRAME_BYTES", "67108865"),
+            ("FASTFRAME_MAX_FRAME_BYTES", "64MiB"),
+        ];
+        for &(key, bad) in rejects {
+            assert!(
+                load(&[qmp, (key, bad)]).is_err(),
+                "expected {key}={bad:?} to be rejected"
             );
         }
     }

@@ -12,16 +12,23 @@ use std::time::Duration;
 
 use selkies_qemu::config::{Backend, Config, DbusDisplayServer, QemuAudioMode};
 use selkies_qemu::dbus::audio::{
-    MIC_RING_CAPACITY, MicRingBuffer, PCM_QUEUE_CAPACITY, PcmDropOldestQueue, run_pacat_sink,
-    run_parec_mic_source, run_socket_audio_feeder,
+    FrameAligner, MIC_RING_CAPACITY, MicRingBuffer, PCM_QUEUE_CAPACITY, PcmDropOldestQueue,
+    run_pacat_sink, run_parec_mic_source, run_socket_audio_feeder,
 };
-use selkies_qemu::dbus::display::{DbusClipboardChannels, run_dbus_display_loop};
+use selkies_qemu::dbus::display::{
+    DbusClipboardChannels, FastFrameActivity, FastFrameLink, run_dbus_display_loop,
+    run_fastframe_display_forwarder,
+};
+use selkies_qemu::fastframe::{
+    FastFrameChannels, FastFrameConfig, FastFrameError, run_fastframe, run_ivshmem_poller,
+};
 use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
 use selkies_qemu::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, InputEvent};
+use selkies_qemu::usbredir::{UsbRedirMouseHandle, UsbRedirRuntime, spawn_from_config};
 use selkies_qemu::wayland::run_wayland_client;
 use tokio::sync::{mpsc, watch};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -314,12 +321,37 @@ async fn async_main(cli: CliArgs) -> ExitCode {
         let _ = signal_tx.send(true);
     });
 
+    // Opt-in host-side `usbredir` virtual USB devices (`USBREDIR_SOCKET`);
+    // `None` (zero tasks, zero behavior change) when the socket is unset.
+    let usbredir: Option<UsbRedirRuntime> = match spawn_from_config(&cfg, shutdown_rx.clone()) {
+        Ok(rt) => rt,
+        Err(err) => {
+            error!(err = %err, "usbredir configuration invalid");
+            return ExitCode::from(2);
+        }
+    };
+    let usb_mouse = usbredir.as_ref().and_then(|rt| rt.mouse.clone());
+    let usb_gamepad = usbredir.as_ref().is_some_and(|rt| rt.gamepad.is_some());
+
     let result = match cfg.backend {
-        Backend::DBus => run_dbus_backend(cfg, shutdown_tx.clone(), shutdown_rx).await,
+        Backend::DBus => {
+            run_dbus_backend(
+                cfg,
+                shutdown_tx.clone(),
+                shutdown_rx,
+                usb_mouse,
+                usb_gamepad,
+            )
+            .await
+        }
         Backend::Rdp => run_rdp_backend(cfg, shutdown_tx.clone(), shutdown_rx).await,
     };
 
     let _ = shutdown_tx.send(true);
+    if let Some(rt) = usbredir {
+        // Let devices send `device_disconnect` and await QEMU's ack.
+        rt.shutdown(Duration::from_millis(1500)).await;
+    }
     match result {
         Ok(()) => {
             info!("selkies-qemu stopped");
@@ -336,6 +368,8 @@ async fn run_dbus_backend(
     cfg: Config,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    usb_mouse: Option<UsbRedirMouseHandle>,
+    usb_gamepad: bool,
 ) -> Result<(), String> {
     if cfg.dbus_display_server == DbusDisplayServer::X11 {
         warn!(
@@ -393,14 +427,42 @@ async fn run_dbus_backend(
         None
     };
 
-    let (dbus_clip, wl_clip) = if cfg.qemu_dbus_clipboard {
+    // Opt-in FastFrame guest-agent fast path (`None` = zero tasks/overhead).
+    let ff_tcp = !cfg.fastframe_listen.is_empty();
+    let mut fastframe = cfg
+        .fastframe_enabled()
+        .then(|| FastFrameSetup::new(&cfg, display_tx.clone(), &mut handles));
+
+    let (dbus_clip, wl_clip) = if cfg.qemu_dbus_clipboard || ff_tcp {
         let (to_guest_tx, from_wl_rx) = mpsc::channel::<ClipboardEvent>(16);
         let (to_wl_tx, from_guest_rx) = mpsc::channel::<ClipboardEvent>(16);
+        let ff = fastframe.as_mut().filter(|_| ff_tcp);
+        let dbus_from_wl = match ff {
+            None => Some(from_wl_rx),
+            Some(ff) => {
+                // Guest `ClipboardText` -> Wayland (same path as D-Bus grabs).
+                ff.channels.clipboard_text_tx = Some(to_wl_tx.clone());
+                let (ff_clip_tx, ff_clip_rx) = mpsc::channel::<ClipboardEvent>(16);
+                ff.channels.clipboard_text_rx = Some(ff_clip_rx);
+                if cfg.qemu_dbus_clipboard {
+                    // Tee Wayland -> {FastFrame guest, QEMU D-Bus clipboard}.
+                    let (dbus_tx, dbus_rx) = mpsc::channel::<ClipboardEvent>(16);
+                    handles.push(tokio::spawn(tee_clipboard(from_wl_rx, ff_clip_tx, dbus_tx)));
+                    Some(dbus_rx)
+                } else {
+                    handles.push(tokio::spawn(tee_clipboard_ff_only(from_wl_rx, ff_clip_tx)));
+                    None
+                }
+            }
+        };
         (
-            Some(DbusClipboardChannels {
-                from_wayland: from_wl_rx,
-                to_wayland: to_wl_tx,
-            }),
+            cfg.qemu_dbus_clipboard
+                .then_some(dbus_from_wl)
+                .flatten()
+                .map(|from_wayland| DbusClipboardChannels {
+                    from_wayland,
+                    to_wayland: to_wl_tx,
+                }),
             Some(ClipboardEndpoints {
                 to_guest: to_guest_tx,
                 from_guest: from_guest_rx,
@@ -410,7 +472,15 @@ async fn run_dbus_backend(
         (None, None)
     };
 
-    let cfg_dbus = cfg.clone();
+    let fastframe_link = fastframe.map(|ff| ff.spawn(&cfg, shutdown_rx.clone(), &mut handles));
+
+    let mut cfg_dbus = cfg.clone();
+    if usb_gamepad {
+        // The usbredir DS4 consumes Selkies' `selkies_event1000.sock`; skip the
+        // competing per-session uinput gamepad bridge (Selkies keeps its
+        // gamepad enabled via its own `cfg` clone).
+        cfg_dbus.enable_gamepad = false;
+    }
     let sd_dbus = shutdown_rx.clone();
     let audio_q_dbus = audio_queue.clone();
     let dbus_task = tokio::spawn(async move {
@@ -422,6 +492,8 @@ async fn run_dbus_backend(
             mic_ring,
             dbus_clip,
             viewers,
+            usb_mouse,
+            fastframe_link,
             sd_dbus,
         )
         .await;
@@ -464,6 +536,253 @@ async fn run_dbus_backend(
         h.abort();
     }
     outcome
+}
+
+/// Wiring for the opt-in `FastFrame` guest-agent fast path
+/// (`FASTFRAME_LISTEN` / `FASTFRAME_SHM_PATH`).
+struct FastFrameSetup {
+    channels: FastFrameChannels,
+    activity: Arc<FastFrameActivity>,
+    resize_tx: Option<mpsc::Sender<(u32, u32, u32)>>,
+}
+
+/// `AudioInPcm48k` chunk: 20 ms of 48 kHz stereo `s16le`.
+const FASTFRAME_MIC_CHUNK_BYTES: usize = 3840;
+/// Mic feeder cadence (one chunk period).
+const FASTFRAME_MIC_TICK: Duration = Duration::from_millis(20);
+/// Max chunks forwarded per tick (bounds catch-up after a stall).
+const FASTFRAME_MIC_MAX_CHUNKS_PER_TICK: usize = 4;
+
+impl FastFrameSetup {
+    /// Creates the display forwarder (FastFrame -> activity stamp -> Wayland)
+    /// plus TCP-only audio and resize channels.
+    fn new(
+        cfg: &Config,
+        display_tx: mpsc::Sender<DisplayEvent>,
+        handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    ) -> Self {
+        let activity = FastFrameActivity::new();
+        let (ff_display_tx, ff_display_rx) = mpsc::channel::<DisplayEvent>(64);
+        let fwd_activity = Arc::clone(&activity);
+        handles.push(tokio::spawn(run_fastframe_display_forwarder(
+            ff_display_rx,
+            display_tx,
+            fwd_activity,
+        )));
+        let mut channels = FastFrameChannels::new(ff_display_tx);
+        let mut resize_tx = None;
+        if !cfg.fastframe_listen.is_empty() {
+            let (tx, rx) = mpsc::channel::<(u32, u32, u32)>(8);
+            channels.resize_rx = Some(rx);
+            resize_tx = Some(tx);
+        }
+        Self {
+            channels,
+            activity,
+            resize_tx,
+        }
+    }
+
+    /// Spawns audio feeders and the supervised `FastFrame` transports.
+    fn spawn(
+        mut self,
+        cfg: &Config,
+        shutdown: watch::Receiver<bool>,
+        handles: &mut Vec<tokio::task::JoinHandle<()>>,
+    ) -> FastFrameLink {
+        let ff_cfg = cfg.fastframe_config();
+        if ff_cfg.listen_addr.is_some() {
+            // Guest `AudioOutPcm48k` -> dedicated `pacat` stream into `sq_audio`
+            // (PulseAudio mixes it with QEMU's own stream).
+            let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(16);
+            self.channels.audio_out_tx = Some(out_tx);
+            handles.push(tokio::spawn(run_fastframe_audio_out(
+                out_rx,
+                shutdown.clone(),
+            )));
+            if cfg.enable_microphone {
+                // Browser mic -> dedicated `parec` ring -> guest `AudioInPcm48k`.
+                let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(16);
+                self.channels.audio_in_rx = Some(in_rx);
+                let ring = MicRingBuffer::new(MIC_RING_CAPACITY);
+                let parec_ring = Arc::clone(&ring);
+                let parec_sd = shutdown.clone();
+                handles.push(tokio::spawn(async move {
+                    run_parec_mic_source(parec_ring, parec_sd).await;
+                }));
+                handles.push(tokio::spawn(run_fastframe_mic_feeder(
+                    ring,
+                    in_tx,
+                    shutdown.clone(),
+                )));
+            }
+        }
+
+        let FastFrameConfig {
+            listen_addr,
+            shm_path,
+            max_frame_bytes,
+            shm_poll_interval,
+        } = ff_cfg;
+        if let Some(path) = shm_path {
+            let tx = self.channels.display_tx.clone();
+            handles.push(tokio::spawn(supervise_ivshmem_poller(
+                path,
+                tx,
+                shm_poll_interval,
+                shutdown.clone(),
+            )));
+        }
+        if let Some(addr) = listen_addr {
+            let tcp_cfg = FastFrameConfig {
+                listen_addr: Some(addr.clone()),
+                shm_path: None,
+                max_frame_bytes,
+                shm_poll_interval,
+            };
+            let channels = self.channels;
+            let sd = shutdown;
+            handles.push(tokio::spawn(async move {
+                match run_fastframe(tcp_cfg, channels, sd).await {
+                    Ok(()) => info!(addr = %addr, "FastFrame SQFF server stopped"),
+                    Err(err) => error!(addr = %addr, err = %err, "FastFrame SQFF server failed"),
+                }
+            }));
+        }
+        info!(
+            listen = %cfg.fastframe_listen,
+            shm = %cfg.fastframe_shm_path,
+            "FastFrame guest-agent fast path enabled"
+        );
+        FastFrameLink {
+            activity: self.activity,
+            resize_tx: self.resize_tx,
+        }
+    }
+}
+
+/// Runs the `SQSH` ivshmem poller, retrying with backoff while the backing
+/// file is missing (e.g. QEMU not started yet) until shutdown.
+async fn supervise_ivshmem_poller(
+    path: std::path::PathBuf,
+    display_tx: mpsc::Sender<DisplayEvent>,
+    poll_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match run_ivshmem_poller(
+            path.clone(),
+            display_tx.clone(),
+            poll_interval,
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(()) => {
+                info!(path = %path.display(), "FastFrame SQSH poller stopped");
+                return;
+            }
+            Err(err @ FastFrameError::ChannelClosed(_)) => {
+                info!(path = %path.display(), err = %err, "FastFrame SQSH poller stopped");
+                return;
+            }
+            Err(err) => warn!(
+                path = %path.display(),
+                err = %err,
+                retry_in_secs = backoff.as_secs(),
+                "FastFrame SQSH poller failed; retrying"
+            ),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = shutdown.wait_for(|v| *v) => return,
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
+/// Feeds guest `AudioOutPcm48k` chunks into a lazily started dedicated
+/// `pacat` stream (no process until the guest actually sends audio).
+async fn run_fastframe_audio_out(
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut sink: Option<(Arc<PcmDropOldestQueue>, tokio::task::JoinHandle<()>)> = None;
+    let mut aligner = FrameAligner::default();
+    loop {
+        let chunk = tokio::select! {
+            c = rx.recv() => c,
+            _ = shutdown.wait_for(|v| *v) => None,
+        };
+        let Some(chunk) = chunk else { break };
+        let Some(aligned) = aligner.push_owned(chunk) else {
+            continue;
+        };
+        let (queue, _) = sink.get_or_insert_with(|| {
+            debug!("FastFrame audio out: starting pacat stream");
+            let q = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
+            let task = tokio::spawn(run_pacat_sink(Arc::clone(&q), shutdown.clone()));
+            (q, task)
+        });
+        queue.push(aligned);
+    }
+    if let Some((queue, task)) = sink {
+        queue.close();
+        task.abort();
+    }
+}
+
+/// Drains 20 ms / 3840-byte chunks from the dedicated FastFrame mic ring into
+/// `audio_in_tx` (dropping when no guest is attached and the channel is full).
+async fn run_fastframe_mic_feeder(
+    ring: Arc<MicRingBuffer>,
+    tx: mpsc::Sender<Vec<u8>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut tick = tokio::time::interval(FASTFRAME_MIC_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = shutdown.wait_for(|v| *v) => return,
+        }
+        for _ in 0..FASTFRAME_MIC_MAX_CHUNKS_PER_TICK {
+            if ring.len() < FASTFRAME_MIC_CHUNK_BYTES {
+                break;
+            }
+            let chunk = ring.drain_up_to(FASTFRAME_MIC_CHUNK_BYTES);
+            if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(chunk) {
+                return;
+            }
+        }
+    }
+}
+
+/// Wayland clipboard -> {FastFrame guest (non-blocking), QEMU D-Bus}.
+async fn tee_clipboard(
+    mut from_wl: mpsc::Receiver<ClipboardEvent>,
+    to_fastframe: mpsc::Sender<ClipboardEvent>,
+    to_dbus: mpsc::Sender<ClipboardEvent>,
+) {
+    while let Some(ev) = from_wl.recv().await {
+        let _ = to_fastframe.try_send(ev.clone());
+        if to_dbus.send(ev).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// Wayland clipboard -> FastFrame guest only (`QEMU_DBUS_CLIPBOARD` off).
+async fn tee_clipboard_ff_only(
+    mut from_wl: mpsc::Receiver<ClipboardEvent>,
+    to_fastframe: mpsc::Sender<ClipboardEvent>,
+) {
+    while let Some(ev) = from_wl.recv().await {
+        if let Err(mpsc::error::TrySendError::Closed(_)) = to_fastframe.try_send(ev) {
+            break;
+        }
+    }
 }
 
 async fn run_rdp_backend(

@@ -11,9 +11,9 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -41,6 +41,7 @@ use crate::qmp::{
 use crate::types::{
     ClipboardEvent, DisplayEvent, InputEvent, TouchKind, ViewerCountFn, is_native_xrgb_pixman,
 };
+use crate::usbredir::UsbRedirMouseHandle;
 
 pub const DBUS_CONSOLE_OBJ: &str = "/org/qemu/Display1/Console_0";
 pub const DBUS_CONSOLE_1_OBJ: &str = "/org/qemu/Display1/Console_1";
@@ -146,6 +147,8 @@ pub struct DBusInputState {
     guest_h: [Arc<AtomicU32>; 2],
     mouse_is_absolute: bool,
     rel_mouse: Option<RelativeMouseHandle>,
+    usb_mouse: Option<UsbRedirMouseHandle>,
+    fastframe_resize: Option<mpsc::Sender<(u32, u32, u32)>>,
     key_pacer: HidKeyPacer,
 }
 
@@ -181,8 +184,22 @@ impl DBusInputState {
             guest_h,
             mouse_is_absolute,
             rel_mouse,
+            usb_mouse: None,
+            fastframe_resize: None,
             key_pacer: HidKeyPacer::new(HID_KEY_GAP, HID_KEY_BURST),
         }
+    }
+
+    /// Routes relative motion to the opt-in `usbredir` USB HID mouse
+    /// (`USBREDIR_DEVICE=mouse|all`) whenever the guest is polling it.
+    pub fn set_usb_mouse(&mut self, usb_mouse: Option<UsbRedirMouseHandle>) {
+        self.usb_mouse = usb_mouse;
+    }
+
+    /// Mirrors validated `InputEvent::Resize` to the `FastFrame` guest
+    /// (`ResizeCmd`) in addition to QEMU `SetUIInfo`.
+    pub fn set_fastframe_resize(&mut self, tx: Option<mpsc::Sender<(u32, u32, u32)>>) {
+        self.fastframe_resize = tx;
     }
 
     fn console_slot(console_idx: u32) -> usize {
@@ -258,6 +275,14 @@ impl DBusInputState {
                 self.rel_accum[slot].1 -= f64::from(iy);
                 if ix == 0 && iy == 0 {
                     return Ok(false);
+                }
+
+                // Opt-in `usbredir` USB HID mouse: genuine relative deltas with no
+                // tablet interaction, used only while the guest polls it.
+                if let Some(ref usb) = self.usb_mouse
+                    && usb.send_delta(ix, iy)
+                {
+                    return Ok(true);
                 }
 
                 if !self.mouse_is_absolute {
@@ -424,6 +449,10 @@ impl DBusInputState {
             } => {
                 if width == 0 || height == 0 || width > 16384 || height > 16384 {
                     return Ok(false);
+                }
+                if let Some(ref tx) = self.fastframe_resize {
+                    // Never block input; a full queue (no guest attached) drops.
+                    let _ = tx.try_send((console_idx, width, height));
                 }
                 // Place secondary monitor immediately to the right of primary in guest layout.
                 let xoff = if console_idx > 0 {
@@ -700,6 +729,673 @@ async fn run_dbus_input_loop(
     input_rx
 }
 
+// ---------------------------------------------------------------------------
+// FastFrame <-> QEMU D-Bus frame arbitration
+// ---------------------------------------------------------------------------
+
+/// How long after the last `FastFrame` display event QEMU D-Bus frames stay
+/// suppressed for that console.
+pub const FASTFRAME_FRESH_WINDOW: Duration = Duration::from_millis(1500);
+/// Cadence at which an idle D-Bus session re-checks whether it must reclaim a
+/// console from a stalled `FastFrame` guest.
+pub const FASTFRAME_RECLAIM_TICK: Duration = Duration::from_millis(250);
+/// Consoles arbitrated between `FastFrame` and QEMU D-Bus (`Console_0/1`).
+const ARBITRATED_CONSOLES: usize = 2;
+
+/// Lock-free per-console record of `FastFrame` display activity, shared by the
+/// `FastFrame` display forwarder (writer) and the QEMU D-Bus listener (reader).
+#[derive(Debug)]
+pub struct FastFrameActivity {
+    epoch: Instant,
+    window_ms: u64,
+    /// Monotonic ms since `epoch` (+1) of the last `FastFrame` frame; 0 = never.
+    last_ms: [AtomicU64; ARBITRATED_CONSOLES],
+    /// Number of `FastFrame` frame events seen.
+    frames: [AtomicU64; ARBITRATED_CONSOLES],
+    /// Set once QEMU D-Bus has (re)attached its own scanout to the surface, so
+    /// the `FastFrame` forwarder replays its own scanout before the next update.
+    dbus_claimed: [AtomicBool; ARBITRATED_CONSOLES],
+}
+
+impl FastFrameActivity {
+    /// Tracker using the default [`FASTFRAME_FRESH_WINDOW`].
+    pub fn new() -> Arc<Self> {
+        Self::with_window(FASTFRAME_FRESH_WINDOW)
+    }
+
+    /// Tracker with a custom freshness window.
+    pub fn with_window(window: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            epoch: Instant::now(),
+            window_ms: u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+            last_ms: [AtomicU64::new(0), AtomicU64::new(0)],
+            frames: [AtomicU64::new(0), AtomicU64::new(0)],
+            dbus_claimed: [AtomicBool::new(false), AtomicBool::new(false)],
+        })
+    }
+
+    fn slot(console_idx: u32) -> Option<usize> {
+        let i = usize::try_from(console_idx).ok()?;
+        (i < ARBITRATED_CONSOLES).then_some(i)
+    }
+
+    fn stamp(&self, now: Instant) -> u64 {
+        let ms = u64::try_from(now.saturating_duration_since(self.epoch).as_millis())
+            .unwrap_or(u64::MAX - 1);
+        ms.saturating_add(1)
+    }
+
+    /// Records a `FastFrame` display event on `console_idx` now.
+    pub fn mark_frame(&self, console_idx: u32) {
+        self.mark_frame_at(console_idx, Instant::now());
+    }
+
+    /// Records a `FastFrame` display event on `console_idx` at `now`.
+    pub fn mark_frame_at(&self, console_idx: u32, now: Instant) {
+        if let Some(i) = Self::slot(console_idx) {
+            self.last_ms[i].store(self.stamp(now), Ordering::Release);
+            self.frames[i].fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// True while `FastFrame` delivered a frame on `console_idx` within the window.
+    pub fn is_fresh(&self, console_idx: u32) -> bool {
+        self.is_fresh_at(console_idx, Instant::now())
+    }
+
+    /// [`Self::is_fresh`] evaluated at `now`.
+    pub fn is_fresh_at(&self, console_idx: u32, now: Instant) -> bool {
+        let Some(i) = Self::slot(console_idx) else {
+            return false;
+        };
+        let last = self.last_ms[i].load(Ordering::Acquire);
+        last != 0 && self.stamp(now).saturating_sub(last) <= self.window_ms
+    }
+
+    /// Total `FastFrame` frame events seen on `console_idx`.
+    pub fn frame_count(&self, console_idx: u32) -> u64 {
+        Self::slot(console_idx).map_or(0, |i| self.frames[i].load(Ordering::Acquire))
+    }
+
+    /// Notes that QEMU D-Bus attached its own scanout on `console_idx`.
+    pub fn note_dbus_claim(&self, console_idx: u32) {
+        if let Some(i) = Self::slot(console_idx) {
+            self.dbus_claimed[i].store(true, Ordering::Release);
+        }
+    }
+
+    /// Consumes the "QEMU D-Bus attached its scanout" flag for `console_idx`.
+    pub fn take_dbus_claim(&self, console_idx: u32) -> bool {
+        Self::slot(console_idx).is_some_and(|i| self.dbus_claimed[i].swap(false, Ordering::AcqRel))
+    }
+}
+
+/// `FastFrame` hooks handed to [`run_dbus_display_loop`] when
+/// `FASTFRAME_LISTEN` / `FASTFRAME_SHM_PATH` is set.
+#[derive(Debug, Clone)]
+pub struct FastFrameLink {
+    /// Shared activity tracker driving D-Bus frame suppression.
+    pub activity: Arc<FastFrameActivity>,
+    /// `(console_idx, width, height)` mirror of `InputEvent::Resize` to the
+    /// `FastFrame` guest (`ResizeCmd`); D-Bus `SetUIInfo` still runs too.
+    pub resize_tx: Option<mpsc::Sender<(u32, u32, u32)>>,
+}
+
+/// Console index of a frame-carrying [`DisplayEvent`] (`None` for cursor events).
+pub fn frame_event_console(ev: &DisplayEvent) -> Option<u32> {
+    match ev {
+        DisplayEvent::ScanoutMap { console_idx, .. }
+        | DisplayEvent::UpdateMap { console_idx, .. }
+        | DisplayEvent::ScanoutInline { console_idx, .. }
+        | DisplayEvent::UpdateInline { console_idx, .. }
+        | DisplayEvent::ScanoutDmabuf { console_idx, .. }
+        | DisplayEvent::UpdateDmabuf { console_idx, .. }
+        | DisplayEvent::Disable { console_idx } => Some(*console_idx),
+        DisplayEvent::CursorDefine { .. } | DisplayEvent::CursorPos { .. } => None,
+    }
+}
+
+/// True for events that replace a console's active surface buffer.
+pub fn is_scanout_event(ev: &DisplayEvent) -> bool {
+    matches!(
+        ev,
+        DisplayEvent::ScanoutMap { .. }
+            | DisplayEvent::ScanoutInline { .. }
+            | DisplayEvent::ScanoutDmabuf { .. }
+            | DisplayEvent::Disable { .. }
+    )
+}
+
+#[derive(Debug)]
+enum CachedScanout {
+    Map {
+        fd: OwnedFd,
+        offset: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixman_format: u32,
+    },
+    Inline {
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixman_format: u32,
+        data: Vec<u8>,
+    },
+    Dmabuf {
+        fds: Vec<OwnedFd>,
+        offsets: Vec<u32>,
+        strides: Vec<u32>,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        modifier: u64,
+        y0_top: bool,
+    },
+    Disabled,
+}
+
+/// Remembers the latest scanout of one console so it can be re-attached after
+/// the other frame source owned the surface. Shared-memory / DMA-BUF scanouts
+/// are cached as duplicated fds (live pixels, no copy); inline scanouts keep a
+/// shadow buffer that inline updates are applied to.
+#[derive(Debug)]
+pub struct FrameReplayCache {
+    console_idx: u32,
+    scanout: Option<CachedScanout>,
+}
+
+impl FrameReplayCache {
+    pub fn new(console_idx: u32) -> Self {
+        Self {
+            console_idx,
+            scanout: None,
+        }
+    }
+
+    /// True when nothing can be replayed.
+    pub fn is_empty(&self) -> bool {
+        self.scanout.is_none()
+    }
+
+    /// Records an event that is being forwarded (duplicates fds / copies
+    /// inline pixels into the reused shadow buffer).
+    pub fn observe(&mut self, ev: &DisplayEvent) {
+        match ev {
+            DisplayEvent::ScanoutMap {
+                fd,
+                offset,
+                width,
+                height,
+                stride,
+                pixman_format,
+                ..
+            } => {
+                self.scanout = fd.try_clone().ok().map(|fd| CachedScanout::Map {
+                    fd,
+                    offset: *offset,
+                    width: *width,
+                    height: *height,
+                    stride: *stride,
+                    pixman_format: *pixman_format,
+                });
+            }
+            DisplayEvent::ScanoutInline {
+                width,
+                height,
+                stride,
+                pixman_format,
+                data,
+                ..
+            } => {
+                let mut buf = match self.scanout.take() {
+                    Some(CachedScanout::Inline { data: old, .. }) => old,
+                    _ => Vec::new(),
+                };
+                buf.clear();
+                buf.extend_from_slice(data);
+                self.scanout = Some(CachedScanout::Inline {
+                    width: *width,
+                    height: *height,
+                    stride: *stride,
+                    pixman_format: *pixman_format,
+                    data: buf,
+                });
+            }
+            DisplayEvent::ScanoutDmabuf {
+                fds,
+                offsets,
+                strides,
+                width,
+                height,
+                fourcc,
+                modifier,
+                y0_top,
+                ..
+            } => {
+                self.scanout = fds
+                    .iter()
+                    .map(OwnedFd::try_clone)
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .ok()
+                    .map(|fds| CachedScanout::Dmabuf {
+                        fds,
+                        offsets: offsets.clone(),
+                        strides: strides.clone(),
+                        width: *width,
+                        height: *height,
+                        fourcc: *fourcc,
+                        modifier: *modifier,
+                        y0_top: *y0_top,
+                    });
+            }
+            DisplayEvent::UpdateInline {
+                x,
+                y,
+                width,
+                height,
+                stride,
+                pixman_format,
+                data,
+                ..
+            } => self.apply_inline_update(*x, *y, *width, *height, *stride, *pixman_format, data),
+            DisplayEvent::Disable { .. } => self.scanout = Some(CachedScanout::Disabled),
+            DisplayEvent::UpdateMap { .. }
+            | DisplayEvent::UpdateDmabuf { .. }
+            | DisplayEvent::CursorDefine { .. }
+            | DisplayEvent::CursorPos { .. } => {}
+        }
+    }
+
+    /// Records a suppressed (not forwarded) event by value, without copies.
+    pub fn absorb(&mut self, ev: DisplayEvent) {
+        match ev {
+            DisplayEvent::ScanoutMap {
+                fd,
+                offset,
+                width,
+                height,
+                stride,
+                pixman_format,
+                ..
+            } => {
+                self.scanout = Some(CachedScanout::Map {
+                    fd,
+                    offset,
+                    width,
+                    height,
+                    stride,
+                    pixman_format,
+                });
+            }
+            DisplayEvent::ScanoutInline {
+                width,
+                height,
+                stride,
+                pixman_format,
+                data,
+                ..
+            } => {
+                self.scanout = Some(CachedScanout::Inline {
+                    width,
+                    height,
+                    stride,
+                    pixman_format,
+                    data,
+                });
+            }
+            DisplayEvent::ScanoutDmabuf {
+                fds,
+                offsets,
+                strides,
+                width,
+                height,
+                fourcc,
+                modifier,
+                y0_top,
+                ..
+            } => {
+                self.scanout = Some(CachedScanout::Dmabuf {
+                    fds,
+                    offsets,
+                    strides,
+                    width,
+                    height,
+                    fourcc,
+                    modifier,
+                    y0_top,
+                });
+            }
+            other => self.observe(&other),
+        }
+    }
+
+    /// Re-creates the cached scanout as a fresh [`DisplayEvent`].
+    pub fn replay(&self) -> Option<DisplayEvent> {
+        let console_idx = self.console_idx;
+        Some(match self.scanout.as_ref()? {
+            CachedScanout::Map {
+                fd,
+                offset,
+                width,
+                height,
+                stride,
+                pixman_format,
+            } => DisplayEvent::ScanoutMap {
+                console_idx,
+                fd: fd.try_clone().ok()?,
+                offset: *offset,
+                width: *width,
+                height: *height,
+                stride: *stride,
+                pixman_format: *pixman_format,
+            },
+            CachedScanout::Inline {
+                width,
+                height,
+                stride,
+                pixman_format,
+                data,
+            } => DisplayEvent::ScanoutInline {
+                console_idx,
+                width: *width,
+                height: *height,
+                stride: *stride,
+                pixman_format: *pixman_format,
+                data: data.clone(),
+            },
+            CachedScanout::Dmabuf {
+                fds,
+                offsets,
+                strides,
+                width,
+                height,
+                fourcc,
+                modifier,
+                y0_top,
+            } => DisplayEvent::ScanoutDmabuf {
+                console_idx,
+                fds: fds
+                    .iter()
+                    .map(OwnedFd::try_clone)
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .ok()?,
+                offsets: offsets.clone(),
+                strides: strides.clone(),
+                width: *width,
+                height: *height,
+                fourcc: *fourcc,
+                modifier: *modifier,
+                y0_top: *y0_top,
+            },
+            CachedScanout::Disabled => DisplayEvent::Disable { console_idx },
+        })
+    }
+
+    /// Blits an inline dirty rectangle (4 bytes/pixel) into the shadow
+    /// buffer; a format mismatch invalidates the shadow instead.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_inline_update(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src_stride: u32,
+        fmt: u32,
+        src: &[u8],
+    ) {
+        let Some(CachedScanout::Inline {
+            width,
+            height,
+            stride,
+            pixman_format,
+            data,
+        }) = self.scanout.as_mut()
+        else {
+            return;
+        };
+        if *pixman_format != fmt {
+            self.scanout = None;
+            return;
+        }
+        let (x, y) = (i64::from(x), i64::from(y));
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + i64::from(w)).min(i64::from(*width));
+        let y1 = (y + i64::from(h)).min(i64::from(*height));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        // All values are bounded by the u32 geometry above and non-negative.
+        let row_bytes = ((x1 - x0) * 4) as usize;
+        let src_stride = src_stride as usize;
+        let dst_stride = *stride as usize;
+        let src_base = (y0 - y) as usize * src_stride + ((x0 - x) * 4) as usize;
+        for row in 0..(y1 - y0) as usize {
+            let s = src_base + row * src_stride;
+            let d = (y0 as usize + row) * dst_stride + x0 as usize * 4;
+            let (Some(src_row), Some(dst_row)) =
+                (src.get(s..s + row_bytes), data.get_mut(d..d + row_bytes))
+            else {
+                break;
+            };
+            dst_row.copy_from_slice(src_row);
+        }
+    }
+}
+
+/// Events to emit after routing one D-Bus frame event through
+/// [`DbusFrameArbiter::route_at`].
+#[derive(Debug, Default)]
+pub struct ArbiterRoute {
+    /// Cached D-Bus scanout to re-attach first (surface reclaimed from `FastFrame`).
+    pub replay: Option<DisplayEvent>,
+    /// The original event, unless suppressed.
+    pub forward: Option<DisplayEvent>,
+    /// D-Bus attached its own scanout (notify the `FastFrame` forwarder).
+    pub claim: bool,
+    /// D-Bus just resumed after a suppression period.
+    pub resumed: bool,
+}
+
+/// Per-console QEMU D-Bus side of the `FastFrame` arbitration: suppresses
+/// D-Bus scanouts/updates while `FastFrame` is fresh (caching the latest
+/// scanout), and re-attaches that scanout once `FastFrame` goes stale.
+#[derive(Debug)]
+pub struct DbusFrameArbiter {
+    console_idx: u32,
+    activity: Arc<FastFrameActivity>,
+    cache: FrameReplayCache,
+    /// `FastFrame` frame count when D-Bus last attached its scanout; any newer
+    /// `FastFrame` frame means `FastFrame` owns the surface.
+    claimed_frames: u64,
+    suppressing: bool,
+}
+
+impl DbusFrameArbiter {
+    pub fn new(console_idx: u32, activity: Arc<FastFrameActivity>) -> Self {
+        let claimed_frames = activity.frame_count(console_idx);
+        Self {
+            console_idx,
+            activity,
+            cache: FrameReplayCache::new(console_idx),
+            claimed_frames,
+            suppressing: false,
+        }
+    }
+
+    /// True while this arbiter is holding back D-Bus frames.
+    pub fn is_suppressing(&self) -> bool {
+        self.suppressing
+    }
+
+    fn set_suppressing(&mut self, on: bool) -> bool {
+        if self.suppressing == on {
+            return false;
+        }
+        self.suppressing = on;
+        if on {
+            info!(
+                console_idx = self.console_idx,
+                "FastFrame guest frames active; suppressing QEMU D-Bus frames"
+            );
+        } else {
+            info!(
+                console_idx = self.console_idx,
+                "FastFrame idle; resuming QEMU D-Bus frames"
+            );
+        }
+        true
+    }
+
+    /// Routes one D-Bus frame event at `now`.
+    pub fn route_at(&mut self, ev: DisplayEvent, now: Instant) -> ArbiterRoute {
+        // Read the frame count BEFORE the freshness check so a racing
+        // FastFrame frame always reads as "FastFrame owns the surface".
+        let frames = self.activity.frame_count(self.console_idx);
+        if self.activity.is_fresh_at(self.console_idx, now) {
+            self.set_suppressing(true);
+            self.cache.absorb(ev);
+            return ArbiterRoute::default();
+        }
+        let resumed = self.set_suppressing(false);
+        let fastframe_owns = frames != self.claimed_frames;
+        let scanout = is_scanout_event(&ev);
+        let replay = if fastframe_owns && !scanout {
+            self.cache.replay()
+        } else {
+            None
+        };
+        let claim = scanout || replay.is_some();
+        if claim {
+            self.claimed_frames = frames;
+        } else if fastframe_owns {
+            // Nothing to re-attach: an update would land on FastFrame's buffer.
+            self.cache.observe(&ev);
+            return ArbiterRoute {
+                resumed,
+                ..ArbiterRoute::default()
+            };
+        }
+        self.cache.observe(&ev);
+        ArbiterRoute {
+            replay,
+            forward: Some(ev),
+            claim,
+            resumed,
+        }
+    }
+
+    /// Re-attaches the cached D-Bus scanout once `FastFrame` has gone stale on
+    /// a console it still owns (QEMU may be idle and send nothing new).
+    pub fn reclaim_at(&mut self, now: Instant) -> Option<DisplayEvent> {
+        let frames = self.activity.frame_count(self.console_idx);
+        if frames == self.claimed_frames || self.activity.is_fresh_at(self.console_idx, now) {
+            return None;
+        }
+        let ev = self.cache.replay()?;
+        self.claimed_frames = frames;
+        self.set_suppressing(false);
+        Some(ev)
+    }
+
+    async fn emit(
+        &self,
+        display_tx: &mpsc::Sender<DisplayEvent>,
+        gate: &RefreshPumpGate,
+        route: ArbiterRoute,
+    ) {
+        if route.resumed {
+            // Ask QEMU for fresh pixels now that its frames are visible again.
+            gate.notify_dirty();
+        }
+        if let Some(ev) = route.replay {
+            let _ = display_tx.send(ev).await;
+        }
+        if let Some(ev) = route.forward {
+            let _ = display_tx.send(ev).await;
+        }
+        // Flag AFTER enqueueing so the FastFrame forwarder's next update is
+        // always ordered behind our scanout and re-attaches its own first.
+        if route.claim {
+            self.activity.note_dbus_claim(self.console_idx);
+        }
+    }
+
+    async fn reclaim_and_emit(
+        &mut self,
+        display_tx: &mpsc::Sender<DisplayEvent>,
+        gate: &RefreshPumpGate,
+    ) {
+        if let Some(ev) = self.reclaim_at(Instant::now()) {
+            self.emit(
+                display_tx,
+                gate,
+                ArbiterRoute {
+                    forward: Some(ev),
+                    claim: true,
+                    resumed: true,
+                    ..ArbiterRoute::default()
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// Sends a D-Bus frame event, through the `FastFrame` arbiter when enabled.
+async fn emit_frame(
+    display_tx: &mpsc::Sender<DisplayEvent>,
+    arbiter: &mut Option<&mut DbusFrameArbiter>,
+    gate: &RefreshPumpGate,
+    ev: DisplayEvent,
+) {
+    match arbiter.as_deref_mut() {
+        None => {
+            let _ = display_tx.send(ev).await;
+        }
+        Some(arb) => {
+            let route = arb.route_at(ev, Instant::now());
+            arb.emit(display_tx, gate, route).await;
+        }
+    }
+}
+
+/// Forwards `FastFrame` display events to the Wayland surface, stamping
+/// [`FastFrameActivity`] and re-attaching the last `FastFrame` scanout before
+/// an update whenever QEMU D-Bus re-attached its own scanout in between (the
+/// surface ignores inline updates on a non-inline buffer). Returns when the
+/// `FastFrame` side closes or the surface consumer is gone.
+pub async fn run_fastframe_display_forwarder(
+    mut from_fastframe: mpsc::Receiver<DisplayEvent>,
+    display_tx: mpsc::Sender<DisplayEvent>,
+    activity: Arc<FastFrameActivity>,
+) {
+    let mut caches = [FrameReplayCache::new(0), FrameReplayCache::new(1)];
+    while let Some(ev) = from_fastframe.recv().await {
+        if let Some(console_idx) = frame_event_console(&ev)
+            && let Some(cache) = usize::try_from(console_idx)
+                .ok()
+                .and_then(|i| caches.get_mut(i))
+        {
+            activity.mark_frame(console_idx);
+            if activity.take_dbus_claim(console_idx)
+                && !is_scanout_event(&ev)
+                && let Some(replay) = cache.replay()
+                && display_tx.send(replay).await.is_err()
+            {
+                return;
+            }
+            cache.observe(&ev);
+        }
+        if display_tx.send(ev).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Runs the resilient QEMU D-Bus display capture + input loop until `shutdown`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_dbus_display_loop(
@@ -710,6 +1406,8 @@ pub async fn run_dbus_display_loop(
     mic_ring: Option<Arc<MicRingBuffer>>,
     mut clipboard: Option<DbusClipboardChannels>,
     viewers: ViewerCountFn,
+    usb_mouse: Option<UsbRedirMouseHandle>,
+    fastframe: Option<FastFrameLink>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -723,6 +1421,8 @@ pub async fn run_dbus_display_loop(
             mic_ring.as_ref(),
             clipboard.as_mut(),
             Arc::clone(&viewers),
+            usb_mouse.clone(),
+            fastframe.as_ref(),
             shutdown.clone(),
         )
         .await;
@@ -764,6 +1464,8 @@ async fn run_dbus_session(
     mic_ring: Option<&Arc<MicRingBuffer>>,
     mut clipboard: Option<&mut DbusClipboardChannels>,
     viewers: ViewerCountFn,
+    usb_mouse: Option<UsbRedirMouseHandle>,
+    fastframe: Option<&FastFrameLink>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (Result<(), String>, mpsc::Receiver<InputEvent>) {
     let qmp = match QmpClient::connect(&cfg.qmp_socket).await {
@@ -963,7 +1665,22 @@ async fn run_dbus_session(
         mouse_is_absolute,
         rel_mouse,
     );
+    input_state.set_usb_mouse(usb_mouse);
+    input_state.set_fastframe_resize(fastframe.and_then(|l| l.resize_tx.clone()));
     input_state.release_meta().await;
+
+    // Opt-in FastFrame arbitration (`None` = unchanged D-Bus frame path).
+    let mut arbiters = fastframe.map(|l| {
+        [
+            DbusFrameArbiter::new(0, Arc::clone(&l.activity)),
+            DbusFrameArbiter::new(1, Arc::clone(&l.activity)),
+        ]
+    });
+    let mut reclaim_tick = arbiters.as_ref().map(|_| {
+        let mut t = tokio::time::interval(FASTFRAME_RECLAIM_TICK);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        t
+    });
 
     // 5. Launch audio-safe sync in-flight-1 screendump pump (unless disabled by
     //    `QEMU_REFRESH_PUMP=off`; in `auto` mode, fast native pushes suppress it).
@@ -1003,7 +1720,7 @@ async fn run_dbus_session(
             msg_res = listener.read_message() => {
                 match msg_res {
                     Ok(msg) => {
-                        if let Err(err) = dispatch_listener_msg(
+                        if let Err(err) = dispatch_listener_msg_arbitrated(
                             cfg,
                             0,
                             &mut listener,
@@ -1012,6 +1729,7 @@ async fn run_dbus_session(
                             &guest_w0,
                             &guest_h0,
                             &gate,
+                            arbiters.as_mut().map(|a| &mut a[0]),
                         ).await {
                             break Err(err);
                         }
@@ -1039,7 +1757,7 @@ async fn run_dbus_session(
                 match msg1_res {
                     Ok(msg) => {
                         if let Some(ref mut l1) = listener_1
-                            && let Err(err) = dispatch_listener_msg(
+                            && let Err(err) = dispatch_listener_msg_arbitrated(
                                 cfg,
                                 1,
                                 l1,
@@ -1048,6 +1766,7 @@ async fn run_dbus_session(
                                 &guest_w1,
                                 &guest_h1,
                                 &gate,
+                                arbiters.as_mut().map(|a| &mut a[1]),
                             )
                             .await
                         {
@@ -1097,6 +1816,20 @@ async fn run_dbus_session(
                     && let Err(err) = st.handle_wayland_event(ev).await
                 {
                     debug!(err = %err, "dbus clipboard wayland->qemu failed");
+                }
+            }
+            _ = async {
+                match reclaim_tick.as_mut() {
+                    Some(t) => {
+                        t.tick().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if reclaim_tick.is_some() => {
+                if let Some(arbs) = arbiters.as_mut() {
+                    for arb in arbs.iter_mut() {
+                        arb.reclaim_and_emit(display_tx, &gate).await;
+                    }
                 }
             }
             _ = shutdown.changed() => {
@@ -1264,11 +1997,40 @@ pub async fn dispatch_listener_msg(
     cfg: &Config,
     console_idx: u32,
     listener: &mut DBusConn,
+    msg: DBusMessage,
+    display_tx: &mpsc::Sender<DisplayEvent>,
+    guest_w: &AtomicU32,
+    guest_h: &AtomicU32,
+    gate: &RefreshPumpGate,
+) -> Result<(), String> {
+    dispatch_listener_msg_arbitrated(
+        cfg,
+        console_idx,
+        listener,
+        msg,
+        display_tx,
+        guest_w,
+        guest_h,
+        gate,
+        None,
+    )
+    .await
+}
+
+/// [`dispatch_listener_msg`] with optional `FastFrame` arbitration: while a
+/// `FastFrame` guest is fresh, scanouts/updates are cached instead of sent
+/// (replies to QEMU, cursor and geometry tracking are unaffected).
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_listener_msg_arbitrated(
+    cfg: &Config,
+    console_idx: u32,
+    listener: &mut DBusConn,
     mut msg: DBusMessage,
     display_tx: &mpsc::Sender<DisplayEvent>,
     guest_w: &AtomicU32,
     guest_h: &AtomicU32,
     gate: &RefreshPumpGate,
+    mut arbiter: Option<&mut DbusFrameArbiter>,
 ) -> Result<(), String> {
     if msg.msg_type == DBUS_TYPE_ERROR {
         warn!(
@@ -1345,7 +2107,7 @@ pub async fn dispatch_listener_msg(
                     );
                 }
                 gate.notify_dirty();
-                let _ = display_tx.send(ev).await;
+                emit_frame(display_tx, &mut arbiter, gate, ev).await;
                 // QEMU invokes ScanoutMap synchronously (`call_scanout_map_sync`).
                 listener.reply_method_return(msg.serial, "", &[]).await?;
             }
@@ -1368,15 +2130,19 @@ pub async fn dispatch_listener_msg(
                 // Observe cadence so `QEMU_REFRESH_PUMP=auto` auto-suppresses
                 // `screendump` when native pushes arrive faster than 30 ms.
                 gate.observe_display_update();
-                let _ = display_tx
-                    .send(DisplayEvent::UpdateMap {
+                emit_frame(
+                    display_tx,
+                    &mut arbiter,
+                    gate,
+                    DisplayEvent::UpdateMap {
                         console_idx,
                         x,
                         y,
                         width,
                         height,
-                    })
-                    .await;
+                    },
+                )
+                .await;
             }
         }
         "Scanout" => {
@@ -1386,13 +2152,13 @@ pub async fn dispatch_listener_msg(
                     guest_h.store(*height, Ordering::Relaxed);
                 }
                 gate.notify_dirty();
-                let _ = display_tx.send(ev).await;
+                emit_frame(display_tx, &mut arbiter, gate, ev).await;
             }
         }
         "Update" => {
             if let Some(ev) = parse_update_inline(std::mem::take(&mut msg.body), console_idx) {
                 gate.observe_display_update();
-                let _ = display_tx.send(ev).await;
+                emit_frame(display_tx, &mut arbiter, gate, ev).await;
             }
         }
         "ScanoutDMABUF2" => match parse_scanout_dmabuf2(&mut msg, console_idx) {
@@ -1402,7 +2168,7 @@ pub async fn dispatch_listener_msg(
                     guest_h.store(*height, Ordering::Relaxed);
                 }
                 gate.notify_dirty();
-                let _ = display_tx.send(ev).await;
+                emit_frame(display_tx, &mut arbiter, gate, ev).await;
                 if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                     listener.reply_method_return(msg.serial, "", &[]).await?;
                 }
@@ -1423,7 +2189,7 @@ pub async fn dispatch_listener_msg(
                     guest_h.store(*height, Ordering::Relaxed);
                 }
                 gate.notify_dirty();
-                let _ = display_tx.send(ev).await;
+                emit_frame(display_tx, &mut arbiter, gate, ev).await;
                 if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                     listener.reply_method_return(msg.serial, "", &[]).await?;
                 }
@@ -1444,15 +2210,19 @@ pub async fn dispatch_listener_msg(
                 let width = i32::from_le_bytes(msg.body[8..12].try_into().unwrap());
                 let height = i32::from_le_bytes(msg.body[12..16].try_into().unwrap());
                 gate.observe_display_update();
-                let _ = display_tx
-                    .send(DisplayEvent::UpdateDmabuf {
+                emit_frame(
+                    display_tx,
+                    &mut arbiter,
+                    gate,
+                    DisplayEvent::UpdateDmabuf {
                         console_idx,
                         x,
                         y,
                         width,
                         height,
-                    })
-                    .await;
+                    },
+                )
+                .await;
             }
         }
         "CursorDefine" => {
@@ -1469,7 +2239,13 @@ pub async fn dispatch_listener_msg(
             }
         }
         "Disable" => {
-            let _ = display_tx.send(DisplayEvent::Disable { console_idx }).await;
+            emit_frame(
+                display_tx,
+                &mut arbiter,
+                gate,
+                DisplayEvent::Disable { console_idx },
+            )
+            .await;
         }
         other => {
             debug!(
@@ -2611,5 +3387,168 @@ mod tests {
         }
         short.extend_from_slice(&[0; 8]);
         assert!(parse_scanout_inline(short, 0).is_none());
+    }
+
+    fn inline_scanout(console_idx: u32, fill: u8) -> DisplayEvent {
+        DisplayEvent::ScanoutInline {
+            console_idx,
+            width: 4,
+            height: 2,
+            stride: 16,
+            pixman_format: crate::types::PIXMAN_X8R8G8B8,
+            data: vec![fill; 32],
+        }
+    }
+
+    fn inline_update(console_idx: u32, fill: u8) -> DisplayEvent {
+        // 2x1 rect at (1, 1).
+        DisplayEvent::UpdateInline {
+            console_idx,
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 1,
+            stride: 8,
+            pixman_format: crate::types::PIXMAN_X8R8G8B8,
+            data: vec![fill; 8],
+        }
+    }
+
+    fn inline_data(ev: &DisplayEvent) -> &[u8] {
+        match ev {
+            DisplayEvent::ScanoutInline { data, .. } => data,
+            other => panic!("expected ScanoutInline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fastframe_activity_freshness_window_and_claim_flag() {
+        let act = FastFrameActivity::with_window(Duration::from_millis(1500));
+        let t0 = Instant::now();
+        assert!(!act.is_fresh_at(0, t0));
+        assert_eq!(act.frame_count(0), 0);
+
+        act.mark_frame_at(0, t0);
+        assert_eq!(act.frame_count(0), 1);
+        assert!(act.is_fresh_at(0, t0 + Duration::from_millis(1400)));
+        assert!(!act.is_fresh_at(0, t0 + Duration::from_millis(1600)));
+        // Per-console: console 1 untouched; out-of-range consoles are ignored.
+        assert!(!act.is_fresh_at(1, t0));
+        act.mark_frame_at(7, t0);
+        assert!(!act.is_fresh_at(7, t0));
+        assert_eq!(act.frame_count(7), 0);
+
+        assert!(!act.take_dbus_claim(0));
+        act.note_dbus_claim(0);
+        assert!(act.take_dbus_claim(0));
+        assert!(!act.take_dbus_claim(0));
+    }
+
+    #[test]
+    fn dbus_arbiter_suppresses_while_fastframe_fresh_and_falls_back() {
+        let act = FastFrameActivity::with_window(Duration::from_millis(1500));
+        let mut arb = DbusFrameArbiter::new(0, Arc::clone(&act));
+        let t0 = Instant::now();
+
+        // No FastFrame yet: D-Bus frames pass through and claim the surface.
+        let r = arb.route_at(inline_scanout(0, 0x11), t0);
+        assert!(r.replay.is_none() && r.claim && !r.resumed);
+        assert_eq!(inline_data(r.forward.as_ref().unwrap())[0], 0x11);
+
+        // FastFrame delivers a frame: D-Bus scanout + update are suppressed but cached.
+        act.mark_frame_at(0, t0);
+        let r = arb.route_at(inline_scanout(0, 0x22), t0 + Duration::from_millis(10));
+        assert!(r.forward.is_none() && r.replay.is_none() && !r.claim);
+        assert!(arb.is_suppressing());
+        let r = arb.route_at(inline_update(0, 0x33), t0 + Duration::from_millis(20));
+        assert!(r.forward.is_none());
+        // Other consoles are not affected by console-0 FastFrame activity.
+        let mut arb1 = DbusFrameArbiter::new(1, Arc::clone(&act));
+        assert!(arb1.route_at(inline_scanout(1, 0x44), t0).forward.is_some());
+        // Still fresh at 1.4 s: nothing to reclaim.
+        assert!(arb.reclaim_at(t0 + Duration::from_millis(1400)).is_none());
+
+        // FastFrame goes stale: the next D-Bus update first re-attaches the
+        // cached scanout (with the suppressed update applied).
+        let stale = t0 + Duration::from_millis(1600);
+        let r = arb.route_at(inline_update(0, 0x55), stale);
+        assert!(r.resumed && r.claim && !arb.is_suppressing());
+        let replay = r.replay.expect("cached scanout replayed");
+        let px = inline_data(&replay);
+        assert_eq!(px[0], 0x22);
+        assert_eq!(&px[16 + 4..16 + 12], &[0x33; 8]);
+        assert_eq!(px[16], 0x22);
+        assert!(matches!(r.forward, Some(DisplayEvent::UpdateInline { .. })));
+
+        // D-Bus owns the surface again: plain pass-through, no replay.
+        let r = arb.route_at(inline_update(0, 0x66), stale);
+        assert!(r.replay.is_none() && !r.claim && r.forward.is_some());
+        assert!(arb.reclaim_at(stale).is_none());
+
+        // A later FastFrame burst then silence: idle QEMU is reclaimed by the tick.
+        let t1 = stale + Duration::from_millis(100);
+        act.mark_frame_at(0, t1);
+        assert!(arb.reclaim_at(t1 + Duration::from_millis(500)).is_none());
+        let ev = arb
+            .reclaim_at(t1 + Duration::from_millis(1600))
+            .expect("reclaim after FastFrame stalls");
+        let px = inline_data(&ev);
+        assert_eq!(&px[16 + 4..16 + 12], &[0x66; 8]);
+        assert!(arb.reclaim_at(t1 + Duration::from_millis(1700)).is_none());
+    }
+
+    #[tokio::test]
+    async fn fastframe_forwarder_stamps_activity_and_reattaches_after_dbus_claim() {
+        let act = FastFrameActivity::new();
+        let (ff_tx, ff_rx) = mpsc::channel(8);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let fwd = tokio::spawn(run_fastframe_display_forwarder(
+            ff_rx,
+            out_tx,
+            Arc::clone(&act),
+        ));
+
+        ff_tx.send(inline_scanout(0, 0x10)).await.unwrap();
+        assert_eq!(inline_data(&out_rx.recv().await.unwrap())[0], 0x10);
+        assert!(act.is_fresh(0));
+        assert_eq!(act.frame_count(0), 1);
+
+        ff_tx.send(inline_update(0, 0x20)).await.unwrap();
+        assert!(matches!(
+            out_rx.recv().await.unwrap(),
+            DisplayEvent::UpdateInline { .. }
+        ));
+
+        // QEMU D-Bus re-attached its scanout: the next FastFrame update is
+        // preceded by FastFrame's own (shadowed) scanout.
+        act.note_dbus_claim(0);
+        ff_tx.send(inline_update(0, 0x30)).await.unwrap();
+        let replay = out_rx.recv().await.unwrap();
+        let px = inline_data(&replay);
+        assert_eq!(px[0], 0x10);
+        assert_eq!(&px[16 + 4..16 + 12], &[0x20; 8]);
+        assert!(matches!(
+            out_rx.recv().await.unwrap(),
+            DisplayEvent::UpdateInline { .. }
+        ));
+        assert!(!act.take_dbus_claim(0));
+
+        // Cursor events pass through without stamping activity.
+        ff_tx
+            .send(DisplayEvent::CursorPos {
+                x: 1,
+                y: 2,
+                on: true,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_rx.recv().await.unwrap(),
+            DisplayEvent::CursorPos { .. }
+        ));
+        assert_eq!(act.frame_count(0), 3);
+
+        drop(ff_tx);
+        fwd.await.unwrap();
     }
 }

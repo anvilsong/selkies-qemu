@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Local build outputs for the macOS guest components. Sources stay tracked.
+build/
+*.o
+*.driver/
+*.dSYM/
+# Agent binaries (anchored so the source directory itself is NOT ignored).
+/selkies-mac-agent/selkies-mac-agent
+selkies-mac-agent-*
+# Test binaries (but keep test sources such as test_hal.c tracked).
+test_*
+!test_*.c
