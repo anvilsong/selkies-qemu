@@ -501,16 +501,24 @@ fn validate_dims(width: u32, height: u32) -> Result<(), FastFrameError> {
     Ok(())
 }
 
-/// Decodes all tiles of a `FrameLz4Tiles` payload for a `width x height`
-/// frame. Tiles must lie fully inside the frame and the payload must be
-/// consumed exactly.
-pub fn decode_lz4_tiles(
+struct TileRef<'a> {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    data: &'a [u8],
+    decoded_len: usize,
+    uncompressed: bool,
+}
+
+fn for_each_tile(
     payload: &[u8],
     rect_count: u32,
     width: u32,
     height: u32,
     uncompressed: bool,
-) -> Result<Vec<DecodedTile>, FastFrameError> {
+    mut visit: impl FnMut(TileRef<'_>) -> Result<(), FastFrameError>,
+) -> Result<(), FastFrameError> {
     validate_dims(width, height)?;
     if rect_count > MAX_TILES {
         return Err(protocol(format!(
@@ -524,7 +532,6 @@ pub fn decode_lz4_tiles(
         return Err(protocol("payload shorter than tile headers"));
     }
 
-    let mut tiles = Vec::with_capacity(rect_count as usize);
     let mut rest = payload;
     for _ in 0..rect_count {
         let Some((hdr, tail)) = rest.split_first_chunk::<SQFF_TILE_HEADER_LEN>() else {
@@ -553,28 +560,75 @@ pub fn decode_lz4_tiles(
         if w == 0 || h == 0 {
             continue;
         }
-        let tile_bytes = (w as usize)
+        let decoded_len = (w as usize)
             .checked_mul(h as usize)
             .and_then(|p| p.checked_mul(4))
             .ok_or_else(|| protocol("tile size overflow"))?;
-        let data = if uncompressed {
-            if comp.len() != tile_bytes {
-                return Err(protocol("uncompressed tile length mismatch"));
-            }
-            comp.to_vec()
-        } else {
-            let mut out = vec![0u8; tile_bytes];
-            let n = lz4_decompress_block(comp, &mut out)?;
-            if n != tile_bytes {
-                return Err(FastFrameError::Lz4("tile decompressed to wrong size"));
-            }
-            out
-        };
-        tiles.push(DecodedTile { x, y, w, h, data });
+        if uncompressed && comp.len() != decoded_len {
+            return Err(protocol("uncompressed tile length mismatch"));
+        }
+        visit(TileRef {
+            x,
+            y,
+            w,
+            h,
+            data: comp,
+            decoded_len,
+            uncompressed,
+        })?;
     }
     if !rest.is_empty() {
         return Err(protocol("trailing bytes after last tile"));
     }
+    Ok(())
+}
+
+fn decode_tile(tile: &TileRef<'_>, out: &mut [u8]) -> Result<(), FastFrameError> {
+    debug_assert_eq!(out.len(), tile.decoded_len);
+    if tile.uncompressed {
+        out.copy_from_slice(tile.data);
+        return Ok(());
+    }
+    let n = lz4_decompress_block(tile.data, out)?;
+    if n != tile.decoded_len {
+        return Err(FastFrameError::Lz4("tile decompressed to wrong size"));
+    }
+    Ok(())
+}
+
+fn blit_tile(frame: &mut [u8], frame_stride: usize, tile: &TileRef<'_>, data: &[u8]) {
+    let tile_stride = tile.w as usize * 4;
+    let x_off = tile.x as usize * 4;
+    for row in 0..tile.h as usize {
+        let src = row * tile_stride;
+        let dst = (tile.y as usize + row) * frame_stride + x_off;
+        frame[dst..dst + tile_stride].copy_from_slice(&data[src..src + tile_stride]);
+    }
+}
+
+/// Decodes all tiles of a `FrameLz4Tiles` payload for a `width x height`
+/// frame. Tiles must lie fully inside the frame and the payload must be
+/// consumed exactly.
+pub fn decode_lz4_tiles(
+    payload: &[u8],
+    rect_count: u32,
+    width: u32,
+    height: u32,
+    uncompressed: bool,
+) -> Result<Vec<DecodedTile>, FastFrameError> {
+    let mut tiles = Vec::with_capacity(rect_count as usize);
+    for_each_tile(payload, rect_count, width, height, uncompressed, |tile| {
+        let mut data = vec![0u8; tile.decoded_len];
+        decode_tile(&tile, &mut data)?;
+        tiles.push(DecodedTile {
+            x: tile.x,
+            y: tile.y,
+            w: tile.w,
+            h: tile.h,
+            data,
+        });
+        Ok(())
+    })?;
     Ok(tiles)
 }
 
@@ -585,6 +639,7 @@ pub fn decode_lz4_tiles(
 #[derive(Debug, Clone)]
 pub struct FrameAssembler {
     geometry: [Option<(u32, u32)>; 256],
+    tile_scratch: Vec<u8>,
 }
 
 impl Default for FrameAssembler {
@@ -597,12 +652,14 @@ impl FrameAssembler {
     pub fn new() -> Self {
         Self {
             geometry: [None; 256],
+            tile_scratch: Vec::new(),
         }
     }
 
-    /// Forgets all per-console geometry (e.g. on guest reconnect).
+    /// Forgets all per-console geometry and releases the tile scratch buffer.
     pub fn reset(&mut self) {
         self.geometry = [None; 256];
+        self.tile_scratch = Vec::new();
     }
 
     /// Handles a `FrameRawBGRA` message whose payload is `data`.
@@ -643,52 +700,83 @@ impl FrameAssembler {
         hdr: &SqffHeader,
         payload: &[u8],
     ) -> Result<Vec<DisplayEvent>, FastFrameError> {
+        let mut events = Vec::new();
+        self.handle_lz4_tiles_into(hdr, payload, &mut events)?;
+        Ok(events)
+    }
+
+    /// Handles tiles into caller-reused event storage. Keyframe tiles decode
+    /// through one persistent scratch allocation directly into the scanout;
+    /// incremental tiles decode directly into their final event buffers.
+    pub fn handle_lz4_tiles_into(
+        &mut self,
+        hdr: &SqffHeader,
+        payload: &[u8],
+        events: &mut Vec<DisplayEvent>,
+    ) -> Result<(), FastFrameError> {
+        events.clear();
         let (width, height) = (hdr.width, hdr.height);
         let uncompressed = hdr.flags & SQFF_FLAG_UNCOMPRESSED_TILES != 0;
-        let tiles = decode_lz4_tiles(payload, hdr.rect_count, width, height, uncompressed)?;
         let console_idx = u32::from(hdr.console_idx);
         let slot = &mut self.geometry[usize::from(hdr.console_idx)];
         let full = hdr.flags & SQFF_FLAG_KEYFRAME != 0 || *slot != Some((width, height));
 
         if full {
-            let row_bytes = width as usize * 4;
-            let mut frame = vec![0u8; row_bytes * height as usize];
-            for t in &tiles {
-                let tile_row = t.w as usize * 4;
-                let x_off = t.x as usize * 4;
-                for (dst_row, src_row) in frame
-                    .chunks_exact_mut(row_bytes)
-                    .skip(t.y as usize)
-                    .zip(t.data.chunks_exact(tile_row))
-                {
-                    dst_row[x_off..x_off + tile_row].copy_from_slice(src_row);
-                }
-            }
+            let frame_stride = width as usize * 4;
+            let mut frame = vec![0u8; frame_stride * height as usize];
+            let scratch = &mut self.tile_scratch;
+            for_each_tile(
+                payload,
+                hdr.rect_count,
+                width,
+                height,
+                uncompressed,
+                |tile| {
+                    if tile.uncompressed {
+                        blit_tile(&mut frame, frame_stride, &tile, tile.data);
+                    } else {
+                        scratch.clear();
+                        scratch.resize(tile.decoded_len, 0);
+                        decode_tile(&tile, scratch)?;
+                        blit_tile(&mut frame, frame_stride, &tile, scratch);
+                    }
+                    Ok(())
+                },
+            )?;
             *slot = Some((width, height));
-            return Ok(vec![DisplayEvent::ScanoutInline {
+            events.push(DisplayEvent::ScanoutInline {
                 console_idx,
                 width,
                 height,
                 stride: width * 4,
                 pixman_format: PIXMAN_X8R8G8B8,
                 data: frame,
-            }]);
+            });
+            return Ok(());
         }
 
-        // Tile coordinates are bounded by MAX_DIM, so the `i32` casts are lossless.
-        Ok(tiles
-            .into_iter()
-            .map(|t| DisplayEvent::UpdateInline {
-                console_idx,
-                x: t.x as i32,
-                y: t.y as i32,
-                width: t.w as i32,
-                height: t.h as i32,
-                stride: t.w * 4,
-                pixman_format: PIXMAN_X8R8G8B8,
-                data: t.data,
-            })
-            .collect())
+        for_each_tile(
+            payload,
+            hdr.rect_count,
+            width,
+            height,
+            uncompressed,
+            |tile| {
+                let mut data = vec![0u8; tile.decoded_len];
+                decode_tile(&tile, &mut data)?;
+                events.push(DisplayEvent::UpdateInline {
+                    console_idx,
+                    x: tile.x as i32,
+                    y: tile.y as i32,
+                    width: tile.w as i32,
+                    height: tile.h as i32,
+                    stride: tile.w * 4,
+                    pixman_format: PIXMAN_X8R8G8B8,
+                    data,
+                });
+                Ok(())
+            },
+        )
     }
 }
 
@@ -982,9 +1070,19 @@ async fn read_header<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<[u8; 
     Ok(Some(buf))
 }
 
+async fn read_payload_into<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    len: usize,
+) -> io::Result<()> {
+    buf.clear();
+    buf.resize(len, 0);
+    r.read_exact(buf).await.map(|_| ())
+}
+
 async fn read_payload<R: AsyncRead + Unpin>(r: &mut R, len: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await?;
+    let mut buf = Vec::new();
+    read_payload_into(r, &mut buf, len).await?;
     Ok(buf)
 }
 
@@ -1034,6 +1132,8 @@ async fn read_loop<R: AsyncRead + Unpin>(
         audio_out_tx,
     } = sinks;
     let mut assembler = FrameAssembler::new();
+    let mut frame_payload = Vec::new();
+    let mut frame_events = Vec::new();
     loop {
         let Some(raw) = read_header(&mut r).await? else {
             return Ok(());
@@ -1051,10 +1151,10 @@ async fn read_loop<R: AsyncRead + Unpin>(
             }
             Some(SqffMsgType::FrameLz4Tiles) => {
                 check_cap("frame", len, max_frame_bytes)?;
-                let payload = read_payload(&mut r, len).await?;
-                match assembler.handle_lz4_tiles(&hdr, &payload) {
-                    Ok(events) => {
-                        for ev in events {
+                read_payload_into(&mut r, &mut frame_payload, len).await?;
+                match assembler.handle_lz4_tiles_into(&hdr, &frame_payload, &mut frame_events) {
+                    Ok(()) => {
+                        for ev in frame_events.drain(..) {
                             send_display(display_tx, ev).await?;
                         }
                     }
@@ -1475,6 +1575,9 @@ impl ShmPoller {
             }
             let fd = OwnedFd::from(self.file.try_clone()?);
             self.last_key = Some(key);
+            // `WaylandState::handle_scanout_map` already commits the full
+            // surface on `ScanoutMap`; emitting a follow-up `UpdateMap` would
+            // trigger a redundant second Wayland commit per slot flip.
             return Ok(ShmPoll::Event(DisplayEvent::ScanoutMap {
                 console_idx: key.console_idx,
                 fd,
@@ -1986,6 +2089,96 @@ mod tests {
     }
 
     #[test]
+    fn assembler_500_lz4_frames_keep_exact_pixels_and_bounded_capacity() {
+        const TILE: u32 = 64;
+        const WIDTH: u32 = 128;
+        const FRAME_BYTES: usize = (WIDTH * TILE * 4) as usize;
+        const TILE_BYTES: usize = (TILE * TILE * 4) as usize;
+
+        let mut asm = FrameAssembler::new();
+        let mut events = Vec::new();
+        let mut shadow = vec![0u8; FRAME_BYTES];
+        let mut reference = vec![0u8; FRAME_BYTES];
+        let mut scratch_ptr = None;
+        let mut scratch_capacity = 0;
+        let mut event_capacity = 0;
+
+        for frame in 0..500u32 {
+            let x = (frame & 1) * TILE;
+            let pixels: Vec<u8> = (0..TILE_BYTES)
+                .map(|i| (i as u32).wrapping_mul(31).wrapping_add(frame * 17) as u8)
+                .collect();
+            let payload = tile_bytes(x, 0, TILE, TILE, &pixels, true);
+            let flags = if frame == 0 { SQFF_FLAG_KEYFRAME } else { 0 };
+            let mut hdr = tiles_hdr(0, WIDTH, TILE, flags, 1, payload.len());
+            hdr.seq = frame;
+            asm.handle_lz4_tiles_into(&hdr, &payload, &mut events)
+                .expect("tile frame");
+
+            if frame == 0 {
+                reference.fill(0);
+            }
+            for row in 0..TILE as usize {
+                let src = row * TILE as usize * 4;
+                let dst = row * WIDTH as usize * 4 + x as usize * 4;
+                reference[dst..dst + TILE as usize * 4]
+                    .copy_from_slice(&pixels[src..src + TILE as usize * 4]);
+            }
+
+            assert_eq!(events.len(), 1);
+            match events.remove(0) {
+                DisplayEvent::ScanoutInline {
+                    width,
+                    height,
+                    stride,
+                    data,
+                    ..
+                } => {
+                    assert_eq!(frame, 0);
+                    assert_eq!((width, height, stride), (WIDTH, TILE, WIDTH * 4));
+                    shadow.copy_from_slice(&data);
+                }
+                DisplayEvent::UpdateInline {
+                    console_idx,
+                    x: actual_x,
+                    y,
+                    width,
+                    height,
+                    stride,
+                    data,
+                    ..
+                } => {
+                    assert!(frame > 0);
+                    assert_eq!(
+                        (console_idx, actual_x, y, width, height, stride),
+                        (0, x as i32, 0, TILE as i32, TILE as i32, TILE * 4)
+                    );
+                    assert_eq!(data, pixels);
+                    for row in 0..TILE as usize {
+                        let src = row * TILE as usize * 4;
+                        let dst = row * WIDTH as usize * 4 + x as usize * 4;
+                        shadow[dst..dst + TILE as usize * 4]
+                            .copy_from_slice(&data[src..src + TILE as usize * 4]);
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            assert_eq!(shadow, reference, "assembled pixels at frame {frame}");
+
+            scratch_capacity = scratch_capacity.max(asm.tile_scratch.capacity());
+            event_capacity = event_capacity.max(events.capacity());
+            let ptr = asm.tile_scratch.as_ptr();
+            if let Some(first) = scratch_ptr {
+                assert_eq!(ptr, first, "tile scratch reallocated at frame {frame}");
+            } else {
+                scratch_ptr = Some(ptr);
+            }
+        }
+        assert_eq!(scratch_capacity, TILE_BYTES);
+        assert!(event_capacity <= 4, "event list grew to {event_capacity}");
+    }
+
+    #[test]
     fn assembler_raw_frames() {
         let mut asm = FrameAssembler::new();
         let mut hdr = SqffHeader::new(SqffMsgType::FrameRawBgra);
@@ -2431,6 +2624,73 @@ mod tests {
             poller.poll().expect("poll"),
             ShmPoll::Event(DisplayEvent::ScanoutMap { .. })
         ));
+    }
+
+    #[test]
+    fn sqsh_500_double_buffered_frames_expose_active_pixels_and_damage() {
+        let (w, h) = (2u32, 2u32);
+        let slot_size = w * h * 4;
+        let shm = TempShm::new(SQSH_HEADER_LEN as u64 + 2 * u64::from(slot_size));
+        let mut poller = ShmPoller::open(&shm.path).expect("open");
+
+        let mut seq = 0u32;
+        for frame in 0..500u32 {
+            // 1. Alternating double-buffered slot flip -> single ScanoutMap pointing
+            //    zero-copy at the newly published active slot.
+            let active_slot = frame & 1;
+            let offset = SQSH_HEADER_LEN as u32 + active_slot * slot_size;
+            let pixels: Vec<u8> = (0..slot_size as usize)
+                .map(|i| (i as u32).wrapping_mul(29).wrapping_add(frame * 13) as u8)
+                .collect();
+            shm.file
+                .write_all_at(&pixels, u64::from(offset))
+                .expect("write slot");
+            seq += 1;
+            shm.write_header(&sqsh(seq, active_slot, w, h));
+
+            let ShmPoll::Event(DisplayEvent::ScanoutMap {
+                fd,
+                offset: actual_offset,
+                width,
+                height,
+                stride,
+                ..
+            }) = poller.poll().expect("poll")
+            else {
+                panic!("expected ScanoutMap on slot flip at frame {frame}");
+            };
+            assert_eq!(actual_offset, offset);
+            assert_eq!((width, height, stride), (w, h, w * 4));
+            let mut visible = vec![0u8; slot_size as usize];
+            File::from(fd)
+                .read_exact_at(&mut visible, u64::from(actual_offset))
+                .expect("read active slot through event fd");
+            assert_eq!(visible, pixels, "stale slot at frame {frame}");
+
+            // 2. Same-slot partial update -> exact dirty-rect UpdateMap.
+            seq += 1;
+            let mut hdr = sqsh(seq, active_slot, w, h);
+            hdr.dirty_x = frame % w;
+            hdr.dirty_y = (frame / 2) % h;
+            hdr.dirty_w = 1;
+            hdr.dirty_h = 1;
+            shm.write_header(&hdr);
+            let ShmPoll::Event(DisplayEvent::UpdateMap {
+                x,
+                y,
+                width: dirty_w,
+                height: dirty_h,
+                ..
+            }) = poller.poll().expect("poll")
+            else {
+                panic!("expected UpdateMap on same-slot dirty update at frame {frame}");
+            };
+            assert_eq!(
+                (x, y, dirty_w, dirty_h),
+                (hdr.dirty_x as i32, hdr.dirty_y as i32, 1, 1)
+            );
+            assert!(matches!(poller.poll().expect("idle"), ShmPoll::Idle));
+        }
     }
 
     #[test]

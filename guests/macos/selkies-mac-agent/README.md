@@ -81,16 +81,18 @@ compressed tiles would be larger than a raw frame, the agent sends
 ### SQSH (64-byte LE header at offset 0 of the shared region)
 
 ```
-0 "SQSH" | 4 version=1 | 8 active_slot (atomic) | 12 seq (atomic) | 16 width | 20 height
-24 stride | 28 slot_size (page aligned) | 32 slot0_offset (4096) | 36 slot1_offset | 40 console_idx
-44 flags | 48..63 reserved (0)
+0 "SQSH" | 4 version=1 | 8 seq (atomic) | 12 active_slot (atomic) | 16 console_idx
+20 width | 24 height | 28 stride | 32 pixman_format (0 = PIXMAN_X8R8G8B8)
+36 slot0_offset (>= 4096) | 40 slot1_offset | 44 slot_size (page aligned)
+48 dirty_x | 52 dirty_y | 56 dirty_w | 60 dirty_h
 ```
 
 The writer copies the frame into slot `1 - active_slot` and issues a release
-fence. It then updates `width`, `height` and `stride`, stores `active_slot`
-with release ordering, and finally increments `seq` with release ordering. A
-reader loads `seq` and `active_slot` with acquire ordering and reads the
-active slot.
+fence. It then updates `width`, `height`, `stride`, `pixman_format`, and the
+dirty rectangle, stores `active_slot` with release ordering, and finally
+increments `seq` with release ordering (matching `src/fastframe.rs`
+`SqshHeader`). A reader loads `seq` and `active_slot` with acquire ordering
+and reads the active slot.
 
 ## Files
 

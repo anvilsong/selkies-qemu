@@ -142,6 +142,16 @@ All configuration is environment-first for container deployments.
 | `QEMU_HW_CURSOR` | `0` | No | Set `1` to forward QEMU `CursorDefine`/`MouseSet` sprites to `wl_pointer::set_cursor` (ideal for `virtio-gpu` guests; keep `0` on macOS EFI GOP). |
 | `QEMU_DBUS_RESIZE` | `0` | No | Set `1` to unlock `SELKIES_ENABLE_RESIZE=true` on `BACKEND=dbus` (forwards browser viewport resizes to QEMU `Console.SetUIInfo` / `UIInfo.Apply`; keep `0` on stock macOS EFI GOP). |
 | `QEMU_DBUS_CLIPBOARD` | `0` | No | Set `1` to bridge Selkies Wayland clipboard (`ext_data_control` / `zwlr_data_control`) to QEMU `org.qemu.Display1.Clipboard` (`qemu-vdagent` UTF-8 text; requires `qemu-vdagent` in guest). |
+| `QEMU_REFRESH_PUMP` | `auto` | No | QMP `screendump /dev/null` fallback refresh pump mode: `auto` (suppresses redundant dumps when native QEMU updates arrive fast), `on`, or `off`. |
+| `QEMU_REFRESH_BREATHING_GAP_MS` | `60` | No | Minimum delay (`4`–`250` ms) after each fallback QMP `screendump` to protect QEMU BQL headroom for guest audio. |
+| `FASTFRAME_LISTEN` | _(empty)_ | No | Opt-in `SQFF` v1 TCP listen address (`host:port`) for 120 Hz guest capture agents ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
+| `FASTFRAME_SHM_PATH` | _(empty)_ | No | Opt-in `SQSH` v1 `ivshmem-plain` backing file (e.g. `/run/vmshare/fastframe.shm`) for zero-copy guest-to-`wl_shm` 120 Hz video ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
+| `FASTFRAME_SHM_POLL_MS` | `1` | No | Active `SQSH` poll cadence in milliseconds (`1`–`100`, clamped; backs off `4×` when idle). |
+| `FASTFRAME_MAX_FRAME_BYTES` | `67108864` | No | Maximum accepted `SQFF` frame payload in bytes (`1048576`–`67108864`). |
+| `USBREDIR_SOCKET` | _(empty)_ | No | Opt-in QEMU `usb-redir` chardev Unix socket(s) (`path` or comma-separated `gamepad=/path,mouse=/path,webcam=/path`) for zero-driver virtual USB devices on xHCI ([`docs/usbredir.md`](docs/usbredir.md)). |
+| `USBREDIR_DEVICE` | `gamepad` | No | Default virtual USB personality for `USBREDIR_SOCKET`: `gamepad` (DS4 v2 `054C:09CC`), `mouse` (HID `EV_REL`), `webcam` (UVC 1.1 MJPEG), or `all` (composite). |
+| `USBREDIR_WEBCAM_SOURCE` | _(auto)_ | No | Raw MJPEG Unix socket, FIFO, or file feeding the UVC 1.1 virtual webcam (auto-discovers `selkies_webcam0.sock` when `ENABLE_WEBCAM=1`). |
+| `USBREDIR_RUMBLE_SOCKET` | _(empty)_ | No | Optional Unix-stream socket receiving rate-limited (`16 ms`) newline-JSON DS4 v2 motor/lightbar rumble updates. |
 | `G_DBUS_COOKIE_SHA1_KEYRING_DIR` | _(auto)_ | No | Keyring directory override for cross-container `DBUS_COOKIE_SHA1` authentication (e.g. `/run/vmshare/dbus-keyrings`, mode `0700`, on a shared IPC volume mounted at both `/run/vmshare` and `/run/shm`). |
 | `RDP_HOST` | `127.0.0.1` | When `BACKEND=rdp` | Hostname or IP of the target RDP server. |
 | `RDP_PORT` | `3389` | No | TCP port of the target RDP server. |
@@ -190,11 +200,18 @@ All configuration is environment-first for container deployments.
 
 Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
 
+- **Wave 6 Zero-Copy 120 Hz `SQSH` (`ivshmem-plain` + DXGI VDD):** Reached **`550.88 / 1000`** (**16/16 hard gates PASS**) on Windows 11 with **`53.58` unique FPS** (`97%` of Stock Linux Selkies' `55.2 FPS` CPU x264 floor), **`23.14 ms`** 250 Hz mouse tracking / **`25.13 ms`** keydown / **`25.53 ms`** abs `p50` latency, **`2.83 MiB`** sidecar RSS growth (`-27×` vs. TCP LZ4), **`SSIM 0.9997 / PSNR 48.55 dB`**, and **`485.5 MB/s` (`3.88 Gbps`)** BAR2 zero-copy capture (`99–110 FPS` interactive) alongside native zero-driver **`usbredir`** DualShock 4 v2 (`054C:09CC`).
 - **Sustained 60 Hz Motion FPS:** **`58.2 FPS`** on single-encode Windows 11 D-Bus (`virtio-vga` + `RAM_BACKEND=memfd`, 0 `Xvfb`/RDP) — ahead of Stock Linux Selkies 1080p (`55.2 FPS`) and **2.3×** Stock QEMU VNC (`25.2 FPS`); Windows 11 RDP (`rfx`) sustains `51.5 FPS`.
 - **Input → Video Latency (`p50`):** **`52.2 ms`** on Windows 11 D-Bus (**1.9×** faster than Stock VNC `97.7 ms`, `-13 ms` vs. RDP `65.2 ms`) and **`56.2 ms`** on macOS 14 Wayland (Stock Linux host floor: `18.5 ms`).
 - **Audio Onset (`p50`):** **`3.1 ms`** PulseAudio sink floor (`P0`) and **`126 ms`** end-to-end on Windows 11 D-Bus `hda-duplex` (**1.9×** faster than warm RDP `238.8 ms`, **3.6×** faster than cold RDP `457.7 ms`).
 - **Sidecar Memory Footprint:** **`30.5 MiB`** idle / **`51.6 MiB`** active on macOS 14 Wayland (flat across 15 reconnects, `0 Xvfb`) and **`56.0 MiB`** idle / **`76.6 MiB`** active on Windows 11 D-Bus (**2.1×** lower active RAM than `rfx` RDP `158.4 MiB`).
 - **Full Codec & Streaming Mode Parity:** **48/48** live matrix combinations verified with zero crashes across `H.264`/`H.265`/`VP8`/`VP9`/`AV1`/`JPEG`, `CRF`/`CBR`, true `4:4:4` (`I444`), `10-bit`, `Turbo`, `Paint-Overs`, `Multithreaded CPU` (`2.28×` faster encode), `FPS [8–240]`, Dual-Mode WebRTC, and all 7 Webcam Encoders.
+
+![RSI Wave Progression: Baseline through Wave 6 Zero-Copy SQSH](docs/benchmarks/07_rsi_wave_progression.png)
+
+![Closing in on Stock Linux Selkies 2.3.0 Floor: Wave 6 Gaming Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
+
+![Endurance, Audio Soak and 120 FPS Roofline](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
 
 ![Stock Linux Selkies vs. selkies-qemu Performance Scorecard](docs/benchmarks/05_stock_linux_vs_selkies_qemu_perf.png)
 
@@ -212,6 +229,15 @@ Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comp
 ![Sidecar Resources and Frontier Roadmap](docs/benchmarks/04_resources_and_frontier_roadmap.png)
 
 </details>
+
+---
+
+## 120 Hz FastFrame & Universal USB Redirection
+
+- **FastFrame 120 Hz Capture ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)):** Direct guest-agent capture (`SQFF` v1 over TCP and zero-copy `SQSH` v1 over `ivshmem-plain`) with automatic QEMU `-display dbus` fallback for BIOS, boot, login, and UAC screens.
+  - **Windows 10/11 agent ([`guests/windows/selkies-win-capture/`](guests/windows/selkies-win-capture/)):** Zero-dependency C# 5 DXGI Desktop Duplication agent compiled with in-box `csc.exe`, supporting 120 Hz Virtual Display Driver capture over `--ivshmem` (`SQSH` zero-copy) or `--lz4` TCP.
+  - **macOS 14/15 agent & CoreAudio HAL ([`guests/macos/selkies-mac-agent/`](guests/macos/selkies-mac-agent/), [`guests/macos/selkies-mac-audio-hal/`](guests/macos/selkies-mac-audio-hal/)):** Universal `x86_64` + `arm64` Apache-2.0 `CGVirtualDisplay` + ScreenCaptureKit agent and pure-C CoreAudio `AudioServerPlugIn` (`SelkiesAudio.driver`) for 48 kHz virtual mic/speaker — zero kernel extensions, works with SIP enabled.
+- **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) presenting a Sony DualShock 4 v2 gamepad (`054C:09CC`) with `0x05` rumble JSON output, a 7-byte HID relative mouse (`EV_REL`), and a UVC 1.1 MJPEG webcam (`640x480` / `1280x720` @ 30 fps) directly onto QEMU's `xhci.0` controller across macOS, Windows, and Linux with zero guest drivers and SIP enabled.
 
 ---
 

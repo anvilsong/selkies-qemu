@@ -5,7 +5,7 @@
 // Captures one Windows output (by default the MikeTheTech Virtual Display Driver / highest-Hz
 // output) at up to 240 fps using DXGI Desktop Duplication, compresses only the dirty regions as
 // raw LZ4 blocks and streams them to the selkies-qemu FASTFRAME sidecar using the SQFF v1 wire
-// protocol (see src/fastframe.rs in selkies-qemu).
+// protocol, or publishes them directly into an SQSH v1 ivshmem mapping (see src/fastframe.rs).
 //
 // Build (no SDK, no NuGet, no external DLLs - Windows' built-in C# 5 compiler):
 //   C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:exe /optimize+ /unsafe+
@@ -16,7 +16,8 @@
 //
 // COM is called directly through vtables (Marshal.GetDelegateForFunctionPointer). Every slot index
 // and every struct layout below is annotated with its derivation from the Windows SDK headers
-// (dxgi.h, dxgi1_2.h, d3d11.h, wingdi.h) and is re-checked at runtime by --self-test.
+// (dxgi.h, dxgi1_2.h, d3d11.h, wingdi.h, setupapi.h) and Red Hat ivshmem/Public.h, then re-checked
+// at runtime by --self-test.
 
 using System;
 using System.Collections.Generic;
@@ -146,6 +147,9 @@ namespace SelkiesQemu.WinCapture
         public int ConsoleIdx = 0;
         public bool Lz4 = true;
         public int StatsInterval = 5;
+        public bool Ivshmem;
+        public bool HostSpecified;
+        public string ShmFile;
         public bool SelfTest;
         public bool Help;
 
@@ -160,9 +164,14 @@ namespace SelkiesQemu.WinCapture
             "                           or name such as DISPLAY2            (default auto)\n" +
             "  --console <0..255>       SQFF console_idx                    (default 0)\n" +
             "  --lz4 | --raw            dirty-rect LZ4 tiles or raw BGRA    (default --lz4)\n" +
+            "  --ivshmem                publish zero-copy SQSH frames through ivshmem\n" +
+            "  --shm-file <path>        use a pre-sized memory-mapped file with --ivshmem\n" +
             "  --stats-interval <sec>   stats period, 0 disables            (default 5)\n" +
             "  --self-test              run built-in tests and exit 0 on pass\n" +
-            "  --help                   show this help\n";
+            "  --help                   show this help\n" +
+            "\n" +
+            "With --ivshmem, omit --host for standalone operation with no TCP socket. An explicit\n" +
+            "--host enables a control-only resize/heartbeat connection; --lz4/--raw affect TCP pixels only.\n";
 
         public static bool TryParse(string[] args, out Options o, out string error)
         {
@@ -194,10 +203,19 @@ namespace SelkiesQemu.WinCapture
                     case "--raw":
                         o.Lz4 = false;
                         break;
+                    case "--ivshmem":
+                        o.Ivshmem = true;
+                        break;
+                    case "--shm-file":
+                        if (!TakeValue(args, ref i, ref val, a, out error)) return false;
+                        if (val.Length == 0) { error = "--shm-file must not be empty"; return false; }
+                        o.ShmFile = val;
+                        break;
                     case "--host":
                         if (!TakeValue(args, ref i, ref val, a, out error)) return false;
                         if (val.Length == 0) { error = "--host must not be empty"; return false; }
                         o.Host = val;
+                        o.HostSpecified = true;
                         break;
                     case "--port":
                         if (!TakeInt(args, ref i, ref val, a, 1, 65535, out o.Port, out error)) return false;
@@ -220,6 +238,11 @@ namespace SelkiesQemu.WinCapture
                         error = "unknown argument: " + args[i];
                         return false;
                 }
+            }
+            if (o.ShmFile != null && !o.Ivshmem)
+            {
+                error = "--shm-file requires --ivshmem";
+                return false;
             }
             return true;
         }
@@ -690,7 +713,7 @@ namespace SelkiesQemu.WinCapture
     }
 
     // =============================================================================================
-    // Captured frame (reused; pixels live in unmanaged memory -> zero GC pressure)
+    // Captured frame (reused; TCP pixels live in unmanaged memory, SQSH needs only tile metadata)
     // =============================================================================================
     internal sealed unsafe class CapturedFrame : IDisposable
     {
@@ -709,6 +732,16 @@ namespace SelkiesQemu.WinCapture
         public long PixelBytes;
 
         public void BuildTiles(RectList rects, int width, int height, bool full)
+        {
+            BuildTiles(rects, width, height, full, true);
+        }
+
+        public void BuildTilesForPublish(RectList rects, int width, int height, bool full)
+        {
+            BuildTiles(rects, width, height, full, false);
+        }
+
+        void BuildTiles(RectList rects, int width, int height, bool full, bool allocatePixels)
         {
             Width = width;
             Height = height;
@@ -731,7 +764,7 @@ namespace SelkiesQemu.WinCapture
                 }
             }
             PixelBytes = off;
-            EnsurePixels(off);
+            if (allocatePixels) EnsurePixels(off);
         }
 
         void AddTile(int x, int y, int w, int h, long off)
@@ -796,6 +829,388 @@ namespace SelkiesQemu.WinCapture
                 Pixels = IntPtr.Zero;
                 PixelCap = 0;
             }
+        }
+    }
+
+    // =============================================================================================
+    // SQSH v1 shared-memory frame publisher (must match src/fastframe.rs byte-for-byte)
+    // =============================================================================================
+    internal struct SqshLayout
+    {
+        public uint Stride;
+        public uint Slot0Offset;
+        public uint Slot1Offset;
+        public uint SlotSize;
+        public long RequiredBytes;
+    }
+
+    internal sealed unsafe class SqshPublisher : IDisposable
+    {
+        public const uint Magic = 0x48535153;
+        public const uint Version = 1;
+        public const uint PixmanX8R8G8B8 = 0x20020888;
+        public const int HeaderLength = 4096;
+        public const int HeaderFieldsLength = 64;
+        public const int SeqOffset = 8;
+
+        readonly long capacity;
+        readonly uint consoleIdx;
+        byte* memory;
+        SqshLayout layout;
+        int currentWidth, currentHeight;
+        bool geometryReady;
+        uint activeSlot;
+        uint sequence;
+
+        public long LastCopyTicks;
+        public long LastCopiedBytes;
+
+        public SqshPublisher(byte* memory, long capacity, uint consoleIdx)
+        {
+            if (memory == null) throw new ArgumentNullException("memory");
+            if (capacity < HeaderLength) throw new InvalidOperationException("SQSH mapping is smaller than its header page");
+            this.memory = memory;
+            this.capacity = capacity;
+            this.consoleIdx = consoleIdx;
+            for (int i = 0; i < HeaderLength; i++) memory[i] = 0;
+            Thread.MemoryBarrier();
+        }
+
+        public static SqshLayout GetLayout(int width, int height)
+        {
+            if (width <= 0 || height <= 0 || width > Sqff.MaxDim || height > Sqff.MaxDim)
+                throw new InvalidOperationException("SQSH dimensions must be in 1.." + Sqff.MaxDim);
+            ulong stride = (ulong)width * 4UL;
+            ulong raw = stride * (ulong)height;
+            ulong slot = (raw + HeaderLength - 1UL) & ~((ulong)HeaderLength - 1UL);
+            ulong slot1 = (ulong)HeaderLength + slot;
+            ulong required = slot1 + slot;
+            if (required > uint.MaxValue) throw new InvalidOperationException("SQSH frame geometry exceeds 32-bit offsets");
+            SqshLayout result = new SqshLayout();
+            result.Stride = (uint)stride;
+            result.Slot0Offset = HeaderLength;
+            result.Slot1Offset = (uint)slot1;
+            result.SlotSize = (uint)slot;
+            result.RequiredBytes = (long)required;
+            return result;
+        }
+
+        public void Publish(CapturedFrame frame, byte* surface, int pitch)
+        {
+            if (memory == null) throw new ObjectDisposedException("SqshPublisher");
+            if (surface == null) throw new ArgumentNullException("surface");
+            bool geometryChange = !geometryReady || frame.Width != currentWidth || frame.Height != currentHeight;
+            SqshLayout next = geometryChange ? GetLayout(frame.Width, frame.Height) : layout;
+            if ((long)pitch < (long)next.Stride)
+                throw new InvalidOperationException("DXGI row pitch is smaller than the SQSH stride");
+            if (next.RequiredBytes > capacity)
+                throw new InvalidOperationException("SQSH mapping is too small: need " + next.RequiredBytes +
+                    " bytes for two " + frame.Width + "x" + frame.Height + " slots, have " + capacity);
+            if (geometryChange) activeSlot = geometryReady ? 1u - activeSlot : 0u;
+            byte* slot = memory + (activeSlot == 0 ? next.Slot0Offset : next.Slot1Offset);
+
+            int dirtyX = 0, dirtyY = 0, dirtyW = frame.Width, dirtyH = frame.Height;
+            long copied = 0;
+            long t0 = Stopwatch.GetTimestamp();
+            if (frame.Full)
+            {
+                copied = CopyRows(surface, pitch, slot, next.Stride, 0, 0, frame.Width, frame.Height);
+            }
+            else
+            {
+                if (frame.TileCount == 0) throw new InvalidOperationException("SQSH delta has no dirty rectangles");
+                int x0 = int.MaxValue, y0 = int.MaxValue, x1 = 0, y1 = 0;
+                for (int i = 0; i < frame.TileCount; i++)
+                {
+                    int x = frame.TX[i], y = frame.TY[i], w = frame.TW[i], h = frame.TH[i];
+                    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > frame.Width || y + h > frame.Height)
+                        throw new InvalidOperationException("SQSH dirty rectangle is outside the frame");
+                    copied += CopyRows(surface, pitch, slot, next.Stride, x, y, w, h);
+                    if (x < x0) x0 = x;
+                    if (y < y0) y0 = y;
+                    if (x + w > x1) x1 = x + w;
+                    if (y + h > y1) y1 = y + h;
+                }
+                dirtyX = x0;
+                dirtyY = y0;
+                dirtyW = x1 - x0;
+                dirtyH = y1 - y0;
+            }
+            LastCopyTicks = Stopwatch.GetTimestamp() - t0;
+            LastCopiedBytes = copied;
+
+            layout = next;
+            currentWidth = frame.Width;
+            currentHeight = frame.Height;
+            geometryReady = true;
+            Sqff.PutU32(memory, Magic);
+            Sqff.PutU32(memory + 4, Version);
+            Sqff.PutU32(memory + 12, activeSlot);
+            Sqff.PutU32(memory + 16, consoleIdx);
+            Sqff.PutU32(memory + 20, (uint)frame.Width);
+            Sqff.PutU32(memory + 24, (uint)frame.Height);
+            Sqff.PutU32(memory + 28, next.Stride);
+            Sqff.PutU32(memory + 32, PixmanX8R8G8B8);
+            Sqff.PutU32(memory + 36, next.Slot0Offset);
+            Sqff.PutU32(memory + 40, next.Slot1Offset);
+            Sqff.PutU32(memory + 44, next.SlotSize);
+            Sqff.PutU32(memory + 48, (uint)dirtyX);
+            Sqff.PutU32(memory + 52, (uint)dirtyY);
+            Sqff.PutU32(memory + 56, (uint)dirtyW);
+            Sqff.PutU32(memory + 60, (uint)dirtyH);
+            PublishSequence();
+        }
+
+        static long CopyRows(byte* surface, int pitch, byte* slot, uint stride, int x, int y, int w, int h)
+        {
+            int rowBytes = w * 4;
+            byte* src = surface + (long)y * pitch + (long)x * 4;
+            byte* dst = slot + (long)y * stride + (long)x * 4;
+            long total = (long)rowBytes * h;
+            if (pitch == rowBytes && stride == (uint)rowBytes)
+            {
+                Buffer.MemoryCopy(src, dst, total, total);
+            }
+            else
+            {
+                for (int row = 0; row < h; row++)
+                {
+                    Buffer.MemoryCopy(src, dst, rowBytes, rowBytes);
+                    src += pitch;
+                    dst += stride;
+                }
+            }
+            return total;
+        }
+
+        void PublishSequence()
+        {
+            uint next = unchecked(sequence + 1);
+            Thread.MemoryBarrier();
+            Interlocked.Exchange(ref *((int*)(memory + SeqOffset)), (int)next);
+            sequence = next;
+        }
+
+        public void Dispose()
+        {
+            if (memory == null) return;
+            Sqff.PutU32(memory, 0);
+            PublishSequence();
+            memory = null;
+        }
+    }
+
+    // =============================================================================================
+    // Red Hat VirtIO ivshmem and memory-mapped-file backends
+    // =============================================================================================
+    internal sealed unsafe class SharedMemoryMapping : IDisposable
+    {
+        IntPtr handle;
+        IntPtr fileMapping;
+        IntPtr view;
+        bool device;
+        byte* memory;
+
+        public long Size;
+        public int PeerId = -1;
+        public string Description;
+
+        public byte* Base
+        {
+            get { return memory; }
+        }
+
+        public static SharedMemoryMapping Open(Options options)
+        {
+            return options.ShmFile == null ? OpenDevice() : OpenFile(options.ShmFile);
+        }
+
+        static SharedMemoryMapping OpenFile(string path)
+        {
+            SharedMemoryMapping result = new SharedMemoryMapping();
+            result.Description = "memory-mapped file SQSH test hook";
+            try
+            {
+                result.handle = Native.CreateFileW(path, Native.GENERIC_READ | Native.GENERIC_WRITE,
+                    Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING,
+                    Native.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                if (result.handle == Native.INVALID_HANDLE_VALUE)
+                    throw Win32("open shared-memory file");
+                long length;
+                if (!Native.GetFileSizeEx(result.handle, out length))
+                    throw Win32("query shared-memory file size");
+                if (length < SqshPublisher.HeaderLength)
+                    throw new InvalidOperationException("shared-memory file must be pre-sized to at least " +
+                        SqshPublisher.HeaderLength + " bytes");
+                result.fileMapping = Native.CreateFileMappingW(result.handle, IntPtr.Zero, Native.PAGE_READWRITE,
+                    (uint)((ulong)length >> 32), (uint)length, null);
+                if (result.fileMapping == IntPtr.Zero) throw Win32("CreateFileMappingW");
+                result.view = Native.MapViewOfFile(result.fileMapping, Native.FILE_MAP_ALL_ACCESS, 0, 0,
+                    new UIntPtr((ulong)length));
+                if (result.view == IntPtr.Zero) throw Win32("MapViewOfFile");
+                result.memory = (byte*)result.view;
+                result.Size = length;
+                return result;
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
+        }
+
+        static SharedMemoryMapping OpenDevice()
+        {
+            SharedMemoryMapping result = new SharedMemoryMapping();
+            result.Description = "Red Hat VirtIO ivshmem";
+            result.device = true;
+            try
+            {
+                result.handle = OpenDeviceHandle();
+                ushort peer;
+                uint returned;
+                if (Native.DeviceIoControl(result.handle, Native.IOCTL_IVSHMEM_REQUEST_PEERID, null, 0,
+                    &peer, (uint)sizeof(ushort), out returned, IntPtr.Zero) && returned == sizeof(ushort))
+                    result.PeerId = peer;
+
+                ulong driverSize;
+                if (!Native.DeviceIoControl(result.handle, Native.IOCTL_IVSHMEM_REQUEST_SIZE, null, 0,
+                    &driverSize, (uint)sizeof(ulong), out returned, IntPtr.Zero) || returned != sizeof(ulong))
+                    throw Win32("IOCTL_IVSHMEM_REQUEST_SIZE");
+                if (driverSize < SqshPublisher.HeaderLength || driverSize > long.MaxValue)
+                    throw new InvalidOperationException("ivshmem returned an invalid shared-memory size");
+
+                IVSHMEM_MMAP map;
+                int error;
+                if (!RequestMap(result.handle, Native.IVSHMEM_CACHE_WRITECOMBINED, 1, out map, out error) &&
+                    !RequestMap(result.handle, Native.IVSHMEM_CACHE_NONCACHED, 1, out map, out error) &&
+                    !RequestMap(result.handle, Native.IVSHMEM_CACHE_NONCACHED, 0, out map, out error))
+                    throw new InvalidOperationException("IOCTL_IVSHMEM_REQUEST_MMAP failed (Win32 error " + error + ")");
+                result.view = map.Pointer;
+                result.memory = (byte*)map.Pointer;
+                if (map.Size != driverSize)
+                    throw new InvalidOperationException("ivshmem returned an inconsistent mapping");
+                result.Size = (long)map.Size;
+                return result;
+            }
+            catch
+            {
+                result.Dispose();
+                throw;
+            }
+        }
+
+        static bool RequestMap(IntPtr deviceHandle, byte cacheMode, uint inputSize, out IVSHMEM_MMAP map, out int error)
+        {
+            IVSHMEM_MMAP_CONFIG config = new IVSHMEM_MMAP_CONFIG();
+            config.CacheMode = cacheMode;
+            IVSHMEM_MMAP result = new IVSHMEM_MMAP();
+            uint returned;
+            bool ok = Native.DeviceIoControl(deviceHandle, Native.IOCTL_IVSHMEM_REQUEST_MMAP,
+                &config, inputSize, &result, (uint)sizeof(IVSHMEM_MMAP), out returned, IntPtr.Zero);
+            map = result;
+            error = ok ? 0 : Marshal.GetLastWin32Error();
+            if (ok && (returned != sizeof(IVSHMEM_MMAP) || map.Pointer == IntPtr.Zero || map.Size == 0))
+            {
+                if (map.Pointer != IntPtr.Zero)
+                {
+                    uint ignored;
+                    Native.DeviceIoControl(deviceHandle, Native.IOCTL_IVSHMEM_RELEASE_MMAP, null, 0, null, 0,
+                        out ignored, IntPtr.Zero);
+                }
+                error = Native.ERROR_INVALID_DATA;
+                return false;
+            }
+            return ok;
+        }
+
+        static IntPtr OpenDeviceHandle()
+        {
+            Guid guid = Guids.GUID_DEVINTERFACE_IVSHMEM;
+            IntPtr set = Native.SetupDiGetClassDevs(ref guid, IntPtr.Zero, IntPtr.Zero,
+                Native.DIGCF_PRESENT | Native.DIGCF_DEVICEINTERFACE);
+            if (set == Native.INVALID_HANDLE_VALUE) throw Win32("SetupDiGetClassDevs");
+            try
+            {
+                int lastError = Native.ERROR_NO_MORE_ITEMS;
+                for (uint index = 0; ; index++)
+                {
+                    SP_DEVICE_INTERFACE_DATA data = new SP_DEVICE_INTERFACE_DATA();
+                    data.cbSize = (uint)sizeof(SP_DEVICE_INTERFACE_DATA);
+                    if (!Native.SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref guid, index, ref data))
+                    {
+                        lastError = Marshal.GetLastWin32Error();
+                        break;
+                    }
+                    uint required;
+                    Native.SetupDiGetDeviceInterfaceDetailW(set, ref data, IntPtr.Zero, 0, out required, IntPtr.Zero);
+                    if (required < 6 || required > 1024 * 1024) continue;
+                    IntPtr detail = Marshal.AllocHGlobal((int)required);
+                    try
+                    {
+                        Marshal.WriteInt32(detail, 0, Native.SP_DEVICE_INTERFACE_DETAIL_DATA_W_CB_SIZE);
+                        uint actual;
+                        if (!Native.SetupDiGetDeviceInterfaceDetailW(set, ref data, detail, required,
+                            out actual, IntPtr.Zero))
+                        {
+                            lastError = Marshal.GetLastWin32Error();
+                            continue;
+                        }
+                        string path = Marshal.PtrToStringUni(IntPtr.Add(detail, 4));
+                        IntPtr opened = Native.CreateFileW(path, Native.GENERIC_READ | Native.GENERIC_WRITE,
+                            Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING,
+                            Native.FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+                        if (opened != Native.INVALID_HANDLE_VALUE) return opened;
+                        lastError = Marshal.GetLastWin32Error();
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(detail);
+                    }
+                }
+                throw new InvalidOperationException(lastError == Native.ERROR_NO_MORE_ITEMS
+                    ? "no present Red Hat VirtIO ivshmem device interface was found"
+                    : "open ivshmem device failed (Win32 error " + lastError + ")");
+            }
+            finally
+            {
+                Native.SetupDiDestroyDeviceInfoList(set);
+            }
+        }
+
+        static InvalidOperationException Win32(string operation)
+        {
+            return new InvalidOperationException(operation + " failed (Win32 error " + Marshal.GetLastWin32Error() + ")");
+        }
+
+        public void Dispose()
+        {
+            if (view != IntPtr.Zero)
+            {
+                if (device)
+                {
+                    uint returned;
+                    Native.DeviceIoControl(handle, Native.IOCTL_IVSHMEM_RELEASE_MMAP, null, 0, null, 0,
+                        out returned, IntPtr.Zero);
+                }
+                else
+                {
+                    Native.UnmapViewOfFile(view);
+                }
+                view = IntPtr.Zero;
+                memory = null;
+            }
+            if (fileMapping != IntPtr.Zero)
+            {
+                Native.CloseHandle(fileMapping);
+                fileMapping = IntPtr.Zero;
+            }
+            if (handle != IntPtr.Zero && handle != Native.INVALID_HANDLE_VALUE)
+            {
+                Native.CloseHandle(handle);
+            }
+            handle = IntPtr.Zero;
+            Size = 0;
         }
     }
 
@@ -1022,6 +1437,32 @@ namespace SelkiesQemu.WinCapture
     // =============================================================================================
     // Win32 / DXGI / D3D11 interop: structs (x64 layouts, explicit offsets), P/Invoke, constants
     // =============================================================================================
+
+    // ivshmem/Public.h: UINT16 peerID @0, UINT64 size @8, PVOID ptr @16, UINT16 vectors @24.
+    [StructLayout(LayoutKind.Explicit, Size = 32)]
+    internal struct IVSHMEM_MMAP
+    {
+        [FieldOffset(0)] public ushort PeerId;
+        [FieldOffset(8)] public ulong Size;
+        [FieldOffset(16)] public IntPtr Pointer;
+        [FieldOffset(24)] public ushort Vectors;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 1)]
+    internal struct IVSHMEM_MMAP_CONFIG
+    {
+        [FieldOffset(0)] public byte CacheMode;
+    }
+
+    // setupapi.h x64: cbSize @0, GUID @4, flags @20, ULONG_PTR reserved @24.
+    [StructLayout(LayoutKind.Explicit, Size = 32)]
+    internal struct SP_DEVICE_INTERFACE_DATA
+    {
+        [FieldOffset(0)] public uint cbSize;
+        [FieldOffset(4)] public Guid InterfaceClassGuid;
+        [FieldOffset(20)] public uint Flags;
+        [FieldOffset(24)] public UIntPtr Reserved;
+    }
 
     // RECT (windef.h): 4 x LONG = 16 bytes
     [StructLayout(LayoutKind.Explicit, Size = 16)]
@@ -1260,6 +1701,7 @@ namespace SelkiesQemu.WinCapture
         public static readonly Guid IDXGIOutput1 = new Guid("00cddea8-939b-4b83-a340-a685226666cc");
         // d3d11.h:   ID3D11Texture2D {6f15aaf2-d208-4e89-9ab4-489535d34f9c}
         public static readonly Guid ID3D11Texture2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+        public static readonly Guid GUID_DEVINTERFACE_IVSHMEM = new Guid("df576976-569d-4672-95a0-f57e4ea0b210");
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1430,6 +1872,27 @@ namespace SelkiesQemu.WinCapture
         public const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
         public const uint TIMER_ALL_ACCESS = 0x001F0003;
 
+        public const uint GENERIC_READ = 0x80000000;
+        public const uint GENERIC_WRITE = 0x40000000;
+        public const uint FILE_SHARE_READ = 0x00000001;
+        public const uint FILE_SHARE_WRITE = 0x00000002;
+        public const uint OPEN_EXISTING = 3;
+        public const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
+        public const uint DIGCF_PRESENT = 0x00000002;
+        public const uint DIGCF_DEVICEINTERFACE = 0x00000010;
+        public const uint PAGE_READWRITE = 0x04;
+        public const uint FILE_MAP_ALL_ACCESS = 0x000F001F;
+        public const int ERROR_INVALID_DATA = 13;
+        public const int ERROR_NO_MORE_ITEMS = 259;
+        public const int SP_DEVICE_INTERFACE_DETAIL_DATA_W_CB_SIZE = 8;
+        public const byte IVSHMEM_CACHE_NONCACHED = 0;
+        public const byte IVSHMEM_CACHE_WRITECOMBINED = 2;
+        public const uint IOCTL_IVSHMEM_REQUEST_PEERID = 0x222000;
+        public const uint IOCTL_IVSHMEM_REQUEST_SIZE = 0x222004;
+        public const uint IOCTL_IVSHMEM_REQUEST_MMAP = 0x222008;
+        public const uint IOCTL_IVSHMEM_RELEASE_MMAP = 0x22200C;
+        public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
         [DllImport("dxgi.dll", ExactSpelling = true)]
         public static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
 
@@ -1467,6 +1930,45 @@ namespace SelkiesQemu.WinCapture
 
         [DllImport("kernel32.dll", ExactSpelling = true)]
         public static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        public static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security,
+            uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool GetFileSizeEx(IntPtr file, out long size);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        public static extern IntPtr CreateFileMappingW(IntPtr file, IntPtr security, uint protection,
+            uint maximumSizeHigh, uint maximumSizeLow, string name);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern IntPtr MapViewOfFile(IntPtr fileMapping, uint desiredAccess,
+            uint fileOffsetHigh, uint fileOffsetLow, UIntPtr bytesToMap);
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        public static extern bool UnmapViewOfFile(IntPtr address);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool DeviceIoControl(IntPtr device, uint controlCode, void* input, uint inputSize,
+            void* output, uint outputSize, out uint bytesReturned, IntPtr overlapped);
+
+        [DllImport("setupapi.dll", EntryPoint = "SetupDiGetClassDevsW", CharSet = CharSet.Unicode,
+            ExactSpelling = true, SetLastError = true)]
+        public static extern IntPtr SetupDiGetClassDevs(ref Guid classGuid, IntPtr enumerator,
+            IntPtr parentWindow, uint flags);
+
+        [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool SetupDiEnumDeviceInterfaces(IntPtr deviceInfoSet, IntPtr deviceInfoData,
+            ref Guid interfaceClassGuid, uint memberIndex, ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        public static extern bool SetupDiGetDeviceInterfaceDetailW(IntPtr deviceInfoSet,
+            ref SP_DEVICE_INTERFACE_DATA deviceInterfaceData, IntPtr detailData, uint detailDataSize,
+            out uint requiredSize, IntPtr deviceInfoData);
+
+        [DllImport("setupapi.dll", ExactSpelling = true)]
+        public static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
 
         public static bool IsWindows
         {
@@ -1802,6 +2304,7 @@ namespace SelkiesQemu.WinCapture
         public uint Rotation;
         public int LastHr;
         public string LastOp;
+        public SqshPublisher ShmPublisher;
 
         public bool IsReady
         {
@@ -1894,8 +2397,8 @@ namespace SelkiesQemu.WinCapture
             }
         }
 
-        /// <summary>Acquire the next desktop frame; on Frame, 'frame' holds packed dirty tiles.
-        /// The DXGI frame is always released before this returns (before any compression).</summary>
+        /// <summary>Acquire the next desktop frame; on Frame, 'frame' holds packed TCP tiles or SQSH
+        /// tile metadata after a direct publish. The DXGI frame is always released before this returns.</summary>
         public CaptureStatus Capture(uint timeoutMs, bool forceFull, CapturedFrame frame)
         {
             DXGI_OUTDUPL_FRAME_INFO info;
@@ -1989,8 +2492,16 @@ namespace SelkiesQemu.WinCapture
                 Com.Release(ref tex);
             }
 
-            frame.BuildTiles(rects, (int)stagingW, (int)stagingH, full);
-            hr = MapAndPack(frame);
+            if (ShmPublisher == null)
+            {
+                frame.BuildTiles(rects, (int)stagingW, (int)stagingH, full);
+                hr = MapAndPack(frame);
+            }
+            else
+            {
+                frame.BuildTilesForPublish(rects, (int)stagingW, (int)stagingH, full);
+                hr = MapAndPublish(frame);
+            }
             if (hr < 0)
             {
                 stagingValid = false;
@@ -2007,8 +2518,17 @@ namespace SelkiesQemu.WinCapture
             if (!stagingValid) return false;
             rects.Clear();
             rects.Add(0, 0, (int)stagingW, (int)stagingH);
-            frame.BuildTiles(rects, (int)stagingW, (int)stagingH, true);
-            int hr = MapAndPack(frame);
+            int hr;
+            if (ShmPublisher == null)
+            {
+                frame.BuildTiles(rects, (int)stagingW, (int)stagingH, true);
+                hr = MapAndPack(frame);
+            }
+            else
+            {
+                frame.BuildTilesForPublish(rects, (int)stagingW, (int)stagingH, true);
+                hr = MapAndPublish(frame);
+            }
             if (hr < 0)
             {
                 Fail(hr, "Map(staging)");
@@ -2026,6 +2546,22 @@ namespace SelkiesQemu.WinCapture
             try
             {
                 frame.PackFrom((byte*)m.pData, (int)m.RowPitch);
+            }
+            finally
+            {
+                unmap(context, staging, 0);
+            }
+            return HResults.S_OK;
+        }
+
+        int MapAndPublish(CapturedFrame frame)
+        {
+            D3D11_MAPPED_SUBRESOURCE m;
+            int hr = map(context, staging, 0, Native.D3D11_MAP_READ, 0, &m);
+            if (hr < 0) return hr;
+            try
+            {
+                ShmPublisher.Publish(frame, (byte*)m.pData, (int)m.RowPitch);
             }
             finally
             {
@@ -2405,6 +2941,34 @@ namespace SelkiesQemu.WinCapture
             encodeTicks += enc.LastEncodeTicks;
         }
 
+        public void AddSqsh(CapturedFrame f, SqshPublisher publisher)
+        {
+            frames++;
+            if (f.Full) keyframes++;
+            bytes += publisher.LastCopiedBytes;
+            dirtyPixels += f.DirtyPixels;
+            screenPixels += (long)f.Width * f.Height;
+            encodeTicks += publisher.LastCopyTicks;
+        }
+
+        public void MaybePrintSqsh(int intervalSec, Duplicator d)
+        {
+            if (intervalSec <= 0) return;
+            long now = Stopwatch.GetTimestamp();
+            double secs = (double)(now - windowStart) / Stopwatch.Frequency;
+            if (secs < intervalSec) return;
+            double tickMs = 1000.0 / Stopwatch.Frequency;
+            Log.Info("ivshmem stats: {0:F1} fps | dirty {1:F1}% | {2:F1} MB/s copied | " +
+                     "avg copy {3:F3} ms/frame | {4} key | {5} {6}x{7}",
+                frames / secs,
+                screenPixels > 0 ? 100.0 * dirtyPixels / screenPixels : 0.0,
+                bytes / secs / 1e6,
+                frames > 0 ? encodeTicks * tickMs / frames : 0.0,
+                keyframes, d.DeviceName ?? "-", d.Width, d.Height);
+            windowStart = now;
+            frames = keyframes = rawFrames = bytes = dirtyPixels = screenPixels = tiles = encodeTicks = 0;
+        }
+
         public void MaybePrint(int intervalSec, Duplicator d)
         {
             if (intervalSec <= 0) return;
@@ -2430,7 +2994,7 @@ namespace SelkiesQemu.WinCapture
     // =============================================================================================
     // Capture daemon
     // =============================================================================================
-    internal sealed class CaptureDaemon
+    internal sealed unsafe class CaptureDaemon
     {
         const uint AcquireTimeoutMs = 100;
         const int KeyframeTimeoutsBeforeReset = 10;   // ~1 s without a first frame -> recreate duplication
@@ -2449,7 +3013,7 @@ namespace SelkiesQemu.WinCapture
         public CaptureDaemon(Options opts)
         {
             this.opts = opts;
-            encoder = new FrameEncoder(opts.Lz4, (byte)opts.ConsoleIdx);
+            encoder = opts.Ivshmem ? null : new FrameEncoder(opts.Lz4, (byte)opts.ConsoleIdx);
         }
 
         public int Run()
@@ -2457,6 +3021,7 @@ namespace SelkiesQemu.WinCapture
             Console.CancelKeyPress += OnCancel;
             Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
             GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+            if (opts.Ivshmem) return RunIvshmem();
             Log.Info("SelkiesWinCapture: target {0} fps, {1}, output={2}, console={3}, sidecar {4}:{5}",
                 opts.Fps, opts.Lz4 ? "lz4 dirty tiles" : "raw", opts.Output, opts.ConsoleIdx, opts.Host, opts.Port);
 
@@ -2497,6 +3062,155 @@ namespace SelkiesQemu.WinCapture
             frame.Dispose();
             encoder.Dispose();
             return 0;
+        }
+
+        int RunIvshmem()
+        {
+            try
+            {
+                SharedMemoryMapping mapping;
+                try
+                {
+                    mapping = SharedMemoryMapping.Open(opts);
+                }
+                catch (Exception e)
+                {
+                    Log.Info("ivshmem init failed: {0}", e.Message);
+                    return 1;
+                }
+                using (mapping)
+                using (SqshPublisher publisher = new SqshPublisher(mapping.Base, mapping.Size, (uint)opts.ConsoleIdx))
+                using (Pacer pacer = new Pacer())
+                {
+                    dup.ShmPublisher = publisher;
+                    Log.Info("SelkiesWinCapture: target {0} fps, SQSH ivshmem, output={1}, console={2}, " +
+                             "shared memory {3:F1} MiB ({4}), control={5}",
+                        opts.Fps, opts.Output, opts.ConsoleIdx, mapping.Size / 1048576.0, mapping.Description,
+                        opts.HostSpecified ? "TCP resize/heartbeat only" : "disabled (no TCP socket)");
+                    if (mapping.PeerId >= 0) Log.Info("ivshmem peer id {0}", mapping.PeerId);
+
+                    long freq = Stopwatch.Frequency;
+                    long interval = freq / opts.Fps;
+                    long slack = Math.Min(freq * 15 / 10000, interval / 4);
+                    long nextDue = 0, nextInit = 0, nextConnect = 0;
+                    int initFailures = 0, keyTimeouts = 0, controlFailures = 0;
+                    bool keyframePending = true;
+                    Session control = null;
+                    try
+                    {
+                        while (!stop)
+                        {
+                            long now = Stopwatch.GetTimestamp();
+                            if (opts.HostSpecified)
+                            {
+                                if (control != null && !control.Alive)
+                                {
+                                    control.Dispose();
+                                    control = null;
+                                    session = null;
+                                    nextConnect = now + freq / 2;
+                                }
+                                if (control == null && now >= nextConnect)
+                                {
+                                    string err;
+                                    control = Session.Connect(opts, HandleResize, out err);
+                                    if (control == null)
+                                    {
+                                        if (controlFailures++ % 20 == 0)
+                                            Log.Info("control connect failed ({0}); capture continues over ivshmem", err);
+                                        nextConnect = Stopwatch.GetTimestamp() + freq / 2;
+                                    }
+                                    else
+                                    {
+                                        controlFailures = 0;
+                                        session = control;
+                                        Log.Info("connected SQSH control channel (no pixel traffic)");
+                                    }
+                                }
+                                if (control != null && now - control.LastSendTicks > freq) control.SendHeartbeat(0);
+                            }
+
+                            if (!dup.IsReady)
+                            {
+                                if (now < nextInit)
+                                {
+                                    Thread.Sleep(20);
+                                    continue;
+                                }
+                                string msg;
+                                int hr = dup.Init(opts, sticky, out msg);
+                                if (hr < 0)
+                                {
+                                    if (initFailures++ % 10 == 0) Log.Info("capture init failed: {0}; retrying", msg);
+                                    nextInit = Stopwatch.GetTimestamp() + Math.Min(2000, 100 * initFailures) * freq / 1000;
+                                    continue;
+                                }
+                                initFailures = 0;
+                                sticky = dup.DeviceName;
+                                keyframePending = true;
+                                keyTimeouts = 0;
+                                Log.Info("{0}", msg);
+                            }
+
+                            pacer.WaitUntil(nextDue);
+                            CaptureStatus st = dup.Capture(AcquireTimeoutMs, keyframePending, frame);
+                            long acquired = Stopwatch.GetTimestamp();
+
+                            if (st == CaptureStatus.Timeout)
+                            {
+                                if (!keyframePending) continue;
+                                if (!dup.CaptureFromStaging(frame))
+                                {
+                                    if (++keyTimeouts >= KeyframeTimeoutsBeforeReset)
+                                    {
+                                        Log.Info("no initial frame from duplication; recreating");
+                                        dup.Reset();
+                                        keyTimeouts = 0;
+                                    }
+                                    continue;
+                                }
+                            }
+                            else if (st == CaptureStatus.NoChange)
+                            {
+                                continue;
+                            }
+                            else if (st == CaptureStatus.Lost)
+                            {
+                                Log.Info("duplication lost ({0}: {1}); recreating + keyframe",
+                                    dup.LastOp, HResults.Name(dup.LastHr));
+                                dup.Reset();
+                                keyframePending = true;
+                                nextInit = acquired + freq * 30 / 1000;
+                                continue;
+                            }
+
+                            keyframePending = false;
+                            keyTimeouts = 0;
+                            stats.AddSqsh(frame, publisher);
+                            stats.MaybePrintSqsh(opts.StatsInterval, dup);
+                            nextDue = acquired + interval - slack;
+                        }
+                        return 0;
+                    }
+                    catch (InvalidOperationException e)
+                    {
+                        Log.Info("ivshmem publishing stopped: {0}", e.Message);
+                        return 1;
+                    }
+                    finally
+                    {
+                        dup.ShmPublisher = null;
+                        session = null;
+                        if (control != null) control.Dispose();
+                    }
+                }
+            }
+            finally
+            {
+                dup.Dispose();
+                frame.Dispose();
+                if (encoder != null) encoder.Dispose();
+            }
         }
 
         void OnCancel(object sender, ConsoleCancelEventArgs e)
@@ -2636,19 +3350,21 @@ namespace SelkiesQemu.WinCapture
         public static int Run(Options o)
         {
             failures = 0;
-            Console.WriteLine("[1/6] SQFF header encoding");
+            Console.WriteLine("[1/7] SQFF header encoding");
             TestHeader();
-            Console.WriteLine("[2/6] x64 struct layouts");
+            Console.WriteLine("[2/7] x64 struct layouts");
             TestLayouts();
-            Console.WriteLine("[3/6] LZ4 known vectors + round trips");
+            Console.WriteLine("[3/7] LZ4 known vectors + round trips");
             TestLz4();
-            Console.WriteLine("[4/6] dirty rect normalization");
+            Console.WriteLine("[4/7] dirty rect normalization");
             TestRects();
-            Console.WriteLine("[5/6] SQFF frame messages (lz4 / raw / fallback)");
+            Console.WriteLine("[5/7] SQFF frame messages (lz4 / raw / fallback)");
             TestFrameMessages();
-            Console.WriteLine("[6/6] DXGI outputs");
+            Console.WriteLine("[6/7] DXGI outputs");
             if (Native.IsWindows) TestDxgi(o);
             else Console.WriteLine("  skipped (not Windows)");
+            Console.WriteLine("[7/7] SQSH ivshmem header layout, double-buffer slot alignment, and dirty-rect publish");
+            TestSqsh();
 
             Console.WriteLine(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (" + failures + " failures)");
             return failures == 0 ? 0 : 1;
@@ -3023,6 +3739,148 @@ namespace SelkiesQemu.WinCapture
                 p += clen;
             }
             Check(p == len, what + ": tiles consume the whole payload");
+        }
+
+        static void TestSqsh()
+        {
+            Check(SqshPublisher.Magic == 0x48535153 && SqshPublisher.Version == 1 &&
+                  SqshPublisher.HeaderLength == 4096 && SqshPublisher.HeaderFieldsLength == 64 &&
+                  SqshPublisher.PixmanX8R8G8B8 == 0x20020888, "SQSH v1 constants");
+            Check(Guids.GUID_DEVINTERFACE_IVSHMEM == new Guid("df576976-569d-4672-95a0-f57e4ea0b210"),
+                "ivshmem device interface GUID");
+            Layout(typeof(IVSHMEM_MMAP), 32, new[] { "PeerId", "Size", "Pointer", "Vectors" },
+                new[] { 0, 8, 16, 24 });
+            Layout(typeof(IVSHMEM_MMAP_CONFIG), 1, new[] { "CacheMode" }, new[] { 0 });
+            Layout(typeof(SP_DEVICE_INTERFACE_DATA), 32,
+                new[] { "cbSize", "InterfaceClassGuid", "Flags", "Reserved" }, new[] { 0, 4, 20, 24 });
+            Check(sizeof(IVSHMEM_MMAP) == 32 && Native.SP_DEVICE_INTERFACE_DETAIL_DATA_W_CB_SIZE == 8,
+                "ivshmem x64 sizeof and detail-data cbSize");
+            Check(Native.IOCTL_IVSHMEM_REQUEST_PEERID == 0x222000 &&
+                  Native.IOCTL_IVSHMEM_REQUEST_SIZE == 0x222004 &&
+                  Native.IOCTL_IVSHMEM_REQUEST_MMAP == 0x222008 &&
+                  Native.IOCTL_IVSHMEM_RELEASE_MMAP == 0x22200C, "ivshmem IOCTL values");
+            Check(Native.IVSHMEM_CACHE_NONCACHED == 0 && Native.IVSHMEM_CACHE_WRITECOMBINED == 2,
+                "ivshmem cache modes");
+
+            SqshLayout hd = SqshPublisher.GetLayout(1920, 1080);
+            Check(hd.Stride == 7680 && hd.Slot0Offset == 4096 && hd.SlotSize == 8294400 &&
+                  hd.Slot1Offset == 8298496 && hd.RequiredBytes == 16592896,
+                "1920x1080 slot math: " + hd.SlotSize + " / " + hd.Slot1Offset);
+            Check(hd.Slot0Offset % 4096 == 0 && hd.Slot1Offset % 4096 == 0 && hd.SlotSize % 4096 == 0,
+                "1920x1080 page alignment");
+            SqshLayout hd720 = SqshPublisher.GetLayout(1280, 720);
+            Check(hd720.Stride == 5120 && hd720.Slot0Offset == 4096 && hd720.SlotSize == 3686400 &&
+                  hd720.Slot1Offset == 3690496 && hd720.RequiredBytes == 7376896,
+                "1280x720 slot math: " + hd720.SlotSize + " / " + hd720.Slot1Offset);
+            Check(hd720.Slot0Offset % 4096 == 0 && hd720.Slot1Offset % 4096 == 0 && hd720.SlotSize % 4096 == 0,
+                "1280x720 page alignment");
+
+            const int W = 8, H = 4, Pitch = 40;
+            byte[] shm = new byte[3 * SqshPublisher.HeaderLength];
+            byte[] source = new byte[Pitch * H];
+            byte[] expected = new byte[W * H * 4];
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                    for (int b = 0; b < 4; b++)
+                    {
+                        byte value = (byte)(0x10 + x + y * W + b * 0x20);
+                        source[y * Pitch + x * 4 + b] = value;
+                        expected[(y * W + x) * 4 + b] = value;
+                    }
+            byte[] exactHeader =
+            {
+                0x53, 0x51, 0x53, 0x48, 0x01, 0x00, 0x00, 0x00,
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+                0x04, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+                0x88, 0x08, 0x02, 0x20, 0x00, 0x10, 0x00, 0x00,
+                0x00, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00
+            };
+
+            using (CapturedFrame frame = new CapturedFrame())
+            fixed (byte* shmPtr = shm)
+            fixed (byte* sourcePtr = source)
+            using (SqshPublisher publisher = new SqshPublisher(shmPtr, shm.Length, 3))
+            {
+                RectList full = new RectList(1);
+                full.Add(0, 0, W, H);
+                frame.BuildTilesForPublish(full, W, H, true);
+                publisher.Publish(frame, sourcePtr, Pitch);
+                Check(Equal(shm, exactHeader, SqshPublisher.HeaderFieldsLength),
+                    "exact 64-byte SQSH keyframe header " + Hex(shm, SqshPublisher.HeaderFieldsLength));
+                Check(PixelsEqual(shm, SqshPublisher.HeaderLength, expected),
+                    "keyframe pixels copied from padded DXGI rows");
+                Check(publisher.LastCopiedBytes == expected.Length, "keyframe copied-byte statistics");
+                Check(AllZero(shm, 2 * SqshPublisher.HeaderLength, expected.Length),
+                    "first keyframe reserves inactive slot 1");
+
+                for (int y = 1; y < 3; y++)
+                    for (int x = 2; x < 5; x++)
+                        for (int b = 0; b < 4; b++)
+                        {
+                            byte value = (byte)(0x80 + x * 3 + y * 5 + b);
+                            source[y * Pitch + x * 4 + b] = value;
+                            expected[(y * W + x) * 4 + b] = value;
+                        }
+                RectList dirty = new RectList(1);
+                dirty.Add(2, 1, 5, 3);
+                frame.BuildTilesForPublish(dirty, W, H, false);
+                publisher.Publish(frame, sourcePtr, Pitch);
+                Check(Sqff.GetU32(shm, 8) == 2 && Sqff.GetU32(shm, 12) == 0,
+                    "delta publishes monotonic seq and keeps active slot steady");
+                Check(Sqff.GetU32(shm, 48) == 2 && Sqff.GetU32(shm, 52) == 1 &&
+                      Sqff.GetU32(shm, 56) == 3 && Sqff.GetU32(shm, 60) == 2,
+                    "delta dirty bounding box");
+                Check(PixelsEqual(shm, SqshPublisher.HeaderLength, expected),
+                    "delta changes only dirty pixels");
+                Check(publisher.LastCopiedBytes == 3 * 2 * 4, "delta copied-byte statistics");
+                Check(AllZero(shm, 2 * SqshPublisher.HeaderLength, expected.Length),
+                    "delta leaves inactive slot 1 untouched");
+                byte[] oldSlot = Slice(shm, SqshPublisher.HeaderLength, expected.Length);
+
+                const int W2 = 4, H2 = 8, Pitch2 = 24;
+                byte[] resizedSource = new byte[Pitch2 * H2];
+                byte[] resizedExpected = new byte[W2 * H2 * 4];
+                for (int y = 0; y < H2; y++)
+                    for (int x = 0; x < W2; x++)
+                        for (int b = 0; b < 4; b++)
+                        {
+                            byte value = (byte)(0x30 + x * 7 + y * 3 + b);
+                            resizedSource[y * Pitch2 + x * 4 + b] = value;
+                            resizedExpected[(y * W2 + x) * 4 + b] = value;
+                        }
+                RectList resizedFull = new RectList(1);
+                resizedFull.Add(0, 0, W2, H2);
+                frame.BuildTilesForPublish(resizedFull, W2, H2, true);
+                fixed (byte* resizedPtr = resizedSource) publisher.Publish(frame, resizedPtr, Pitch2);
+                Check(Sqff.GetU32(shm, 8) == 3 && Sqff.GetU32(shm, 12) == 1 &&
+                      Sqff.GetU32(shm, 20) == W2 && Sqff.GetU32(shm, 24) == H2 &&
+                      Sqff.GetU32(shm, 48) == 0 && Sqff.GetU32(shm, 52) == 0 &&
+                      Sqff.GetU32(shm, 56) == W2 && Sqff.GetU32(shm, 60) == H2,
+                    "geometry change flips to slot 1 with a full dirty rectangle");
+                Check(PixelsEqual(shm, 2 * SqshPublisher.HeaderLength, resizedExpected),
+                    "geometry-change keyframe pixels in slot 1");
+                Check(Equal(oldSlot, Slice(shm, SqshPublisher.HeaderLength, oldSlot.Length), oldSlot.Length),
+                    "geometry change leaves the previously active slot intact");
+            }
+        }
+
+        static bool PixelsEqual(byte[] shm, int offset, byte[] expected)
+        {
+            if (shm.Length < offset + expected.Length) return false;
+            for (int i = 0; i < expected.Length; i++)
+                if (shm[offset + i] != expected[i]) return false;
+            return true;
+        }
+
+        static bool AllZero(byte[] bytes, int offset, int count)
+        {
+            if (bytes.Length < offset + count) return false;
+            for (int i = 0; i < count; i++)
+                if (bytes[offset + i] != 0) return false;
+            return true;
         }
 
         static void TestDxgi(Options o)

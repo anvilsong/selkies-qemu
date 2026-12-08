@@ -1290,6 +1290,43 @@ impl UsbRedirMouseHandle {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
+struct RumbleShared {
+    tx: watch::Sender<RumbleState>,
+}
+
+impl RumbleShared {
+    fn publish(&self, state: RumbleState) {
+        self.tx.send_if_modified(|current| {
+            let changed = (current.weak, current.strong, current.led)
+                != (state.weak, state.strong, state.led);
+            if *current != state {
+                *current = state;
+            }
+            changed
+        });
+    }
+}
+
+/// Reusable, non-blocking receive handle for guest DS4 motor/lightbar updates.
+#[derive(Clone, Debug)]
+pub struct UsbRedirRumbleHandle {
+    shared: Arc<RumbleShared>,
+}
+
+impl UsbRedirRumbleHandle {
+    /// Subscribes to coalesced changes. The initial value is already seen;
+    /// call `changed()` to await the first guest output report.
+    pub fn subscribe(&self) -> watch::Receiver<RumbleState> {
+        self.shared.tx.subscribe()
+    }
+
+    /// Returns the most recently decoded output report.
+    pub fn state(&self) -> RumbleState {
+        *self.shared.tx.borrow()
+    }
+}
+
+#[derive(Debug)]
 struct GamepadShared {
     tx: watch::Sender<Ds4State>,
     ready: AtomicBool,
@@ -1327,6 +1364,9 @@ impl UsbRedirGamepadHandle {
 
 type FrameSlot = Option<Arc<Vec<u8>>>;
 
+/// Maximum accepted size of one MJPEG frame, including SOI and EOI markers.
+pub const MAX_MJPEG_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug)]
 struct WebcamShared {
     tx: watch::Sender<FrameSlot>,
@@ -1345,6 +1385,10 @@ impl UsbRedirWebcamHandle {
     /// [`Self::negotiated_resolution`]. The engine repeats the last frame at
     /// 30 fps and shows a neutral grey placeholder until the first push.
     pub fn push_mjpeg_frame(&self, frame: Vec<u8>) {
+        if frame.len() > MAX_MJPEG_FRAME_BYTES {
+            warn!(len = frame.len(), "dropping oversized MJPEG frame");
+            return;
+        }
         self.shared.tx.send_replace(Some(Arc::new(frame)));
     }
 
@@ -1357,6 +1401,70 @@ impl UsbRedirWebcamHandle {
     pub fn negotiated_resolution(&self) -> Option<(u16, u16)> {
         let v = self.shared.resolution.load(Ordering::Acquire);
         (self.is_streaming() && v != 0).then_some(((v >> 16) as u16, v as u16))
+    }
+}
+
+/// Incremental SOI..EOI splitter for raw MJPEG streams. Garbage between frames
+/// and oversized frames are discarded without allowing the input buffer to
+/// exceed [`MAX_MJPEG_FRAME_BYTES`].
+#[derive(Debug, Default)]
+pub struct MjpegStreamParser {
+    buf: Vec<u8>,
+    previous: u8,
+    in_frame: bool,
+    discarding: bool,
+}
+
+impl MjpegStreamParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Consumes an arbitrary byte chunk and returns every complete JPEG frame.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        for &byte in chunk {
+            if self.discarding {
+                if self.previous == 0xFF && byte == 0xD9 {
+                    self.discarding = false;
+                    self.previous = 0;
+                } else {
+                    self.previous = byte;
+                }
+                continue;
+            }
+            if !self.in_frame {
+                if self.previous == 0xFF && byte == 0xD8 {
+                    self.buf.clear();
+                    self.buf.extend_from_slice(&[0xFF, 0xD8]);
+                    self.in_frame = true;
+                }
+                self.previous = byte;
+                continue;
+            }
+
+            if self.previous == 0xFF && byte == 0xD9 {
+                if self.buf.len() < MAX_MJPEG_FRAME_BYTES {
+                    self.buf.push(byte);
+                    frames.push(std::mem::take(&mut self.buf));
+                } else {
+                    self.buf.clear();
+                }
+                self.in_frame = false;
+                self.previous = 0;
+                continue;
+            }
+            if self.buf.len() == MAX_MJPEG_FRAME_BYTES {
+                self.buf.clear();
+                self.in_frame = false;
+                self.discarding = true;
+                self.previous = byte;
+                continue;
+            }
+            self.buf.push(byte);
+            self.previous = byte;
+        }
+        frames
     }
 }
 
@@ -1660,6 +1768,7 @@ struct DeviceRuntime {
     gamepad: Option<Arc<GamepadShared>>,
     mouse: Option<Arc<MouseShared>>,
     webcam: Option<Arc<WebcamShared>>,
+    rumble: Option<Arc<RumbleShared>>,
     rumble_tx: Option<mpsc::Sender<RumbleState>>,
 }
 
@@ -2237,8 +2346,14 @@ impl<'a> Session<'a> {
     }
 
     fn forward_rumble(&self, report: &[u8]) {
-        if let (Some(r), Some(tx)) = (decode_ds4_rumble(report), &self.rt.rumble_tx) {
-            let _ = tx.try_send(r);
+        let Some(state) = decode_ds4_rumble(report) else {
+            return;
+        };
+        if let Some(shared) = &self.rt.rumble {
+            shared.publish(state);
+        }
+        if let Some(tx) = &self.rt.rumble_tx {
+            let _ = tx.try_send(state);
         }
     }
 
@@ -2589,6 +2704,7 @@ pub struct UsbRedirRuntime {
     pub gamepad: Option<UsbRedirGamepadHandle>,
     pub mouse: Option<UsbRedirMouseHandle>,
     pub webcam: Option<UsbRedirWebcamHandle>,
+    pub rumble: Option<UsbRedirRumbleHandle>,
     pub tasks: Vec<JoinHandle<()>>,
 }
 
@@ -2622,6 +2738,11 @@ pub fn spawn_usbredir(
                 ready: AtomicBool::new(false),
             })
         });
+        let rumble = spec.device.has_gamepad().then(|| {
+            Arc::new(RumbleShared {
+                tx: watch::channel(RumbleState::default()).0,
+            })
+        });
         let mouse = spec
             .device
             .has_mouse()
@@ -2643,6 +2764,11 @@ pub fn spawn_usbredir(
                 shared: Arc::clone(m),
             });
         }
+        if let Some(r) = &rumble {
+            out.rumble = Some(UsbRedirRumbleHandle {
+                shared: Arc::clone(r),
+            });
+        }
         if let Some(w) = &webcam {
             out.webcam = Some(UsbRedirWebcamHandle {
                 shared: Arc::clone(w),
@@ -2653,6 +2779,7 @@ pub fn spawn_usbredir(
             gamepad,
             mouse,
             webcam,
+            rumble,
             rumble_tx: rumble_tx.clone(),
         });
         let path = spec.path.clone();
@@ -2723,6 +2850,11 @@ async fn run_device(path: PathBuf, rt: Arc<DeviceRuntime>, mut shutdown: watch::
 
 /// Feeds the virtual DS4 from Selkies' `selkies_event1000.sock` evdev
 /// interposer (Xbox 360 layout), releasing all inputs on disconnect.
+///
+/// Selkies' socket is unidirectional after its word-size handshake: the server
+/// emits browser-originated `input_event`s and defines no reverse rumble event.
+/// Reverse DS4 output therefore uses [`UsbRedirRumbleHandle`] and the opt-in
+/// `USBREDIR_RUMBLE_SOCKET` JSON sink instead of writing into this socket.
 pub async fn run_selkies_gamepad_feeder(
     sock_path: PathBuf,
     handle: UsbRedirGamepadHandle,
@@ -2770,9 +2902,186 @@ pub async fn run_selkies_gamepad_feeder(
     }
 }
 
+const RUMBLE_SINK_INTERVAL: Duration = Duration::from_millis(16);
+const MJPEG_SOURCE_RETRY_INITIAL: Duration = Duration::from_millis(250);
+const MJPEG_SOURCE_RETRY_MAX: Duration = Duration::from_secs(5);
+
+fn rumble_json_line(state: RumbleState) -> String {
+    format!(
+        "{{\"weak\":{},\"strong\":{},\"led_r\":{},\"led_g\":{},\"led_b\":{}}}\n",
+        state.weak, state.strong, state.led[0], state.led[1], state.led[2]
+    )
+}
+
+async fn run_rumble_sink_session<S>(
+    mut stream: S,
+    handle: UsbRedirRumbleHandle,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut rx = handle.subscribe();
+    let mut next_emit = Instant::now();
+    loop {
+        let changed = tokio::select! {
+            result = rx.changed() => result,
+            _ = shutdown.changed() => return Ok(()),
+        };
+        if changed.is_err() {
+            return Ok(());
+        }
+        let wait = next_emit.saturating_duration_since(Instant::now());
+        if !wait.is_zero() {
+            tokio::select! {
+                () = sleep(wait) => {}
+                _ = shutdown.changed() => return Ok(()),
+            }
+        }
+        let line = rumble_json_line(*rx.borrow_and_update());
+        tokio::select! {
+            result = stream.write_all(line.as_bytes()) => {
+                result.map_err(|err| format!("rumble socket write: {err}"))?;
+            }
+            _ = shutdown.changed() => return Ok(()),
+        }
+        next_emit = Instant::now() + RUMBLE_SINK_INTERVAL;
+    }
+}
+
+async fn run_rumble_json_sink(
+    path: PathBuf,
+    handle: UsbRedirRumbleHandle,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut backoff = MJPEG_SOURCE_RETRY_INITIAL;
+    while !*shutdown.borrow() {
+        match UnixStream::connect(&path).await {
+            Ok(stream) => {
+                debug!(socket = %path.display(), "usbredir rumble JSON sink connected");
+                if let Err(err) =
+                    run_rumble_sink_session(stream, handle.clone(), &mut shutdown).await
+                {
+                    debug!(socket = %path.display(), err = %err, "usbredir rumble sink disconnected");
+                }
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+            Err(err) => {
+                debug!(socket = %path.display(), err = %err, "usbredir rumble sink connect failed");
+            }
+        }
+        tokio::select! {
+            () = sleep(backoff) => {}
+            _ = shutdown.changed() => return,
+        }
+        backoff = (backoff * 2).min(MJPEG_SOURCE_RETRY_MAX);
+    }
+}
+
+async fn open_mjpeg_source(path: &PathBuf) -> std::io::Result<Box<dyn AsyncRead + Unpin + Send>> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let metadata = tokio::fs::metadata(path).await?;
+    if metadata.file_type().is_socket() {
+        Ok(Box::new(UnixStream::connect(path).await?))
+    } else {
+        Ok(Box::new(tokio::fs::File::open(path).await?))
+    }
+}
+
+async fn feed_mjpeg_reader<R>(
+    mut reader: R,
+    handle: &UsbRedirWebcamHandle,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut parser = MjpegStreamParser::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = tokio::select! {
+            result = reader.read(&mut chunk) => {
+                result.map_err(|err| format!("MJPEG source read: {err}"))?
+            }
+            _ = shutdown.changed() => return Ok(()),
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        for frame in parser.push(&chunk[..n]) {
+            handle.push_mjpeg_frame(frame);
+        }
+    }
+}
+
+/// Reads raw MJPEG frames from a Unix socket, FIFO, or file until shutdown,
+/// reconnecting with bounded backoff on EOF and source failures.
+pub async fn run_webcam_mjpeg_feeder(
+    path: PathBuf,
+    handle: UsbRedirWebcamHandle,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut backoff = MJPEG_SOURCE_RETRY_INITIAL;
+    let mut waiting_logged = false;
+    while !*shutdown.borrow() {
+        let opened = tokio::select! {
+            result = open_mjpeg_source(&path) => result,
+            _ = shutdown.changed() => return,
+        };
+        match opened {
+            Ok(reader) => {
+                waiting_logged = false;
+                info!(source = %path.display(), "usbredir MJPEG webcam source connected");
+                let started = Instant::now();
+                if let Err(err) = feed_mjpeg_reader(reader, &handle, &mut shutdown).await {
+                    debug!(source = %path.display(), err = %err, "usbredir MJPEG source disconnected");
+                }
+                if *shutdown.borrow() {
+                    return;
+                }
+                if started.elapsed() > Duration::from_secs(10) {
+                    backoff = MJPEG_SOURCE_RETRY_INITIAL;
+                }
+            }
+            Err(err) => {
+                if !waiting_logged {
+                    info!(source = %path.display(), err = %err, "waiting for usbredir MJPEG webcam source");
+                    waiting_logged = true;
+                }
+            }
+        }
+        tokio::select! {
+            () = sleep(backoff) => {}
+            _ = shutdown.changed() => return,
+        }
+        backoff = (backoff * 2).min(MJPEG_SOURCE_RETRY_MAX);
+    }
+}
+
+/// Wires the configured live MJPEG source into the virtual UVC webcam.
+pub fn spawn_webcam_feeder_from_config(
+    cfg: &Config,
+    runtime: &mut UsbRedirRuntime,
+    shutdown: watch::Receiver<bool>,
+) {
+    let Some(handle) = runtime.webcam.clone() else {
+        return;
+    };
+    if cfg.usbredir_webcam_source.is_empty() {
+        return;
+    }
+    let path = PathBuf::from(&cfg.usbredir_webcam_source);
+    runtime.tasks.push(tokio::spawn(run_webcam_mjpeg_feeder(
+        path, handle, shutdown,
+    )));
+}
+
 /// Spawns the configured `usbredir` devices plus the Selkies gamepad feeder
-/// (slot 0) and a rumble logger. Returns `Ok(None)` when `USBREDIR_SOCKET`
-/// is empty (zero overhead).
+/// (slot 0) and optional rumble JSON sink. Returns `Ok(None)` when
+/// `USBREDIR_SOCKET` is empty (zero overhead).
 pub fn spawn_from_config(
     cfg: &Config,
     shutdown: watch::Receiver<bool>,
@@ -2781,27 +3090,16 @@ pub fn spawn_from_config(
     if specs.is_empty() {
         return Ok(None);
     }
-    let has_gamepad = specs.iter().any(|s| s.device.has_gamepad());
-    let rumble_tx = has_gamepad.then(|| {
-        let (tx, mut rx) = mpsc::channel::<RumbleState>(32);
-        tokio::spawn(async move {
-            let mut last = None;
-            while let Some(r) = rx.recv().await {
-                if last != Some(r) {
-                    debug!(
-                        weak = r.weak,
-                        strong = r.strong,
-                        led = ?r.led,
-                        flags = r.flags,
-                        "usbredir DS4 rumble/lightbar output report"
-                    );
-                    last = Some(r);
-                }
-            }
-        });
-        tx
-    });
-    let mut rt = spawn_usbredir(&specs, rumble_tx, shutdown.clone());
+    let mut rt = spawn_usbredir(&specs, None, shutdown.clone());
+    if !cfg.usbredir_rumble_socket.is_empty()
+        && let Some(handle) = rt.rumble.clone()
+    {
+        rt.tasks.push(tokio::spawn(run_rumble_json_sink(
+            PathBuf::from(&cfg.usbredir_rumble_socket),
+            handle,
+            shutdown.clone(),
+        )));
+    }
     if let Some(g) = rt.gamepad.clone() {
         if !cfg.enable_gamepad {
             warn!(
@@ -2881,6 +3179,11 @@ mod tests {
                     tx: watch::channel(None).0,
                     streaming: AtomicBool::new(false),
                     resolution: AtomicU32::new(0),
+                })
+            }),
+            rumble: kind.has_gamepad().then(|| {
+                Arc::new(RumbleShared {
+                    tx: watch::channel(RumbleState::default()).0,
                 })
             }),
             rumble_tx: Some(tx),
@@ -3242,6 +3545,115 @@ mod tests {
         assert_eq!(decode_ds4_rumble(&out), None);
     }
 
+    #[tokio::test]
+    async fn ds4_rumble_watch_flows_from_mock_qemu_with_change_only_deduplication() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Gamepad);
+        let handle = UsbRedirRumbleHandle {
+            shared: Arc::clone(rt.rumble.as_ref().unwrap()),
+        };
+        let mut changes = handle.subscribe();
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+
+        let mut report = [0u8; 32];
+        report[0] = 0x05;
+        report[1] = 0x03;
+        report[4] = 0x40;
+        report[5] = 0xC0;
+        report[6..9].copy_from_slice(&[1, 2, 3]);
+        let expected = RumbleState {
+            weak: 0x40,
+            strong: 0xC0,
+            led: [1, 2, 3],
+            flags: 0x03,
+        };
+        let mut interrupt = vec![0x03, 0, 32, 0];
+        interrupt.extend_from_slice(&report);
+        session
+            .handle_packet(PKT_INTERRUPT_PACKET, 1, &interrupt, now)
+            .unwrap();
+        timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*changes.borrow_and_update(), expected);
+
+        session
+            .handle_packet(PKT_INTERRUPT_PACKET, 2, &interrupt, now)
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), changes.changed())
+                .await
+                .is_err(),
+            "identical motor/LED values must not notify"
+        );
+
+        report[1] = 0x07;
+        interrupt[5] = report[1];
+        session
+            .handle_packet(PKT_INTERRUPT_PACKET, 3, &interrupt, now)
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(20), changes.changed())
+                .await
+                .is_err(),
+            "flag-only changes must not duplicate JSON updates"
+        );
+
+        report[4] = 0x22;
+        report[5] = 0x11;
+        report[6..9].copy_from_slice(&[9, 8, 7]);
+        session.wire.buf.clear();
+        let (status, _) = control(&mut session, 4, 0x21, 0x09, 0x0205, 0, 32, &report, now);
+        assert_eq!(status, STATUS_SUCCESS);
+        timeout(Duration::from_secs(1), changes.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = RumbleState {
+            weak: 0x22,
+            strong: 0x11,
+            led: [9, 8, 7],
+            flags: 0x07,
+        };
+        assert_eq!(*changes.borrow_and_update(), expected);
+        assert_eq!(handle.state(), expected);
+    }
+
+    #[tokio::test]
+    async fn rumble_json_sink_emits_compact_updates_over_unix_socket() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Gamepad);
+        let handle = UsbRedirRumbleHandle {
+            shared: Arc::clone(rt.rumble.as_ref().unwrap()),
+        };
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (_sd_tx, mut sd_rx) = watch::channel(false);
+        let sink_handle = handle.clone();
+        let task =
+            tokio::spawn(
+                async move { run_rumble_sink_session(stream, sink_handle, &mut sd_rx).await },
+            );
+        let state = RumbleState {
+            weak: 3,
+            strong: 200,
+            led: [10, 20, 30],
+            flags: 3,
+        };
+        tokio::task::yield_now().await;
+        handle.shared.publish(state);
+        let expected = b"{\"weak\":3,\"strong\":200,\"led_r\":10,\"led_g\":20,\"led_b\":30}\n";
+        let mut received = vec![0u8; expected.len()];
+        timeout(Duration::from_secs(1), peer.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, expected);
+        drop(peer);
+        handle.shared.publish(RumbleState { weak: 4, ..state });
+        assert!(timeout(Duration::from_secs(1), task).await.is_ok());
+    }
+
     #[test]
     fn evdev_xbox_layout_translates_to_ds4_state() {
         let mut tr = EvdevDs4Translator::default();
@@ -3343,6 +3755,52 @@ mod tests {
     }
 
     // -- UVC ---------------------------------------------------------------
+
+    fn mjpeg_test_frame(len: usize, fill: u8) -> Vec<u8> {
+        assert!(len >= 4);
+        let mut frame = vec![fill; len];
+        frame[..2].copy_from_slice(&[0xFF, 0xD8]);
+        frame[len - 2..].copy_from_slice(&[0xFF, 0xD9]);
+        frame
+    }
+
+    #[test]
+    fn mjpeg_parser_handles_chunk_boundaries_and_leading_garbage() {
+        let first = mjpeg_test_frame(257, 0x11);
+        let second = mjpeg_test_frame(1031, 0x22);
+        let mut stream = vec![0x00, 0xFF, 0x00, 0x42, 0xFF];
+        stream.extend_from_slice(&first);
+        stream.extend_from_slice(&[0x55, 0xAA, 0xFF, 0x00]);
+        stream.extend_from_slice(&second);
+
+        for step in [1, 2, 3, 5, 7, 31, stream.len()] {
+            let mut parser = MjpegStreamParser::new();
+            let mut actual = Vec::new();
+            for chunk in stream.chunks(step) {
+                actual.extend(parser.push(chunk));
+            }
+            assert_eq!(actual, vec![first.clone(), second.clone()], "step {step}");
+        }
+    }
+
+    #[test]
+    fn mjpeg_parser_rejects_oversized_frames_with_bounded_storage() {
+        let valid = mjpeg_test_frame(512, 0x33);
+        let mut parser = MjpegStreamParser::new();
+        let mut oversized = vec![0xFF, 0xD8];
+        oversized.extend(std::iter::repeat_n(0x44, MAX_MJPEG_FRAME_BYTES));
+        assert!(parser.push(&oversized).is_empty());
+        assert!(parser.buf.capacity() <= MAX_MJPEG_FRAME_BYTES);
+        assert!(parser.discarding);
+
+        let mut remainder = vec![0xFF, 0xD9];
+        remainder.extend_from_slice(&valid);
+        assert_eq!(parser.push(&remainder), vec![valid]);
+
+        let max = mjpeg_test_frame(MAX_MJPEG_FRAME_BYTES, 0x55);
+        let mut parser = MjpegStreamParser::new();
+        assert_eq!(parser.push(&max), vec![max]);
+    }
 
     #[test]
     fn uvc_probe_commit_negotiation_and_bulk_streaming() {
@@ -3700,6 +4158,122 @@ mod tests {
         }
         assert!(!pad.is_ready());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn live_unix_mjpeg_feed_reaches_mock_qemu_uvc_bulk_in() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir();
+        let qemu_path = base.join(format!("sq-uvc-qemu-{}-{nanos}.sock", std::process::id()));
+        let source_path = base.join(format!("sq-uvc-source-{}-{nanos}.sock", std::process::id()));
+        let qemu_listener = tokio::net::UnixListener::bind(&qemu_path).unwrap();
+        let source_listener = tokio::net::UnixListener::bind(&source_path).unwrap();
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let spec = UsbRedirSpec {
+            device: UsbRedirDevice::Webcam,
+            path: qemu_path.clone(),
+        };
+        let mut rt = spawn_usbredir(&[spec], None, sd_rx.clone());
+        let cam = rt.webcam.clone().unwrap();
+        let mut frame_rx = cam.shared.tx.subscribe();
+        rt.tasks.push(tokio::spawn(run_webcam_mjpeg_feeder(
+            source_path.clone(),
+            cam,
+            sd_rx,
+        )));
+
+        let ((mut qemu, _), (mut source, _)) =
+            tokio::try_join!(qemu_listener.accept(), source_listener.accept()).unwrap();
+        let (packet_type, _, _) = read_pkt(&mut qemu, false).await;
+        assert_eq!(packet_type, PKT_HELLO);
+        let mut hello = [0u8; HELLO_PAYLOAD_LEN];
+        hello[..9].copy_from_slice(b"qemu 10.1");
+        hello[64..].copy_from_slice(&PEER_CAPS.to_le_bytes());
+        qemu.write_all(&encode_packet(PKT_HELLO, 0, &hello, false))
+            .await
+            .unwrap();
+        for expected in [PKT_INTERFACE_INFO, PKT_EP_INFO, PKT_DEVICE_CONNECT] {
+            let (packet_type, _, _) = read_pkt(&mut qemu, true).await;
+            assert_eq!(packet_type, expected);
+        }
+
+        let probe = UvcProbe::for_frame(1);
+        let mut commit = vec![0x00, 0x01, 0x21, 0, 0x00, 0x02, 1, 0, 26, 0];
+        commit.extend_from_slice(&probe.encode());
+        qemu.write_all(&encode_packet(PKT_CONTROL_PACKET, 1, &commit, true))
+            .await
+            .unwrap();
+        let (packet_type, id, reply) = read_pkt(&mut qemu, true).await;
+        assert_eq!((packet_type, id, reply[3]), (PKT_CONTROL_PACKET, 1, 0));
+
+        let first = mjpeg_test_frame(20_000, 0x42);
+        source.write_all(&[0x00, 0xFF, 0x00, 0x99]).await.unwrap();
+        for chunk in first.chunks(997) {
+            source.write_all(chunk).await.unwrap();
+        }
+        timeout(
+            Duration::from_secs(5),
+            frame_rx.wait_for(|slot| slot.as_deref().map(Vec::as_slice) == Some(first.as_slice())),
+        )
+        .await
+        .expect("timed out waiting for first MJPEG frame")
+        .unwrap();
+        let bulk_request = |id: u64| {
+            let len = 16_384u32.to_le_bytes();
+            let payload = [0x81, 0, len[0], len[1], 0, 0, 0, 0, len[2], len[3]];
+            encode_packet(PKT_BULK_PACKET, id, &payload, true)
+        };
+        qemu.write_all(&bulk_request(100)).await.unwrap();
+        qemu.write_all(&bulk_request(101)).await.unwrap();
+        let (type0, id0, payload0) = read_pkt(&mut qemu, true).await;
+        let (type1, id1, payload1) = read_pkt(&mut qemu, true).await;
+        assert_eq!((type0, id0), (PKT_BULK_PACKET, 100));
+        assert_eq!((type1, id1), (PKT_BULK_PACKET, 101));
+        let uvc0 = &payload0[10..];
+        let uvc1 = &payload1[10..];
+        assert_eq!(uvc0[0], UVC_PAYLOAD_HEADER_LEN as u8);
+        assert_eq!(uvc0[1] & (UVC_BFH_FID | UVC_BFH_EOF), 0);
+        assert_eq!(uvc1[1] & (UVC_BFH_FID | UVC_BFH_EOF), UVC_BFH_EOF);
+        let mut assembled = Vec::new();
+        assembled.extend_from_slice(&uvc0[UVC_PAYLOAD_HEADER_LEN..]);
+        assembled.extend_from_slice(&uvc1[UVC_PAYLOAD_HEADER_LEN..]);
+        assert_eq!(assembled, first);
+
+        let second = mjpeg_test_frame(4096, 0x77);
+        for chunk in second.chunks(113) {
+            source.write_all(chunk).await.unwrap();
+        }
+        timeout(
+            Duration::from_secs(5),
+            frame_rx.wait_for(|slot| slot.as_deref().map(Vec::as_slice) == Some(second.as_slice())),
+        )
+        .await
+        .expect("timed out waiting for second MJPEG frame")
+        .unwrap();
+        qemu.write_all(&bulk_request(102)).await.unwrap();
+        let (packet_type, id, payload) = read_pkt(&mut qemu, true).await;
+        assert_eq!((packet_type, id), (PKT_BULK_PACKET, 102));
+        let uvc = &payload[10..];
+        assert_eq!(
+            uvc[1] & (UVC_BFH_FID | UVC_BFH_EOF),
+            UVC_BFH_FID | UVC_BFH_EOF
+        );
+        assert_eq!(&uvc[UVC_PAYLOAD_HEADER_LEN..], second);
+
+        sd_tx.send(true).unwrap();
+        let (packet_type, _, _) = read_pkt(&mut qemu, true).await;
+        assert_eq!(packet_type, PKT_DEVICE_DISCONNECT);
+        qemu.write_all(&encode_packet(PKT_DEVICE_DISCONNECT_ACK, 0, &[], true))
+            .await
+            .unwrap();
+        rt.shutdown(Duration::from_secs(2)).await;
+        drop(source);
+        let _ = std::fs::remove_file(&qemu_path);
+        let _ = std::fs::remove_file(&source_path);
     }
 
     #[tokio::test]

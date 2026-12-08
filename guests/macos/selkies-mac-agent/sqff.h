@@ -7,13 +7,14 @@
 //
 //   SQFF v1 header, 32 bytes:
 //     0  magic[4] "SQFF"     4  version (=1)   5  msg_type
-//     6  console_idx         7  flags (bit0 = keyframe)
+//     6  console_idx         7  flags (bit0 = keyframe, bit1 = uncompressed tiles)
 //     8  width   12 height   16 stride   20 seq   24 payload_len   28 rect_count
 //
-//   SQSH shared-memory header, 64 bytes:
-//     0  magic[4] "SQSH"  4 version(=1)  8 active_slot  12 seq  16 width
-//     20 height  24 stride  28 slot_size  32 slot0_offset  36 slot1_offset
-//     40 console_idx  44 flags  48 reserved[16]
+//   SQSH v1 shared-memory header, 64 bytes (matches src/fastframe.rs SqshHeader):
+//     0  magic[4] "SQSH"  4 version(=1)  8 seq  12 active_slot  16 console_idx
+//     20 width  24 height  28 stride  32 pixman_format (0 = PIXMAN_X8R8G8B8)
+//     36 slot0_offset  40 slot1_offset  44 slot_size
+//     48 dirty_x  52 dirty_y  56 dirty_w  60 dirty_h
 
 #ifndef SELKIES_SQFF_H
 #define SELKIES_SQFF_H
@@ -43,6 +44,7 @@ extern "C" {
 #define SQFF_TILE_SIZE 64u
 
 #define SQFF_FLAG_KEYFRAME 0x01u
+#define SQFF_FLAG_UNCOMPRESSED_TILES 0x02u
 
 enum sqff_msg_type {
     SQFF_MSG_FRAME_RAW_BGRA = 1,

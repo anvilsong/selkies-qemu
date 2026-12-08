@@ -761,13 +761,13 @@ static void test_sqsh(void) {
     uint32_t pg = (uint32_t)sysconf(_SC_PAGESIZE);
     uint32_t slot0 = pg > 4096 ? pg : 4096;
     CHECK(memcmp(r, "SQSH", 4) == 0 && sqff_get_u32le(r + 4) == 1 && sqff_get_u32le(r + 8) == 0 &&
-              sqff_get_u32le(r + 12) == 0 && sqff_get_u32le(r + 28) == s.slot_size &&
-              s.slot_size % 4096 == 0 && s.slot_size >= W * H * 4 && sqff_get_u32le(r + 32) == slot0 &&
-              sqff_get_u32le(r + 36) == slot0 + s.slot_size && sqff_get_u32le(r + 40) == 1,
-          "SQSH header layout");
+              sqff_get_u32le(r + 12) == 0 && sqff_get_u32le(r + 16) == 1 && sqff_get_u32le(r + 32) == 0 &&
+              sqff_get_u32le(r + 36) == slot0 && sqff_get_u32le(r + 40) == slot0 + s.slot_size &&
+              sqff_get_u32le(r + 44) == s.slot_size && s.slot_size % 4096 == 0 && s.slot_size >= W * H * 4,
+          "SQSH header layout (matches src/fastframe.rs SqshHeader)");
     int zero = 1;
     for (int i = 48; i < 64; i++) zero &= r[i] == 0;
-    CHECK(zero, "SQSH reserved bytes not zero");
+    CHECK(zero, "SQSH initial dirty rect bytes not zero");
 
     const uint32_t S = W * 4 + 32;
     uint8_t *f1 = malloc((size_t)S * H), *f2 = malloc((size_t)S * H);
@@ -776,9 +776,11 @@ static void test_sqsh(void) {
     uint32_t seq, slot, w, h, st;
     int64_t q1 = sqsh_publish(&s, f1, W, H, S, SQFF_FLAG_KEYFRAME);
     const uint8_t *p = sqsh_read_active(r, &seq, &slot, &w, &h, &st);
-    int ok = p && q1 == 1 && seq == 1 && slot == 1 && w == W && h == H && st == W * 4;
+    int ok = p && q1 == 1 && seq == 1 && slot == 1 && w == W && h == H && st == W * 4 &&
+             sqff_get_u32le(r + 48) == 0 && sqff_get_u32le(r + 52) == 0 && sqff_get_u32le(r + 56) == W &&
+             sqff_get_u32le(r + 60) == H;
     for (uint32_t y = 0; ok && y < H; y++) ok = memcmp(p + (size_t)y * st, f1 + (size_t)y * S, W * 4) == 0;
-    CHECK(ok, "publish #1: slot 0 -> 1, seq 1, bit-exact");
+    CHECK(ok, "publish #1: slot 0 -> 1, seq 1, dirty rect, bit-exact");
     int64_t q2 = sqsh_publish(&s, f2, W, H, S, 0);
     p = sqsh_read_active(r, &seq, &slot, &w, &h, &st);
     ok = p && q2 == 2 && seq == 2 && slot == 0;
@@ -787,7 +789,7 @@ static void test_sqsh(void) {
     int64_t q3 = sqsh_publish(&s, f1, W / 2, H / 2, S, 0);
     p = sqsh_read_active(r, &seq, &slot, &w, &h, &st);
     CHECK(q3 == 3 && seq == 3 && slot == 1 && w == W / 2 && st == W * 2, "publish #3 smaller frame");
-    CHECK(sqsh_publish(&s, f1, W * 2, H * 2, S * 2, 0) == -1 && sqff_get_u32le(r + 12) == 3,
+    CHECK(sqsh_publish(&s, f1, W * 2, H * 2, S * 2, 0) == -1 && sqff_get_u32le(r + 8) == 3,
           "oversized frame must be rejected without touching seq");
     munmap(r, region);
     close(rfd);

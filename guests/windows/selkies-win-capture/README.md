@@ -2,11 +2,13 @@
 
 A Windows guest daemon that captures the desktop at up to 240 fps (120 fps by default) using
 **DXGI Desktop Duplication**. It sends only the changed (dirty) regions, compressed as LZ4 tiles,
-to the `selkies-qemu` fast-frame sidecar over the **SQFF v1** protocol.
+to the `selkies-qemu` fast-frame sidecar over the **SQFF v1** protocol. With `--ivshmem`, it instead
+publishes BGRA pixels directly into an **SQSH v1** VirtIO shared-memory mapping without a pixel-bearing
+TCP stream.
 
 - A single C# 5 source file with no dependencies: no NuGet, no SharpDX/Vortice, no Visual Studio, no SDK.
 - It builds with the C# compiler that ships with every Windows 10/11 install (.NET Framework 4.x `csc.exe`).
-- It only calls the standard Windows libraries `dxgi.dll`, `d3d11.dll`, `user32.dll` and `kernel32.dll`, reaching COM directly through vtables.
+- It only calls the standard Windows libraries `dxgi.dll`, `d3d11.dll`, `user32.dll`, `setupapi.dll` and `kernel32.dll`, reaching COM directly through vtables.
 - License: Apache-2.0.
 
 ## How it works
@@ -96,9 +98,17 @@ SelkiesWinCapture.exe [options]
                            or a name such as DISPLAY2          (default auto)
   --console <0..255>       SQFF console_idx                    (default 0)
   --lz4 | --raw            dirty-rect LZ4 tiles or raw BGRA    (default --lz4)
+  --ivshmem                publish zero-copy SQSH frames through ivshmem
+  --shm-file <path>        use a pre-sized memory-mapped file with --ivshmem
   --stats-interval <sec>   stats period, 0 disables            (default 5)
   --self-test              run built-in tests and exit 0 on pass
 ```
+
+With `--ivshmem`, omit `--host` for pure standalone operation: no TCP socket is created. If `--host`
+is explicitly supplied, the daemon maintains a control-only SQFF connection for `ResizeCmd` and
+`Heartbeat`; pixels still go only through shared memory. `--lz4` and `--raw` select the TCP pixel
+encoding and do not change SQSH pixels. `--shm-file` replaces the device mapping with an existing,
+pre-sized local file for testing; it does not create or resize the file.
 
 `--self-test` checks the following and exits `0` only if every check passes:
 - the exact SQFF header bytes;
@@ -108,14 +118,83 @@ SelkiesWinCapture.exe [options]
   BGRA, long literal and match lengths, and matches at the 64 KiB window edge), using a strict
   spec-checking decoder;
 - dirty-rect clamping, merging and coverage;
-- full SQFF frame messages, parsed back exactly as the sidecar would parse them.
+- full SQFF frame messages, parsed back exactly as the sidecar would parse them;
+- the exact 64-byte SQSH header, x64 `IVSHMEM_MMAP` layout and IOCTL values, page-aligned slot math for
+  1920x1080 and 1280x720, and synthetic keyframe/dirty-rect/geometry-flip publishes with pixel checks.
 
 On Windows it also lists the DXGI outputs and tries one live duplication; a failed duplication only
 produces a warning and does not fail the test.
 
 The stats line, printed every `--stats-interval` seconds, shows the capture fps, the dirty-area
 percentage, Mbps on the wire, the number of keyframes and raw frames, the average ms to compress one
-tile, and the encode ms per frame.
+tile, and the encode ms per frame. In `--ivshmem` mode it instead shows ivshmem fps, dirty-area
+percentage, MB/s copied into shared memory, and average copy ms per frame.
+
+## Zero-copy SQSH publishing over ivshmem
+
+1. **Create the shared backing object on the QEMU command line.** Add these arguments, adjusting the
+   size for the largest resolution the guest can use:
+
+   ```sh
+   -object memory-backend-file,size=64M,share=on,mem-path=/run/vmshare/fastframe.shm,id=ffshm \
+   -device ivshmem-plain,memdev=ffshm
+   ```
+
+   Point the fast-frame shared-memory poller at the same backing file:
+
+   ```sh
+   FASTFRAME_SHM_PATH=/run/vmshare/fastframe.shm
+   ```
+
+2. **Install the Red Hat VirtIO `ivshmem` Windows driver** from the virtio-win guest driver package.
+   Install its `ivshmem.inf` on the ivshmem PCI device, then confirm that Device Manager reports the
+   device as working. The daemon discovers the device through `GUID_DEVINTERFACE_IVSHMEM`; it does not
+   need a device path or TCP address on the command line.
+
+3. **Run in the interactive guest session:**
+
+   ```bat
+   SelkiesWinCapture.exe --ivshmem
+   ```
+
+   This is standalone and opens no TCP socket. Add an explicit `--host` only if remote resize and
+   heartbeat control are also wanted. As with TCP mode, Desktop Duplication cannot run in session 0.
+
+The daemon requests a write-combined user-mode BAR2 mapping and falls back to non-cached or legacy
+zero-length mapping input when required by an older driver. It releases the mapping with
+`IOCTL_IVSHMEM_RELEASE_MMAP` during shutdown. `--shm-file <path>` is a local test hook that uses
+`CreateFileMappingW` and `MapViewOfFile` instead of the device; the file must already be large enough.
+
+### SQSH v1 layout and publication
+
+The first page is reserved for the header. Its used portion is 16 little-endian `u32` fields (64 bytes):
+
+| Offset | Field | Value / meaning |
+|--------|-------|-----------------|
+| 0 | magic | `SQSH` (`0x48535153` as a little-endian `u32`) |
+| 4 | version | `1` |
+| 8 | seq | monotonically increasing, wrapping `u32`; published last |
+| 12 | active_slot | `0` or `1` |
+| 16 | console_idx | selected console |
+| 20, 24 | width, height | current frame geometry |
+| 28 | stride | `width * 4` |
+| 32 | pixman_format | `0x20020888` (`PIXMAN_X8R8G8B8`) |
+| 36 | slot0_offset | `4096` |
+| 40 | slot1_offset | `4096 + slot_size` |
+| 44 | slot_size | frame bytes rounded up to a 4096-byte page |
+| 48, 52, 56, 60 | dirty_x, dirty_y, dirty_w, dirty_h | bounding box of this frame's dirty rects |
+
+For a frame of `width * height`, define `raw_bytes = height * width * 4` and
+`slot_size = ceil(raw_bytes / 4096) * 4096`. The mapping must contain at least
+`4096 + 2 * slot_size` bytes. Both slots are always reserved and their offsets are validated before any
+pixels are written.
+
+The first frame is a full keyframe in slot 0. A geometry change flips to the other slot and publishes a
+full keyframe, so the previous mapping remains intact. Updates with unchanged geometry copy only dirty
+rows directly from the mapped DXGI staging texture into the current active slot, without an intermediate
+pixel buffer. Keeping that slot steady lets the reader issue `UpdateMap`
+without duplicating a descriptor or recreating a shared-memory pool. After all pixels and header fields
+are written, a memory barrier and an atomic exchange publish the incremented `seq` last.
 
 ## Pairing with the 120 Hz Virtual Display Driver and selkies-qemu
 
@@ -148,10 +227,11 @@ tile, and the encode ms per frame.
 
 ## Notes and limitations
 
-- **Sidecar limits:** the daemon follows the limits in `src/fastframe.rs`: frames up to 8192x8192, at
-  most 4096 tiles per message, and 64 MiB of payload per message. A frame that would break these
+- **Sidecar limits:** the TCP daemon follows the limits in `src/fastframe.rs`: frames up to 8192x8192,
+  at most 4096 tiles per message, and 64 MiB of payload per message. A frame that would break these
   limits is dropped with a warning instead of being sent, because the sidecar would drop the
-  connection. In practice this only matters with `--raw` above about 5K resolution.
+  connection. In practice this only matters with `--raw` above about 5K resolution. SQSH additionally
+  requires a mapping large enough for the header page and two page-aligned frame slots.
 - **Mouse cursor:** the cursor is not composited into frames. The pointer shape is left to the Selkies
   client and cursor channel, which keeps dirty regions small.
 - **Formats:** the desktop must be BGRA8. `DuplicateOutput` always delivers BGRA8, even when HDR is on.

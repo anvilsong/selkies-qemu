@@ -25,7 +25,9 @@ use selkies_qemu::fastframe::{
 use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
 use selkies_qemu::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, InputEvent};
-use selkies_qemu::usbredir::{UsbRedirMouseHandle, UsbRedirRuntime, spawn_from_config};
+use selkies_qemu::usbredir::{
+    UsbRedirMouseHandle, UsbRedirRuntime, spawn_from_config, spawn_webcam_feeder_from_config,
+};
 use selkies_qemu::wayland::run_wayland_client;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
@@ -323,13 +325,16 @@ async fn async_main(cli: CliArgs) -> ExitCode {
 
     // Opt-in host-side `usbredir` virtual USB devices (`USBREDIR_SOCKET`);
     // `None` (zero tasks, zero behavior change) when the socket is unset.
-    let usbredir: Option<UsbRedirRuntime> = match spawn_from_config(&cfg, shutdown_rx.clone()) {
+    let mut usbredir: Option<UsbRedirRuntime> = match spawn_from_config(&cfg, shutdown_rx.clone()) {
         Ok(rt) => rt,
         Err(err) => {
             error!(err = %err, "usbredir configuration invalid");
             return ExitCode::from(2);
         }
     };
+    if let Some(runtime) = usbredir.as_mut() {
+        spawn_webcam_feeder_from_config(&cfg, runtime, shutdown_rx.clone());
+    }
     let usb_mouse = usbredir.as_ref().and_then(|rt| rt.mouse.clone());
     let usb_gamepad = usbredir.as_ref().is_some_and(|rt| rt.gamepad.is_some());
 

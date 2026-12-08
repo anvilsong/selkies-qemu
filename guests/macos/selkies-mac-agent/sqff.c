@@ -465,12 +465,13 @@ int sqsh_init(sqsh_t *s, void *base, size_t size, uint32_t max_w, uint32_t max_h
     h[2] = 'S';
     h[3] = 'H';
     sqff_put_u32le(h + 4, SQSH_VERSION);
-    sqff_put_u32le(h + 28, slot);
-    sqff_put_u32le(h + 32, s->slot_off[0]);
-    sqff_put_u32le(h + 36, s->slot_off[1]);
-    sqff_put_u32le(h + 40, console_idx);
-    __atomic_store_n(sqsh_u32(h, 8), 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(sqsh_u32(h, 12), 0u, __ATOMIC_RELEASE);
+    sqff_put_u32le(h + 16, console_idx);
+    sqff_put_u32le(h + 32, 0u);  // pixman_format: 0 => PIXMAN_X8R8G8B8 (BGRA LE)
+    sqff_put_u32le(h + 36, s->slot_off[0]);
+    sqff_put_u32le(h + 40, s->slot_off[1]);
+    sqff_put_u32le(h + 44, slot);
+    __atomic_store_n(sqsh_u32(h, 12), 0u, __ATOMIC_RELEASE);  // active_slot
+    __atomic_store_n(sqsh_u32(h, 8), 0u, __ATOMIC_RELEASE);   // seq
     return 0;
 }
 
@@ -513,11 +514,12 @@ void sqsh_close(sqsh_t *s) {
 
 int64_t sqsh_publish(sqsh_t *s, const uint8_t *frame, uint32_t width, uint32_t height, uint32_t src_stride,
                      uint32_t flags) {
+    (void)flags;
     if (!s || !s->base || !frame || width == 0 || height == 0 || src_stride < width * 4) return -1;
     const uint32_t stride = width * 4;
     if ((uint64_t)stride * height > s->slot_size) return -1;
     uint8_t *h = s->base;
-    uint32_t active = __atomic_load_n(sqsh_u32(h, 8), __ATOMIC_ACQUIRE) & 1u;
+    uint32_t active = __atomic_load_n(sqsh_u32(h, 12), __ATOMIC_ACQUIRE) & 1u;
     uint32_t slot = 1u - active;
     uint8_t *dst = s->base + s->slot_off[slot];
     if (src_stride == stride) {
@@ -527,12 +529,16 @@ int64_t sqsh_publish(sqsh_t *s, const uint8_t *frame, uint32_t width, uint32_t h
             memcpy(dst + (size_t)r * stride, frame + (size_t)r * src_stride, stride);
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(sqsh_u32(h, 16), width, __ATOMIC_RELAXED);
-    __atomic_store_n(sqsh_u32(h, 20), height, __ATOMIC_RELAXED);
-    __atomic_store_n(sqsh_u32(h, 24), stride, __ATOMIC_RELAXED);
-    __atomic_store_n(sqsh_u32(h, 44), flags, __ATOMIC_RELAXED);
-    __atomic_store_n(sqsh_u32(h, 8), slot, __ATOMIC_RELEASE);
-    uint32_t seq = __atomic_add_fetch(sqsh_u32(h, 12), 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(sqsh_u32(h, 20), width, __ATOMIC_RELAXED);
+    __atomic_store_n(sqsh_u32(h, 24), height, __ATOMIC_RELAXED);
+    __atomic_store_n(sqsh_u32(h, 28), stride, __ATOMIC_RELAXED);
+    __atomic_store_n(sqsh_u32(h, 32), 0u, __ATOMIC_RELAXED);  // PIXMAN_X8R8G8B8
+    __atomic_store_n(sqsh_u32(h, 48), 0u, __ATOMIC_RELAXED);  // dirty_x
+    __atomic_store_n(sqsh_u32(h, 52), 0u, __ATOMIC_RELAXED);  // dirty_y
+    __atomic_store_n(sqsh_u32(h, 56), width, __ATOMIC_RELAXED);
+    __atomic_store_n(sqsh_u32(h, 60), height, __ATOMIC_RELAXED);
+    __atomic_store_n(sqsh_u32(h, 12), slot, __ATOMIC_RELEASE);
+    uint32_t seq = __atomic_add_fetch(sqsh_u32(h, 8), 1u, __ATOMIC_RELEASE);
     return (int64_t)seq;
 }
 
@@ -540,14 +546,14 @@ const uint8_t *sqsh_read_active(const void *base, uint32_t *seq, uint32_t *slot,
                                 uint32_t *height, uint32_t *stride) {
     uint8_t *h = (uint8_t *)(uintptr_t)base;
     if (memcmp(h, "SQSH", 4) != 0 || sqff_get_u32le(h + 4) != SQSH_VERSION) return NULL;
-    uint32_t sq = __atomic_load_n(sqsh_u32(h, 12), __ATOMIC_ACQUIRE);
-    uint32_t sl = __atomic_load_n(sqsh_u32(h, 8), __ATOMIC_ACQUIRE) & 1u;
+    uint32_t sq = __atomic_load_n(sqsh_u32(h, 8), __ATOMIC_ACQUIRE);
+    uint32_t sl = __atomic_load_n(sqsh_u32(h, 12), __ATOMIC_ACQUIRE) & 1u;
     if (seq) *seq = sq;
     if (slot) *slot = sl;
-    if (width) *width = __atomic_load_n(sqsh_u32(h, 16), __ATOMIC_RELAXED);
-    if (height) *height = __atomic_load_n(sqsh_u32(h, 20), __ATOMIC_RELAXED);
-    if (stride) *stride = __atomic_load_n(sqsh_u32(h, 24), __ATOMIC_RELAXED);
-    return h + sqff_get_u32le(h + (sl ? 36 : 32));
+    if (width) *width = __atomic_load_n(sqsh_u32(h, 20), __ATOMIC_RELAXED);
+    if (height) *height = __atomic_load_n(sqsh_u32(h, 24), __ATOMIC_RELAXED);
+    if (stride) *stride = __atomic_load_n(sqsh_u32(h, 28), __ATOMIC_RELAXED);
+    return h + sqff_get_u32le(h + (sl ? 40 : 36));
 }
 
 // ===========================================================================

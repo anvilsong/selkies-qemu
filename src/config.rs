@@ -448,6 +448,12 @@ pub struct Config {
     pub usbredir_socket: String,
     /// Default device personality for `USBREDIR_SOCKET` (`USBREDIR_DEVICE`).
     pub usbredir_device: UsbRedirDevice,
+    /// Raw MJPEG Unix socket, FIFO, or file feeding the virtual UVC webcam.
+    /// Empty disables the feeder unless `ENABLE_WEBCAM=1` selects Selkies'
+    /// default `selkies_webcam0.sock` discovery path.
+    pub usbredir_webcam_source: String,
+    /// Optional Unix-stream sink for newline-delimited DS4 rumble/lightbar JSON.
+    pub usbredir_rumble_socket: String,
 
     // Opt-in `FastFrame` guest-agent fast path (both empty = disabled).
     /// `SQFF` TCP listen address (`FASTFRAME_LISTEN`), e.g. `0.0.0.0:9001`.
@@ -544,6 +550,8 @@ impl fmt::Debug for Config {
             .field("raw_pointer_pci_bus", &self.raw_pointer_pci_bus)
             .field("usbredir_socket", &self.usbredir_socket)
             .field("usbredir_device", &self.usbredir_device)
+            .field("usbredir_webcam_source", &self.usbredir_webcam_source)
+            .field("usbredir_rumble_socket", &self.usbredir_rumble_socket)
             .field("fastframe_listen", &self.fastframe_listen)
             .field("fastframe_shm_path", &self.fastframe_shm_path)
             .field("fastframe_shm_poll_ms", &self.fastframe_shm_poll_ms)
@@ -864,6 +872,8 @@ impl Config {
             raw_pointer_pci_bus: get("QEMU_RAW_POINTER_BUS").trim().to_string(),
             usbredir_socket: get("USBREDIR_SOCKET").trim().to_string(),
             usbredir_device: UsbRedirDevice::parse(&get("USBREDIR_DEVICE"))?,
+            usbredir_webcam_source: get("USBREDIR_WEBCAM_SOURCE").trim().to_string(),
+            usbredir_rumble_socket: get("USBREDIR_RUMBLE_SOCKET").trim().to_string(),
             fastframe_listen: get("FASTFRAME_LISTEN").trim().to_string(),
             fastframe_shm_path: get("FASTFRAME_SHM_PATH").trim().to_string(),
             fastframe_shm_poll_ms: parse_clamped_u64_env(
@@ -882,6 +892,20 @@ impl Config {
             )? as usize,
             log_level,
         };
+
+        if cfg.usbredir_webcam_source.is_empty() && cfg.enable_webcam {
+            let socket_dir = get("SELKIES_WEBCAM_SOCKET_PATH");
+            let socket_dir = socket_dir.trim();
+            let socket_dir = if socket_dir.is_empty() {
+                &cfg.wayland_runtime_dir
+            } else {
+                socket_dir
+            };
+            cfg.usbredir_webcam_source = Path::new(socket_dir)
+                .join("selkies_webcam0.sock")
+                .to_string_lossy()
+                .into_owned();
+        }
 
         cfg.resolve_secrets(read_file)?;
         cfg.validate()?;
@@ -1566,6 +1590,49 @@ mod tests {
                 "expected USBREDIR_SOCKET={bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parses_usbredir_live_bridge_sources_and_selkies_webcam_discovery() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+        let load =
+            |pairs: &[(&str, &str)]| Config::load_with_reader(map_env(pairs), |_| Ok(Vec::new()));
+
+        let defaults = load(&[qmp]).unwrap();
+        assert!(defaults.usbredir_webcam_source.is_empty());
+        assert!(defaults.usbredir_rumble_socket.is_empty());
+
+        let explicit = load(&[
+            qmp,
+            ("USBREDIR_SOCKET", "webcam=/run/qemu-webcam.sock"),
+            ("USBREDIR_WEBCAM_SOURCE", " /run/live.mjpeg "),
+            ("USBREDIR_RUMBLE_SOCKET", " /run/rumble.sock "),
+        ])
+        .unwrap();
+        assert_eq!(explicit.usbredir_webcam_source, "/run/live.mjpeg");
+        assert_eq!(explicit.usbredir_rumble_socket, "/run/rumble.sock");
+
+        let discovered = load(&[
+            qmp,
+            ("ENABLE_WEBCAM", "1"),
+            ("XDG_RUNTIME_DIR", "/run/selkies"),
+        ])
+        .unwrap();
+        assert_eq!(
+            discovered.usbredir_webcam_source,
+            "/run/selkies/selkies_webcam0.sock"
+        );
+
+        let custom = load(&[
+            qmp,
+            ("ENABLE_WEBCAM", "1"),
+            ("SELKIES_WEBCAM_SOCKET_PATH", "/run/custom-camera"),
+        ])
+        .unwrap();
+        assert_eq!(
+            custom.usbredir_webcam_source,
+            "/run/custom-camera/selkies_webcam0.sock"
+        );
     }
 
     #[test]

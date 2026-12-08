@@ -954,7 +954,8 @@ impl FrameReplayCache {
                     _ => Vec::new(),
                 };
                 buf.clear();
-                buf.extend_from_slice(data);
+                buf.resize(data.len(), 0);
+                buf.copy_from_slice(data);
                 self.scanout = Some(CachedScanout::Inline {
                     width: *width,
                     height: *height,
@@ -3495,6 +3496,25 @@ mod tests {
         let px = inline_data(&ev);
         assert_eq!(&px[16 + 4..16 + 12], &[0x66; 8]);
         assert!(arb.reclaim_at(t1 + Duration::from_millis(1700)).is_none());
+    }
+
+    #[test]
+    fn fastframe_replay_cache_reuses_its_inline_buffer_across_500_scanouts() {
+        let mut cache = FrameReplayCache::new(0);
+        let mut initial = None;
+        for frame in 0..500u16 {
+            let fill = frame as u8;
+            cache.observe(&inline_scanout(0, fill));
+            let Some(CachedScanout::Inline { data, .. }) = &cache.scanout else {
+                panic!("expected inline replay cache");
+            };
+            assert!(data.iter().all(|&px| px == fill));
+            if let Some((ptr, capacity)) = initial {
+                assert_eq!((data.as_ptr(), data.capacity()), (ptr, capacity));
+            } else {
+                initial = Some((data.as_ptr(), data.capacity()));
+            }
+        }
     }
 
     #[tokio::test]
