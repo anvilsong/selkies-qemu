@@ -79,6 +79,8 @@ pub enum DisplayEvent {
         height: u32,
         stride: u32,
         pixman_format: u32,
+        /// Exact damage for a same-geometry slot flip; `None` damages the full frame.
+        damage: Option<(i32, i32, i32, i32)>,
     },
     /// Dirty rectangle inside the currently active `ScanoutMap` buffer.
     UpdateMap {

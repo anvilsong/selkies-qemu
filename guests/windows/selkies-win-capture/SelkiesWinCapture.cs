@@ -961,6 +961,22 @@ namespace SelkiesQemu.WinCapture
             PublishSequence();
         }
 
+        public bool Keepalive()
+        {
+            if (memory == null) throw new ObjectDisposedException("SqshPublisher");
+            if (!geometryReady) return false;
+            if (memory[0] != 0x53 || memory[1] != 0x51 || memory[2] != 0x53 || memory[3] != 0x48)
+                throw new InvalidOperationException("SQSH header magic was lost");
+            Sqff.PutU32(memory + 48, 0);
+            Sqff.PutU32(memory + 52, 0);
+            Sqff.PutU32(memory + 56, 1);
+            Sqff.PutU32(memory + 60, 1);
+            LastCopyTicks = 0;
+            LastCopiedBytes = 0;
+            PublishSequence();
+            return true;
+        }
+
         static long CopyRows(byte* surface, int pitch, byte* slot, uint stride, int x, int y, int w, int h)
         {
             int rowBytes = w * 4;
@@ -3092,7 +3108,7 @@ namespace SelkiesQemu.WinCapture
                     long freq = Stopwatch.Frequency;
                     long interval = freq / opts.Fps;
                     long slack = Math.Min(freq * 15 / 10000, interval / 4);
-                    long nextDue = 0, nextInit = 0, nextConnect = 0;
+                    long nextDue = 0, nextInit = 0, nextConnect = 0, lastPublish = 0;
                     int initFailures = 0, keyTimeouts = 0, controlFailures = 0;
                     bool keyframePending = true;
                     Session control = null;
@@ -3156,6 +3172,14 @@ namespace SelkiesQemu.WinCapture
                             CaptureStatus st = dup.Capture(AcquireTimeoutMs, keyframePending, frame);
                             long acquired = Stopwatch.GetTimestamp();
 
+                            if ((st == CaptureStatus.Timeout || st == CaptureStatus.NoChange) &&
+                                !keyframePending && acquired - lastPublish >= freq)
+                            {
+                                publisher.Keepalive();
+                                lastPublish = acquired;
+                                stats.MaybePrintSqsh(opts.StatsInterval, dup);
+                            }
+
                             if (st == CaptureStatus.Timeout)
                             {
                                 if (!keyframePending) continue;
@@ -3186,6 +3210,7 @@ namespace SelkiesQemu.WinCapture
 
                             keyframePending = false;
                             keyTimeouts = 0;
+                            lastPublish = acquired;
                             stats.AddSqsh(frame, publisher);
                             stats.MaybePrintSqsh(opts.StatsInterval, dup);
                             nextDue = acquired + interval - slack;
@@ -3864,6 +3889,16 @@ namespace SelkiesQemu.WinCapture
                     "geometry-change keyframe pixels in slot 1");
                 Check(Equal(oldSlot, Slice(shm, SqshPublisher.HeaderLength, oldSlot.Length), oldSlot.Length),
                     "geometry change leaves the previously active slot intact");
+
+                Check(publisher.Keepalive(), "idle keepalive after the first published frame");
+                Check(Sqff.GetU32(shm, 0) == SqshPublisher.Magic && Sqff.GetU32(shm, 8) == 4 &&
+                      Sqff.GetU32(shm, 12) == 1 && Sqff.GetU32(shm, 48) == 0 &&
+                      Sqff.GetU32(shm, 52) == 0 && Sqff.GetU32(shm, 56) == 1 &&
+                      Sqff.GetU32(shm, 60) == 1,
+                    "idle keepalive preserves SQSH and advances seq with 1x1 dirty damage");
+                Check(PixelsEqual(shm, 2 * SqshPublisher.HeaderLength, resizedExpected) &&
+                      publisher.LastCopiedBytes == 0 && publisher.LastCopyTicks == 0,
+                    "idle keepalive does not copy or modify pixels");
             }
         }
 

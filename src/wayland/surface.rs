@@ -850,7 +850,19 @@ impl WaylandState {
                 height,
                 stride,
                 pixman_format,
+                damage,
             } => {
+                // Pending updates were never committed; full damage preserves them
+                // when their shared backing slot is no longer the one being attached.
+                let damage = if self
+                    .deferred_damage
+                    .get(console_idx as usize)
+                    .is_some_and(|rects| !rects.is_empty())
+                {
+                    None
+                } else {
+                    damage
+                };
                 self.clear_deferred_damage(console_idx);
                 self.handle_scanout_map(
                     console_idx,
@@ -860,6 +872,7 @@ impl WaylandState {
                     height,
                     stride,
                     pixman_format,
+                    damage,
                     qh,
                 );
             }
@@ -997,19 +1010,33 @@ impl WaylandState {
         }
     }
 
-    fn install_buffer(&mut self, console_idx: u32, buf: ActiveBuffer, width: u32, height: u32) {
+    fn install_buffer(
+        &mut self,
+        console_idx: u32,
+        buf: ActiveBuffer,
+        width: u32,
+        height: u32,
+        damage: Option<(i32, i32, i32, i32)>,
+    ) {
         let now = Instant::now();
         let allow_resize = self.enable_resize || console_idx > 0;
         let mut replays: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut primary_transitioned = false;
 
         if let Some(ds) = self.surface_mut(console_idx) {
+            let damage = install_buffer_damage(
+                width,
+                height,
+                ds.surface_width == width && ds.surface_height == height,
+                ds.active_buffer.is_some(),
+                damage,
+            );
             if let Some(old) = ds.active_buffer.replace(buf) {
                 old.destroy();
             }
             ds.surface_width = width;
             ds.surface_height = height;
-            ds.commit_active_buffer(0, 0, width as i32, height as i32);
+            ds.commit_active_buffer(damage.0, damage.1, damage.2, damage.3);
             let (changed, maybe_replay) =
                 ds.resize_replay
                     .on_scanout(width, height, now, ds.configured && allow_resize);
@@ -1070,6 +1097,7 @@ impl WaylandState {
         height: u32,
         stride: u32,
         pixman_format: u32,
+        damage: Option<(i32, i32, i32, i32)>,
         qh: &QueueHandle<Self>,
     ) {
         let Some(wl_fmt) = pixman_to_native_wl_shm_format(pixman_format) else {
@@ -1128,6 +1156,7 @@ impl WaylandState {
             },
             width,
             height,
+            damage,
         );
 
         info!(
@@ -1273,6 +1302,7 @@ impl WaylandState {
             }),
             width,
             height,
+            None,
         );
         info!(target: "wayland", console_idx, width, height, "wayland inline scanout attached");
     }
@@ -1395,6 +1425,7 @@ impl WaylandState {
             },
             width,
             height,
+            None,
         );
 
         info!(
@@ -1618,6 +1649,23 @@ pub(crate) fn clamp_damage_rect(
         return None;
     }
     Some((x0, y0, cw, ch))
+}
+
+fn install_buffer_damage(
+    width: u32,
+    height: u32,
+    same_geometry: bool,
+    has_active_buffer: bool,
+    damage: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32, i32, i32) {
+    if same_geometry
+        && has_active_buffer
+        && let Some((x, y, w, h)) = damage
+        && let Some(rect) = clamp_damage_rect(x, y, w, h, width, height)
+    {
+        return rect;
+    }
+    (0, 0, width as i32, height as i32)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2147,6 +2195,32 @@ mod tests {
         );
         assert_eq!(clamp_damage_rect(2000, 0, 10, 10, 1920, 1080), None);
         assert_eq!(clamp_damage_rect(0, 0, 0, 10, 1920, 1080), None);
+    }
+
+    #[test]
+    fn install_buffer_damage_is_partial_only_for_same_geometry_slot_flips() {
+        let full = (0, 0, 64, 32);
+        let dirty = Some((8, 4, 16, 12));
+        assert_eq!(install_buffer_damage(64, 32, false, false, dirty), full);
+        assert_eq!(
+            install_buffer_damage(64, 32, true, true, dirty),
+            (8, 4, 16, 12)
+        );
+        assert_eq!(install_buffer_damage(64, 32, false, true, dirty), full);
+        assert_eq!(install_buffer_damage(64, 32, true, false, dirty), full);
+        assert_eq!(install_buffer_damage(64, 32, true, true, None), full);
+        assert_eq!(
+            install_buffer_damage(64, 32, true, true, Some((60, 28, 16, 12))),
+            (60, 28, 4, 4)
+        );
+        assert_eq!(
+            install_buffer_damage(64, 32, true, true, Some((-4, -2, 8, 8))),
+            (0, 0, 4, 6)
+        );
+        assert_eq!(
+            install_buffer_damage(64, 32, true, true, Some((100, 0, 4, 4))),
+            full
+        );
     }
 
     #[test]

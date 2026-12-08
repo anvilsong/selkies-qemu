@@ -733,8 +733,8 @@ async fn run_dbus_input_loop(
 // FastFrame <-> QEMU D-Bus frame arbitration
 // ---------------------------------------------------------------------------
 
-/// How long after the last `FastFrame` display event QEMU D-Bus frames stay
-/// suppressed for that console.
+/// How long after the last `FastFrame` frame or transport keepalive QEMU D-Bus
+/// frames stay suppressed for that console.
 pub const FASTFRAME_FRESH_WINDOW: Duration = Duration::from_millis(1500);
 /// Cadence at which an idle D-Bus session re-checks whether it must reclaim a
 /// console from a stalled `FastFrame` guest.
@@ -743,12 +743,12 @@ pub const FASTFRAME_RECLAIM_TICK: Duration = Duration::from_millis(250);
 const ARBITRATED_CONSOLES: usize = 2;
 
 /// Lock-free per-console record of `FastFrame` display activity, shared by the
-/// `FastFrame` display forwarder (writer) and the QEMU D-Bus listener (reader).
+/// display forwarder, transport hooks, and QEMU D-Bus listener.
 #[derive(Debug)]
 pub struct FastFrameActivity {
     epoch: Instant,
     window_ms: u64,
-    /// Monotonic ms since `epoch` (+1) of the last `FastFrame` frame; 0 = never.
+    /// Monotonic ms since `epoch` (+1) of the last frame or keepalive; 0 = released/never.
     last_ms: [AtomicU64; ARBITRATED_CONSOLES],
     /// Number of `FastFrame` frame events seen.
     frames: [AtomicU64; ARBITRATED_CONSOLES],
@@ -798,7 +798,38 @@ impl FastFrameActivity {
         }
     }
 
-    /// True while `FastFrame` delivered a frame on `console_idx` within the window.
+    /// Refreshes an established `FastFrame` console without counting a new frame.
+    pub fn touch_alive(&self, console_idx: u32) {
+        self.touch_alive_at(console_idx, Instant::now());
+    }
+
+    /// [`Self::touch_alive`] evaluated at `now`.
+    pub fn touch_alive_at(&self, console_idx: u32, now: Instant) {
+        if let Some(i) = Self::slot(console_idx) {
+            let stamp = self.stamp(now);
+            let mut last = self.last_ms[i].load(Ordering::Acquire);
+            while last != 0 {
+                match self.last_ms[i].compare_exchange_weak(
+                    last,
+                    stamp,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => last = current,
+                }
+            }
+        }
+    }
+
+    /// Immediately ends freshness so the next D-Bus reclaim tick can resume QEMU.
+    pub fn release(&self, console_idx: u32) {
+        if let Some(i) = Self::slot(console_idx) {
+            self.last_ms[i].store(0, Ordering::Release);
+        }
+    }
+
+    /// True while `FastFrame` frame or keepalive activity is within the window.
     pub fn is_fresh(&self, console_idx: u32) -> bool {
         self.is_fresh_at(console_idx, Instant::now())
     }
@@ -1091,6 +1122,7 @@ impl FrameReplayCache {
                 height: *height,
                 stride: *stride,
                 pixman_format: *pixman_format,
+                damage: None,
             },
             CachedScanout::Inline {
                 width,
@@ -2326,6 +2358,7 @@ pub fn parse_and_validate_scanout_map(
         height,
         stride,
         pixman_format,
+        damage: None,
     })
 }
 
@@ -2631,12 +2664,14 @@ mod tests {
                 height,
                 stride,
                 pixman_format,
+                damage,
                 ..
             } => {
                 assert_eq!(
                     (console_idx, offset, width, height, stride, pixman_format),
                     (0, 64, 16, 16, 64, PIXMAN_X8R8G8B8)
                 );
+                assert_eq!(damage, None);
             }
             other => panic!("expected ScanoutMap, got {other:?}"),
         }
@@ -3446,6 +3481,36 @@ mod tests {
     }
 
     #[test]
+    fn fastframe_keepalive_pins_static_desktop_and_release_reclaims() {
+        let act = FastFrameActivity::with_window(Duration::from_millis(1500));
+        let mut arb = DbusFrameArbiter::new(0, Arc::clone(&act));
+        let t0 = Instant::now();
+        assert!(arb.route_at(inline_scanout(0, 0x11), t0).forward.is_some());
+        act.mark_frame_at(0, t0);
+        assert!(
+            arb.route_at(inline_scanout(0, 0x22), t0 + Duration::from_millis(10))
+                .forward
+                .is_none()
+        );
+
+        for elapsed_ms in [250, 500, 750, 1000, 1250, 1500, 1750, 2000, 2250] {
+            let now = t0 + Duration::from_millis(elapsed_ms);
+            act.touch_alive_at(0, now);
+            assert!(act.is_fresh_at(0, now), "stale at {elapsed_ms} ms");
+        }
+        assert_eq!(act.frame_count(0), 1, "keepalives are not frames");
+        assert!(arb.reclaim_at(t0 + Duration::from_millis(2250)).is_none());
+
+        act.release(0);
+        let now = t0 + Duration::from_millis(2250);
+        assert!(!act.is_fresh_at(0, now));
+        let replay = arb.reclaim_at(now).expect("immediate D-Bus reclaim");
+        assert_eq!(inline_data(&replay)[0], 0x22);
+        act.touch_alive_at(0, now + Duration::from_millis(250));
+        assert!(!act.is_fresh_at(0, now + Duration::from_millis(250)));
+    }
+
+    #[test]
     fn dbus_arbiter_suppresses_while_fastframe_fresh_and_falls_back() {
         let act = FastFrameActivity::with_window(Duration::from_millis(1500));
         let mut arb = DbusFrameArbiter::new(0, Arc::clone(&act));
@@ -3515,6 +3580,26 @@ mod tests {
                 initial = Some((data.as_ptr(), data.capacity()));
             }
         }
+    }
+
+    #[test]
+    fn replayed_scanout_map_always_uses_full_damage() {
+        let mut cache = FrameReplayCache::new(0);
+        let fd = std::fs::File::open("/dev/null").expect("open null fd");
+        cache.observe(&DisplayEvent::ScanoutMap {
+            console_idx: 0,
+            fd: fd.into(),
+            offset: 4096,
+            width: 64,
+            height: 32,
+            stride: 256,
+            pixman_format: crate::types::PIXMAN_X8R8G8B8,
+            damage: Some((1, 2, 3, 4)),
+        });
+        assert!(matches!(
+            cache.replay(),
+            Some(DisplayEvent::ScanoutMap { damage: None, .. })
+        ));
     }
 
     #[tokio::test]

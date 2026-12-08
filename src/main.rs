@@ -20,7 +20,8 @@ use selkies_qemu::dbus::display::{
     run_fastframe_display_forwarder,
 };
 use selkies_qemu::fastframe::{
-    FastFrameChannels, FastFrameConfig, FastFrameError, run_fastframe, run_ivshmem_poller,
+    FastFrameChannels, FastFrameConfig, FastFrameError, FastFrameHooks, run_fastframe,
+    run_ivshmem_poller_with_hooks,
 };
 use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
@@ -575,6 +576,14 @@ impl FastFrameSetup {
             fwd_activity,
         )));
         let mut channels = FastFrameChannels::new(ff_display_tx);
+        let keepalive_activity = Arc::clone(&activity);
+        channels.hooks.on_keepalive = Some(Arc::new(move |console_idx| {
+            keepalive_activity.touch_alive(console_idx);
+        }));
+        let release_activity = Arc::clone(&activity);
+        channels.hooks.on_release = Some(Arc::new(move |console_idx| {
+            release_activity.release(console_idx);
+        }));
         let mut resize_tx = None;
         if !cfg.fastframe_listen.is_empty() {
             let (tx, rx) = mpsc::channel::<(u32, u32, u32)>(8);
@@ -631,10 +640,12 @@ impl FastFrameSetup {
         } = ff_cfg;
         if let Some(path) = shm_path {
             let tx = self.channels.display_tx.clone();
+            let hooks = self.channels.hooks.clone();
             handles.push(tokio::spawn(supervise_ivshmem_poller(
                 path,
                 tx,
                 shm_poll_interval,
+                hooks,
                 shutdown.clone(),
             )));
         }
@@ -672,14 +683,16 @@ async fn supervise_ivshmem_poller(
     path: std::path::PathBuf,
     display_tx: mpsc::Sender<DisplayEvent>,
     poll_interval: Duration,
+    hooks: FastFrameHooks,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match run_ivshmem_poller(
+        match run_ivshmem_poller_with_hooks(
             path.clone(),
             display_tx.clone(),
             poll_interval,
+            hooks.clone(),
             shutdown.clone(),
         )
         .await

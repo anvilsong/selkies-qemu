@@ -461,7 +461,9 @@ pub struct Config {
     /// `SQSH` `ivshmem-plain` backing file (`FASTFRAME_SHM_PATH`), e.g.
     /// `/dev/shm/looking-glass`.
     pub fastframe_shm_path: String,
-    /// Active `SQSH` poll cadence in ms (`FASTFRAME_SHM_POLL_MS`, `1..=100`).
+    /// Base `SQSH` poll cadence in ms (`FASTFRAME_SHM_POLL_MS`, `1..=100`).
+    /// The default uses 250 us hot / 1 ms warm / 6 ms idle adaptive tiers;
+    /// values above 1 ms use the explicit cadence and a 4x idle cadence.
     pub fastframe_shm_poll_ms: u64,
     /// Per-message `SQFF` frame payload cap (`FASTFRAME_MAX_FRAME_BYTES`).
     pub fastframe_max_frame_bytes: usize,
