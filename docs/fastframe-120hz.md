@@ -4,8 +4,10 @@ FastFrame lets a guest agent capture its desktop directly and send frames to
 `selkies-qemu`. It avoids the QEMU display scanout path for the active desktop,
 while retaining QEMU `-display dbus` for boot screens and failure recovery.
 
-This document describes the implementation in `src/fastframe.rs`,
-`src/dbus/display.rs`, and the guest agents under `guests/`. A 120 Hz setting is
+This document describes the host-side receiver in `src/fastframe.rs` and
+`src/dbus/display.rs`, plus the optional WIP guest agents on the
+[`wip/guest-agents`](https://github.com/anvilsong/selkies-qemu/tree/wip/guest-agents/guests)
+branch under `guests/`. A 120 Hz setting is
 a capture and encoder cadence, not a guarantee of 120 delivered frames per
 second. Guest rendering, capture, compression, encoding, and the client must
 all sustain that cadence.
