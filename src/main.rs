@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use selkies_qemu::automation::{AutomationServerConfig, FrameSnapshotHub};
 use selkies_qemu::config::{Backend, Config, DbusDisplayServer, QemuAudioMode};
 use selkies_qemu::dbus::audio::{
     FrameAligner, MIC_RING_CAPACITY, MicRingBuffer, PCM_QUEUE_CAPACITY, PcmDropOldestQueue,
@@ -21,7 +22,7 @@ use selkies_qemu::dbus::display::{
 };
 use selkies_qemu::fastframe::{
     FastFrameChannels, FastFrameConfig, FastFrameError, FastFrameHooks, run_fastframe,
-    run_ivshmem_poller_with_hooks,
+    run_ivshmem_poller_with_hooks_and_automation,
 };
 use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
@@ -389,6 +390,9 @@ async fn run_dbus_backend(
 
     let (display_tx, display_rx) = mpsc::channel::<DisplayEvent>(64);
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
+    let automation_hub = cfg
+        .automation_enabled()
+        .then(|| Arc::new(FrameSnapshotHub::new()));
 
     let viewers = active_viewers_fn(cfg.selkies_port);
 
@@ -402,6 +406,27 @@ async fn run_dbus_backend(
     };
 
     let mut handles = Vec::new();
+
+    if let Some(hub) = automation_hub.as_ref() {
+        let server_cfg = AutomationServerConfig::from_config(&cfg);
+        let server_hub = Arc::clone(hub);
+        let server_input = input_tx.clone();
+        let server_usb = usb_input.clone();
+        let server_shutdown = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = selkies_qemu::automation::run_server(
+                server_cfg,
+                server_hub,
+                server_input,
+                server_usb,
+                server_shutdown,
+            )
+            .await
+            {
+                error!(err = %err, "automation server stopped");
+            }
+        }));
+    }
 
     if let Some(q) = audio_queue.as_ref() {
         let pacat_q = Arc::clone(q);
@@ -446,9 +471,14 @@ async fn run_dbus_backend(
 
     // Opt-in FastFrame guest-agent fast path (`None` = zero tasks/overhead).
     let ff_tcp = !cfg.fastframe_listen.is_empty();
-    let mut fastframe = cfg
-        .fastframe_enabled()
-        .then(|| FastFrameSetup::new(&cfg, display_tx.clone(), &mut handles));
+    let mut fastframe = cfg.fastframe_enabled().then(|| {
+        FastFrameSetup::new(
+            &cfg,
+            display_tx.clone(),
+            automation_hub.clone(),
+            &mut handles,
+        )
+    });
 
     let (dbus_clip, wl_clip) = if cfg.qemu_dbus_clipboard || ff_tcp {
         let (to_guest_tx, from_wl_rx) = mpsc::channel::<ClipboardEvent>(16);
@@ -500,6 +530,7 @@ async fn run_dbus_backend(
     }
     let sd_dbus = shutdown_rx.clone();
     let audio_q_dbus = audio_queue.clone();
+    let automation_dbus = automation_hub.clone();
     let dbus_task = tokio::spawn(async move {
         run_dbus_display_loop(
             cfg_dbus,
@@ -512,6 +543,7 @@ async fn run_dbus_backend(
             usb_mouse,
             usb_input,
             fastframe_link,
+            automation_dbus,
             sd_dbus,
         )
         .await;
@@ -577,6 +609,7 @@ impl FastFrameSetup {
     fn new(
         cfg: &Config,
         display_tx: mpsc::Sender<DisplayEvent>,
+        automation_hub: Option<Arc<FrameSnapshotHub>>,
         handles: &mut Vec<tokio::task::JoinHandle<()>>,
     ) -> Self {
         let activity = FastFrameActivity::new();
@@ -588,6 +621,7 @@ impl FastFrameSetup {
             fwd_activity,
         )));
         let mut channels = FastFrameChannels::new(ff_display_tx);
+        channels.automation_hub = automation_hub;
         let keepalive_activity = Arc::clone(&activity);
         channels.hooks.on_keepalive = Some(Arc::new(move |console_idx| {
             keepalive_activity.touch_alive(console_idx);
@@ -658,11 +692,13 @@ impl FastFrameSetup {
         if let Some(path) = shm_path {
             let tx = self.channels.display_tx.clone();
             let hooks = self.channels.hooks.clone();
+            let automation = self.channels.automation_hub.clone();
             handles.push(tokio::spawn(supervise_ivshmem_poller(
                 path,
                 tx,
                 shm_poll_interval,
                 hooks,
+                automation,
                 shutdown.clone(),
             )));
         }
@@ -701,15 +737,17 @@ async fn supervise_ivshmem_poller(
     display_tx: mpsc::Sender<DisplayEvent>,
     poll_interval: Duration,
     hooks: FastFrameHooks,
+    automation_hub: Option<Arc<FrameSnapshotHub>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match run_ivshmem_poller_with_hooks(
+        match run_ivshmem_poller_with_hooks_and_automation(
             path.clone(),
             display_tx.clone(),
             poll_interval,
             hooks.clone(),
+            automation_hub.clone(),
             shutdown.clone(),
         )
         .await

@@ -403,8 +403,8 @@ impl fmt::Display for UsbRedirDevice {
 
 /// Validated runtime configuration for `selkies-qemu`.
 ///
-/// `Debug` intentionally redacts `rdp_password`, `selkies_auth_password`, and
-/// `viewonly_password`.
+/// `Debug` intentionally redacts `rdp_password`, `selkies_auth_password`,
+/// `viewonly_password`, and `automation_token`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub backend: Backend,
@@ -503,6 +503,16 @@ pub struct Config {
     /// Per-message `SQFF` frame payload cap (`FASTFRAME_MAX_FRAME_BYTES`).
     pub fastframe_max_frame_bytes: usize,
 
+    // Opt-in zero-guest-agent automation API (both empty = disabled).
+    /// Unix HTTP socket protected by mode `0600` (`AUTOMATION_SOCKET`).
+    pub automation_socket: Option<PathBuf>,
+    /// TCP HTTP listen address (`AUTOMATION_LISTEN`, loopback-only by default).
+    pub automation_listen: Option<String>,
+    /// Bearer token required by TCP automation requests (`AUTOMATION_TOKEN`).
+    pub automation_token: Option<String>,
+    /// Explicitly permits a non-loopback automation TCP bind.
+    pub automation_allow_remote: bool,
+
     // Logging.
     pub log_level: LogLevel,
 }
@@ -594,6 +604,13 @@ impl fmt::Debug for Config {
             .field("fastframe_shm_path", &self.fastframe_shm_path)
             .field("fastframe_shm_poll_ms", &self.fastframe_shm_poll_ms)
             .field("fastframe_max_frame_bytes", &self.fastframe_max_frame_bytes)
+            .field("automation_socket", &self.automation_socket)
+            .field("automation_listen", &self.automation_listen)
+            .field(
+                "automation_token",
+                &self.automation_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("automation_allow_remote", &self.automation_allow_remote)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -929,6 +946,18 @@ impl Config {
                 FASTFRAME_MAX_FRAME_BYTES_MIN as u64,
                 FASTFRAME_MAX_FRAME_BYTES_MAX as u64,
             )? as usize,
+            automation_socket: parse_automation_socket(getenv("AUTOMATION_SOCKET"))?,
+            automation_listen: getenv("AUTOMATION_LISTEN")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            automation_token: getenv("AUTOMATION_TOKEN")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            automation_allow_remote: parse_bool_env(
+                "AUTOMATION_ALLOW_REMOTE",
+                &get("AUTOMATION_ALLOW_REMOTE"),
+                false,
+            )?,
             log_level,
         };
 
@@ -1054,7 +1083,31 @@ impl Config {
         if !self.fastframe_listen.is_empty() {
             validate_listen_addr("FASTFRAME_LISTEN", &self.fastframe_listen)?;
         }
+        if self.automation_enabled() && self.backend != Backend::DBus {
+            return Err("AUTOMATION_SOCKET/AUTOMATION_LISTEN require BACKEND=dbus".to_string());
+        }
+        if let Some(path) = &self.automation_socket
+            && (path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0))
+        {
+            return Err("AUTOMATION_SOCKET must be non-empty and contain no NUL bytes".to_string());
+        }
+        if let Some(listen) = &self.automation_listen {
+            if self.automation_token.as_deref().is_none_or(str::is_empty) {
+                return Err("AUTOMATION_LISTEN requires a non-empty AUTOMATION_TOKEN".to_string());
+            }
+            validate_listen_addr("AUTOMATION_LISTEN", listen)?;
+            if !self.automation_allow_remote && !automation_listen_is_loopback(listen) {
+                return Err(format!(
+                    "AUTOMATION_LISTEN {listen:?} is non-loopback; set AUTOMATION_ALLOW_REMOTE=1 to override"
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// True when the host-side automation HTTP API is explicitly enabled.
+    pub fn automation_enabled(&self) -> bool {
+        self.automation_socket.is_some() || self.automation_listen.is_some()
     }
 
     /// True when at least one `FastFrame` transport (`FASTFRAME_LISTEN` or
@@ -1074,6 +1127,33 @@ impl Config {
             shm_poll_interval: std::time::Duration::from_millis(self.fastframe_shm_poll_ms),
         }
     }
+}
+
+fn parse_automation_socket(raw: Option<String>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let path = raw.trim();
+    if path.is_empty() {
+        return Ok(None);
+    }
+    if path.contains('\0') {
+        return Err("AUTOMATION_SOCKET must not contain a NUL byte".to_string());
+    }
+    Ok(Some(PathBuf::from(path)))
+}
+
+fn automation_listen_is_loopback(raw: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    if let Ok(addr) = raw.parse::<std::net::SocketAddr>() {
+        return addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
+            || addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST);
+    }
+    raw.rsplit_once(':').is_some_and(|(host, _)| {
+        host.trim_matches(['[', ']'])
+            .eq_ignore_ascii_case("localhost")
+    })
 }
 
 fn parse_usbredir_input_socket(raw: Option<String>) -> Result<Option<PathBuf>, String> {
@@ -1714,6 +1794,88 @@ mod tests {
         assert_eq!(
             custom.usbredir_webcam_source,
             "/run/custom-camera/selkies_webcam0.sock"
+        );
+    }
+
+    #[test]
+    fn automation_is_fail_closed_and_redacts_tokens() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+        let load =
+            |pairs: &[(&str, &str)]| Config::load_with_reader(map_env(pairs), |_| Ok(Vec::new()));
+
+        let defaults = load(&[qmp]).unwrap();
+        assert_eq!(defaults.automation_socket, None);
+        assert_eq!(defaults.automation_listen, None);
+        assert_eq!(defaults.automation_token, None);
+        assert!(!defaults.automation_allow_remote);
+        assert!(!defaults.automation_enabled());
+
+        for (key, value) in [
+            ("AUTOMATION_LISTEN", "127.0.0.1:9090"),
+            ("AUTOMATION_LISTEN", "[::1]:9090"),
+            ("AUTOMATION_LISTEN", "localhost:9090"),
+        ] {
+            let cfg = load(&[qmp, (key, value), ("AUTOMATION_TOKEN", "secret-token")]).unwrap();
+            assert!(cfg.automation_enabled());
+            let debug = format!("{cfg:?}");
+            assert!(!debug.contains("secret-token"));
+            assert!(debug.contains("automation_token: Some(\"<redacted>\")"));
+        }
+
+        let unix = load(&[qmp, ("AUTOMATION_SOCKET", " /run/vmshare/automation.sock ")]).unwrap();
+        assert_eq!(
+            unix.automation_socket,
+            Some(PathBuf::from("/run/vmshare/automation.sock"))
+        );
+        assert!(
+            load(&[qmp, ("AUTOMATION_SOCKET", "")])
+                .unwrap()
+                .automation_socket
+                .is_none()
+        );
+        assert!(load(&[qmp, ("AUTOMATION_SOCKET", "/bad\0path")]).is_err());
+
+        for pairs in [
+            vec![qmp, ("AUTOMATION_LISTEN", "127.0.0.1:9090")],
+            vec![
+                qmp,
+                ("AUTOMATION_LISTEN", "127.0.0.1:9090"),
+                ("AUTOMATION_TOKEN", " "),
+            ],
+            vec![
+                qmp,
+                ("AUTOMATION_LISTEN", "0.0.0.0:9090"),
+                ("AUTOMATION_TOKEN", "token"),
+            ],
+            vec![
+                qmp,
+                ("AUTOMATION_LISTEN", "203.0.113.5:9090"),
+                ("AUTOMATION_TOKEN", "token"),
+            ],
+            vec![
+                qmp,
+                ("AUTOMATION_LISTEN", "example.com:9090"),
+                ("AUTOMATION_TOKEN", "token"),
+            ],
+        ] {
+            assert!(load(&pairs).is_err(), "expected {pairs:?} to be rejected");
+        }
+
+        let remote = load(&[
+            qmp,
+            ("AUTOMATION_LISTEN", "0.0.0.0:9090"),
+            ("AUTOMATION_TOKEN", "token"),
+            ("AUTOMATION_ALLOW_REMOTE", "1"),
+        ])
+        .unwrap();
+        assert!(remote.automation_allow_remote);
+        assert!(
+            load(&[
+                ("BACKEND", "rdp"),
+                ("RDP_HOST", "vm.example.com"),
+                ("AUTOMATION_SOCKET", "/run/automation.sock"),
+            ])
+            .is_err()
         );
     }
 

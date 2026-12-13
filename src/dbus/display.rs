@@ -21,6 +21,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
+use crate::automation::{DisplayAutomationTap, FrameSnapshotHub};
 use crate::config::{Config, QemuAudioMode, RefreshPumpMode};
 use crate::dbus::audio::{
     MicRingBuffer, PcmDropOldestQueue, try_register_dbus_audio, try_register_dbus_audio_in,
@@ -1493,8 +1494,12 @@ impl DbusFrameArbiter {
         &mut self,
         display_tx: &mpsc::Sender<DisplayEvent>,
         gate: &RefreshPumpGate,
+        automation: Option<&mut DisplayAutomationTap>,
     ) {
         if let Some(ev) = self.reclaim_at(Instant::now()) {
+            if let Some(tap) = automation {
+                tap.observe(&ev);
+            }
             self.emit(
                 display_tx,
                 gate,
@@ -1514,15 +1519,27 @@ impl DbusFrameArbiter {
 async fn emit_frame(
     display_tx: &mpsc::Sender<DisplayEvent>,
     arbiter: &mut Option<&mut DbusFrameArbiter>,
+    automation: &mut Option<&mut DisplayAutomationTap>,
     gate: &RefreshPumpGate,
     ev: DisplayEvent,
 ) {
     match arbiter.as_deref_mut() {
         None => {
+            if let Some(tap) = automation.as_deref_mut() {
+                tap.observe(&ev);
+            }
             let _ = display_tx.send(ev).await;
         }
         Some(arb) => {
             let route = arb.route_at(ev, Instant::now());
+            if let Some(tap) = automation.as_deref_mut() {
+                if let Some(ev) = route.replay.as_ref() {
+                    tap.observe(ev);
+                }
+                if let Some(ev) = route.forward.as_ref() {
+                    tap.observe(ev);
+                }
+            }
             arb.emit(display_tx, gate, route).await;
         }
     }
@@ -1574,6 +1591,7 @@ pub async fn run_dbus_display_loop(
     usb_mouse: Option<UsbRedirMouseHandle>,
     usb_input: Option<Arc<UsbRedirInput>>,
     fastframe: Option<FastFrameLink>,
+    automation_hub: Option<Arc<FrameSnapshotHub>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_secs(1);
@@ -1590,6 +1608,7 @@ pub async fn run_dbus_display_loop(
             usb_mouse.clone(),
             usb_input.clone(),
             fastframe.as_ref(),
+            automation_hub.clone(),
             shutdown.clone(),
         )
         .await;
@@ -1682,6 +1701,7 @@ async fn run_dbus_session(
     usb_mouse: Option<UsbRedirMouseHandle>,
     usb_input: Option<Arc<UsbRedirInput>>,
     fastframe: Option<&FastFrameLink>,
+    automation_hub: Option<Arc<FrameSnapshotHub>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (Result<(), String>, mpsc::Receiver<InputEvent>) {
     let qmp = match QmpClient::connect(&cfg.qmp_socket).await {
@@ -1883,6 +1903,8 @@ async fn run_dbus_session(
     input_state.set_fastframe_resize(fastframe.and_then(|l| l.resize_tx.clone()));
     input_state.release_meta().await;
 
+    let mut automation_tap = automation_hub.map(|hub| DisplayAutomationTap::new(hub, 0));
+
     // Opt-in FastFrame arbitration (`None` = unchanged D-Bus frame path).
     let mut arbiters = fastframe.map(|l| {
         [
@@ -1934,7 +1956,7 @@ async fn run_dbus_session(
             msg_res = listener.read_message() => {
                 match msg_res {
                     Ok(msg) => {
-                        if let Err(err) = dispatch_listener_msg_arbitrated(
+                        if let Err(err) = dispatch_listener_msg_inner(
                             cfg,
                             0,
                             &mut listener,
@@ -1944,6 +1966,7 @@ async fn run_dbus_session(
                             &guest_h0,
                             &gate,
                             arbiters.as_mut().map(|a| &mut a[0]),
+                            automation_tap.as_mut(),
                         ).await {
                             break Err(err);
                         }
@@ -2060,8 +2083,11 @@ async fn run_dbus_session(
                 }
             }, if reclaim_tick.is_some() => {
                 if let Some(arbs) = arbiters.as_mut() {
-                    for arb in arbs.iter_mut() {
-                        arb.reclaim_and_emit(display_tx, &gate).await;
+                    for (index, arb) in arbs.iter_mut().enumerate() {
+                        let tap = (index == 0)
+                            .then_some(automation_tap.as_mut())
+                            .flatten();
+                        arb.reclaim_and_emit(display_tx, &gate, tap).await;
                     }
                 }
             }
@@ -2217,7 +2243,7 @@ pub fn advertised_listener_interfaces(cfg: &Config) -> Vec<&'static str> {
     if cfg.dbus_shared_map {
         out.push(DBUS_LISTENER_UNIX_MAP_IFACE);
     }
-    if cfg.dbus_dmabuf {
+    if cfg.dbus_dmabuf && !cfg.automation_enabled() {
         out.push(DBUS_LISTENER_DMABUF2_IFACE);
     }
     out
@@ -2258,12 +2284,40 @@ pub async fn dispatch_listener_msg_arbitrated(
     cfg: &Config,
     console_idx: u32,
     listener: &mut DBusConn,
+    msg: DBusMessage,
+    display_tx: &mpsc::Sender<DisplayEvent>,
+    guest_w: &AtomicU32,
+    guest_h: &AtomicU32,
+    gate: &RefreshPumpGate,
+    arbiter: Option<&mut DbusFrameArbiter>,
+) -> Result<(), String> {
+    dispatch_listener_msg_inner(
+        cfg,
+        console_idx,
+        listener,
+        msg,
+        display_tx,
+        guest_w,
+        guest_h,
+        gate,
+        arbiter,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_listener_msg_inner(
+    cfg: &Config,
+    console_idx: u32,
+    listener: &mut DBusConn,
     mut msg: DBusMessage,
     display_tx: &mpsc::Sender<DisplayEvent>,
     guest_w: &AtomicU32,
     guest_h: &AtomicU32,
     gate: &RefreshPumpGate,
     mut arbiter: Option<&mut DbusFrameArbiter>,
+    mut automation: Option<&mut DisplayAutomationTap>,
 ) -> Result<(), String> {
     if msg.msg_type == DBUS_TYPE_ERROR {
         warn!(
@@ -2340,7 +2394,7 @@ pub async fn dispatch_listener_msg_arbitrated(
                     );
                 }
                 gate.notify_dirty();
-                emit_frame(display_tx, &mut arbiter, gate, ev).await;
+                emit_frame(display_tx, &mut arbiter, &mut automation, gate, ev).await;
                 // QEMU invokes ScanoutMap synchronously (`call_scanout_map_sync`).
                 listener.reply_method_return(msg.serial, "", &[]).await?;
             }
@@ -2366,6 +2420,7 @@ pub async fn dispatch_listener_msg_arbitrated(
                 emit_frame(
                     display_tx,
                     &mut arbiter,
+                    &mut automation,
                     gate,
                     DisplayEvent::UpdateMap {
                         console_idx,
@@ -2385,13 +2440,13 @@ pub async fn dispatch_listener_msg_arbitrated(
                     guest_h.store(*height, Ordering::Relaxed);
                 }
                 gate.notify_dirty();
-                emit_frame(display_tx, &mut arbiter, gate, ev).await;
+                emit_frame(display_tx, &mut arbiter, &mut automation, gate, ev).await;
             }
         }
         "Update" => {
             if let Some(ev) = parse_update_inline(std::mem::take(&mut msg.body), console_idx) {
                 gate.observe_display_update();
-                emit_frame(display_tx, &mut arbiter, gate, ev).await;
+                emit_frame(display_tx, &mut arbiter, &mut automation, gate, ev).await;
             }
         }
         "ScanoutDMABUF2" => match parse_scanout_dmabuf2(&mut msg, console_idx) {
@@ -2401,7 +2456,7 @@ pub async fn dispatch_listener_msg_arbitrated(
                     guest_h.store(*height, Ordering::Relaxed);
                 }
                 gate.notify_dirty();
-                emit_frame(display_tx, &mut arbiter, gate, ev).await;
+                emit_frame(display_tx, &mut arbiter, &mut automation, gate, ev).await;
                 if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                     listener.reply_method_return(msg.serial, "", &[]).await?;
                 }
@@ -2422,7 +2477,7 @@ pub async fn dispatch_listener_msg_arbitrated(
                     guest_h.store(*height, Ordering::Relaxed);
                 }
                 gate.notify_dirty();
-                emit_frame(display_tx, &mut arbiter, gate, ev).await;
+                emit_frame(display_tx, &mut arbiter, &mut automation, gate, ev).await;
                 if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                     listener.reply_method_return(msg.serial, "", &[]).await?;
                 }
@@ -2446,6 +2501,7 @@ pub async fn dispatch_listener_msg_arbitrated(
                 emit_frame(
                     display_tx,
                     &mut arbiter,
+                    &mut automation,
                     gate,
                     DisplayEvent::UpdateDmabuf {
                         console_idx,
@@ -2475,6 +2531,7 @@ pub async fn dispatch_listener_msg_arbitrated(
             emit_frame(
                 display_tx,
                 &mut arbiter,
+                &mut automation,
                 gate,
                 DisplayEvent::Disable { console_idx },
             )
@@ -2939,6 +2996,15 @@ mod tests {
         let body_str = String::from_utf8_lossy(&reply.body);
         assert!(body_str.contains(DBUS_LISTENER_UNIX_MAP_IFACE));
         assert!(body_str.contains(DBUS_LISTENER_DMABUF2_IFACE));
+    }
+
+    #[test]
+    fn automation_uses_cpu_readable_dbus_capture() {
+        let mut cfg = test_config();
+        cfg.automation_socket = Some(std::path::PathBuf::from("/run/automation.sock"));
+        let interfaces = advertised_listener_interfaces(&cfg);
+        assert!(interfaces.contains(&DBUS_LISTENER_UNIX_MAP_IFACE));
+        assert!(!interfaces.contains(&DBUS_LISTENER_DMABUF2_IFACE));
     }
 
     #[tokio::test]

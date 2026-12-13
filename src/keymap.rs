@@ -131,6 +131,7 @@ pub fn evdev_to_qemu_key_number(evdev_code: u32) -> Option<u32> {
         96 => Some(0x100 | 0x1C),         // KEY_KPENTER
         97 => Some(0x100 | 0x1D),         // KEY_RIGHTCTRL
         98 => Some(0x100 | 0x35),         // KEY_KPSLASH
+        99 => Some(0x54),                 // KEY_SYSRQ / PRINTSCREEN
         100 => Some(0x100 | 0x38),        // KEY_RIGHTALT
         102 => Some(0x100 | 0x47),        // KEY_HOME
         103 => Some(0x100 | 0x48),        // KEY_UP
@@ -146,9 +147,22 @@ pub fn evdev_to_qemu_key_number(evdev_code: u32) -> Option<u32> {
         114 => Some(0x100 | 0x2E),        // KEY_VOLUMEDOWN
         115 => Some(0x100 | 0x30),        // KEY_VOLUMEUP
         117 => Some(0x59),                // KEY_KPEQUAL
+        119 => Some(0x100 | 0x46),        // KEY_PAUSE
         125 => Some(QEMU_KEY_META_LEFT),  // KEY_LEFTMETA (0xDB / E0 5B)
         126 => Some(QEMU_KEY_META_RIGHT), // KEY_RIGHTMETA (0xDC / E0 5C)
         127 => Some(0x100 | 0x5D),        // KEY_COMPOSE (ContextMenu)
+        183 => Some(0x5D),                // KEY_F13
+        184 => Some(0x5E),                // KEY_F14
+        185 => Some(0x5F),                // KEY_F15
+        186 => Some(0x55),                // KEY_F16
+        187 => Some(0x100 | 0x03),        // KEY_F17
+        188 => Some(0x100 | 0x77),        // KEY_F18
+        189 => Some(0x100 | 0x04),        // KEY_F19
+        190 => Some(0x5A),                // KEY_F20
+        191 => Some(0x74),                // KEY_F21
+        192 => Some(0x100 | 0x79),        // KEY_F22
+        193 => Some(0x6D),                // KEY_F23
+        194 => Some(0x6F),                // KEY_F24
         _ => None,
     }
 }
@@ -428,6 +442,28 @@ mod tests {
                 dom_key_number(dom),
                 "evdev {evdev} vs DOM {dom}"
             );
+        }
+    }
+
+    #[test]
+    fn automation_extended_keys_use_qemu_at_set1_numbers() {
+        for (evdev, qemu) in [
+            (99, 0x54),
+            (119, 0x146),
+            (183, 0x5D),
+            (184, 0x5E),
+            (185, 0x5F),
+            (186, 0x55),
+            (187, 0x103),
+            (188, 0x177),
+            (189, 0x104),
+            (190, 0x5A),
+            (191, 0x74),
+            (192, 0x179),
+            (193, 0x6D),
+            (194, 0x6F),
+        ] {
+            assert_eq!(evdev_to_qemu_key_number(evdev), Some(qemu));
         }
     }
 

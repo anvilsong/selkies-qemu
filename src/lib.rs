@@ -1,5 +1,6 @@
 //! `selkies-qemu`: Pure-Rust QEMU D-Bus and FreeRDP bridge to Selkies.
 
+pub mod automation;
 pub mod config;
 pub mod dbus;
 pub mod fastframe;

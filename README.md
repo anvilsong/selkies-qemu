@@ -173,6 +173,10 @@ All configuration is environment-first for container deployments.
 | `QEMU_DBUS_CLIPBOARD` | `0` | No | Set `1` to bridge Selkies Wayland clipboard (`ext_data_control` / `zwlr_data_control`) to QEMU `org.qemu.Display1.Clipboard` (`qemu-vdagent` UTF-8 text; requires `qemu-vdagent` in guest). |
 | `QEMU_REFRESH_PUMP` | `auto` | No | QMP `screendump /dev/null` fallback refresh pump mode: `auto` (suppresses redundant dumps when native QEMU updates arrive fast), `on`, or `off`. |
 | `QEMU_REFRESH_BREATHING_GAP_MS` | `60` | No | Minimum delay (`4`–`250` ms) after each fallback QMP `screendump` to protect QEMU BQL headroom for guest audio. |
+| `AUTOMATION_SOCKET` | _(empty)_ | No | Opt-in zero-guest-agent screenshot/input HTTP API on a Unix socket (mode `0600`). Disabled by default; see [`docs/automation-api.md`](docs/automation-api.md). |
+| `AUTOMATION_LISTEN` | _(empty)_ | No | Opt-in automation TCP listen address (`127.0.0.1`, `[::1]`, or `localhost` by default); requires `AUTOMATION_TOKEN`. |
+| `AUTOMATION_TOKEN` | _(empty)_ | With `AUTOMATION_LISTEN` | Non-empty Bearer token required on every automation TCP request (redacted from debug output). Unix sockets use `0600` filesystem permissions instead. |
+| `AUTOMATION_ALLOW_REMOTE` | `0` | No | Set `1` to explicitly permit a non-loopback automation TCP bind; use a trusted network or authenticated TLS tunnel. |
 | `FASTFRAME_LISTEN` | _(empty)_ | No | Opt-in `SQFF` v1 TCP listen address (`host:port`) for 120 Hz guest capture agents ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
 | `FASTFRAME_SHM_PATH` | _(empty)_ | No | Opt-in `SQSH` v1 `ivshmem-plain` backing file (e.g. `/run/vmshare/fastframe.shm`) for zero-copy guest-to-`wl_shm` 120 Hz video ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
 | `FASTFRAME_SHM_POLL_MS` | `1` | No | Active `SQSH` poll cadence in milliseconds (`1`–`100`, clamped; backs off `4×` when idle). |

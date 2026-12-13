@@ -59,6 +59,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::automation::{DisplayAutomationTap, FrameSnapshotHub};
 use crate::types::{
     CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, PIXMAN_X8R8G8B8,
     is_native_xrgb_pixman,
@@ -904,6 +905,8 @@ pub struct FastFrameChannels {
     pub resize_rx: Option<mpsc::Receiver<(u32, u32, u32)>>,
     /// Shared arbiter liveness hooks (disabled by default).
     pub hooks: FastFrameHooks,
+    /// Optional host-side automation snapshot tap (`None` = zero copy).
+    pub automation_hub: Option<Arc<FrameSnapshotHub>>,
 }
 
 impl FastFrameChannels {
@@ -919,6 +922,7 @@ impl FastFrameChannels {
             audio_in_rx: None,
             resize_rx: None,
             hooks: FastFrameHooks::default(),
+            automation_hub: None,
         }
     }
 }
@@ -936,6 +940,7 @@ pub async fn run_fastframe(
 ) -> Result<(), FastFrameError> {
     let shm_display_tx = channels.display_tx.clone();
     let shm_hooks = channels.hooks.clone();
+    let shm_automation = channels.automation_hub.clone();
     let shm_shutdown = shutdown.clone();
     let FastFrameConfig {
         listen_addr,
@@ -956,11 +961,12 @@ pub async fn run_fastframe(
     let shm = async move {
         match shm_path {
             Some(path) => {
-                run_ivshmem_poller_with_hooks(
+                run_ivshmem_poller_with_hooks_and_automation(
                     path,
                     shm_display_tx,
                     shm_poll_interval,
                     shm_hooks,
+                    shm_automation,
                     shm_shutdown,
                 )
                 .await
@@ -1071,6 +1077,7 @@ struct ReaderSinks<'a> {
     audio_out_tx: &'a mut Option<mpsc::Sender<Vec<u8>>>,
     hooks: &'a FastFrameHooks,
     active_consoles: &'a mut [bool; 2],
+    automation_hub: &'a Option<Arc<FrameSnapshotHub>>,
 }
 
 struct WriterSources<'a> {
@@ -1097,6 +1104,7 @@ async fn serve_connection(
         audio_in_rx,
         resize_rx,
         hooks,
+        automation_hub,
     } = channels;
     let sinks = ReaderSinks {
         display_tx,
@@ -1105,6 +1113,7 @@ async fn serve_connection(
         audio_out_tx,
         hooks,
         active_consoles,
+        automation_hub,
     };
     let sources = WriterSources {
         clipboard_text_rx,
@@ -1220,7 +1229,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
         audio_out_tx,
         hooks,
         active_consoles,
+        automation_hub,
     } = sinks;
+    let mut automation = automation_hub
+        .as_ref()
+        .map(|hub| DisplayAutomationTap::new(Arc::clone(hub), 0));
     let mut assembler = FrameAssembler::new();
     let mut frame_payload = Vec::new();
     let mut frame_events = Vec::new();
@@ -1237,6 +1250,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 match assembler.handle_raw(&hdr, data) {
                     Ok(ev) => {
                         mark_tcp_console_active(active_consoles, hdr.console_idx);
+                        if let Some(tap) = automation.as_mut() {
+                            tap.observe(&ev);
+                        }
                         send_display(display_tx, ev).await?;
                     }
                     Err(e) => warn!(target: "fastframe", err = %e, "dropping raw frame"),
@@ -1249,6 +1265,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     Ok(()) => {
                         mark_tcp_console_active(active_consoles, hdr.console_idx);
                         for ev in frame_events.drain(..) {
+                            if let Some(tap) = automation.as_mut() {
+                                tap.observe(&ev);
+                            }
                             send_display(display_tx, ev).await?;
                         }
                     }
@@ -1905,8 +1924,29 @@ pub async fn run_ivshmem_poller_with_hooks(
     display_tx: mpsc::Sender<DisplayEvent>,
     poll_interval: Duration,
     hooks: FastFrameHooks,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), FastFrameError> {
+    run_ivshmem_poller_with_hooks_and_automation(
+        shm_path,
+        display_tx,
+        poll_interval,
+        hooks,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// SQSH poller with an optional safe host-side framebuffer snapshot tap.
+pub async fn run_ivshmem_poller_with_hooks_and_automation(
+    shm_path: PathBuf,
+    display_tx: mpsc::Sender<DisplayEvent>,
+    poll_interval: Duration,
+    hooks: FastFrameHooks,
+    automation_hub: Option<Arc<FrameSnapshotHub>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), FastFrameError> {
+    let mut automation = automation_hub.map(|hub| DisplayAutomationTap::new(hub, 0));
     let mut poller = ShmPoller::open(&shm_path)?;
     info!(target: "fastframe", path = %shm_path.display(), file_len = poller.file_len, "SQSH ivshmem poller started");
     let mut last_activity = Instant::now();
@@ -1928,6 +1968,9 @@ pub async fn run_ivshmem_poller_with_hooks(
                 };
                 if let Some(console_idx) = console_idx {
                     pin_shm_console(&hooks, &mut active_console, console_idx);
+                }
+                if let Some(tap) = automation.as_mut() {
+                    tap.observe(&ev);
                 }
                 if let Err(err) = send_display(&display_tx, ev).await {
                     break Err(err);
@@ -2513,6 +2556,8 @@ mod tests {
         let (audio_in_tx, audio_in_rx) = mpsc::channel(4);
         let (resize_tx, resize_rx) = mpsc::channel(4);
         let mut ch = FastFrameChannels::new(display_tx);
+        let automation = Arc::new(FrameSnapshotHub::new());
+        ch.automation_hub = Some(Arc::clone(&automation));
         ch.clipboard_text_tx = Some(clip_from_guest_tx);
         ch.clipboard_text_rx = Some(clip_to_guest_rx);
         ch.clipboard_png_tx = Some(png_from_guest_tx);
@@ -2543,6 +2588,11 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        assert_eq!(automation.dimensions(), Some((2, 1)));
+        assert_eq!(
+            automation.snapshot().unwrap().pixels,
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
 
         // Incremental tile on same geometry.
         let px = [9u8; 4];
@@ -2559,6 +2609,7 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(automation.snapshot().unwrap().pixels[4..], [9, 9, 9, 9]);
 
         // Guest -> host channels.
         send_msg(
@@ -3186,10 +3237,13 @@ mod tests {
         let shm = TempShm::new(SQSH_HEADER_LEN as u64 + 2 * u64::from(w * h * 4));
         let (tx, mut rx) = mpsc::channel(8);
         let (sd_tx, sd_rx) = watch::channel(false);
-        let task = tokio::spawn(run_ivshmem_poller(
+        let automation = Arc::new(FrameSnapshotHub::new());
+        let task = tokio::spawn(run_ivshmem_poller_with_hooks_and_automation(
             shm.path.clone(),
             tx,
             Duration::from_millis(1),
+            FastFrameHooks::default(),
+            Some(Arc::clone(&automation)),
             sd_rx,
         ));
         shm.write_header(&sqsh(1, 0, w, h));
@@ -3201,6 +3255,8 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(automation.dimensions(), Some((8, 4)));
+        assert_eq!(automation.frame_seq(), 1);
         shm.write_header(&sqsh(2, 0, w, h));
         assert!(matches!(
             timeout(rx.recv()).await.expect("ev"),
@@ -3210,6 +3266,7 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(automation.frame_seq(), 2);
         sd_tx.send(true).expect("shutdown");
         timeout(task).await.expect("join").expect("ok");
     }
