@@ -1,6 +1,7 @@
 # selkies-qemu
 
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/Release-v1.0.0-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.0](https://img.shields.io/badge/Selkies-2.3.0-6E56CF)](https://github.com/selkies-project/selkies)
@@ -69,6 +70,12 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
 ---
 
 ## Quick Start
+
+Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.0.0` release notes:
+
+```bash
+docker pull ghcr.io/anvilsong/selkies-qemu:1.0.0   # or :latest
+```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
 
@@ -220,20 +227,20 @@ All configuration is environment-first for container deployments.
 
 ## Benchmarks & Stock Linux Selkies Parity
 
-Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
+Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu` `v1.0.0`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
 
-- **Wave 6 Zero-Copy 120 Hz `SQSH` (`ivshmem-plain` + DXGI VDD):** Reached **`550.88 / 1000`** (**16/16 hard gates PASS**) on Windows 11 with **`53.58` unique FPS** (`97%` of Stock Linux Selkies' `55.2 FPS` CPU x264 floor), **`23.14 ms`** 250 Hz mouse tracking / **`25.13 ms`** keydown / **`25.53 ms`** abs `p50` latency, **`2.83 MiB`** sidecar RSS growth (`-27×` vs. TCP LZ4), **`SSIM 0.9997 / PSNR 48.55 dB`**, and **`485.5 MB/s` (`3.88 Gbps`)** BAR2 zero-copy capture (`99–110 FPS` interactive) alongside native zero-driver **`usbredir`** DualShock 4 v2 (`054C:09CC`).
-- **Sustained 60 Hz Motion FPS:** **`58.2 FPS`** on single-encode Windows 11 D-Bus (`virtio-vga` + `RAM_BACKEND=memfd`, 0 `Xvfb`/RDP) — ahead of Stock Linux Selkies 1080p (`55.2 FPS`) and **2.3×** Stock QEMU VNC (`25.2 FPS`); Windows 11 RDP (`rfx`) sustains `51.5 FPS`.
-- **Input → Video Latency (`p50`):** **`52.2 ms`** on Windows 11 D-Bus (**1.9×** faster than Stock VNC `97.7 ms`, `-13 ms` vs. RDP `65.2 ms`) and **`56.2 ms`** on macOS 14 Wayland (Stock Linux host floor: `18.5 ms`).
-- **Audio Onset (`p50`):** **`3.1 ms`** PulseAudio sink floor (`P0`) and **`126 ms`** end-to-end on Windows 11 D-Bus `hda-duplex` (**1.9×** faster than warm RDP `238.8 ms`, **3.6×** faster than cold RDP `457.7 ms`).
-- **Sidecar Memory Footprint:** **`30.5 MiB`** idle / **`51.6 MiB`** active on macOS 14 Wayland (flat across 15 reconnects, `0 Xvfb`) and **`56.0 MiB`** idle / **`76.6 MiB`** active on Windows 11 D-Bus (**2.1×** lower active RAM than `rfx` RDP `158.4 MiB`).
+- **Windows 11 Zero-Copy 120 Hz `SQSH` (`win-dbus`, `ivshmem-plain` + DXGI VDD):** Reached **`572.9 / 1000`** (**16/16 hard gates PASS**) with **`53.6–54.4` unique FPS** (`97–98.5%` of Stock Linux Selkies' `55.2 FPS` CPU x264 floor), **`19.9 ms`** 250 Hz mouse tracking (beating Stock Linux Wayland `20.3 ms`), **`22.8 ms`** keydown `p50` latency, **`SSIM 0.9998`**, **`0 KiB`** RSS leak, and **`485.5 MB/s` (`3.88 Gbps`)** BAR2 zero-copy capture.
+- **30-Minute Endurance Soak (`sq-relmouse` 58× Audio-Gap Fix):** Eliminating non-retryable QEMU `/dev/input/event*` QMP retry storms cut 30-minute soak `audio_max_gap` by **58×** (`2388.7 ms → 40.8 ms`).
+- **macOS 14 (`mac-dbus`, SIP ON):** First-ever **`16/16` GREEN (`452.5 / 1000`)** paired with the optional loopback-TCP `SelkiesAudio.driver` on [`wip/guest-agents`](https://github.com/anvilsong/selkies-qemu/tree/wip/guest-agents/guests) — holding **`15.2–22.7 ms` `audio_max_gap`** (**219×** better than stock QEMU `usb-audio`'s `4992 ms`) and **`12.7 ms` A/V sync**, alongside **3/3 zero-driver `usbredir` devices with SIP ON** (DS4 v2 + rumble, HID relative mouse, and UVC 1.1 `720p30` webcam).
+- **Windows 11 FreeRDP 3.15 (`win-rdp`):** **`372.5 / 1000`** (**16/16 PASS**) on `xfreerdp3` + XLibre `Xvfb` + pure-Rust X11 RANDR HiDPI resize watcher (`51.5 FPS` sustained `rfx`).
+- **Sustained 60 Hz Motion, Audio Floor & Sidecar Footprint:** **`58.2 FPS`** single-encode `virtio-vga` D-Bus (**2.3×** Stock QEMU VNC `25.2 FPS`), **`3.1 ms`** PulseAudio sink onset floor (`126 ms` end-to-end `hda-duplex`), and **`30.5–51.6 MiB`** sidecar RAM on macOS Wayland (`0 Xvfb`) / **`56.0–76.6 MiB`** on Windows D-Bus (**2.1×** lower active RAM than RDP `158.4 MiB`).
 - **Full Codec & Streaming Mode Parity:** **48/48** live matrix combinations verified with zero crashes across `H.264`/`H.265`/`VP8`/`VP9`/`AV1`/`JPEG`, `CRF`/`CBR`, true `4:4:4` (`I444`), `10-bit`, `Turbo`, `Paint-Overs`, `Multithreaded CPU` (`2.28×` faster encode), `FPS [8–240]`, Dual-Mode WebRTC, and all 7 Webcam Encoders.
 
-![RSI Wave Progression: Baseline through Wave 6 Zero-Copy SQSH](docs/benchmarks/07_rsi_wave_progression.png)
+![RSI Wave Progression: Baseline through v1.0.0 Zero-Copy SQSH & Endurance](docs/benchmarks/07_rsi_wave_progression.png)
 
-![Closing in on Stock Linux Selkies 2.3.0 Floor: Wave 6 Gaming Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
+![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.0.0 Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
 
-![Endurance, Audio Soak and 120 FPS Roofline](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
+![Endurance Audio Soak (58x Fix), macOS SIP-ON Audio & 120 FPS Roofline](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
 
 ![Stock Linux Selkies vs. selkies-qemu Performance Scorecard](docs/benchmarks/05_stock_linux_vs_selkies_qemu_perf.png)
 
@@ -258,7 +265,7 @@ Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comp
 
 - **FastFrame 120 Hz Capture ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)):** Direct guest-agent capture (`SQFF` v1 over TCP and zero-copy `SQSH` v1 over `ivshmem-plain`) with automatic QEMU `-display dbus` fallback for BIOS, boot, login, and UAC screens.
   - **Guest agents (WIP on [`wip/guest-agents`](https://github.com/anvilsong/selkies-qemu/tree/wip/guest-agents/guests)):** Optional Windows 10/11 DXGI VDD capture agent (`guests/windows/selkies-win-capture/`) and macOS 14/15 `CGVirtualDisplay` + ScreenCaptureKit + pure-C CoreAudio `AudioServerPlugIn` (`guests/macos/`) are being developed on the `wip/guest-agents` branch until finalized; `main` stays strictly host-side pure Rust.
-- **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) presenting a Sony DualShock 4 v2 gamepad (`054C:09CC`) with `0x05` rumble JSON output, a 7-byte HID relative mouse (`EV_REL`), and a UVC 1.1 MJPEG webcam (`640x480` / `1280x720` @ 30 fps) directly onto QEMU's `xhci.0` controller across macOS, Windows, and Linux with zero guest drivers and SIP enabled.
+- **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust (zero `unsafe`) SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) presenting **3/3 zero-driver devices verified on macOS with SIP enabled** — a Sony DualShock 4 v2 gamepad (`054C:09CC`) with `0x05` rumble JSON output, a 7-byte HID relative mouse (`EV_REL`), and a UVC 1.0/1.1/1.5 MJPEG webcam (`640x480` / `1280x720` @ 30 fps, decoded natively by macOS `AVFoundation`) — directly onto QEMU's `xhci.0` controller across macOS, Windows, and Linux.
 
 ---
 
@@ -371,6 +378,6 @@ Official Rust and Debian base images are used exclusively — no reciprocal-lice
 ## Roadmap
 
 - [ ] Multi-arch (`linux/arm64`) Selkies 2.3.0 bundle selection and Docker manifest support
-- [ ] Optional QEMU `org.qemu.Display1.Clipboard` (`qemu-vdagent`) integration for Linux/Windows D-Bus guests
+- [ ] Graduate optional Windows & macOS guest agents from `wip/guest-agents` into versioned release artifacts
 - [ ] Hardware encoder passthrough verification (`ScanoutDMABUF2` → `zwp_linux_dmabuf_v1` → VA-API / NVENC) on GPU-equipped KVM hosts
 - [ ] Direct `ironrdp-egfx` `AVC420` NALU passthrough exploration for zero-re-encode Windows streaming
