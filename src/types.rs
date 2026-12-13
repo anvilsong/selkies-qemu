@@ -74,6 +74,8 @@ pub enum DisplayEvent {
     ScanoutMap {
         console_idx: u32,
         fd: OwnedFd,
+        /// `(st_dev, st_ino)` identifies the backing file across duplicated fds.
+        backing_id: (u64, u64),
         offset: u32,
         width: u32,
         height: u32,

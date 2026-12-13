@@ -13,7 +13,7 @@ use std::time::Duration;
 use selkies_qemu::config::{Backend, Config, DbusDisplayServer, QemuAudioMode};
 use selkies_qemu::dbus::audio::{
     FrameAligner, MIC_RING_CAPACITY, MicRingBuffer, PCM_QUEUE_CAPACITY, PcmDropOldestQueue,
-    run_pacat_sink, run_parec_mic_source, run_socket_audio_feeder,
+    run_audio_telemetry, run_pacat_sink, run_parec_mic_source, run_socket_audio_feeder,
 };
 use selkies_qemu::dbus::display::{
     DbusClipboardChannels, FastFrameActivity, FastFrameLink, run_dbus_display_loop,
@@ -224,8 +224,8 @@ where
 
 /// Default Tokio worker thread count for the `selkies-qemu` supervisor.
 ///
-/// Capped at 4 instead of `num_cpus` so high-vCPU hosts (e.g., 56-vCPU Proxmox
-/// nodes) do not spawn dozens of idle Tokio worker threads and 64 MiB glibc
+/// Capped at 4 instead of `num_cpus` so high-vCPU virtualization hosts do not
+/// spawn dozens of idle Tokio worker threads and 64 MiB glibc
 /// per-thread malloc arenas. Overridable via `TOKIO_WORKER_THREADS` (2..=64).
 const DEFAULT_TOKIO_WORKER_THREADS: usize = 4;
 
@@ -432,6 +432,13 @@ async fn run_dbus_backend(
     } else {
         None
     };
+    if audio_queue.is_some() || mic_ring.is_some() {
+        handles.push(tokio::spawn(run_audio_telemetry(
+            audio_queue.clone(),
+            mic_ring.clone(),
+            shutdown_rx.clone(),
+        )));
+    }
 
     // Opt-in FastFrame guest-agent fast path (`None` = zero tasks/overhead).
     let ff_tcp = !cfg.fastframe_listen.is_empty();
@@ -624,6 +631,11 @@ impl FastFrameSetup {
                 handles.push(tokio::spawn(async move {
                     run_parec_mic_source(parec_ring, parec_sd).await;
                 }));
+                handles.push(tokio::spawn(run_audio_telemetry(
+                    None,
+                    Some(Arc::clone(&ring)),
+                    shutdown.clone(),
+                )));
                 handles.push(tokio::spawn(run_fastframe_mic_feeder(
                     ring,
                     in_tx,
@@ -726,7 +738,11 @@ async fn run_fastframe_audio_out(
     mut rx: mpsc::Receiver<Vec<u8>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut sink: Option<(Arc<PcmDropOldestQueue>, tokio::task::JoinHandle<()>)> = None;
+    let mut sink: Option<(
+        Arc<PcmDropOldestQueue>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    )> = None;
     let mut aligner = FrameAligner::default();
     loop {
         let chunk = tokio::select! {
@@ -737,17 +753,23 @@ async fn run_fastframe_audio_out(
         let Some(aligned) = aligner.push_owned(chunk) else {
             continue;
         };
-        let (queue, _) = sink.get_or_insert_with(|| {
+        let (queue, _, _) = sink.get_or_insert_with(|| {
             debug!("FastFrame audio out: starting pacat stream");
             let q = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
             let task = tokio::spawn(run_pacat_sink(Arc::clone(&q), shutdown.clone()));
-            (q, task)
+            let telemetry = tokio::spawn(run_audio_telemetry(
+                Some(Arc::clone(&q)),
+                None,
+                shutdown.clone(),
+            ));
+            (q, task, telemetry)
         });
         queue.push(aligned);
     }
-    if let Some((queue, task)) = sink {
+    if let Some((queue, task, telemetry)) = sink {
         queue.close();
         task.abort();
+        telemetry.abort();
     }
 }
 

@@ -170,6 +170,8 @@ pub const EP_INFO_LEN_NO_MAX_PKTSZ: usize = 3 * 32;
 pub const CONTROL_HEADER_LEN: usize = 10;
 
 const MAX_PACKET_PAYLOAD: usize = 16 << 20;
+/// Maximum number of bulk IN requests awaiting UVC data.
+pub const MAX_PENDING_BULK: usize = 64;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCONNECT_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -856,20 +858,8 @@ fn push_uvc_descriptors(cfg: &mut Vec<u8>, vc: u8, vs: u8, ep: u8) {
         1,
         0,
     ]);
-    // MJPEG format: index 1, N frames, fixed-size samples, default frame 1.
-    cfg.extend_from_slice(&[
-        11,
-        CS_INTERFACE,
-        0x06,
-        1,
-        n_frames as u8,
-        0x01,
-        1,
-        0,
-        0,
-        0,
-        0,
-    ]);
+    // MJPEG format: index 1, N frames, variable-size samples, default frame 1.
+    cfg.extend_from_slice(&[11, CS_INTERFACE, 0x06, 1, n_frames as u8, 0, 1, 0, 0, 0, 0]);
     for (i, &(w, h)) in UVC_FRAME_SIZES.iter().enumerate() {
         let max_frame = u32::from(w) * u32::from(h) * 2;
         let bitrate = max_frame * 8 * 30;
@@ -999,14 +989,35 @@ pub struct RumbleState {
 
 /// Decodes a DS4 USB output report `0x05` (32 bytes on the wire).
 pub fn decode_ds4_rumble(report: &[u8]) -> Option<RumbleState> {
-    if report.len() < 9 || report[0] != 0x05 {
+    decode_ds4_rumble_with_previous(report, RumbleState::default())
+}
+
+/// Applies only fields selected by `valid_flag0`, preserving all other prior state.
+pub fn decode_ds4_rumble_with_previous(
+    report: &[u8],
+    previous: RumbleState,
+) -> Option<RumbleState> {
+    if report.len() < 32 || report[0] != 0x05 {
         return None;
     }
+    let flags = report[1];
     Some(RumbleState {
-        weak: report[4],
-        strong: report[5],
-        led: [report[6], report[7], report[8]],
-        flags: report[1],
+        weak: if flags & 0x01 != 0 {
+            report[4]
+        } else {
+            previous.weak
+        },
+        strong: if flags & 0x01 != 0 {
+            report[5]
+        } else {
+            previous.strong
+        },
+        led: if flags & 0x02 != 0 {
+            [report[6], report[7], report[8]]
+        } else {
+            previous.led
+        },
+        flags,
     })
 }
 
@@ -1389,6 +1400,22 @@ impl UsbRedirWebcamHandle {
             warn!(len = frame.len(), "dropping oversized MJPEG frame");
             return;
         }
+        let committed = self.shared.resolution.load(Ordering::Acquire);
+        if committed != 0
+            && let Some((width, height)) = parse_jpeg_dimensions(&frame)
+        {
+            let expected = ((committed >> 16) as u16, committed as u16);
+            if (width, height) != expected {
+                warn!(
+                    width,
+                    height,
+                    expected_width = expected.0,
+                    expected_height = expected.1,
+                    "dropping MJPEG frame with dimensions outside the UVC commit"
+                );
+                return;
+            }
+        }
         self.shared.tx.send_replace(Some(Arc::new(frame)));
     }
 
@@ -1402,6 +1429,56 @@ impl UsbRedirWebcamHandle {
         let v = self.shared.resolution.load(Ordering::Acquire);
         (self.is_streaming() && v != 0).then_some(((v >> 16) as u16, v as u16))
     }
+}
+
+/// Reads JPEG dimensions from the first valid SOF0, SOF1, or SOF2 marker.
+/// Returns `None` for malformed input and for synthetic frames without a SOF marker.
+pub fn parse_jpeg_dimensions(jpeg: &[u8]) -> Option<(u16, u16)> {
+    if jpeg.get(..2)? != [0xFF, 0xD8] {
+        return None;
+    }
+    let mut offset = 2usize;
+    while offset < jpeg.len() {
+        if jpeg[offset] != 0xFF {
+            return None;
+        }
+        while jpeg.get(offset) == Some(&0xFF) {
+            offset += 1;
+        }
+        let marker = *jpeg.get(offset)?;
+        offset += 1;
+        if marker == 0xD9 || marker == 0xDA || marker == 0x00 {
+            return None;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        let length = usize::from(u16::from_be_bytes([
+            *jpeg.get(offset)?,
+            *jpeg.get(offset + 1)?,
+        ]));
+        if length < 2 || offset.checked_add(length)? > jpeg.len() {
+            return None;
+        }
+        if (0xC0..=0xC2).contains(&marker) {
+            if length < 11 {
+                return None;
+            }
+            let components = usize::from(jpeg[offset + 7]);
+            if components == 0 || length != 8 + 3 * components {
+                return None;
+            }
+            let height = u16::from_be_bytes([jpeg[offset + 3], jpeg[offset + 4]]);
+            let width = u16::from_be_bytes([jpeg[offset + 5], jpeg[offset + 6]]);
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        offset += length;
+    }
+    None
+}
+
+fn jpeg_matches_resolution(jpeg: &[u8], expected: (u16, u16)) -> bool {
+    parse_jpeg_dimensions(jpeg).is_none_or(|dimensions| dimensions == expected)
 }
 
 /// Incremental SOI..EOI splitter for raw MJPEG streams. Garbage between frames
@@ -1490,6 +1567,9 @@ pub struct UvcProbe {
 
 /// UVC 1.1 probe/commit control length.
 pub const UVC_PROBE_LEN: usize = 26;
+pub const UVC_REQUEST_ERROR_NONE: u8 = 0x00;
+pub const UVC_REQUEST_ERROR_OUT_OF_RANGE: u8 = 0x04;
+pub const UVC_REQUEST_ERROR_INVALID_REQUEST: u8 = 0x06;
 
 impl UvcProbe {
     /// Returns the device's preferred settings for `frame_index` (1-based).
@@ -1563,6 +1643,17 @@ impl UvcProbe {
             max_payload_transfer_size: le32(&b, 22),
         }
     }
+}
+
+fn decode_uvc_set_cur(data: &[u8]) -> Result<UvcProbe, u8> {
+    if data.len() != UVC_PROBE_LEN {
+        return Err(UVC_REQUEST_ERROR_INVALID_REQUEST);
+    }
+    let probe = UvcProbe::decode(data);
+    if probe.format_index != 1 || !(1..=UVC_FRAME_SIZES.len() as u8).contains(&probe.frame_index) {
+        return Err(UVC_REQUEST_ERROR_OUT_OF_RANGE);
+    }
+    Ok(probe)
 }
 
 /// UVC payload header length used by this device (PTS + SCR present).
@@ -1706,6 +1797,7 @@ struct UvcSession {
     ep_in: u8,
     probe: UvcProbe,
     commit: UvcProbe,
+    vc_error: u8,
     streaming: bool,
     fid: bool,
     chunks: VecDeque<Vec<u8>>,
@@ -1724,19 +1816,34 @@ impl UvcSession {
         self.offset = 0;
     }
 
+    fn reset_transfer(&mut self, now: Instant) {
+        self.chunks.clear();
+        self.offset = 0;
+        self.fid = false;
+        self.next_frame_at = now;
+    }
+
     fn load_next_frame(&mut self, now: Instant) {
+        let expected = self.commit.resolution();
         if let Some(f) = self.frame_rx.borrow_and_update().clone() {
-            self.last_frame = Some(f);
+            if jpeg_matches_resolution(&f, expected) {
+                self.last_frame = Some(f);
+            } else {
+                warn!(
+                    expected_width = expected.0,
+                    expected_height = expected.1,
+                    "ignoring MJPEG frame with dimensions outside the UVC commit"
+                );
+            }
         }
         let frame = match &self.last_frame {
-            Some(f) => Arc::clone(f),
-            None => {
+            Some(f) if jpeg_matches_resolution(f, expected) => Arc::clone(f),
+            _ => {
                 let idx = self.commit.frame_index;
                 match &self.placeholder {
                     Some((i, f)) if *i == idx => Arc::clone(f),
                     _ => {
-                        let (w, h) = self.commit.resolution();
-                        let f = Arc::new(placeholder_mjpeg(w, h));
+                        let f = Arc::new(placeholder_mjpeg(expected.0, expected.1));
                         self.placeholder = Some((idx, Arc::clone(&f)));
                         f
                     }
@@ -1744,14 +1851,15 @@ impl UvcSession {
             }
         };
         let elapsed = now.saturating_duration_since(self.epoch);
+        let pts = (elapsed.as_nanos() / 100) as u32;
         let stc = (elapsed.as_nanos() * u128::from(UVC_CLOCK_HZ) / 1_000_000_000) as u32;
-        let sof = (elapsed.as_millis() & 0x7FF) as u16;
+        let sof = ((elapsed.as_micros() / 125) & 0x7FF) as u16;
         let max_payload = self.commit.max_payload_transfer_size.max(512) as usize;
         self.chunks.extend(frame_uvc_mjpeg_packets_at(
             &frame,
             self.fid,
             max_payload,
-            stc,
+            pts,
             stc,
             sof,
         ));
@@ -1802,6 +1910,7 @@ struct Session<'a> {
     next_irq_id: u64,
     pending_bulk: VecDeque<BulkRequest>,
     disconnect_acked: bool,
+    rumble_state: RumbleState,
     ds4: Option<Ds4Session>,
     mouse: Option<MouseSession>,
     uvc: Option<UvcSession>,
@@ -1861,6 +1970,7 @@ impl<'a> Session<'a> {
                         ep_in,
                         probe: UvcProbe::for_frame(1),
                         commit: UvcProbe::for_frame(1),
+                        vc_error: UVC_REQUEST_ERROR_NONE,
                         streaming: false,
                         fid: false,
                         chunks: VecDeque::new(),
@@ -1891,6 +2001,10 @@ impl<'a> Session<'a> {
             next_irq_id: 1,
             pending_bulk: VecDeque::new(),
             disconnect_acked: false,
+            rumble_state: rt
+                .rumble
+                .as_ref()
+                .map_or_else(RumbleState::default, |r| *r.tx.borrow()),
             ds4,
             mouse,
             uvc,
@@ -1960,6 +2074,23 @@ impl<'a> Session<'a> {
         self.set_uvc_streaming(false, now);
     }
 
+    fn cancel_pending_bulk(&mut self) {
+        while let Some(req) = self.pending_bulk.pop_front() {
+            self.wire.bulk(req.id, req.ep, STATUS_CANCELLED, 0, &[]);
+        }
+    }
+
+    fn set_alt_setting(&mut self, iface: u8, alt: u8, now: Instant) -> bool {
+        if !self.model().has_interface(iface) || alt != 0 {
+            return false;
+        }
+        self.alt[usize::from(iface & 7)] = alt;
+        if self.uvc.as_ref().is_some_and(|u| u.vs_iface == iface) {
+            self.set_uvc_streaming(false, now);
+        }
+        true
+    }
+
     fn set_ds4_state(&mut self, st: Ds4State) {
         if let Some(d) = &mut self.ds4 {
             d.state = st;
@@ -2013,9 +2144,20 @@ impl<'a> Session<'a> {
         match ptype {
             PKT_HELLO => warn!("duplicate usbredir hello ignored"),
             PKT_RESET => {
-                self.set_uvc_streaming(false, now);
+                self.stop_all_streams(now);
+                self.cancel_pending_bulk();
+                self.configuration = 0;
+                self.alt = [0; 8];
                 self.hid_protocol = [1; 8];
                 self.hid_idle = [0; 8];
+                self.rumble_state = RumbleState::default();
+                if let Some(u) = &mut self.uvc {
+                    u.probe = UvcProbe::for_frame(1);
+                    u.commit = UvcProbe::for_frame(1);
+                    u.vc_error = UVC_REQUEST_ERROR_NONE;
+                    u.reset_transfer(now);
+                }
+                self.set_uvc_streaming(false, now);
             }
             PKT_SET_CONFIGURATION => {
                 let Some(&cfg) = p.first() else {
@@ -2051,15 +2193,9 @@ impl<'a> Session<'a> {
                     return Ok(());
                 }
                 let (iface, alt) = (p[0], p[1]);
-                let ok = self.model().has_interface(iface) && alt == 0;
-                if ok {
-                    self.alt[usize::from(iface & 7)] = 0;
-                    if self.uvc.as_ref().is_some_and(|u| u.vs_iface == iface) {
-                        self.set_uvc_streaming(false, now);
-                    }
-                }
+                let ok = self.set_alt_setting(iface, alt, now);
                 let status = if ok { STATUS_SUCCESS } else { STATUS_STALL };
-                let cur = if ok { 0 } else { 0xFF };
+                let cur = if ok { alt } else { 0xFF };
                 self.wire
                     .packet(PKT_ALT_SETTING_STATUS, id, &[status, iface, cur], &[]);
             }
@@ -2205,12 +2341,12 @@ impl<'a> Session<'a> {
             (0, 0x06) if dir_in => self.get_descriptor(recipient, s.value, s.index),
             (0, 0x00) if dir_in => Ctrl::In(vec![0, 0]),
             (0, 0x01) => {
-                // CLEAR_FEATURE(ENDPOINT_HALT) on the UVC endpoint stops bulk video.
                 if recipient == 2
                     && s.value == 0
-                    && self.uvc.as_ref().is_some_and(|u| u.ep_in == s.index as u8)
+                    && let Some(u) = &mut self.uvc
+                    && u.ep_in == s.index as u8
                 {
-                    self.set_uvc_streaming(false, now);
+                    u.reset_transfer(now);
                 }
                 Ctrl::Out
             }
@@ -2224,7 +2360,13 @@ impl<'a> Session<'a> {
             (0, 0x0A) if dir_in && self.model().has_interface(s.index as u8) => {
                 Ctrl::In(vec![self.alt[usize::from(s.index & 7)]])
             }
-            (0, 0x0B) if s.value == 0 && self.model().has_interface(s.index as u8) => Ctrl::Out,
+            (0, 0x0B) => {
+                if self.set_alt_setting(s.index as u8, s.value as u8, now) {
+                    Ctrl::Out
+                } else {
+                    Ctrl::Stall
+                }
+            }
             (1, _) if recipient == 1 => self.class_interface_request(s, data, now),
             _ => Ctrl::Stall,
         }
@@ -2251,6 +2393,7 @@ impl<'a> Session<'a> {
         let iface = s.index as u8;
         match self.model().func_for_iface(iface) {
             Some(Func::Ds4 { .. }) | Some(Func::Mouse { .. }) => self.hid_request(s, data),
+            Some(Func::Uvc { vc_iface, .. }) if vc_iface == iface => self.uvc_vc_request(s),
             Some(Func::Uvc { vs_iface, .. }) if vs_iface == iface => self.uvc_request(s, data, now),
             _ => Ctrl::Stall,
         }
@@ -2282,10 +2425,11 @@ impl<'a> Session<'a> {
             0x02 => Ctrl::In(vec![self.hid_idle[slot]]),
             0x03 => Ctrl::In(vec![self.hid_protocol[slot]]),
             0x09 => {
-                if is_ds4 && report_type == 2 {
-                    self.forward_rumble(data);
+                if is_ds4 && report_type == 2 && report_id == 0x05 && !self.forward_rumble(data) {
+                    Ctrl::Stall
+                } else {
+                    Ctrl::Out
                 }
-                Ctrl::Out
             }
             0x0A => {
                 self.hid_idle[slot] = (s.value >> 8) as u8;
@@ -2296,6 +2440,25 @@ impl<'a> Session<'a> {
                 Ctrl::Out
             }
             _ => Ctrl::Stall,
+        }
+    }
+
+    fn uvc_vc_request(&mut self, s: &Setup) -> Ctrl {
+        const GET_CUR: u8 = 0x81;
+        const GET_INFO: u8 = 0x86;
+        const VC_REQUEST_ERROR_CODE_CONTROL: u8 = 0x02;
+
+        let selector = (s.value >> 8) as u8;
+        let Some(u) = &mut self.uvc else {
+            return Ctrl::Stall;
+        };
+        match (selector, s.request) {
+            (VC_REQUEST_ERROR_CODE_CONTROL, GET_CUR) => Ctrl::In(vec![u.vc_error]),
+            (VC_REQUEST_ERROR_CODE_CONTROL, GET_INFO) => Ctrl::In(vec![0x01]),
+            _ => {
+                u.vc_error = UVC_REQUEST_ERROR_INVALID_REQUEST;
+                Ctrl::Stall
+            }
         }
     }
 
@@ -2320,10 +2483,17 @@ impl<'a> Session<'a> {
                 Ctrl::In((UVC_PROBE_LEN as u16).to_le_bytes().to_vec())
             }
             (VS_PROBE_CONTROL | VS_COMMIT_CONTROL, GET_INFO) => Ctrl::In(vec![0x03]),
-            (VS_PROBE_CONTROL, SET_CUR) => {
-                u.probe = UvcProbe::negotiate(&UvcProbe::decode(data));
-                Ctrl::Out
-            }
+            (VS_PROBE_CONTROL, SET_CUR) => match decode_uvc_set_cur(data) {
+                Ok(proposed) => {
+                    u.probe = UvcProbe::negotiate(&proposed);
+                    u.vc_error = UVC_REQUEST_ERROR_NONE;
+                    Ctrl::Out
+                }
+                Err(code) => {
+                    u.vc_error = code;
+                    Ctrl::Stall
+                }
+            },
             (VS_PROBE_CONTROL, GET_CUR) => Ctrl::In(u.probe.encode().to_vec()),
             (VS_PROBE_CONTROL, GET_MIN | GET_DEF) => {
                 Ctrl::In(UvcProbe::for_frame(1).encode().to_vec())
@@ -2334,27 +2504,39 @@ impl<'a> Session<'a> {
                     .to_vec(),
             ),
             (VS_PROBE_CONTROL, GET_RES) => Ctrl::In(vec![0; UVC_PROBE_LEN]),
-            (VS_COMMIT_CONTROL, SET_CUR) => {
-                u.commit = UvcProbe::negotiate(&UvcProbe::decode(data));
-                u.probe = u.commit;
-                self.set_uvc_streaming(true, now);
-                Ctrl::Out
-            }
+            (VS_COMMIT_CONTROL, SET_CUR) => match decode_uvc_set_cur(data) {
+                Ok(proposed) => {
+                    u.commit = UvcProbe::negotiate(&proposed);
+                    u.probe = u.commit;
+                    u.vc_error = UVC_REQUEST_ERROR_NONE;
+                    self.set_uvc_streaming(true, now);
+                    Ctrl::Out
+                }
+                Err(code) => {
+                    u.vc_error = code;
+                    Ctrl::Stall
+                }
+            },
             (VS_COMMIT_CONTROL, GET_CUR) => Ctrl::In(u.commit.encode().to_vec()),
-            _ => Ctrl::Stall,
+            _ => {
+                u.vc_error = UVC_REQUEST_ERROR_INVALID_REQUEST;
+                Ctrl::Stall
+            }
         }
     }
 
-    fn forward_rumble(&self, report: &[u8]) {
-        let Some(state) = decode_ds4_rumble(report) else {
-            return;
+    fn forward_rumble(&mut self, report: &[u8]) -> bool {
+        let Some(state) = decode_ds4_rumble_with_previous(report, self.rumble_state) else {
+            return false;
         };
+        self.rumble_state = state;
         if let Some(shared) = &self.rt.rumble {
             shared.publish(state);
         }
         if let Some(tx) = &self.rt.rumble_tx {
             let _ = tx.try_send(state);
         }
+        true
     }
 
     fn on_interrupt(&mut self, id: u64, p: &[u8]) {
@@ -2370,10 +2552,7 @@ impl<'a> Session<'a> {
             return;
         }
         let is_ds4_out = self.ds4.as_ref().is_some_and(|d| d.ep_out == ep);
-        if is_ds4_out {
-            self.forward_rumble(data);
-        }
-        let status = if is_ds4_out {
+        let status = if is_ds4_out && self.forward_rumble(data) {
             STATUS_SUCCESS
         } else {
             STATUS_STALL
@@ -2392,7 +2571,7 @@ impl<'a> Session<'a> {
             len |= u32::from(le16(p, 8)) << 16;
         }
         let is_uvc = self.uvc.as_ref().is_some_and(|u| u.ep_in == ep);
-        if is_uvc {
+        if is_uvc && self.pending_bulk.len() < MAX_PENDING_BULK {
             self.pending_bulk.push_back(BulkRequest { id, ep, len });
         } else {
             self.wire.bulk(id, ep, STATUS_STALL, 0, &[]);
@@ -3328,6 +3507,73 @@ mod tests {
     }
 
     #[test]
+    fn reset_stops_every_stream_and_restores_usb_state() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::All);
+        let cam = UsbRedirWebcamHandle {
+            shared: Arc::clone(rt.webcam.as_ref().unwrap()),
+        };
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+        session
+            .handle_packet(PKT_SET_CONFIGURATION, 1, &[1], now)
+            .unwrap();
+        session
+            .handle_packet(PKT_START_INTERRUPT_RECEIVING, 2, &[0x82], now)
+            .unwrap();
+        session.wire.buf.clear();
+        assert_eq!(
+            control(
+                &mut session,
+                3,
+                0x21,
+                0x01,
+                0x0200,
+                3,
+                26,
+                &UvcProbe::for_frame(2).encode(),
+                now,
+            )
+            .0,
+            STATUS_SUCCESS
+        );
+        assert!(cam.is_streaming());
+        session.alt[3] = 1;
+        session.hid_idle[1] = 7;
+        session.hid_protocol[1] = 0;
+        session.rumble_state = RumbleState {
+            weak: 1,
+            strong: 2,
+            led: [3, 4, 5],
+            flags: 3,
+        };
+        let len = 512u32.to_le_bytes();
+        let bulk = [0x83, 0, len[0], len[1], 0, 0, 0, 0, len[2], len[3]];
+        session
+            .handle_packet(PKT_BULK_PACKET, 44, &bulk, now)
+            .unwrap();
+        assert_eq!(session.pending_bulk.len(), 1);
+
+        session.handle_packet(PKT_RESET, 45, &[], now).unwrap();
+        assert_eq!(session.configuration, 0);
+        assert_eq!(session.alt, [0; 8]);
+        assert_eq!(session.hid_idle, [0; 8]);
+        assert_eq!(session.hid_protocol, [1; 8]);
+        assert_eq!(session.irq_active, 0);
+        assert!(session.pending_bulk.is_empty());
+        assert_eq!(session.rumble_state, RumbleState::default());
+        assert!(!cam.is_streaming());
+        let uvc = session.uvc.as_ref().unwrap();
+        assert_eq!(uvc.commit, UvcProbe::for_frame(1));
+        assert_eq!(uvc.vc_error, UVC_REQUEST_ERROR_NONE);
+        let packets = parse_all(&std::mem::take(&mut session.wire.buf), true);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, PKT_BULK_PACKET);
+        assert_eq!(packets[0].1, 44);
+        assert_eq!(packets[0].2[1], STATUS_CANCELLED);
+    }
+
+    #[test]
     fn ep_info_interface_info_and_device_connect_layouts() {
         let m = DeviceModel::for_device(UsbRedirDevice::Gamepad);
         let ep = m.ep_info_payload(EP_INFO_LEN);
@@ -3540,6 +3786,45 @@ mod tests {
                 flags: 0x07
             })
         );
+        let previous = decode_ds4_rumble(&out).unwrap();
+        let mut motors_only = out;
+        motors_only[1] = 0x01;
+        motors_only[4] = 0x22;
+        motors_only[5] = 0x11;
+        motors_only[6..9].copy_from_slice(&[9, 9, 9]);
+        assert_eq!(
+            decode_ds4_rumble_with_previous(&motors_only, previous),
+            Some(RumbleState {
+                weak: 0x22,
+                strong: 0x11,
+                led: [1, 2, 3],
+                flags: 0x01,
+            })
+        );
+        let mut led_only = out;
+        led_only[1] = 0x02;
+        led_only[4] = 0x22;
+        led_only[5] = 0x11;
+        led_only[6..9].copy_from_slice(&[7, 8, 9]);
+        assert_eq!(
+            decode_ds4_rumble_with_previous(&led_only, previous),
+            Some(RumbleState {
+                weak: 0x40,
+                strong: 0xC0,
+                led: [7, 8, 9],
+                flags: 0x02,
+            })
+        );
+        let mut none_valid = out;
+        none_valid[1] = 0;
+        none_valid[4..9].fill(0xFF);
+        assert_eq!(
+            decode_ds4_rumble_with_previous(&none_valid, previous),
+            Some(RumbleState {
+                flags: 0,
+                ..previous
+            })
+        );
         assert_eq!(decode_ds4_rumble(&out[..8]), None);
         out[0] = 0x11;
         assert_eq!(decode_ds4_rumble(&out), None);
@@ -3619,6 +3904,72 @@ mod tests {
         };
         assert_eq!(*changes.borrow_and_update(), expected);
         assert_eq!(handle.state(), expected);
+    }
+
+    #[test]
+    fn ds4_set_report_preserves_masked_fields_and_stalls_malformed_payloads() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Gamepad);
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+        let shared = rt.rumble.as_ref().unwrap();
+        let mut report = [0u8; 32];
+        report[0] = 0x05;
+        report[1] = 0x03;
+        report[4] = 0x40;
+        report[5] = 0xC0;
+        report[6..9].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            control(&mut session, 1, 0x21, 0x09, 0x0205, 0, 32, &report, now).0,
+            STATUS_SUCCESS
+        );
+
+        report[1] = 0x01;
+        report[4] = 0x22;
+        report[5] = 0x11;
+        report[6..9].copy_from_slice(&[9, 9, 9]);
+        assert_eq!(
+            control(&mut session, 2, 0x21, 0x09, 0x0205, 0, 32, &report, now).0,
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            *shared.tx.borrow(),
+            RumbleState {
+                weak: 0x22,
+                strong: 0x11,
+                led: [1, 2, 3],
+                flags: 0x01,
+            }
+        );
+
+        report[1] = 0x02;
+        report[4] = 0xFF;
+        report[5] = 0xFF;
+        report[6..9].copy_from_slice(&[7, 8, 9]);
+        assert_eq!(
+            control(&mut session, 3, 0x21, 0x09, 0x0205, 0, 32, &report, now).0,
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            *shared.tx.borrow(),
+            RumbleState {
+                weak: 0x22,
+                strong: 0x11,
+                led: [7, 8, 9],
+                flags: 0x02,
+            }
+        );
+
+        assert_eq!(
+            control(&mut session, 4, 0x21, 0x09, 0x0205, 0, 8, &report[..8], now,).0,
+            STATUS_STALL
+        );
+        report[0] = 0x11;
+        assert_eq!(
+            control(&mut session, 5, 0x21, 0x09, 0x0205, 0, 32, &report, now).0,
+            STATUS_STALL
+        );
+        assert_eq!(shared.tx.borrow().led, [7, 8, 9]);
     }
 
     #[tokio::test]
@@ -3829,7 +4180,9 @@ mod tests {
             hits
         };
         // VS_FORMAT_MJPEG (0x06; no VC extension unit shares the subtype).
-        assert_eq!(find(0x06).len(), 1);
+        let formats = find(0x06);
+        assert_eq!(formats.len(), 1);
+        assert_eq!(c[formats[0] + 5], 0, "MJPEG frames are variable sized");
         let frames = find(0x07);
         assert_eq!(frames.len(), 2);
         assert_eq!(le16(c, frames[0] + 5), 640);
@@ -3926,9 +4279,214 @@ mod tests {
         assert_eq!(pkts.len(), 1);
         assert_eq!((pkts[0].1, pkts[0].2[1]), (103, STATUS_CANCELLED));
 
-        // CLEAR_FEATURE(ENDPOINT_HALT) stops the stream.
+        // CLEAR_FEATURE(ENDPOINT_HALT) resets transfer state, not the committed stream.
         assert_eq!(control(&mut s, 9, 0x02, 0x01, 0, 0x81, 0, &[], t0).0, 0);
+        assert!(cam.is_streaming());
+        let uvc = s.uvc.as_ref().unwrap();
+        assert!(uvc.streaming);
+        assert!(!uvc.fid);
+        assert!(uvc.chunks.is_empty());
+        assert_eq!(uvc.offset, 0);
+    }
+
+    #[test]
+    fn uvc_error_control_and_strict_set_cur_report_failures() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Webcam);
+        let cam = UsbRedirWebcamHandle {
+            shared: Arc::clone(rt.webcam.as_ref().unwrap()),
+        };
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+
+        let (_, error) = control(&mut session, 1, 0xA1, 0x81, 0x0200, 0, 1, &[], now);
+        assert_eq!(error, [UVC_REQUEST_ERROR_NONE]);
+        let (_, info) = control(&mut session, 2, 0xA1, 0x86, 0x0200, 0, 1, &[], now);
+        assert_eq!(info, [0x01]);
+
+        let probe = UvcProbe::for_frame(1).encode();
+        assert_eq!(
+            control(
+                &mut session,
+                3,
+                0x21,
+                0x01,
+                0x0100,
+                1,
+                25,
+                &probe[..25],
+                now,
+            )
+            .0,
+            STATUS_STALL
+        );
+        let (_, error) = control(&mut session, 4, 0xA1, 0x81, 0x0200, 0, 1, &[], now);
+        assert_eq!(error, [UVC_REQUEST_ERROR_INVALID_REQUEST]);
+
+        let mut oversized = probe.to_vec();
+        oversized.push(0);
+        assert_eq!(
+            control(&mut session, 5, 0x21, 0x01, 0x0100, 1, 27, &oversized, now).0,
+            STATUS_STALL
+        );
+        for (id, format_index, frame_index) in [(6, 0, 1), (7, 1, 0), (8, 1, 3)] {
+            let mut invalid = UvcProbe::for_frame(1);
+            invalid.format_index = format_index;
+            invalid.frame_index = frame_index;
+            assert_eq!(
+                control(
+                    &mut session,
+                    id,
+                    0x21,
+                    0x01,
+                    0x0200,
+                    1,
+                    26,
+                    &invalid.encode(),
+                    now,
+                )
+                .0,
+                STATUS_STALL
+            );
+            let (_, error) = control(&mut session, 20 + id, 0xA1, 0x81, 0x0200, 0, 1, &[], now);
+            assert_eq!(error, [UVC_REQUEST_ERROR_OUT_OF_RANGE]);
+            assert!(!cam.is_streaming());
+        }
+
+        assert_eq!(
+            control(&mut session, 30, 0x21, 0x01, 0x0200, 1, 26, &probe, now).0,
+            STATUS_SUCCESS
+        );
+        assert!(cam.is_streaming());
+        let (_, error) = control(&mut session, 31, 0xA1, 0x81, 0x0200, 0, 1, &[], now);
+        assert_eq!(error, [UVC_REQUEST_ERROR_NONE]);
+    }
+
+    #[test]
+    fn pending_bulk_queue_is_bounded_and_overflow_stalls() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Webcam);
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+        let len = 512u32.to_le_bytes();
+        let request = [0x81, 0, len[0], len[1], 0, 0, 0, 0, len[2], len[3]];
+        for id in 0..MAX_PENDING_BULK as u64 {
+            session
+                .handle_packet(PKT_BULK_PACKET, id, &request, now)
+                .unwrap();
+        }
+        assert_eq!(session.pending_bulk.len(), MAX_PENDING_BULK);
+        assert!(session.wire.buf.is_empty());
+        session
+            .handle_packet(PKT_BULK_PACKET, MAX_PENDING_BULK as u64, &request, now)
+            .unwrap();
+        assert_eq!(session.pending_bulk.len(), MAX_PENDING_BULK);
+        let packets = parse_all(&std::mem::take(&mut session.wire.buf), true);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].1, MAX_PENDING_BULK as u64);
+        assert_eq!(packets[0].2[1], STATUS_STALL);
+    }
+
+    #[test]
+    fn control_and_packet_alt_settings_share_stream_state() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Webcam);
+        let cam = UsbRedirWebcamHandle {
+            shared: Arc::clone(rt.webcam.as_ref().unwrap()),
+        };
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+        let commit = UvcProbe::for_frame(1).encode();
+        assert_eq!(
+            control(&mut session, 1, 0x21, 0x01, 0x0200, 1, 26, &commit, now).0,
+            STATUS_SUCCESS
+        );
+        assert!(cam.is_streaming());
+        assert_eq!(
+            control(&mut session, 2, 0x01, 0x0B, 0, 1, 0, &[], now).0,
+            STATUS_SUCCESS
+        );
         assert!(!cam.is_streaming());
+        assert_eq!(session.alt[1], 0);
+
+        assert_eq!(
+            control(&mut session, 3, 0x21, 0x01, 0x0200, 1, 26, &commit, now).0,
+            STATUS_SUCCESS
+        );
+        assert!(cam.is_streaming());
+        session
+            .handle_packet(PKT_SET_ALT_SETTING, 4, &[1, 0], now)
+            .unwrap();
+        let packets = parse_all(&std::mem::take(&mut session.wire.buf), true);
+        assert_eq!(packets[0].2, [STATUS_SUCCESS, 1, 0]);
+        assert!(!cam.is_streaming());
+        let (_, alt) = control(&mut session, 5, 0x81, 0x0A, 0, 1, 1, &[], now);
+        assert_eq!(alt, [0]);
+
+        assert_eq!(
+            control(&mut session, 6, 0x01, 0x0B, 1, 1, 0, &[], now).0,
+            STATUS_STALL
+        );
+        session
+            .handle_packet(PKT_SET_ALT_SETTING, 7, &[1, 1], now)
+            .unwrap();
+        let packets = parse_all(&std::mem::take(&mut session.wire.buf), true);
+        assert_eq!(packets[0].2, [STATUS_STALL, 1, 0xFF]);
+    }
+
+    #[test]
+    fn uvc_timestamps_use_100ns_pts_and_125us_sof_units() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Webcam);
+        let t0 = Instant::now();
+        let mut session = Session::new(&rt, t0);
+        let uvc = session.uvc.as_mut().unwrap();
+        uvc.last_frame = Some(Arc::new(vec![0x42; 128]));
+        uvc.load_next_frame(t0 + Duration::from_micros(1_250_000));
+        let packet = uvc.chunks.front().unwrap();
+        assert_eq!(le32(packet, 2), 12_500_000);
+        assert_eq!(le32(packet, 6), 60_000_000);
+        assert_eq!(le16(packet, 10), 1_808);
+    }
+
+    #[test]
+    fn jpeg_dimensions_parse_and_commit_mismatches_are_rejected() {
+        for marker in [0xC0, 0xC1, 0xC2] {
+            let mut jpeg = placeholder_mjpeg(640, 480);
+            let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+            jpeg[sof + 1] = marker;
+            assert_eq!(parse_jpeg_dimensions(&jpeg), Some((640, 480)));
+        }
+        assert_eq!(parse_jpeg_dimensions(&mjpeg_test_frame(64, 0x42)), None);
+        let mut truncated = placeholder_mjpeg(640, 480);
+        let sof = truncated
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .unwrap();
+        truncated.truncate(sof + 4);
+        assert_eq!(parse_jpeg_dimensions(&truncated), None);
+
+        let (rt, _rx) = rt_for(UsbRedirDevice::Webcam);
+        let cam = UsbRedirWebcamHandle {
+            shared: Arc::clone(rt.webcam.as_ref().unwrap()),
+        };
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+        let commit = UvcProbe::for_frame(1).encode();
+        assert_eq!(
+            control(&mut session, 1, 0x21, 0x01, 0x0200, 1, 26, &commit, now).0,
+            STATUS_SUCCESS
+        );
+        cam.push_mjpeg_frame(placeholder_mjpeg(1280, 720));
+        assert!(cam.shared.tx.borrow().is_none());
+        cam.push_mjpeg_frame(placeholder_mjpeg(640, 480));
+        assert_eq!(
+            parse_jpeg_dimensions(cam.shared.tx.borrow().as_ref().unwrap()),
+            Some((640, 480))
+        );
+        let synthetic = mjpeg_test_frame(64, 0x42);
+        cam.push_mjpeg_frame(synthetic.clone());
+        assert_eq!(cam.shared.tx.borrow().as_deref(), Some(&synthetic));
     }
 
     #[test]

@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -901,6 +902,7 @@ pub fn is_scanout_event(ev: &DisplayEvent) -> bool {
 enum CachedScanout {
     Map {
         fd: OwnedFd,
+        backing_id: (u64, u64),
         offset: u32,
         width: u32,
         height: u32,
@@ -956,6 +958,7 @@ impl FrameReplayCache {
         match ev {
             DisplayEvent::ScanoutMap {
                 fd,
+                backing_id,
                 offset,
                 width,
                 height,
@@ -965,6 +968,7 @@ impl FrameReplayCache {
             } => {
                 self.scanout = fd.try_clone().ok().map(|fd| CachedScanout::Map {
                     fd,
+                    backing_id: *backing_id,
                     offset: *offset,
                     width: *width,
                     height: *height,
@@ -1045,6 +1049,7 @@ impl FrameReplayCache {
         match ev {
             DisplayEvent::ScanoutMap {
                 fd,
+                backing_id,
                 offset,
                 width,
                 height,
@@ -1054,6 +1059,7 @@ impl FrameReplayCache {
             } => {
                 self.scanout = Some(CachedScanout::Map {
                     fd,
+                    backing_id,
                     offset,
                     width,
                     height,
@@ -1109,6 +1115,7 @@ impl FrameReplayCache {
         Some(match self.scanout.as_ref()? {
             CachedScanout::Map {
                 fd,
+                backing_id,
                 offset,
                 width,
                 height,
@@ -1117,6 +1124,7 @@ impl FrameReplayCache {
             } => DisplayEvent::ScanoutMap {
                 console_idx,
                 fd: fd.try_clone().ok()?,
+                backing_id: *backing_id,
                 offset: *offset,
                 width: *width,
                 height: *height,
@@ -1488,6 +1496,54 @@ pub async fn run_dbus_display_loop(
     }
 }
 
+const SECONDARY_CONSOLE_RETRY_MAX: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+struct SecondaryConsoleRecovery {
+    next_delay: Duration,
+}
+
+impl Default for SecondaryConsoleRecovery {
+    fn default() -> Self {
+        Self {
+            next_delay: Duration::from_secs(1),
+        }
+    }
+}
+
+impl SecondaryConsoleRecovery {
+    fn connected(&mut self) {
+        self.next_delay = Duration::from_secs(1);
+    }
+
+    fn disconnected(&mut self) -> Duration {
+        let delay = self.next_delay;
+        self.next_delay = (self.next_delay * 2).min(SECONDARY_CONSOLE_RETRY_MAX);
+        delay
+    }
+}
+
+async fn disable_secondary_console(display_tx: &mpsc::Sender<DisplayEvent>) -> Result<(), String> {
+    display_tx
+        .send(DisplayEvent::Disable { console_idx: 1 })
+        .await
+        .map_err(|_| "display consumer closed during Console_1 disable".to_string())
+}
+
+fn spawn_secondary_console_registration(
+    client: Arc<Mutex<DBusWriter>>,
+    keyring_dir: String,
+    bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> oneshot::Receiver<Option<DBusConn>> {
+    let (tx, rx) = oneshot::channel();
+    bg_tasks.retain(|task| !task.is_finished());
+    bg_tasks.push(tokio::spawn(async move {
+        let conn = register_secondary_console_async(client, keyring_dir).await;
+        let _ = tx.send(conn);
+    }));
+    rx
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_dbus_session(
     cfg: &Config,
@@ -1599,18 +1655,15 @@ async fn run_dbus_session(
     };
     let mut bg_tasks = Vec::new();
     let mut listener_1: Option<DBusConn> = None;
-    let mut listener_1_rx: Option<oneshot::Receiver<Option<DBusConn>>> = if has_console_1 {
-        let (tx, rx) = oneshot::channel();
-        let client_l1 = Arc::clone(&client);
-        let keyring_l1 = cfg.dbus_keyring_dir.clone();
-        bg_tasks.push(tokio::spawn(async move {
-            let conn = register_secondary_console_async(client_l1, keyring_l1).await;
-            let _ = tx.send(conn);
-        }));
-        Some(rx)
-    } else {
-        None
-    };
+    let mut listener_1_rx = has_console_1.then(|| {
+        spawn_secondary_console_registration(
+            Arc::clone(&client),
+            cfg.dbus_keyring_dir.clone(),
+            &mut bg_tasks,
+        )
+    });
+    let mut listener_1_retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    let mut secondary_recovery = SecondaryConsoleRecovery::default();
     if let Some(q) = audio_queue
         && matches!(
             cfg.qemu_audio_mode,
@@ -1778,8 +1831,26 @@ async fn run_dbus_session(
             }, if listener_1_rx.is_some() => {
                 listener_1_rx = None;
                 if let Some(conn) = l1_ready {
+                    secondary_recovery.connected();
                     listener_1 = Some(conn);
+                } else {
+                    let delay = secondary_recovery.disconnected();
+                    warn!(retry_in_ms = delay.as_millis(), "secondary Console_1 registration failed; retrying");
+                    listener_1_retry = Some(Box::pin(sleep(delay)));
                 }
+            }
+            _ = async {
+                match listener_1_retry.as_mut() {
+                    Some(retry) => retry.await,
+                    None => std::future::pending().await,
+                }
+            }, if listener_1_retry.is_some() => {
+                listener_1_retry = None;
+                listener_1_rx = Some(spawn_secondary_console_registration(
+                    Arc::clone(&client),
+                    cfg.dbus_keyring_dir.clone(),
+                    &mut bg_tasks,
+                ));
             }
             msg1_res = async {
                 match listener_1.as_mut() {
@@ -1787,30 +1858,31 @@ async fn run_dbus_session(
                     None => std::future::pending().await,
                 }
             }, if listener_1.is_some() => {
-                match msg1_res {
-                    Ok(msg) => {
-                        if let Some(ref mut l1) = listener_1
-                            && let Err(err) = dispatch_listener_msg_arbitrated(
-                                cfg,
-                                1,
-                                l1,
-                                msg,
-                                display_tx,
-                                &guest_w1,
-                                &guest_h1,
-                                &gate,
-                                arbiters.as_mut().map(|a| &mut a[1]),
-                            )
-                            .await
-                        {
-                            warn!(err = %err, "secondary Console_1 listener ended; primary continues");
-                            listener_1 = None;
-                        }
+                let outcome = match msg1_res {
+                    Ok(msg) => match listener_1.as_mut() {
+                        Some(l1) => dispatch_listener_msg_arbitrated(
+                            cfg,
+                            1,
+                            l1,
+                            msg,
+                            display_tx,
+                            &guest_w1,
+                            &guest_h1,
+                            &gate,
+                            arbiters.as_mut().map(|a| &mut a[1]),
+                        ).await,
+                        None => Ok(()),
+                    },
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = outcome {
+                    listener_1 = None;
+                    if let Err(disable_err) = disable_secondary_console(display_tx).await {
+                        break Err(disable_err);
                     }
-                    Err(err) => {
-                        warn!(err = %err, "secondary Console_1 listener disconnected; primary continues");
-                        listener_1 = None;
-                    }
+                    let delay = secondary_recovery.disconnected();
+                    warn!(err = %err, retry_in_ms = delay.as_millis(), "secondary Console_1 listener disconnected; primary continues");
+                    listener_1_retry = Some(Box::pin(sleep(delay)));
                 }
             }
             input_outcome = &mut input_err_rx => {
@@ -1972,7 +2044,7 @@ async fn register_secondary_console_async(
             Some(conn)
         }
         Err(err) => {
-            warn!(err = %err, "Console_1 listener D-Bus auth failed — continuing single-console");
+            warn!(err = %err, "Console_1 listener D-Bus auth failed");
             None
         }
     }
@@ -2327,13 +2399,12 @@ pub fn parse_and_validate_scanout_map(
         ));
     }
 
-    let st = rustix::fs::fstat(&msg.fds[handle_idx])
+    let file = std::fs::File::from(msg.fds.swap_remove(handle_idx));
+    let st = file
+        .metadata()
         .map_err(|e| format!("fstat scanout map fd: {e}"))?;
-    if st.st_size <= 0 {
-        return Err(format!(
-            "empty scanout map backing file (size={})",
-            st.st_size
-        ));
+    if st.len() == 0 {
+        return Err("empty scanout map backing file (size=0)".to_string());
     }
 
     let surface_bytes = u64::from(height)
@@ -2342,17 +2413,17 @@ pub fn parse_and_validate_scanout_map(
     let end = u64::from(offset)
         .checked_add(surface_bytes)
         .ok_or_else(|| "scanout map offset+size overflow".to_string())?;
-    let file_size = st.st_size as u64;
+    let file_size = st.len();
     if end > file_size || end > i32::MAX as u64 {
         return Err(format!(
             "scanout map bounds overflow: offset={offset} surface={surface_bytes} file={file_size}"
         ));
     }
 
-    let fd = msg.fds.swap_remove(handle_idx);
     Ok(DisplayEvent::ScanoutMap {
         console_idx,
-        fd,
+        fd: file.into(),
+        backing_id: (st.dev(), st.ino()),
         offset,
         width,
         height,
@@ -2659,6 +2730,7 @@ mod tests {
         match ev {
             DisplayEvent::ScanoutMap {
                 console_idx,
+                backing_id,
                 offset,
                 width,
                 height,
@@ -2671,6 +2743,8 @@ mod tests {
                     (console_idx, offset, width, height, stride, pixman_format),
                     (0, 64, 16, 16, 64, PIXMAN_X8R8G8B8)
                 );
+                let metadata = f.metadata().unwrap();
+                assert_eq!(backing_id, (metadata.dev(), metadata.ino()));
                 assert_eq!(damage, None);
             }
             other => panic!("expected ScanoutMap, got {other:?}"),
@@ -3589,6 +3663,7 @@ mod tests {
         cache.observe(&DisplayEvent::ScanoutMap {
             console_idx: 0,
             fd: fd.into(),
+            backing_id: (0, 0),
             offset: 4096,
             width: 64,
             height: 32,
@@ -3655,5 +3730,26 @@ mod tests {
 
         drop(ff_tx);
         fwd.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn secondary_console_disconnect_disables_and_bounds_retry_backoff() {
+        let (display_tx, mut display_rx) = mpsc::channel(1);
+        disable_secondary_console(&display_tx).await.unwrap();
+        assert!(matches!(
+            display_rx.recv().await,
+            Some(DisplayEvent::Disable { console_idx: 1 })
+        ));
+
+        let mut recovery = SecondaryConsoleRecovery::default();
+        for expected in [1, 2, 4, 8, 10, 10] {
+            assert_eq!(
+                recovery.disconnected(),
+                Duration::from_secs(expected),
+                "retry delay"
+            );
+        }
+        recovery.connected();
+        assert_eq!(recovery.disconnected(), Duration::from_secs(1));
     }
 }

@@ -63,7 +63,7 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
 `selkies-qemu` solves this as a **clean, out-of-process Rust companion sidecar (Model C)**:
 
 - Keeps core Selkies untouched and uncoupled from virtualization — consumes the unmodified, SHA-256-verified **Selkies 2.3.0** release tarball directly (keeping all upstream patched `x264`/`x265`/`libvpx`/`SVT-AV1` codecs and <90 s Docker builds).
-- Ships as a lean ~2.5 MiB pure-Rust binary (`Apache-2.0`, zero C-FFI, compiles on Linux & macOS without `libwayland-dev`) paired with `debian:trixie-slim` — clean **Apache-2.0 / MPL-2.0** license boundary with no GPL linking into `selkies-qemu` and zero Python runtime.
+- Ships as a lean ~2.5 MiB pure-Rust binary (`Apache-2.0`, zero C-FFI, compiles on Linux & macOS without `libwayland-dev`) paired with `debian:trixie-slim` — clean **Apache-2.0 / MPL-2.0** license boundary with no copyleft-licensed code linked into `selkies-qemu` and zero Python runtime.
 - Speaks QEMU's `org.qemu.Display1` D-Bus protocol (custom Tokio wire codec with `DBUS_COOKIE_SHA1`, `SCM_RIGHTS`, `Unix.Map` `ScanoutMap`/`UpdateMap`, `ScanoutDMABUF2`, `CursorDefine`, `UIInfo.Apply`, `org.qemu.Display1.Audio`), QMP, and Wayland (`wayland-client` pure-Rust backend) directly.
 
 ---
@@ -124,6 +124,28 @@ Replace noVNC on a Windows QEMU container (`dockurr/windows`) with 60 fps Selkie
    ```
 
 3. Wait for Windows to boot and open `http://127.0.0.1:8080`. Neither port `8006` (noVNC) nor port `3389` (RDP) needs to be exposed on the host.
+
+### WebRTC Deployment (`SELKIES_MODE=webrtc`)
+
+WebRTC uses `SELKIES_PORT` (default `8080/tcp`) for the web interface and signaling, plus UDP for media. Expose a bounded media range and forward the same ports without remapping; size the range for the expected concurrent sessions. For example, `SELKIES_WEBRTC_PORT_RANGE=50000-50063` requires `50000-50063:50000-50063/udp` in Compose. A single shared port can instead use `SELKIES_WEBRTC_UDP_MUX_PORT`; a configured mux port takes precedence over the range.
+
+- **Public IP / ICE candidates:** On static 1:1 NAT, set `SELKIES_WEBRTC_PUBLIC_IP` to the externally reachable IPv4 and/or IPv6 address (comma- or space-separated). This replaces the private address in host ICE candidates while leaving STUN-reflexive and TURN-relayed candidates intact. Older GStreamer-based deployments call this mapping `SELKIES_NAT_1TO1_IPS`; the bundled Selkies 2.3.0 uses `SELKIES_WEBRTC_PUBLIC_IP`, so set the latter for this image. Leave both unset when no static NAT mapping exists.
+- **STUN:** Optionally override `SELKIES_STUN_HOST` and `SELKIES_STUN_PORT` when the default STUN service is unsuitable or unreachable.
+- **TURN:** Set `SELKIES_TURN_HOST` and `SELKIES_TURN_PORT`, then authenticate with `SELKIES_TURN_USERNAME` + `SELKIES_TURN_PASSWORD`, or with `SELKIES_TURN_SHARED_SECRET` for time-limited credentials. Supply credentials through your deployment secret store, not committed Compose files. Open the TURN listener and its separately configured relay range on the TURN server; those relay ports are distinct from the sidecar's WebRTC range.
+
+Example with the reserved documentation address `203.0.113.10` (replace it with your public address):
+
+```yaml
+environment:
+  SELKIES_MODE: webrtc
+  SELKIES_WEBRTC_PORT_RANGE: "50000-50063"
+  SELKIES_WEBRTC_PUBLIC_IP: "203.0.113.10"
+  SELKIES_TURN_HOST: turn.example.com
+  SELKIES_TURN_PORT: "3478"
+ports:
+  - "8080:8080/tcp"
+  - "50000-50063:50000-50063/udp"
+```
 
 ---
 
@@ -340,9 +362,9 @@ Component license boundaries in the container image:
 | `selkies-qemu` (Rust binary & harness scripts) | **Apache-2.0** | Original code in this repository; runs as a separate process |
 | [`selkies`](https://github.com/selkies-project/selkies) 2.3.0, `pixelflux`, `pcmflux` | **MPL-2.0** (+ upstream bundle codecs) | Official SHA-256-verified release bundle invoked out-of-process |
 | [`FreeRDP`](https://github.com/FreeRDP/FreeRDP) 3.x (`freerdp3-x11`, `freerdp3-wayland`) | **Apache-2.0** | Installed from Debian `trixie` packages |
-| QEMU (`org.qemu.Display1` D-Bus / QMP) | Out-of-process IPC | Communicates strictly over Unix sockets; no QEMU source or GPL code is linked or bundled |
+| QEMU (`org.qemu.Display1` D-Bus / QMP) | Out-of-process IPC | Communicates strictly over Unix sockets; no QEMU source is linked or bundled |
 
-Official Rust and Debian base images are used exclusively — no GPL-3.0 desktop base images and no Python runtime are included.
+Official Rust and Debian base images are used exclusively — no reciprocal-license desktop base images and no Python runtime are included.
 
 ---
 

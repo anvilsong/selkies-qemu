@@ -260,10 +260,79 @@ impl InlineShmBuffer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScanoutBufferKey {
+    offset: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: wl_shm::Format,
+}
+
+struct CachedScanoutBuffer {
+    key: ScanoutBufferKey,
+    buffer: WlBuffer,
+}
+
+struct ScanoutMapPool {
+    _fd: OwnedFd,
+    backing_id: (u64, u64),
+    pool: WlShmPool,
+    pool_size: i32,
+    buffers: Vec<CachedScanoutBuffer>,
+    #[cfg(test)]
+    buffers_created: usize,
+}
+
+impl ScanoutMapPool {
+    fn buffer_for(
+        &mut self,
+        key: ScanoutBufferKey,
+        pool_size: i32,
+        qh: &QueueHandle<WaylandState>,
+    ) -> WlBuffer {
+        if let Some(cached) = self.buffers.iter().find(|cached| cached.key == key) {
+            return cached.buffer.clone();
+        }
+        if pool_size > self.pool_size {
+            self.pool.resize(pool_size);
+            self.pool_size = pool_size;
+        }
+        if self.buffers.len() == 2 {
+            for cached in self.buffers.drain(..) {
+                cached.buffer.destroy();
+            }
+        }
+        let buffer = self.pool.create_buffer(
+            key.offset,
+            key.width,
+            key.height,
+            key.stride,
+            key.format,
+            qh,
+            (),
+        );
+        self.buffers.push(CachedScanoutBuffer {
+            key,
+            buffer: buffer.clone(),
+        });
+        #[cfg(test)]
+        {
+            self.buffers_created += 1;
+        }
+        buffer
+    }
+
+    fn destroy(self) {
+        for cached in self.buffers {
+            cached.buffer.destroy();
+        }
+        self.pool.destroy();
+    }
+}
+
 enum ActiveBuffer {
     ScanoutMap {
-        _fd: OwnedFd,
-        pool: WlShmPool,
         buffer: WlBuffer,
         width: u32,
         height: u32,
@@ -296,10 +365,7 @@ impl ActiveBuffer {
 
     fn destroy(self) {
         match self {
-            Self::ScanoutMap { pool, buffer, .. } => {
-                buffer.destroy();
-                pool.destroy();
-            }
+            Self::ScanoutMap { .. } => {}
             Self::Inline(buf) => buf.destroy(),
             Self::Dmabuf { buffer, .. } => buffer.destroy(),
         }
@@ -388,6 +454,9 @@ pub(crate) struct WaylandState {
     pub(crate) secondary: Option<DisplaySurface>,
     secondary_output_name: Option<u32>,
     pending_secondary_buffer: Option<ActiveBuffer>,
+    scanout_pools: [Option<ScanoutMapPool>; 2],
+    #[cfg(test)]
+    scanout_pools_created: usize,
     deferred_damage: [Vec<(i32, i32, i32, i32)>; 2],
 
     // Initial dimensions, resize & multi-monitor toggles.
@@ -448,6 +517,9 @@ impl WaylandState {
             secondary: None,
             secondary_output_name: None,
             pending_secondary_buffer: None,
+            scanout_pools: [None, None],
+            #[cfg(test)]
+            scanout_pools_created: 0,
             deferred_damage: [Vec::new(), Vec::new()],
             initial_width,
             initial_height,
@@ -670,6 +742,7 @@ impl WaylandState {
                 "wayland secondary output toplevel destroyed (Console_1)"
             );
         }
+        self.destroy_scanout_pool(1);
         self.secondary_output_name = None;
         if self.focused_pointer_console == 1 {
             self.focused_pointer_console = 0;
@@ -845,6 +918,7 @@ impl WaylandState {
             DisplayEvent::ScanoutMap {
                 console_idx,
                 fd,
+                backing_id,
                 offset,
                 width,
                 height,
@@ -867,6 +941,7 @@ impl WaylandState {
                 self.handle_scanout_map(
                     console_idx,
                     fd,
+                    backing_id,
                     offset,
                     width,
                     height,
@@ -983,9 +1058,7 @@ impl WaylandState {
                     if let Some(old) = self.pending_secondary_buffer.take() {
                         old.destroy();
                     }
-                    return;
-                }
-                if let Some(ds) = self.surface_mut(console_idx) {
+                } else if let Some(ds) = self.surface_mut(console_idx) {
                     if let Some(old) = ds.active_buffer.take() {
                         old.destroy();
                     }
@@ -994,6 +1067,7 @@ impl WaylandState {
                         ds.surface.commit();
                     }
                 }
+                self.destroy_scanout_pool(console_idx);
             }
         }
     }
@@ -1001,6 +1075,16 @@ impl WaylandState {
     fn clear_deferred_damage(&mut self, console_idx: u32) {
         if let Some(slot) = self.deferred_damage.get_mut(console_idx as usize) {
             slot.clear();
+        }
+    }
+
+    fn destroy_scanout_pool(&mut self, console_idx: u32) {
+        if let Some(cached) = usize::try_from(console_idx)
+            .ok()
+            .and_then(|slot| self.scanout_pools.get_mut(slot))
+            .and_then(Option::take)
+        {
+            cached.destroy();
         }
     }
 
@@ -1092,6 +1176,7 @@ impl WaylandState {
         &mut self,
         console_idx: u32,
         fd: OwnedFd,
+        backing_id: (u64, u64),
         offset: u32,
         width: u32,
         height: u32,
@@ -1130,26 +1215,70 @@ impl WaylandState {
             warn!(target: "wayland", console_idx, "ScanoutMap dimensions exceed i32::MAX");
             return;
         };
-        let Some(ref shm) = self.shm else {
+        let Some(shm) = self.shm.clone() else {
             return;
         };
 
-        let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
-        let buffer = pool.create_buffer(
-            offset_i32,
-            width_i32,
-            height_i32,
-            stride_i32,
-            wl_fmt,
-            qh,
-            (),
-        );
+        let Some(slot) = usize::try_from(console_idx)
+            .ok()
+            .filter(|&slot| slot < self.scanout_pools.len())
+        else {
+            return;
+        };
+        let key = ScanoutBufferKey {
+            offset: offset_i32,
+            width: width_i32,
+            height: height_i32,
+            stride: stride_i32,
+            format: wl_fmt,
+        };
 
+        if let Some(cached) = self.scanout_pools[slot]
+            .as_mut()
+            .filter(|cached| cached.backing_id == backing_id)
+        {
+            let buffer = cached.buffer_for(key, pool_size, qh);
+            self.install_buffer(
+                console_idx,
+                ActiveBuffer::ScanoutMap {
+                    buffer,
+                    width,
+                    height,
+                },
+                width,
+                height,
+                damage,
+            );
+            debug!(
+                target: "wayland",
+                console_idx,
+                width,
+                height,
+                stride,
+                offset,
+                "wayland scanout_map reused cached shm pool"
+            );
+            return;
+        }
+
+        let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
+        let mut cached = ScanoutMapPool {
+            _fd: fd,
+            backing_id,
+            pool,
+            pool_size,
+            buffers: Vec::with_capacity(2),
+            #[cfg(test)]
+            buffers_created: 0,
+        };
+        #[cfg(test)]
+        {
+            self.scanout_pools_created += 1;
+        }
+        let buffer = cached.buffer_for(key, pool_size, qh);
         self.install_buffer(
             console_idx,
             ActiveBuffer::ScanoutMap {
-                _fd: fd,
-                pool,
                 buffer,
                 width,
                 height,
@@ -1158,6 +1287,9 @@ impl WaylandState {
             height,
             damage,
         );
+        if let Some(old) = self.scanout_pools[slot].replace(cached) {
+            old.destroy();
+        }
 
         info!(
             target: "wayland",
@@ -1551,6 +1683,9 @@ impl Drop for WaylandState {
         }
         if let Some(old) = self.cursor_buffer.take() {
             old.destroy();
+        }
+        for cached in self.scanout_pools.iter_mut().flat_map(Option::take) {
+            cached.destroy();
         }
         for (_, src) in self.owned_sources.drain() {
             src.destroy();
@@ -2429,5 +2564,110 @@ mod tests {
         assert!(st.cursor_visible);
         st.handle_cursor_define(32, 32, 0, 0, &vec![0xFF; 32 * 32 * 4], &qh);
         assert_ne!(cursor_fd_and_ptr(&st), cur);
+    }
+
+    #[test]
+    fn scanout_map_reuses_one_pool_and_two_buffers_across_slot_flips() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (a, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let queue = conn.new_event_queue::<WaylandState>();
+        let qh = queue.handle();
+        let weak = conn.backend().downgrade();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut st = WaylandState::new(64, 32, false, false, false, tx, None);
+        st.shm = Some(WlShm::inert(weak.clone()));
+        st.primary = Some(DisplaySurface {
+            surface: WlSurface::inert(weak.clone()),
+            xdg_surface: XdgSurface::inert(weak.clone()),
+            xdg_toplevel: XdgToplevel::inert(weak.clone()),
+            fractional_scale: None,
+            configured: true,
+            surface_width: 64,
+            surface_height: 32,
+            pending_width: 64,
+            pending_height: 32,
+            scale_120: 120,
+            last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
+            needs_commit_on_configure: false,
+            active_buffer: None,
+        });
+
+        const HEADER: u32 = 4096;
+        const FRAME: u32 = 64 * 32 * 4;
+        let mapping = ShmMapping::new((HEADER + 2 * FRAME) as usize).unwrap();
+        let metadata = std::fs::File::from(mapping.fd.try_clone().unwrap())
+            .metadata()
+            .unwrap();
+        let backing_id = (metadata.dev(), metadata.ino());
+
+        for frame in 0..500u32 {
+            let offset = HEADER + (frame & 1) * FRAME;
+            st.handle_scanout_map(
+                0,
+                mapping.fd.try_clone().unwrap(),
+                backing_id,
+                offset,
+                64,
+                32,
+                256,
+                PIXMAN_X8R8G8B8,
+                Some((0, 0, 1, 1)),
+                &qh,
+            );
+            let cached = st.scanout_pools[0].as_ref().unwrap();
+            let expected_buffers = 2.min(frame as usize + 1);
+            assert_eq!(cached.buffers.len(), expected_buffers);
+            assert_eq!(cached.buffers_created, expected_buffers);
+            assert_eq!(st.scanout_pools_created, 1);
+            assert!(matches!(
+                st.primary.as_ref().unwrap().active_buffer.as_ref(),
+                Some(ActiveBuffer::ScanoutMap { .. })
+            ));
+        }
+        let cached = st.scanout_pools[0].as_ref().unwrap();
+        assert_eq!(cached.pool_size, (HEADER + 2 * FRAME) as i32);
+
+        st.handle_scanout_map(
+            0,
+            mapping.fd.try_clone().unwrap(),
+            backing_id,
+            HEADER,
+            64,
+            32,
+            256,
+            PIXMAN_X8R8G8B8,
+            None,
+            &qh,
+        );
+        let cached = st.scanout_pools[0].as_ref().unwrap();
+        assert_eq!(cached.buffers_created, 2);
+        assert_eq!(st.scanout_pools_created, 1);
+
+        let replacement = ShmMapping::new((HEADER + 2 * FRAME) as usize).unwrap();
+        let metadata = std::fs::File::from(replacement.fd.try_clone().unwrap())
+            .metadata()
+            .unwrap();
+        st.handle_scanout_map(
+            0,
+            replacement.fd.try_clone().unwrap(),
+            (metadata.dev(), metadata.ino()),
+            HEADER,
+            64,
+            32,
+            256,
+            PIXMAN_X8R8G8B8,
+            None,
+            &qh,
+        );
+        let cached = st.scanout_pools[0].as_ref().unwrap();
+        assert_eq!(st.scanout_pools_created, 2);
+        assert_eq!(cached.buffers_created, 1);
+        assert_eq!(cached.buffers.len(), 1);
+
+        st.handle_display_event_inner(DisplayEvent::Disable { console_idx: 0 }, &qh, false);
+        assert!(st.scanout_pools[0].is_none());
     }
 }

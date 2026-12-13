@@ -47,6 +47,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -89,6 +90,8 @@ const SHM_DEFAULT_IDLE_MULTIPLIER: u32 = 6;
 const SHM_EXPLICIT_IDLE_MULTIPLIER: u32 = 4;
 const SHM_DEFAULT_IDLE_MIN: Duration = Duration::from_millis(4);
 const SHM_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum time a valid shared-memory sequence may remain frozen before D-Bus reclaims capture.
+pub const SHM_STALE_SEQ_DEADLINE: Duration = Duration::from_millis(3500);
 /// Cadence while the shared-memory header is not (yet) valid.
 const SHM_NOT_READY_INTERVAL: Duration = Duration::from_millis(50);
 /// Interval between outgoing `Heartbeat` messages.
@@ -378,6 +381,8 @@ pub const SQFF_TILE_HEADER_LEN: usize = 20;
 pub const SQFF_FLAG_KEYFRAME: u8 = 0x01;
 /// `FrameLz4Tiles` tiles carry raw (uncompressed) BGRA instead of LZ4 blocks.
 pub const SQFF_FLAG_UNCOMPRESSED_TILES: u8 = 0x02;
+/// Heartbeat releases active capture immediately (for example on a secure desktop).
+pub const SQFF_FLAG_RELEASE: u8 = 0x80;
 
 /// `SQFF` message type (`msg_type` header byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1187,6 +1192,22 @@ fn mark_tcp_console_active(active_consoles: &mut [bool; 2], console_idx: u8) {
     }
 }
 
+fn handle_tcp_heartbeat(hdr: &SqffHeader, hooks: &FastFrameHooks, active_consoles: &mut [bool; 2]) {
+    let console_idx = u32::from(hdr.console_idx);
+    if hdr.flags & SQFF_FLAG_RELEASE != 0 {
+        hooks.release(console_idx);
+        if let Some(active) = active_consoles.get_mut(usize::from(hdr.console_idx)) {
+            *active = false;
+        }
+    } else if hdr.flags & SQFF_FLAG_KEYFRAME != 0
+        && active_consoles
+            .get(usize::from(hdr.console_idx))
+            .is_some_and(|active| *active)
+    {
+        hooks.keepalive(console_idx);
+    }
+}
+
 async fn read_loop<R: AsyncRead + Unpin>(
     mut r: R,
     sinks: ReaderSinks<'_>,
@@ -1271,8 +1292,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
             Some(SqffMsgType::Heartbeat) => {
                 check_cap("heartbeat", len, MAX_CONTROL_PAYLOAD)?;
                 skip_payload(&mut r, len).await?;
-                mark_tcp_console_active(active_consoles, hdr.console_idx);
-                hooks.keepalive(u32::from(hdr.console_idx));
+                handle_tcp_heartbeat(&hdr, hooks, active_consoles);
             }
             Some(SqffMsgType::AudioInPcm48k | SqffMsgType::ResizeCmd) => {
                 // Sidecar -> guest only; tolerate and ignore.
@@ -1583,8 +1603,10 @@ pub enum ShmPoll {
 pub struct ShmPoller {
     file: File,
     file_len: u64,
+    backing_id: (u64, u64),
     map: ShmHeaderMap,
     last_seq: Option<u32>,
+    last_seq_advance: Option<Instant>,
     last_key: Option<ScanKey>,
 }
 
@@ -1593,6 +1615,7 @@ impl fmt::Debug for ShmPoller {
         f.debug_struct("ShmPoller")
             .field("file_len", &self.file_len)
             .field("last_seq", &self.last_seq)
+            .field("last_seq_advance", &self.last_seq_advance)
             .field("last_key", &self.last_key)
             .finish_non_exhaustive()
     }
@@ -1611,7 +1634,9 @@ impl ShmPoller {
             }
             Err(e) => return Err(e.into()),
         };
-        let file_len = file.metadata()?.len();
+        let metadata = file.metadata()?;
+        let file_len = metadata.len();
+        let backing_id = (metadata.dev(), metadata.ino());
         if file_len < SQSH_HEADER_LEN as u64 {
             return Err(FastFrameError::Shm(format!(
                 "file is {file_len} bytes, smaller than the {SQSH_HEADER_LEN}-byte header page"
@@ -1621,8 +1646,10 @@ impl ShmPoller {
         Ok(Self {
             file,
             file_len,
+            backing_id,
             map,
             last_seq: None,
+            last_seq_advance: None,
             last_key: None,
         })
     }
@@ -1630,6 +1657,7 @@ impl ShmPoller {
     /// Forces the next valid frame to emit `ScanoutMap`.
     pub fn reset(&mut self) {
         self.last_seq = None;
+        self.last_seq_advance = None;
         self.last_key = None;
     }
 
@@ -1650,8 +1678,17 @@ impl ShmPoller {
         self.validate(&hdr).ok().map(|key| key.console_idx)
     }
 
+    fn is_seq_fresh_at(&self, now: Instant, deadline: Duration) -> bool {
+        self.last_seq_advance
+            .is_some_and(|advanced| now.saturating_duration_since(advanced) < deadline)
+    }
+
     /// Checks the header once and converts a new frame into a display event.
     pub fn poll(&mut self) -> Result<ShmPoll, FastFrameError> {
+        self.poll_at(Instant::now())
+    }
+
+    fn poll_at(&mut self, now: Instant) -> Result<ShmPoll, FastFrameError> {
         let seq = self.map.load(SQSH_OFF_SEQ, Ordering::Acquire);
         if self.last_seq == Some(seq) {
             return Ok(ShmPoll::Idle);
@@ -1670,6 +1707,7 @@ impl ShmPoller {
                 return Ok(ShmPoll::NotReady);
             }
         };
+        self.last_seq_advance = Some(now);
 
         if self.last_key != Some(key) {
             // Re-check the file length in case the backing file was resized.
@@ -1688,6 +1726,7 @@ impl ShmPoller {
             return Ok(ShmPoll::Event(DisplayEvent::ScanoutMap {
                 console_idx: key.console_idx,
                 fd,
+                backing_id: self.backing_id,
                 offset: key.offset,
                 width: key.width,
                 height: key.height,
@@ -1807,6 +1846,40 @@ fn release_shm_console(hooks: &FastFrameHooks, active: &mut Option<u32>) -> bool
     }
 }
 
+fn handle_shm_idle(
+    poller: &mut ShmPoller,
+    hooks: &FastFrameHooks,
+    active_console: &mut Option<u32>,
+    last_keepalive: &mut Option<Instant>,
+    now: Instant,
+    stale_deadline: Duration,
+) {
+    if let Some(console_idx) = poller.is_header_alive() {
+        if poller.is_seq_fresh_at(now, stale_deadline) {
+            pin_shm_console(hooks, active_console, console_idx);
+            if last_keepalive.is_none_or(|last: Instant| {
+                now.saturating_duration_since(last) >= SHM_KEEPALIVE_INTERVAL
+            }) {
+                hooks.keepalive(console_idx);
+                *last_keepalive = Some(now);
+            }
+        } else {
+            release_shm_console(hooks, active_console);
+        }
+    } else if release_shm_console(hooks, active_console) {
+        poller.reset();
+    }
+}
+
+fn handle_shm_not_ready(
+    poller: &mut ShmPoller,
+    hooks: &FastFrameHooks,
+    active_console: &mut Option<u32>,
+) {
+    release_shm_console(hooks, active_console);
+    poller.reset();
+}
+
 /// Polls the `SQSH` header of `shm_path` and emits zero-copy
 /// `ScanoutMap` / `UpdateMap` events until shutdown. Returns `Err` if the
 /// file cannot be opened/mapped or the display consumer goes away.
@@ -1866,27 +1939,22 @@ pub async fn run_ivshmem_poller_with_hooks(
                 shm_poll_delay(poll_interval, Duration::ZERO)
             }
             Ok(ShmPoll::Idle) => {
-                if let Some(console_idx) = poller.is_header_alive() {
-                    pin_shm_console(&hooks, &mut active_console, console_idx);
-                    if last_keepalive.is_none_or(|last: Instant| {
-                        now.saturating_duration_since(last) >= SHM_KEEPALIVE_INTERVAL
-                    }) {
-                        hooks.keepalive(console_idx);
-                        last_keepalive = Some(now);
-                    }
-                } else if release_shm_console(&hooks, &mut active_console) {
-                    poller.reset();
-                }
+                handle_shm_idle(
+                    &mut poller,
+                    &hooks,
+                    &mut active_console,
+                    &mut last_keepalive,
+                    now,
+                    SHM_STALE_SEQ_DEADLINE,
+                );
                 shm_poll_delay(poll_interval, now.saturating_duration_since(last_activity))
             }
             Ok(ShmPoll::NotReady) => {
-                release_shm_console(&hooks, &mut active_console);
-                poller.reset();
+                handle_shm_not_ready(&mut poller, &hooks, &mut active_console);
                 SHM_NOT_READY_INTERVAL
             }
             Err(e) => {
-                release_shm_console(&hooks, &mut active_console);
-                poller.reset();
+                handle_shm_not_ready(&mut poller, &hooks, &mut active_console);
                 warn!(target: "fastframe", err = %e, "SQSH poll failed");
                 SHM_NOT_READY_INTERVAL
             }
@@ -2637,7 +2705,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_heartbeat_invokes_keepalive_without_display_and_disconnect_releases() {
+    async fn tcp_heartbeat_flags_control_capture_ownership() {
         use crate::dbus::display::FastFrameActivity;
         use std::sync::atomic::AtomicU64;
 
@@ -2647,7 +2715,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let (display_tx, mut display_rx) = mpsc::channel(8);
-        let (keepalive_tx, mut keepalive_rx) = mpsc::channel(4);
+        let (keepalive_tx, mut keepalive_rx) = mpsc::channel(32);
         let (release_tx, mut release_rx) = mpsc::channel(4);
         let mut channels = FastFrameChannels::new(display_tx);
         let keepalive_activity = Arc::clone(&activity);
@@ -2667,6 +2735,12 @@ mod tests {
         let (sd_tx, sd_rx) = watch::channel(false);
         let server = tokio::spawn(run_tcp_listener(listener, channels, MAX_FRAME_BYTES, sd_rx));
         let mut client = TcpStream::connect(addr).await.expect("connect");
+
+        // Transport-only and inactive keyframe heartbeats never claim capture.
+        send_msg(&mut client, SqffHeader::new(SqffMsgType::Heartbeat), &[]).await;
+        let mut inactive = SqffHeader::new(SqffMsgType::Heartbeat);
+        inactive.flags = SQFF_FLAG_KEYFRAME;
+        send_msg(&mut client, inactive, &[]).await;
         let mut raw = SqffHeader::new(SqffMsgType::FrameRawBgra);
         raw.width = 2;
         raw.height = 1;
@@ -2676,23 +2750,39 @@ mod tests {
             timeout(display_rx.recv()).await,
             Some(DisplayEvent::ScanoutInline { .. })
         ));
+        assert!(keepalive_rx.try_recv().is_err());
 
         activity.mark_frame_at(0, t0);
         for elapsed_ms in [250, 500, 750, 1000, 1250, 1500, 1750, 2000, 2250] {
             clock.store(elapsed_ms, Ordering::Relaxed);
             send_msg(&mut client, SqffHeader::new(SqffMsgType::Heartbeat), &[]).await;
+            let mut active = SqffHeader::new(SqffMsgType::Heartbeat);
+            active.flags = SQFF_FLAG_KEYFRAME;
+            send_msg(&mut client, active, &[]).await;
             assert_eq!(timeout(keepalive_rx.recv()).await, Some(0));
+            assert!(
+                keepalive_rx.try_recv().is_err(),
+                "transport heartbeat kept capture alive"
+            );
             let now = t0 + Duration::from_millis(elapsed_ms);
             assert!(activity.is_fresh_at(0, now), "stale at {elapsed_ms} ms");
         }
         assert_eq!(activity.frame_count(0), 1);
         assert!(display_rx.try_recv().is_err());
 
-        drop(client);
+        let mut release = SqffHeader::new(SqffMsgType::Heartbeat);
+        release.flags = SQFF_FLAG_RELEASE;
+        send_msg(&mut client, release, &[]).await;
         assert_eq!(timeout(release_rx.recv()).await, Some(0));
         assert!(!activity.is_fresh_at(0, t0 + Duration::from_millis(2250)));
+
+        // Once released, keyframe heartbeats and EOF cannot re-acquire or double-release.
+        send_msg(&mut client, inactive, &[]).await;
+        drop(client);
         sd_tx.send(true).expect("shutdown");
         timeout(server).await.expect("join").expect("server ok");
+        assert!(keepalive_rx.try_recv().is_err());
+        assert!(release_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -2923,6 +3013,86 @@ mod tests {
     }
 
     #[test]
+    fn sqsh_seq_deadline_releases_once_and_advancing_seq_resumes_keepalive() {
+        let (w, h) = (8u32, 4u32);
+        let shm = TempShm::new(SQSH_HEADER_LEN as u64 + 2 * u64::from(w * h * 4));
+        let t0 = Instant::now();
+        let (keepalive_tx, keepalive_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hooks = FastFrameHooks {
+            on_keepalive: Some(Arc::new(move |console_idx| {
+                let _ = keepalive_tx.send(console_idx);
+            })),
+            on_release: Some(Arc::new(move |console_idx| {
+                let _ = release_tx.send(console_idx);
+            })),
+        };
+        let mut poller = ShmPoller::open(&shm.path).expect("open");
+        shm.write_header(&sqsh(1, 0, w, h));
+        assert!(matches!(poller.poll_at(t0), Ok(ShmPoll::Event(_))));
+        let mut active = Some(0);
+        let mut last_keepalive = Some(t0);
+
+        handle_shm_idle(
+            &mut poller,
+            &hooks,
+            &mut active,
+            &mut last_keepalive,
+            t0 + SHM_KEEPALIVE_INTERVAL,
+            SHM_STALE_SEQ_DEADLINE,
+        );
+        assert_eq!(keepalive_rx.try_recv(), Ok(0));
+
+        let frozen_at = t0 + SHM_STALE_SEQ_DEADLINE;
+        handle_shm_idle(
+            &mut poller,
+            &hooks,
+            &mut active,
+            &mut last_keepalive,
+            frozen_at,
+            SHM_STALE_SEQ_DEADLINE,
+        );
+        assert_eq!(release_rx.try_recv(), Ok(0));
+        assert_eq!(active, None);
+        handle_shm_idle(
+            &mut poller,
+            &hooks,
+            &mut active,
+            &mut last_keepalive,
+            frozen_at + Duration::from_secs(1),
+            SHM_STALE_SEQ_DEADLINE,
+        );
+        assert!(keepalive_rx.try_recv().is_err());
+        assert!(release_rx.try_recv().is_err());
+
+        let advanced_at = frozen_at + Duration::from_secs(2);
+        shm.write_header(&sqsh(2, 0, w, h));
+        assert!(matches!(poller.poll_at(advanced_at), Ok(ShmPoll::Event(_))));
+        pin_shm_console(&hooks, &mut active, 0);
+        last_keepalive = Some(advanced_at);
+        handle_shm_idle(
+            &mut poller,
+            &hooks,
+            &mut active,
+            &mut last_keepalive,
+            advanced_at + SHM_KEEPALIVE_INTERVAL,
+            SHM_STALE_SEQ_DEADLINE,
+        );
+        assert_eq!(keepalive_rx.try_recv(), Ok(0));
+
+        shm.write_header(&sqsh(0, 0, w, h));
+        assert!(matches!(
+            poller.poll_at(advanced_at + Duration::from_secs(1)),
+            Ok(ShmPoll::NotReady)
+        ));
+        handle_shm_not_ready(&mut poller, &hooks, &mut active);
+        assert_eq!(release_rx.try_recv(), Ok(0));
+        assert_eq!(active, None);
+        assert!(poller.last_seq_advance.is_none());
+        assert!(release_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn sqsh_500_double_buffered_frames_expose_active_pixels_and_damage() {
         let (w, h) = (2u32, 2u32);
         let slot_size = w * h * 4;
@@ -2951,6 +3121,7 @@ mod tests {
 
             let ShmPoll::Event(DisplayEvent::ScanoutMap {
                 fd,
+                backing_id,
                 offset: actual_offset,
                 width,
                 height,
@@ -2962,6 +3133,7 @@ mod tests {
                 panic!("expected ScanoutMap on slot flip at frame {frame}");
             };
             assert_eq!(actual_offset, offset);
+            assert_eq!(backing_id, poller.backing_id);
             assert_eq!((width, height, stride), (w, h, w * 4));
             let expected_damage =
                 (frame > 0).then_some((hdr.dirty_x as i32, hdr.dirty_y as i32, 1, 1));

@@ -322,6 +322,8 @@ pub struct MicRingBuffer {
 struct MicRingState {
     buf: VecDeque<u8>,
     frame_bytes: usize,
+    overrun: u64,
+    underrun: u64,
 }
 
 impl MicRingBuffer {
@@ -333,6 +335,8 @@ impl MicRingBuffer {
             inner: Mutex::new(MicRingState {
                 buf: VecDeque::with_capacity(aligned_cap),
                 frame_bytes: PCM_FRAME_BYTES,
+                overrun: 0,
+                underrun: 0,
             }),
             format_tx,
         })
@@ -370,6 +374,7 @@ impl MicRingBuffer {
         let fb = g.frame_bytes.max(1);
         let eff_cap = (self.cap / fb).max(1) * fb;
         if bytes.len() >= eff_cap {
+            g.overrun = g.overrun.saturating_add(1);
             g.buf.clear();
             let keep_from = bytes.len() - eff_cap;
             let aligned_from = keep_from + ((fb - (keep_from % fb)) % fb);
@@ -378,6 +383,7 @@ impl MicRingBuffer {
         }
         let overflow = (g.buf.len() + bytes.len()).saturating_sub(eff_cap);
         if overflow > 0 {
+            g.overrun = g.overrun.saturating_add(1);
             let drop_bytes = overflow.div_ceil(fb) * fb;
             let drop_bytes = drop_bytes.min(g.buf.len());
             g.buf.drain(..drop_bytes);
@@ -395,7 +401,19 @@ impl MicRingBuffer {
         let fb = g.frame_bytes.max(1);
         let raw_take = g.buf.len().min(max_bytes);
         let take = (raw_take / fb) * fb;
+        let wanted = (max_bytes / fb) * fb;
+        if take < wanted {
+            g.underrun = g.underrun.saturating_add(1);
+        }
         g.buf.drain(..take).collect()
+    }
+
+    pub fn overrun_count(&self) -> u64 {
+        self.inner.lock().unwrap().overrun
+    }
+
+    pub fn underrun_count(&self) -> u64 {
+        self.inner.lock().unwrap().underrun
     }
 
     pub fn clear(&self) {
@@ -408,6 +426,76 @@ impl MicRingBuffer {
 
     pub fn is_empty(&self) -> bool {
         self.inner.lock().unwrap().buf.is_empty()
+    }
+}
+
+pub const AUDIO_TELEMETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct AudioTelemetryState {
+    playback_dropped: u64,
+    mic_overrun: u64,
+    mic_underrun: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AudioTelemetryDelta {
+    playback_dropped: u64,
+    mic_overrun: u64,
+    mic_underrun: u64,
+}
+
+fn audio_telemetry_delta(
+    queue: Option<&PcmDropOldestQueue>,
+    ring: Option<&MicRingBuffer>,
+    previous: &mut AudioTelemetryState,
+) -> Option<AudioTelemetryDelta> {
+    let current = AudioTelemetryState {
+        playback_dropped: queue.map_or(0, PcmDropOldestQueue::dropped_count),
+        mic_overrun: ring.map_or(0, MicRingBuffer::overrun_count),
+        mic_underrun: ring.map_or(0, MicRingBuffer::underrun_count),
+    };
+    let delta = AudioTelemetryDelta {
+        playback_dropped: current
+            .playback_dropped
+            .saturating_sub(previous.playback_dropped),
+        mic_overrun: current.mic_overrun.saturating_sub(previous.mic_overrun),
+        mic_underrun: current.mic_underrun.saturating_sub(previous.mic_underrun),
+    };
+    *previous = current;
+    let dropped_delta = delta.playback_dropped.saturating_add(delta.mic_overrun);
+    (dropped_delta > 0 || delta.mic_underrun > 0).then_some(delta)
+}
+
+/// Reports production audio loss and drift at a bounded cadence, staying silent
+/// while playback and microphone counters remain clean.
+pub async fn run_audio_telemetry(
+    queue: Option<Arc<PcmDropOldestQueue>>,
+    ring: Option<Arc<MicRingBuffer>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut tick = tokio::time::interval(AUDIO_TELEMETRY_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    let mut previous = AudioTelemetryState::default();
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if let Some(delta) = audio_telemetry_delta(
+                    queue.as_deref(),
+                    ring.as_deref(),
+                    &mut previous,
+                ) {
+                    warn!(
+                        playback_dropped = delta.playback_dropped,
+                        mic_overruns = delta.mic_overrun,
+                        mic_underruns = delta.mic_underrun,
+                        "audio drop/drift detected"
+                    );
+                }
+            }
+            _ = shutdown.wait_for(|v| *v) => return,
+        }
     }
 }
 
@@ -1350,6 +1438,46 @@ mod tests {
             ]
         );
         assert!(ring.is_empty());
+        assert_eq!(ring.overrun_count(), 1);
+        assert_eq!(ring.underrun_count(), 2);
+    }
+
+    #[test]
+    fn audio_telemetry_reports_only_new_drop_or_underrun_deltas() {
+        let queue = PcmDropOldestQueue::new(1);
+        let ring = MicRingBuffer::new(4);
+        let mut previous = AudioTelemetryState::default();
+        assert_eq!(
+            audio_telemetry_delta(Some(&queue), Some(&ring), &mut previous),
+            None
+        );
+
+        queue.push(vec![1; 4]);
+        queue.push(vec![2; 4]);
+        ring.push(&[1; 8]);
+        assert_eq!(
+            audio_telemetry_delta(Some(&queue), Some(&ring), &mut previous),
+            Some(AudioTelemetryDelta {
+                playback_dropped: 1,
+                mic_overrun: 1,
+                mic_underrun: 0,
+            })
+        );
+        assert_eq!(
+            audio_telemetry_delta(Some(&queue), Some(&ring), &mut previous),
+            None
+        );
+
+        assert_eq!(ring.drain_up_to(4), vec![1; 4]);
+        assert_eq!(ring.drain_up_to(4), Vec::<u8>::new());
+        assert_eq!(
+            audio_telemetry_delta(Some(&queue), Some(&ring), &mut previous),
+            Some(AudioTelemetryDelta {
+                playback_dropped: 0,
+                mic_overrun: 0,
+                mic_underrun: 1,
+            })
+        );
     }
 
     #[tokio::test]

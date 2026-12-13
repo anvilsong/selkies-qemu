@@ -149,6 +149,27 @@ async fn recv_guest_clipboard(
     }
 }
 
+fn push_display_event_coalesced(batch: &mut Vec<DisplayEvent>, mut ev: DisplayEvent) {
+    let supersedes = match (batch.last(), &ev) {
+        (
+            Some(DisplayEvent::ScanoutMap {
+                console_idx: previous,
+                ..
+            }),
+            DisplayEvent::ScanoutMap { console_idx, .. },
+        ) => previous == console_idx,
+        _ => false,
+    };
+    if supersedes {
+        if let DisplayEvent::ScanoutMap { damage, .. } = &mut ev {
+            *damage = None;
+        }
+        *batch.last_mut().expect("non-empty display batch") = ev;
+    } else {
+        batch.push(ev);
+    }
+}
+
 async fn run_session(
     cfg: &Config,
     conn: Connection,
@@ -218,6 +239,7 @@ async fn run_session(
     // valid for the entire lifetime of `async_fd`.
     let async_fd = unsafe { AsyncFd::register_with_interest(dup_fd, Interest::READABLE) }
         .map_err(|e| format!("register wayland AsyncFd: {e}"))?;
+    let mut display_batch = Vec::with_capacity(33);
 
     loop {
         if *shutdown.borrow() {
@@ -241,7 +263,6 @@ async fn run_session(
         };
 
         tokio::select! {
-            biased;
             res = shutdown.changed() => {
                 drop(read_guard);
                 if res.is_err() || *shutdown.borrow() {
@@ -249,8 +270,8 @@ async fn run_session(
                     return Ok(SessionExit::Shutdown);
                 }
             }
-            // Staged input (channel was full during a mouse burst): forward it as
-            // soon as the D-Bus input task frees a slot, ahead of display work.
+            // Staged input (channel was full during a mouse burst): forward it
+            // promptly as the D-Bus input task frees channel capacity.
             permit = input_tx.reserve(), if !state.input_outbox.is_empty() => {
                 drop(read_guard);
                 if let Ok(permit) = permit {
@@ -258,9 +279,8 @@ async fn run_session(
                     state.input_outbox.flush_with_permit(permit, &tx);
                 }
             }
-            // Prioritize incoming Wayland seat input (mouse/keyboard/touch) over
-            // display damage bursts so 60–120 Hz video or window dragging never
-            // starves interactive input.
+            // Poll socket readiness fairly with display work so neither a pointer
+            // storm nor a frame burst can monopolize the session loop.
             readable = async_fd.readable() => {
                 let mut ready_guard = readable
                     .map_err(|e| format!("wayland AsyncFd readable: {e}"))?;
@@ -280,18 +300,22 @@ async fn run_session(
                 drop(read_guard);
                 match maybe_ev {
                     Some(ev) => {
-                        state.handle_display_event_batched(ev, &qh);
-                        // Drain queued display updates in one flush batch, coalescing
-                        // consecutive damage rects per console into a single commit.
+                        display_batch.clear();
+                        push_display_event_coalesced(&mut display_batch, ev);
+                        // Drain queued display updates in one flush batch, superseding
+                        // consecutive scanouts and coalescing damage into one commit.
                         let mut batched = 0usize;
                         while batched < 32 {
                             match display_rx.try_recv() {
                                 Ok(more) => {
-                                    state.handle_display_event_batched(more, &qh);
+                                    push_display_event_coalesced(&mut display_batch, more);
                                     batched += 1;
                                 }
                                 Err(_) => break,
                             }
+                        }
+                        for ev in display_batch.drain(..) {
+                            state.handle_display_event_batched(ev, &qh);
                         }
                         state.flush_deferred_commits();
                         conn.flush().map_err(|e| format!("wayland flush after display event: {e}"))?;
@@ -315,5 +339,75 @@ async fn run_session(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scanout(
+        console_idx: u32,
+        offset: u32,
+        damage: Option<(i32, i32, i32, i32)>,
+    ) -> DisplayEvent {
+        DisplayEvent::ScanoutMap {
+            console_idx,
+            fd: std::fs::File::open("/dev/null").unwrap().into(),
+            backing_id: (0, 0),
+            offset,
+            width: 64,
+            height: 32,
+            stride: 256,
+            pixman_format: crate::types::PIXMAN_X8R8G8B8,
+            damage,
+        }
+    }
+
+    #[test]
+    fn display_batch_supersedes_consecutive_slot_flips_with_full_damage() {
+        let mut batch = Vec::new();
+        for frame in 0..500u32 {
+            push_display_event_coalesced(
+                &mut batch,
+                scanout(0, 4096 + (frame & 1) * 8192, Some((1, 2, 3, 4))),
+            );
+        }
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(
+            &batch[0],
+            DisplayEvent::ScanoutMap {
+                console_idx: 0,
+                offset: 12288,
+                damage: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn display_batch_preserves_console_and_update_boundaries() {
+        let mut batch = Vec::new();
+        push_display_event_coalesced(&mut batch, scanout(0, 4096, None));
+        push_display_event_coalesced(&mut batch, scanout(1, 4096, None));
+        push_display_event_coalesced(&mut batch, scanout(0, 12288, None));
+        batch.push(DisplayEvent::UpdateMap {
+            console_idx: 0,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        });
+        push_display_event_coalesced(&mut batch, scanout(0, 4096, None));
+        push_display_event_coalesced(&mut batch, scanout(0, 12288, Some((0, 0, 1, 1))));
+        assert_eq!(batch.len(), 5);
+        assert!(matches!(
+            &batch[4],
+            DisplayEvent::ScanoutMap {
+                offset: 12288,
+                damage: None,
+                ..
+            }
+        ));
     }
 }
