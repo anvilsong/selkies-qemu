@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Pure-Rust host-side SPICE `usbredir` engine exposing virtual USB devices to
 //! QEMU's `usb-redir` device (`hw/usb/redirect.c`) over a Unix chardev socket.
 //!
@@ -44,6 +46,10 @@
 //!   interface).
 //! * `mouse` — boot-compatible 5-button relative mouse (`1D6B:0106`) with
 //!   16-bit signed `X`/`Y`, vertical wheel and horizontal AC Pan.
+//! * `keyboard` / `tablet` — dedicated 1000 Hz boot keyboard and absolute tablet.
+//! * `hid` / `hid-composite` — high-speed 1000 Hz keyboard, absolute tablet, and
+//!   relative mouse (`1D6B:0109`) on one chardev, selected independently by
+//!   `USBREDIR_INPUT_SOCKET` with pre-boot D-Bus fallback.
 //! * `webcam` — UVC 1.1 MJPEG camera (`1D6B:0107`, high speed, bulk streaming
 //!   EP `0x81`, `640x480` and `1280x720` @ 30 fps).
 //! * `all` — high-speed composite (`1D6B:0108`): mouse (interface 0), a
@@ -357,6 +363,9 @@ pub const SELKIES_USB_VENDOR_ID: u16 = 0x1D6B;
 pub const MOUSE_PRODUCT_ID: u16 = 0x0106;
 pub const WEBCAM_PRODUCT_ID: u16 = 0x0107;
 pub const COMPOSITE_PRODUCT_ID: u16 = 0x0108;
+pub const HID_COMPOSITE_PRODUCT_ID: u16 = 0x0109;
+pub const KEYBOARD_PRODUCT_ID: u16 = 0x010A;
+pub const TABLET_PRODUCT_ID: u16 = 0x010B;
 
 const DT_DEVICE: u8 = 0x01;
 const DT_CONFIG: u8 = 0x02;
@@ -449,6 +458,57 @@ pub const MOUSE_REPORT_DESCRIPTOR: &[u8] = &[
 /// Length of a report-protocol mouse input report.
 pub const MOUSE_REPORT_LEN: usize = 7;
 
+/// QEMU's 63-byte boot-keyboard report descriptor (no report ID).
+pub const KEYBOARD_REPORT_DESCRIPTOR: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x06, // Usage (Keyboard)
+    0xA1, 0x01, // Collection (Application)
+    0x75, 0x01, 0x95, 0x08, // 8 x 1-bit modifiers
+    0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, // Keyboard LeftCtrl..RightGUI
+    0x15, 0x00, 0x25, 0x01, 0x81, 0x02, // Input (Data,Var,Abs)
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01, // Reserved byte
+    0x95, 0x05, 0x75, 0x01, // 5 LED bits
+    0x05, 0x08, 0x19, 0x01, 0x29, 0x05, // Num Lock..Kana
+    0x91, 0x02, // Output (Data,Var,Abs)
+    0x95, 0x01, 0x75, 0x03, 0x91, 0x01, // 3-bit output padding
+    0x95, 0x06, 0x75, 0x08, // Six keycode array bytes
+    0x15, 0x00, 0x25, 0xFF, // Logical 0..255
+    0x05, 0x07, 0x19, 0x00, 0x29, 0xFF, // Usage Page 0x07, usages 0..255
+    0x81, 0x00, // Input (Data,Array,Abs)
+    0xC0, // End Collection
+];
+
+/// Length of a boot/report-protocol keyboard input report.
+pub const KEYBOARD_REPORT_LEN: usize = 8;
+
+/// Absolute five-button tablet with vertical wheel and horizontal AC Pan.
+/// The layout extends QEMU's proven absolute-tablet descriptor with AC Pan.
+pub const TABLET_REPORT_DESCRIPTOR: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x02, // Usage (Mouse)
+    0xA1, 0x01, // Collection (Application)
+    0x09, 0x01, //   Usage (Pointer)
+    0xA1, 0x00, //   Collection (Physical)
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, // Buttons 1..5
+    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81,
+    0x01, // 3-bit padding
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, // X, Y
+    0x15, 0x00, 0x26, 0xFF, 0x7F, // Logical 0..32767
+    0x35, 0x00, 0x46, 0xFF, 0x7F, // Physical 0..32767
+    0x75, 0x10, 0x95, 0x02, 0x81, 0x02, // 2 x 16-bit Input (Data,Var,Abs)
+    0x05, 0x01, 0x09, 0x38, // Wheel
+    0x15, 0x81, 0x25, 0x7F, // Logical -127..127
+    0x35, 0x00, 0x45, 0x00, // Reset physical range
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x06, // 8-bit relative wheel
+    0x05, 0x0C, 0x0A, 0x38, 0x02, // Consumer AC Pan
+    0x95, 0x01, 0x81, 0x06, // 8-bit relative horizontal wheel
+    0xC0, //   End Collection
+    0xC0, // End Collection
+];
+
+/// Length of an absolute-tablet input report.
+pub const TABLET_REPORT_LEN: usize = 7;
+
 /// UVC frame sizes exposed by the webcam (`bFrameIndex` = position + 1).
 pub const UVC_FRAME_SIZES: [(u16, u16); 2] = [(640, 480), (1280, 720)];
 /// 30 fps in 100 ns units.
@@ -466,6 +526,14 @@ enum Func {
         ep_out: u8,
     },
     Mouse {
+        iface: u8,
+        ep_in: u8,
+    },
+    Keyboard {
+        iface: u8,
+        ep_in: u8,
+    },
+    Tablet {
         iface: u8,
         ep_in: u8,
     },
@@ -580,6 +648,49 @@ impl DeviceModel {
                     },
                 ],
             ),
+            UsbRedirDevice::Keyboard => Self::build(
+                kind,
+                SPEED_FULL,
+                SELKIES_USB_VENDOR_ID,
+                KEYBOARD_PRODUCT_ID,
+                vec!["Selkies", "Selkies 1000Hz USB Keyboard", "SQ-KBD-0001"],
+                vec![Func::Keyboard {
+                    iface: 0,
+                    ep_in: 0x81,
+                }],
+            ),
+            UsbRedirDevice::Tablet => Self::build(
+                kind,
+                SPEED_FULL,
+                SELKIES_USB_VENDOR_ID,
+                TABLET_PRODUCT_ID,
+                vec!["Selkies", "Selkies 1000Hz USB Tablet", "SQ-TABLET-0001"],
+                vec![Func::Tablet {
+                    iface: 0,
+                    ep_in: 0x81,
+                }],
+            ),
+            UsbRedirDevice::HidComposite => Self::build(
+                kind,
+                SPEED_HIGH,
+                SELKIES_USB_VENDOR_ID,
+                HID_COMPOSITE_PRODUCT_ID,
+                vec!["Selkies", "Selkies 1000Hz HID Composite", "SQ-HID-0001"],
+                vec![
+                    Func::Keyboard {
+                        iface: 0,
+                        ep_in: 0x81,
+                    },
+                    Func::Tablet {
+                        iface: 1,
+                        ep_in: 0x82,
+                    },
+                    Func::Mouse {
+                        iface: 2,
+                        ep_in: 0x83,
+                    },
+                ],
+            ),
         }
     }
 
@@ -640,6 +751,30 @@ impl DeviceModel {
                         class: 0x03,
                         subclass: 0x01,
                         protocol: 0x02,
+                    });
+                }
+                Func::Keyboard { iface, ep_in } => {
+                    let ival = if high { 4 } else { 1 };
+                    cfg.extend_from_slice(&[9, DT_INTERFACE, iface, 0, 1, 0x03, 0x01, 0x01, 0]);
+                    cfg.extend_from_slice(&hid_class_descriptor(KEYBOARD_REPORT_DESCRIPTOR.len()));
+                    ep(&mut cfg, iface, ep_in, EP_TYPE_INTERRUPT, 8, ival);
+                    interfaces.push(InterfaceInfo {
+                        number: iface,
+                        class: 0x03,
+                        subclass: 0x01,
+                        protocol: 0x01,
+                    });
+                }
+                Func::Tablet { iface, ep_in } => {
+                    let ival = if high { 4 } else { 1 };
+                    cfg.extend_from_slice(&[9, DT_INTERFACE, iface, 0, 1, 0x03, 0x00, 0x00, 0]);
+                    cfg.extend_from_slice(&hid_class_descriptor(TABLET_REPORT_DESCRIPTOR.len()));
+                    ep(&mut cfg, iface, ep_in, EP_TYPE_INTERRUPT, 8, ival);
+                    interfaces.push(InterfaceInfo {
+                        number: iface,
+                        class: 0x03,
+                        subclass: 0,
+                        protocol: 0,
                     });
                 }
                 Func::Uvc {
@@ -725,7 +860,10 @@ impl DeviceModel {
 
     fn func_for_iface(&self, iface: u8) -> Option<Func> {
         self.funcs.iter().copied().find(|f| match *f {
-            Func::Ds4 { iface: i, .. } | Func::Mouse { iface: i, .. } => i == iface,
+            Func::Ds4 { iface: i, .. }
+            | Func::Mouse { iface: i, .. }
+            | Func::Keyboard { iface: i, .. }
+            | Func::Tablet { iface: i, .. } => i == iface,
             Func::Uvc {
                 vc_iface, vs_iface, ..
             } => vc_iface == iface || vs_iface == iface,
@@ -736,6 +874,8 @@ impl DeviceModel {
         match self.func_for_iface(iface)? {
             Func::Ds4 { .. } => Some(DS4_REPORT_DESCRIPTOR),
             Func::Mouse { .. } => Some(MOUSE_REPORT_DESCRIPTOR),
+            Func::Keyboard { .. } => Some(KEYBOARD_REPORT_DESCRIPTOR),
+            Func::Tablet { .. } => Some(TABLET_REPORT_DESCRIPTOR),
             Func::Uvc { .. } => None,
         }
     }
@@ -1297,6 +1437,575 @@ impl UsbRedirMouseHandle {
 }
 
 // ---------------------------------------------------------------------------
+// Composite keyboard / tablet input
+// ---------------------------------------------------------------------------
+
+/// Maps a Linux evdev keycode to its USB HID Usage Tables 1.4 page-0x07 usage.
+pub fn evdev_to_hid_usage(evdev_code: u32) -> Option<u8> {
+    let usage = match evdev_code {
+        1 => 0x29,                            // ESC
+        2..=10 => (evdev_code + 0x1C) as u8,  // 1..9
+        11 => 0x27,                           // 0
+        12 => 0x2D,                           // MINUS
+        13 => 0x2E,                           // EQUAL
+        14 => 0x2A,                           // BACKSPACE
+        15 => 0x2B,                           // TAB
+        16 => 0x14,                           // Q
+        17 => 0x1A,                           // W
+        18 => 0x08,                           // E
+        19 => 0x15,                           // R
+        20 => 0x17,                           // T
+        21 => 0x1C,                           // Y
+        22 => 0x18,                           // U
+        23 => 0x0C,                           // I
+        24 => 0x12,                           // O
+        25 => 0x13,                           // P
+        26 => 0x2F,                           // LEFTBRACE
+        27 => 0x30,                           // RIGHTBRACE
+        28 => 0x28,                           // ENTER
+        29 => 0xE0,                           // LEFTCTRL
+        30 => 0x04,                           // A
+        31 => 0x16,                           // S
+        32 => 0x07,                           // D
+        33 => 0x09,                           // F
+        34 => 0x0A,                           // G
+        35 => 0x0B,                           // H
+        36 => 0x0D,                           // J
+        37 => 0x0E,                           // K
+        38 => 0x0F,                           // L
+        39 => 0x33,                           // SEMICOLON
+        40 => 0x34,                           // APOSTROPHE
+        41 => 0x35,                           // GRAVE
+        42 => 0xE1,                           // LEFTSHIFT
+        43 => 0x31,                           // BACKSLASH
+        44 => 0x1D,                           // Z
+        45 => 0x1B,                           // X
+        46 => 0x06,                           // C
+        47 => 0x19,                           // V
+        48 => 0x05,                           // B
+        49 => 0x11,                           // N
+        50 => 0x10,                           // M
+        51 => 0x36,                           // COMMA
+        52 => 0x37,                           // DOT
+        53 => 0x38,                           // SLASH
+        54 => 0xE5,                           // RIGHTSHIFT
+        55 => 0x55,                           // KPASTERISK
+        56 => 0xE2,                           // LEFTALT
+        57 => 0x2C,                           // SPACE
+        58 => 0x39,                           // CAPSLOCK
+        59..=68 => (evdev_code - 1) as u8,    // F1..F10 = 0x3A..0x43
+        69 => 0x53,                           // NUMLOCK
+        70 => 0x47,                           // SCROLLLOCK
+        71 => 0x5F,                           // KP7
+        72 => 0x60,                           // KP8
+        73 => 0x61,                           // KP9
+        74 => 0x56,                           // KPMINUS
+        75 => 0x5C,                           // KP4
+        76 => 0x5D,                           // KP5
+        77 => 0x5E,                           // KP6
+        78 => 0x57,                           // KPPLUS
+        79 => 0x59,                           // KP1
+        80 => 0x5A,                           // KP2
+        81 => 0x5B,                           // KP3
+        82 => 0x62,                           // KP0
+        83 => 0x63,                           // KPDOT
+        86 => 0x64,                           // 102ND / Keyboard Non-US Backslash
+        87 => 0x44,                           // F11
+        88 => 0x45,                           // F12
+        89 => 0x87,                           // RO / Keyboard International1
+        96 => 0x58,                           // KPENTER
+        97 => 0xE4,                           // RIGHTCTRL
+        98 => 0x54,                           // KPSLASH
+        99 | 210 => 0x46,                     // SYSRQ / PRINT -> PrintScreen
+        100 => 0xE6,                          // RIGHTALT
+        102 => 0x4A,                          // HOME
+        103 => 0x52,                          // UP
+        104 => 0x4B,                          // PAGEUP
+        105 => 0x50,                          // LEFT
+        106 => 0x4F,                          // RIGHT
+        107 => 0x4D,                          // END
+        108 => 0x51,                          // DOWN
+        109 => 0x4E,                          // PAGEDOWN
+        110 => 0x49,                          // INSERT
+        111 => 0x4C,                          // DELETE
+        117 => 0x67,                          // KPEQUAL
+        119 => 0x48,                          // PAUSE
+        121 => 0x85,                          // KPCOMMA / Keypad Comma
+        124 => 0x89,                          // YEN / Keyboard International3
+        125 => 0xE3,                          // LEFTMETA / Left GUI (Super / Command)
+        126 => 0xE7,                          // RIGHTMETA / Right GUI
+        127 | 139 => 0x65,                    // COMPOSE / MENU -> Application
+        183..=194 => (evdev_code - 79) as u8, // F13..F24 = 0x68..0x73
+        _ => return None,
+    };
+    Some(usage)
+}
+
+pub const KEYBOARD_QUEUE_CAPACITY: usize = 256;
+pub const TABLET_QUEUE_CAPACITY: usize = 256;
+const MAX_TRACKED_KEYS: usize = 16;
+
+#[derive(Debug, Default)]
+struct KeyboardState {
+    modifiers: u8,
+    held: Vec<u8>,
+    queue: VecDeque<[u8; KEYBOARD_REPORT_LEN]>,
+    leds: u8,
+}
+
+impl KeyboardState {
+    fn report(&self) -> [u8; KEYBOARD_REPORT_LEN] {
+        let mut report = [0u8; KEYBOARD_REPORT_LEN];
+        report[0] = self.modifiers;
+        if self.held.len() > 6 {
+            report[2..].fill(0x01);
+        } else {
+            report[2..2 + self.held.len()].copy_from_slice(&self.held);
+        }
+        report
+    }
+
+    fn enqueue_current(&mut self) {
+        if self.queue.len() == KEYBOARD_QUEUE_CAPACITY {
+            self.queue.pop_front();
+        }
+        self.queue.push_back(self.report());
+    }
+
+    fn key_usage(&mut self, usage: u8, down: bool) -> bool {
+        if (0xE0..=0xE7).contains(&usage) {
+            let bit = 1 << (usage - 0xE0);
+            let held = self.modifiers & bit != 0;
+            if down == held {
+                return false;
+            }
+            if down {
+                self.modifiers |= bit;
+            } else {
+                self.modifiers &= !bit;
+            }
+        } else {
+            let position = self.held.iter().position(|&key| key == usage);
+            match (down, position) {
+                (true, Some(_)) | (false, None) => return false,
+                (true, None) => {
+                    if self.held.len() == MAX_TRACKED_KEYS {
+                        return false;
+                    }
+                    self.held.push(usage);
+                }
+                (false, Some(index)) => {
+                    self.held.remove(index);
+                }
+            }
+        }
+        self.enqueue_current();
+        true
+    }
+
+    fn release_all(&mut self) -> bool {
+        if self.modifiers == 0 && self.held.is_empty() {
+            return false;
+        }
+        self.modifiers = 0;
+        self.held.clear();
+        self.enqueue_current();
+        true
+    }
+}
+
+/// Encodes `[buttons, x_lo, x_hi, y_lo, y_hi, wheel, hwheel]`.
+pub fn encode_tablet_report(
+    buttons: u8,
+    x: u16,
+    y: u16,
+    wheel: i8,
+    hwheel: i8,
+) -> [u8; TABLET_REPORT_LEN] {
+    let x = x.min(32767).to_le_bytes();
+    let y = y.min(32767).to_le_bytes();
+    [
+        buttons & 0x1F,
+        x[0],
+        x[1],
+        y[0],
+        y[1],
+        wheel as u8,
+        hwheel as u8,
+    ]
+}
+
+#[derive(Debug, Default)]
+struct TabletState {
+    x: u16,
+    y: u16,
+    pending_xy: bool,
+    wheel: i64,
+    hwheel: i64,
+    buttons: u8,
+    discrete: VecDeque<[u8; TABLET_REPORT_LEN]>,
+}
+
+impl TabletState {
+    fn pending(&self) -> bool {
+        !self.discrete.is_empty() || self.pending_xy || self.wheel != 0 || self.hwheel != 0
+    }
+
+    fn enqueue_button_report(&mut self) {
+        let wheel = self.wheel.clamp(-127, 127);
+        let hwheel = self.hwheel.clamp(-127, 127);
+        self.wheel -= wheel;
+        self.hwheel -= hwheel;
+        self.pending_xy = false;
+        if self.discrete.len() == TABLET_QUEUE_CAPACITY {
+            self.discrete.pop_front();
+        }
+        self.discrete.push_back(encode_tablet_report(
+            self.buttons,
+            self.x,
+            self.y,
+            wheel as i8,
+            hwheel as i8,
+        ));
+    }
+
+    fn abs(&mut self, x: u16, y: u16) {
+        self.x = x.min(32767);
+        self.y = y.min(32767);
+        self.pending_xy = true;
+    }
+
+    fn button(&mut self, btn: u8, down: bool) -> bool {
+        if btn >= 5 {
+            return false;
+        }
+        let bit = 1 << btn;
+        let held = self.buttons & bit != 0;
+        if down == held {
+            return false;
+        }
+        if down {
+            self.buttons |= bit;
+        } else {
+            self.buttons &= !bit;
+        }
+        self.enqueue_button_report();
+        true
+    }
+
+    fn wheel(&mut self, vertical: i8, horizontal: i8) {
+        self.wheel = self.wheel.saturating_add(i64::from(vertical));
+        self.hwheel = self.hwheel.saturating_add(i64::from(horizontal));
+    }
+
+    fn take_report(&mut self) -> Option<[u8; TABLET_REPORT_LEN]> {
+        if let Some(report) = self.discrete.pop_front() {
+            return Some(report);
+        }
+        if !self.pending() {
+            return None;
+        }
+        let wheel = self.wheel.clamp(-127, 127);
+        let hwheel = self.hwheel.clamp(-127, 127);
+        self.wheel -= wheel;
+        self.hwheel -= hwheel;
+        self.pending_xy = false;
+        Some(encode_tablet_report(
+            self.buttons,
+            self.x,
+            self.y,
+            wheel as i8,
+            hwheel as i8,
+        ))
+    }
+
+    fn release_all(&mut self) -> bool {
+        let changed = self.buttons != 0;
+        self.buttons = 0;
+        self.pending_xy = false;
+        self.wheel = 0;
+        self.hwheel = 0;
+        if changed {
+            self.enqueue_button_report();
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Default)]
+struct RelativeInputState {
+    accum: MouseAccum,
+    discrete_buttons: VecDeque<u8>,
+}
+
+impl RelativeInputState {
+    fn pending(&self) -> bool {
+        !self.discrete_buttons.is_empty() || self.accum.pending()
+    }
+
+    fn button(&mut self, btn: u8, down: bool) -> bool {
+        if btn >= 5 {
+            return false;
+        }
+        let bit = 1 << btn;
+        let held = self.accum.buttons & bit != 0;
+        if down == held {
+            return false;
+        }
+        if down {
+            self.accum.buttons |= bit;
+        } else {
+            self.accum.buttons &= !bit;
+        }
+        if self.discrete_buttons.len() == TABLET_QUEUE_CAPACITY {
+            self.discrete_buttons.pop_front();
+        }
+        self.discrete_buttons.push_back(self.accum.buttons);
+        true
+    }
+
+    fn take_report(&mut self, boot: bool) -> Option<Vec<u8>> {
+        if let Some(buttons) = self.discrete_buttons.pop_front() {
+            self.accum.buttons = buttons;
+            self.accum.buttons_dirty = false;
+            return Some(if boot {
+                vec![buttons & 0x07, 0, 0]
+            } else {
+                encode_mouse_report(buttons, 0, 0, 0, 0).to_vec()
+            });
+        }
+        self.accum.take_report(boot)
+    }
+
+    fn release_all(&mut self) -> bool {
+        let changed = self.accum.buttons != 0 || !self.discrete_buttons.is_empty();
+        self.accum.dx = 0;
+        self.accum.dy = 0;
+        self.accum.wheel = 0;
+        self.accum.pan = 0;
+        self.accum.buttons = 0;
+        self.accum.buttons_dirty = false;
+        if changed {
+            if self.discrete_buttons.len() == TABLET_QUEUE_CAPACITY {
+                self.discrete_buttons.pop_front();
+            }
+            self.discrete_buttons.push_back(0);
+        }
+        changed
+    }
+}
+
+#[derive(Debug, Default)]
+struct InputShared {
+    keyboard: Mutex<KeyboardState>,
+    tablet: Mutex<TabletState>,
+    relative: Mutex<RelativeInputState>,
+    notify: Notify,
+    ready: AtomicBool,
+}
+
+impl InputShared {
+    fn clear(&self) {
+        self.ready.store(false, Ordering::Release);
+        *self.keyboard.lock().unwrap_or_else(|e| e.into_inner()) = KeyboardState::default();
+        *self.tablet.lock().unwrap_or_else(|e| e.into_inner()) = TabletState::default();
+        *self.relative.lock().unwrap_or_else(|e| e.into_inner()) = RelativeInputState::default();
+    }
+}
+
+/// Thread-safe host-input handle for keyboard, absolute tablet, and relative HID.
+#[derive(Debug)]
+pub struct UsbRedirInput {
+    shared: Arc<InputShared>,
+}
+
+impl UsbRedirInput {
+    /// True only after configuration 1 and a guest interrupt IN poll on a HID interface.
+    pub fn is_ready(&self) -> bool {
+        self.shared.ready.load(Ordering::Acquire)
+    }
+
+    pub fn key_event(&self, evdev_code: u32, down: bool) {
+        if !self.is_ready() {
+            return;
+        }
+        let Some(usage) = evdev_to_hid_usage(evdev_code) else {
+            return;
+        };
+        let changed = self
+            .shared
+            .keyboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .key_usage(usage, down);
+        if changed {
+            self.shared.notify.notify_one();
+        }
+    }
+
+    pub fn tablet_abs(&self, x_norm: u16, y_norm: u16) {
+        if !self.is_ready() {
+            return;
+        }
+        self.shared
+            .tablet
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .abs(x_norm, y_norm);
+        self.shared.notify.notify_one();
+    }
+
+    pub fn tablet_button(&self, btn: u8, down: bool) {
+        if !self.is_ready() {
+            return;
+        }
+        let changed = self
+            .shared
+            .tablet
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .button(btn, down);
+        if changed {
+            self.shared.notify.notify_one();
+        }
+    }
+
+    pub fn tablet_wheel(&self, v: i8, h: i8) {
+        if !self.is_ready() || (v == 0 && h == 0) {
+            return;
+        }
+        self.shared
+            .tablet
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wheel(v, h);
+        self.shared.notify.notify_one();
+    }
+
+    pub fn rel_motion(&self, dx: i32, dy: i32) {
+        if !self.is_ready() || (dx == 0 && dy == 0) {
+            return;
+        }
+        let mut state = self
+            .shared
+            .relative
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.accum.dx = state.accum.dx.saturating_add(i64::from(dx));
+        state.accum.dy = state.accum.dy.saturating_add(i64::from(dy));
+        drop(state);
+        self.shared.notify.notify_one();
+    }
+
+    pub fn rel_button(&self, btn: u8, down: bool) {
+        if !self.is_ready() {
+            return;
+        }
+        let changed = self
+            .shared
+            .relative
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .button(btn, down);
+        if changed {
+            self.shared.notify.notify_one();
+        }
+    }
+
+    pub fn rel_wheel(&self, v: i8, h: i8) {
+        if !self.is_ready() || (v == 0 && h == 0) {
+            return;
+        }
+        let mut state = self
+            .shared
+            .relative
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.accum.wheel = state.accum.wheel.saturating_add(i64::from(v));
+        state.accum.pan = state.accum.pan.saturating_add(i64::from(h));
+        drop(state);
+        self.shared.notify.notify_one();
+    }
+
+    /// Releases all held input on every interface and discards pending motion.
+    pub fn release_all(&self) {
+        let keyboard = self
+            .shared
+            .keyboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_all();
+        let tablet = self
+            .shared
+            .tablet
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_all();
+        let relative = self
+            .shared
+            .relative
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_all();
+        if keyboard || tablet || relative {
+            self.shared.notify.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(ready: bool) -> Arc<Self> {
+        Arc::new(Self {
+            shared: Arc::new(InputShared {
+                ready: AtomicBool::new(ready),
+                ..InputShared::default()
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ready_for_test(&self, ready: bool) {
+        self.shared.ready.store(ready, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_keyboard_reports_for_test(&self) -> Vec<[u8; KEYBOARD_REPORT_LEN]> {
+        self.shared
+            .keyboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .drain(..)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_tablet_reports_for_test(&self) -> Vec<[u8; TABLET_REPORT_LEN]> {
+        let mut state = self.shared.tablet.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reports = Vec::new();
+        while let Some(report) = state.take_report() {
+            reports.push(report);
+        }
+        reports
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_relative_reports_for_test(&self) -> Vec<Vec<u8>> {
+        let mut state = self
+            .shared
+            .relative
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut reports = Vec::new();
+        while state.pending() {
+            if let Some(report) = state.take_report(false) {
+                reports.push(report);
+            }
+        }
+        reports
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Gamepad / webcam handles
 // ---------------------------------------------------------------------------
 
@@ -1843,7 +2552,6 @@ struct BulkRequest {
 
 #[derive(Debug)]
 struct Ds4Session {
-    iface: u8,
     ep_in: u8,
     ep_out: u8,
     interval: Duration,
@@ -1855,7 +2563,7 @@ struct Ds4Session {
 }
 
 #[derive(Debug)]
-struct MouseSession {
+struct HidSession {
     iface: u8,
     ep_in: u8,
     interval: Duration,
@@ -1948,6 +2656,7 @@ struct DeviceRuntime {
     model: DeviceModel,
     gamepad: Option<Arc<GamepadShared>>,
     mouse: Option<Arc<MouseShared>>,
+    input: Option<Arc<UsbRedirInput>>,
     webcam: Option<Arc<WebcamShared>>,
     rumble: Option<Arc<RumbleShared>>,
     rumble_tx: Option<mpsc::Sender<RumbleState>>,
@@ -1960,6 +2669,9 @@ impl DeviceRuntime {
         }
         if let Some(m) = &self.mouse {
             m.ready.store(false, Ordering::Release);
+        }
+        if let Some(input) = &self.input {
+            input.shared.clear();
         }
         if let Some(w) = &self.webcam {
             w.streaming.store(false, Ordering::Release);
@@ -1985,7 +2697,9 @@ struct Session<'a> {
     disconnect_acked: bool,
     rumble_state: RumbleState,
     ds4: Option<Ds4Session>,
-    mouse: Option<MouseSession>,
+    mouse: Option<HidSession>,
+    keyboard: Option<HidSession>,
+    tablet: Option<HidSession>,
     uvc: Option<UvcSession>,
 }
 
@@ -1993,11 +2707,13 @@ impl<'a> Session<'a> {
     fn new(rt: &'a DeviceRuntime, now: Instant) -> Self {
         let mut ds4 = None;
         let mut mouse = None;
+        let mut keyboard = None;
+        let mut tablet = None;
         let mut uvc = None;
         for f in &rt.model.funcs {
             match *f {
                 Func::Ds4 {
-                    iface,
+                    iface: _,
                     ep_in,
                     ep_out,
                 } => {
@@ -2006,7 +2722,6 @@ impl<'a> Session<'a> {
                         .as_ref()
                         .map_or_else(Ds4State::default, |g| *g.tx.borrow());
                     ds4 = Some(Ds4Session {
-                        iface,
                         ep_in,
                         ep_out,
                         interval: rt.model.poll_interval(ep_in),
@@ -2018,7 +2733,23 @@ impl<'a> Session<'a> {
                     });
                 }
                 Func::Mouse { iface, ep_in } => {
-                    mouse = Some(MouseSession {
+                    mouse = Some(HidSession {
+                        iface,
+                        ep_in,
+                        interval: rt.model.poll_interval(ep_in),
+                        next_at: now,
+                    });
+                }
+                Func::Keyboard { iface, ep_in } => {
+                    keyboard = Some(HidSession {
+                        iface,
+                        ep_in,
+                        interval: rt.model.poll_interval(ep_in),
+                        next_at: now,
+                    });
+                }
+                Func::Tablet { iface, ep_in } => {
+                    tablet = Some(HidSession {
                         iface,
                         ep_in,
                         interval: rt.model.poll_interval(ep_in),
@@ -2080,6 +2811,8 @@ impl<'a> Session<'a> {
                 .map_or_else(RumbleState::default, |r| *r.tx.borrow()),
             ds4,
             mouse,
+            keyboard,
+            tablet,
             uvc,
         }
     }
@@ -2114,6 +2847,27 @@ impl<'a> Session<'a> {
             if !on {
                 shared.with(|a| *a = MouseAccum::default());
             }
+        }
+        self.sync_input_ready();
+    }
+
+    fn sync_input_ready(&self) {
+        let Some(input) = &self.rt.input else {
+            return;
+        };
+        let polled = self.model().funcs.iter().any(|f| {
+            let ep = match *f {
+                Func::Keyboard { ep_in, .. }
+                | Func::Tablet { ep_in, .. }
+                | Func::Mouse { ep_in, .. } => ep_in,
+                _ => return false,
+            };
+            self.irq_is_active(ep)
+        });
+        let ready = self.configuration == 1 && polled;
+        let previous = input.shared.ready.swap(ready, Ordering::AcqRel);
+        if previous != ready {
+            info!(ready, "usbredir composite HID input readiness changed");
         }
     }
 
@@ -2220,6 +2974,9 @@ impl<'a> Session<'a> {
                 self.stop_all_streams(now);
                 self.cancel_pending_bulk();
                 self.configuration = 0;
+                if let Some(input) = &self.rt.input {
+                    input.shared.clear();
+                }
                 self.alt = [0; 8];
                 self.hid_protocol = [1; 8];
                 self.hid_idle = [0; 8];
@@ -2240,6 +2997,9 @@ impl<'a> Session<'a> {
                 let status = if cfg <= 1 {
                     self.stop_all_streams(now);
                     self.configuration = cfg;
+                    if let Some(input) = &self.rt.input {
+                        input.shared.clear();
+                    }
                     self.alt = [0; 8];
                     STATUS_SUCCESS
                 } else {
@@ -2428,6 +3188,9 @@ impl<'a> Session<'a> {
             (0, 0x09) if s.value <= 1 => {
                 self.stop_all_streams(now);
                 self.configuration = s.value as u8;
+                if let Some(input) = &self.rt.input {
+                    input.shared.clear();
+                }
                 Ctrl::Out
             }
             (0, 0x0A) if dir_in && self.model().has_interface(s.index as u8) => {
@@ -2465,7 +3228,10 @@ impl<'a> Session<'a> {
     fn class_interface_request(&mut self, s: &Setup, data: &[u8], now: Instant) -> Ctrl {
         let iface = s.index as u8;
         match self.model().func_for_iface(iface) {
-            Some(Func::Ds4 { .. }) | Some(Func::Mouse { .. }) => self.hid_request(s, data),
+            Some(Func::Ds4 { .. })
+            | Some(Func::Mouse { .. })
+            | Some(Func::Keyboard { .. })
+            | Some(Func::Tablet { .. }) => self.hid_request(s, data),
             Some(Func::Uvc { vc_iface, .. }) if vc_iface == iface => self.uvc_vc_request(s),
             Some(Func::Uvc { vs_iface, .. }) if vs_iface == iface => self.uvc_request(s, data, now),
             _ => Ctrl::Stall,
@@ -2475,40 +3241,109 @@ impl<'a> Session<'a> {
     fn hid_request(&mut self, s: &Setup, data: &[u8]) -> Ctrl {
         let iface = s.index as u8;
         let slot = usize::from(iface & 7);
-        let is_ds4 = self.ds4.as_ref().is_some_and(|d| d.iface == iface);
+        let func = self.model().func_for_iface(iface);
         let report_type = (s.value >> 8) as u8;
         let report_id = s.value as u8;
         match s.request {
-            0x01 => match (is_ds4, report_type) {
-                (true, 1) => {
+            0x01 => match (func, report_type) {
+                (Some(Func::Ds4 { .. }), 1) => {
                     let st = self.ds4.as_ref().map(|d| d.state).unwrap_or_default();
                     Ctrl::In(encode_ds4_input_report(&st).to_vec())
                 }
-                (true, 3) => ds4_feature_report(report_id).map_or(Ctrl::Stall, Ctrl::In),
-                (false, 1) => {
-                    let buttons = self.rt.mouse.as_ref().map_or(0, |m| m.with(|a| a.buttons));
+                (Some(Func::Ds4 { .. }), 3) => {
+                    ds4_feature_report(report_id).map_or(Ctrl::Stall, Ctrl::In)
+                }
+                (Some(Func::Mouse { .. }), 1) => {
+                    let buttons = self.rt.mouse.as_ref().map_or_else(
+                        || {
+                            self.rt.input.as_ref().map_or(0, |input| {
+                                input
+                                    .shared
+                                    .relative
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .accum
+                                    .buttons
+                            })
+                        },
+                        |m| m.with(|a| a.buttons),
+                    );
                     if self.hid_protocol[slot] == 0 {
                         Ctrl::In(vec![buttons & 0x07, 0, 0])
                     } else {
                         Ctrl::In(encode_mouse_report(buttons, 0, 0, 0, 0).to_vec())
                     }
                 }
+                (Some(Func::Keyboard { .. }), 1) => {
+                    let state = self.rt.input.as_ref().map(|input| {
+                        input
+                            .shared
+                            .keyboard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .report()
+                    });
+                    state.map_or(Ctrl::Stall, |report| Ctrl::In(report.to_vec()))
+                }
+                (Some(Func::Keyboard { .. }), 2) => {
+                    let leds = self.rt.input.as_ref().map(|input| {
+                        input
+                            .shared
+                            .keyboard
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .leds
+                    });
+                    leds.map_or(Ctrl::Stall, |leds| Ctrl::In(vec![leds]))
+                }
+                (Some(Func::Tablet { .. }), 1) => {
+                    let report = self.rt.input.as_ref().map(|input| {
+                        let state = input
+                            .shared
+                            .tablet
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        encode_tablet_report(state.buttons, state.x, state.y, 0, 0)
+                    });
+                    report.map_or(Ctrl::Stall, |report| Ctrl::In(report.to_vec()))
+                }
                 _ => Ctrl::Stall,
             },
             0x02 => Ctrl::In(vec![self.hid_idle[slot]]),
-            0x03 => Ctrl::In(vec![self.hid_protocol[slot]]),
-            0x09 => {
-                if is_ds4 && report_type == 2 && report_id == 0x05 && !self.forward_rumble(data) {
-                    Ctrl::Stall
-                } else {
+            0x03 if !matches!(func, Some(Func::Tablet { .. })) => {
+                Ctrl::In(vec![self.hid_protocol[slot]])
+            }
+            0x09 => match func {
+                Some(Func::Ds4 { .. }) => {
+                    if report_type == 2 && report_id == 0x05 && !self.forward_rumble(data) {
+                        Ctrl::Stall
+                    } else {
+                        Ctrl::Out
+                    }
+                }
+                Some(Func::Keyboard { .. }) if report_type == 2 => {
+                    let Some(&leds) = data.first() else {
+                        return Ctrl::Stall;
+                    };
+                    let Some(input) = &self.rt.input else {
+                        return Ctrl::Stall;
+                    };
+                    input
+                        .shared
+                        .keyboard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .leds = leds & 0x1F;
                     Ctrl::Out
                 }
-            }
+                Some(Func::Mouse { .. }) => Ctrl::Out,
+                _ => Ctrl::Stall,
+            },
             0x0A => {
                 self.hid_idle[slot] = (s.value >> 8) as u8;
                 Ctrl::Out
             }
-            0x0B => {
+            0x0B if !matches!(func, Some(Func::Tablet { .. })) => {
                 self.hid_protocol[slot] = (s.value & 1) as u8;
                 Ctrl::Out
             }
@@ -2692,29 +3527,169 @@ impl<'a> Session<'a> {
             }
         }
 
-        // Relative mouse report (coalesced).
+        // Boot keyboard reports preserve every queued key transition.
+        let keyboard_active = self
+            .keyboard
+            .as_ref()
+            .is_some_and(|k| self.irq_is_active(k.ep_in));
+        if keyboard_active && let (Some(k), Some(input)) = (&mut self.keyboard, &self.rt.input) {
+            let pending = !input
+                .shared
+                .keyboard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue
+                .is_empty();
+            if pending {
+                if now >= k.next_at {
+                    let report = input
+                        .shared
+                        .keyboard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .queue
+                        .pop_front();
+                    if let Some(report) = report {
+                        let rid = self.next_irq_id;
+                        self.next_irq_id += 1;
+                        self.wire.interrupt(
+                            rid,
+                            k.ep_in,
+                            STATUS_SUCCESS,
+                            report.len() as u16,
+                            &report,
+                        );
+                    }
+                    k.next_at = now + k.interval;
+                    let more = !input
+                        .shared
+                        .keyboard
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .queue
+                        .is_empty();
+                    if more {
+                        want(k.next_at);
+                    }
+                } else {
+                    want(k.next_at);
+                }
+            }
+        }
+
+        // Absolute tablet motion coalesces independently of discrete clicks.
+        let tablet_active = self
+            .tablet
+            .as_ref()
+            .is_some_and(|t| self.irq_is_active(t.ep_in));
+        if tablet_active && let (Some(t), Some(input)) = (&mut self.tablet, &self.rt.input) {
+            let pending = input
+                .shared
+                .tablet
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending();
+            if pending {
+                if now >= t.next_at {
+                    let report = input
+                        .shared
+                        .tablet
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take_report();
+                    if let Some(report) = report {
+                        let rid = self.next_irq_id;
+                        self.next_irq_id += 1;
+                        self.wire.interrupt(
+                            rid,
+                            t.ep_in,
+                            STATUS_SUCCESS,
+                            report.len() as u16,
+                            &report,
+                        );
+                    }
+                    t.next_at = now + t.interval;
+                    let more = input
+                        .shared
+                        .tablet
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending();
+                    if more {
+                        want(t.next_at);
+                    }
+                } else {
+                    want(t.next_at);
+                }
+            }
+        }
+
+        // Relative mouse report (coalesced, with discrete clicks for composite input).
         let mouse_active = self
             .mouse
             .as_ref()
             .is_some_and(|m| self.irq_is_active(m.ep_in));
-        if mouse_active
-            && let (Some(m), Some(shared)) = (&mut self.mouse, &self.rt.mouse)
-            && shared.with(|a| a.pending())
-        {
-            if now >= m.next_at {
-                let boot = self.hid_protocol[usize::from(m.iface & 7)] == 0;
-                if let Some(report) = shared.with(|a| a.take_report(boot)) {
-                    let rid = self.next_irq_id;
-                    self.next_irq_id += 1;
-                    self.wire
-                        .interrupt(rid, m.ep_in, STATUS_SUCCESS, report.len() as u16, &report);
-                }
-                m.next_at = now + m.interval;
-                if shared.with(|a| a.pending()) {
+        if mouse_active && let Some(m) = &mut self.mouse {
+            let pending = if let Some(input) = &self.rt.input {
+                input
+                    .shared
+                    .relative
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending()
+            } else {
+                self.rt
+                    .mouse
+                    .as_ref()
+                    .is_some_and(|m| m.with(|a| a.pending()))
+            };
+            if pending {
+                if now >= m.next_at {
+                    let boot = self.hid_protocol[usize::from(m.iface & 7)] == 0;
+                    let report = if let Some(input) = &self.rt.input {
+                        input
+                            .shared
+                            .relative
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take_report(boot)
+                    } else {
+                        self.rt
+                            .mouse
+                            .as_ref()
+                            .and_then(|m| m.with(|a| a.take_report(boot)))
+                    };
+                    if let Some(report) = report {
+                        let rid = self.next_irq_id;
+                        self.next_irq_id += 1;
+                        self.wire.interrupt(
+                            rid,
+                            m.ep_in,
+                            STATUS_SUCCESS,
+                            report.len() as u16,
+                            &report,
+                        );
+                    }
+                    m.next_at = now + m.interval;
+                    let more = if let Some(input) = &self.rt.input {
+                        input
+                            .shared
+                            .relative
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pending()
+                    } else {
+                        self.rt
+                            .mouse
+                            .as_ref()
+                            .is_some_and(|m| m.with(|a| a.pending()))
+                    };
+                    if more {
+                        want(m.next_at);
+                    }
+                } else {
                     want(m.next_at);
                 }
-            } else {
-                want(m.next_at);
             }
         }
 
@@ -2799,6 +3774,13 @@ async fn notified_opt(shared: &Option<Arc<MouseShared>>) {
     }
 }
 
+async fn input_notified(input: &Option<Arc<UsbRedirInput>>) {
+    match input {
+        Some(input) => input.shared.notify.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Drives one `usbredir` connection until shutdown (`Ok`) or I/O error.
 async fn run_session<S>(
     stream: S,
@@ -2812,6 +3794,7 @@ where
     let mut sess = Session::new(rt, Instant::now());
     let mut ds4_rx = rt.gamepad.as_ref().map(|g| g.tx.subscribe());
     let mouse = rt.mouse.clone();
+    let input = rt.input.clone();
     let mut rbuf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut chunk = vec![0u8; 64 * 1024];
     let mut deadline: Option<Instant> = None;
@@ -2842,6 +3825,7 @@ where
                 }
             }
             () = notified_opt(&mouse) => {}
+            () = input_notified(&input) => {}
             () = sleep_until_opt(deadline) => {}
             r = shutdown.changed() => {
                 if r.is_err() || *shutdown.borrow() {
@@ -2939,6 +3923,9 @@ pub fn parse_socket_specs(
             ),
             (UsbRedirDevice::has_mouse, "mouse"),
             (UsbRedirDevice::has_webcam, "webcam"),
+            (UsbRedirDevice::has_keyboard, "keyboard"),
+            (UsbRedirDevice::has_tablet, "tablet"),
+            (UsbRedirDevice::has_hid_input, "composite input"),
         ] {
             if has(device) && specs.iter().any(|s| has(s.device)) {
                 return Err(format!(
@@ -2956,6 +3943,7 @@ pub fn parse_socket_specs(
 pub struct UsbRedirRuntime {
     pub gamepad: Option<UsbRedirGamepadHandle>,
     pub mouse: Option<UsbRedirMouseHandle>,
+    pub input: Option<Arc<UsbRedirInput>>,
     pub webcam: Option<UsbRedirWebcamHandle>,
     pub rumble: Option<UsbRedirRumbleHandle>,
     pub tasks: Vec<JoinHandle<()>>,
@@ -2998,8 +3986,13 @@ pub fn spawn_usbredir(
         });
         let mouse = spec
             .device
-            .has_mouse()
+            .has_legacy_mouse()
             .then(|| Arc::new(MouseShared::default()));
+        let input = spec.device.has_hid_input().then(|| {
+            Arc::new(UsbRedirInput {
+                shared: Arc::new(InputShared::default()),
+            })
+        });
         let webcam = spec.device.has_webcam().then(|| {
             Arc::new(WebcamShared {
                 tx: watch::channel(None).0,
@@ -3022,6 +4015,9 @@ pub fn spawn_usbredir(
                 shared: Arc::clone(r),
             });
         }
+        if let Some(input) = &input {
+            out.input = Some(Arc::clone(input));
+        }
         if let Some(w) = &webcam {
             out.webcam = Some(UsbRedirWebcamHandle {
                 shared: Arc::clone(w),
@@ -3031,6 +4027,7 @@ pub fn spawn_usbredir(
             model: DeviceModel::for_device(spec.device),
             gamepad,
             mouse,
+            input,
             webcam,
             rumble,
             rumble_tx: rumble_tx.clone(),
@@ -3339,7 +4336,22 @@ pub fn spawn_from_config(
     cfg: &Config,
     shutdown: watch::Receiver<bool>,
 ) -> Result<Option<UsbRedirRuntime>, String> {
-    let specs = parse_socket_specs(&cfg.usbredir_socket, cfg.usbredir_device)?;
+    let mut specs = parse_socket_specs(&cfg.usbredir_socket, cfg.usbredir_device)?;
+    if let Some(path) = &cfg.usbredir_input_socket {
+        if specs.iter().any(|spec| spec.path == *path) {
+            return Err("USBREDIR_INPUT_SOCKET duplicates a USBREDIR_SOCKET path".to_string());
+        }
+        if specs.iter().any(|spec| spec.device.has_hid_input()) {
+            return Err(
+                "USBREDIR_INPUT_SOCKET cannot be combined with another keyboard/tablet personality"
+                    .to_string(),
+            );
+        }
+        specs.push(UsbRedirSpec {
+            device: UsbRedirDevice::HidComposite,
+            path: path.clone(),
+        });
+    }
     if specs.is_empty() {
         return Ok(None);
     }
@@ -3426,7 +4438,12 @@ mod tests {
                     ready: AtomicBool::new(false),
                 })
             }),
-            mouse: kind.has_mouse().then(|| Arc::new(MouseShared::default())),
+            mouse: kind
+                .has_legacy_mouse()
+                .then(|| Arc::new(MouseShared::default())),
+            input: kind
+                .has_hid_input()
+                .then(|| UsbRedirInput::new_for_test(false)),
             webcam: kind.has_webcam().then(|| {
                 Arc::new(WebcamShared {
                     tx: watch::channel(None).0,
@@ -3692,6 +4709,9 @@ mod tests {
             UsbRedirDevice::Mouse,
             UsbRedirDevice::Webcam,
             UsbRedirDevice::All,
+            UsbRedirDevice::Keyboard,
+            UsbRedirDevice::Tablet,
+            UsbRedirDevice::HidComposite,
         ] {
             let m = DeviceModel::for_device(kind);
             let c = &m.config_descriptor;
@@ -4043,6 +5063,11 @@ mod tests {
             control(&mut session, 5, 0x21, 0x09, 0x0205, 0, 32, &report, now).0,
             STATUS_STALL
         );
+        assert_eq!(
+            control(&mut session, 6, 0x21, 0x09, 0x0204, 0, 0, &[], now).0,
+            STATUS_SUCCESS,
+            "legacy non-rumble DS4 SET_REPORT behavior must remain unchanged"
+        );
         assert_eq!(shared.tx.borrow().led, [7, 8, 9]);
     }
 
@@ -4177,6 +5202,390 @@ mod tests {
             .unwrap();
         assert!(!h.is_ready());
         assert!(!h.send_delta(1, 1));
+    }
+
+    // -- Composite keyboard / tablet ---------------------------------------
+
+    #[test]
+    fn keyboard_and_tablet_descriptors_are_byte_aligned() {
+        assert_eq!(KEYBOARD_REPORT_DESCRIPTOR.len(), 63);
+        assert_eq!(
+            hid_report_bits(KEYBOARD_REPORT_DESCRIPTOR),
+            vec![(0x80, 0, 64), (0x90, 0, 8)]
+        );
+        assert_eq!(
+            hid_report_bits(TABLET_REPORT_DESCRIPTOR),
+            vec![(0x80, 0, (TABLET_REPORT_LEN * 8) as u32)]
+        );
+
+        for (kind, protocol) in [
+            (UsbRedirDevice::Keyboard, 0x01),
+            (UsbRedirDevice::Tablet, 0x00),
+        ] {
+            let model = DeviceModel::for_device(kind);
+            assert_eq!(model.interfaces[0].class, 0x03);
+            assert_eq!(model.interfaces[0].protocol, protocol);
+            assert_eq!(model.endpoints[0].max_packet_size, 8);
+            assert_eq!(model.endpoints[0].interval, 1);
+        }
+
+        let model = DeviceModel::for_device(UsbRedirDevice::HidComposite);
+        assert_eq!(model.speed, SPEED_HIGH);
+        assert_eq!(model.product_id(), HID_COMPOSITE_PRODUCT_ID);
+        assert_eq!(model.strings[1], "Selkies 1000Hz HID Composite");
+        assert_eq!(model.strings[2], "SQ-HID-0001");
+        assert_eq!(
+            model
+                .interfaces
+                .iter()
+                .map(|i| (i.number, i.class, i.subclass, i.protocol))
+                .collect::<Vec<_>>(),
+            vec![(0, 3, 1, 1), (1, 3, 0, 0), (2, 3, 1, 2)]
+        );
+        assert_eq!(
+            model
+                .endpoints
+                .iter()
+                .map(|e| (e.address, e.interface, e.interval, e.max_packet_size))
+                .collect::<Vec<_>>(),
+            vec![(0x81, 0, 4, 8), (0x82, 1, 4, 8), (0x83, 2, 4, 8)]
+        );
+        for ep in [0x81, 0x82, 0x83] {
+            assert_eq!(model.poll_interval(ep), Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn evdev_hid_usage_table_covers_all_requested_key_families() {
+        let letters = [
+            (30, 0x04),
+            (48, 0x05),
+            (46, 0x06),
+            (32, 0x07),
+            (18, 0x08),
+            (33, 0x09),
+            (34, 0x0A),
+            (35, 0x0B),
+            (23, 0x0C),
+            (36, 0x0D),
+            (37, 0x0E),
+            (38, 0x0F),
+            (50, 0x10),
+            (49, 0x11),
+            (24, 0x12),
+            (25, 0x13),
+            (16, 0x14),
+            (19, 0x15),
+            (31, 0x16),
+            (20, 0x17),
+            (22, 0x18),
+            (47, 0x19),
+            (17, 0x1A),
+            (45, 0x1B),
+            (21, 0x1C),
+            (44, 0x1D),
+        ];
+        let digits = [
+            (2, 0x1E),
+            (3, 0x1F),
+            (4, 0x20),
+            (5, 0x21),
+            (6, 0x22),
+            (7, 0x23),
+            (8, 0x24),
+            (9, 0x25),
+            (10, 0x26),
+            (11, 0x27),
+        ];
+        let punctuation_and_controls = [
+            (12, 0x2D),
+            (13, 0x2E),
+            (26, 0x2F),
+            (27, 0x30),
+            (43, 0x31),
+            (39, 0x33),
+            (40, 0x34),
+            (41, 0x35),
+            (51, 0x36),
+            (52, 0x37),
+            (53, 0x38),
+            (28, 0x28),
+            (1, 0x29),
+            (14, 0x2A),
+            (15, 0x2B),
+            (57, 0x2C),
+            (58, 0x39),
+            (69, 0x53),
+            (70, 0x47),
+            (99, 0x46),
+            (210, 0x46),
+            (119, 0x48),
+            (110, 0x49),
+            (102, 0x4A),
+            (104, 0x4B),
+            (111, 0x4C),
+            (107, 0x4D),
+            (109, 0x4E),
+            (106, 0x4F),
+            (105, 0x50),
+            (108, 0x51),
+            (103, 0x52),
+            (86, 0x64),
+            (89, 0x87),
+            (124, 0x89),
+            (127, 0x65),
+            (139, 0x65),
+        ];
+        let modifiers = [
+            (29, 0xE0),
+            (42, 0xE1),
+            (56, 0xE2),
+            (125, 0xE3),
+            (97, 0xE4),
+            (54, 0xE5),
+            (100, 0xE6),
+            (126, 0xE7),
+        ];
+        let numpad = [
+            (82, 0x62),
+            (79, 0x59),
+            (80, 0x5A),
+            (81, 0x5B),
+            (75, 0x5C),
+            (76, 0x5D),
+            (77, 0x5E),
+            (71, 0x5F),
+            (72, 0x60),
+            (73, 0x61),
+            (83, 0x63),
+            (96, 0x58),
+            (78, 0x57),
+            (74, 0x56),
+            (55, 0x55),
+            (98, 0x54),
+            (117, 0x67),
+            (121, 0x85),
+        ];
+        for (code, usage) in letters
+            .into_iter()
+            .chain(digits)
+            .chain(punctuation_and_controls)
+            .chain(modifiers)
+            .chain(numpad)
+        {
+            assert_eq!(evdev_to_hid_usage(code), Some(usage), "evdev {code}");
+        }
+        for (code, usage) in (59..=68)
+            .zip(0x3A..=0x43)
+            .chain([(87, 0x44), (88, 0x45)])
+            .chain((183..=194).zip(0x68..=0x73))
+        {
+            assert_eq!(evdev_to_hid_usage(code), Some(usage), "evdev {code}");
+        }
+        assert_eq!(evdev_to_hid_usage(0), None);
+        assert_eq!(evdev_to_hid_usage(999), None);
+    }
+
+    #[test]
+    fn keyboard_cmd_c_rollover_recovery_release_all_and_queue_bounds() {
+        let mut state = KeyboardState::default();
+        for (evdev, down) in [(125, true), (46, true), (46, false), (125, false)] {
+            let usage = evdev_to_hid_usage(evdev).unwrap();
+            assert!(state.key_usage(usage, down));
+        }
+        assert_eq!(
+            state.queue.drain(..).collect::<Vec<_>>(),
+            vec![
+                [0x08, 0, 0, 0, 0, 0, 0, 0],
+                [0x08, 0, 0x06, 0, 0, 0, 0, 0],
+                [0x08, 0, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 0, 0, 0, 0, 0],
+            ]
+        );
+
+        for code in [30, 31, 32, 33, 36, 37] {
+            state.key_usage(evdev_to_hid_usage(code).unwrap(), true);
+        }
+        state.queue.clear();
+        state.key_usage(evdev_to_hid_usage(38).unwrap(), true);
+        assert_eq!(state.queue.back().unwrap(), &[0, 0, 1, 1, 1, 1, 1, 1]);
+        state.key_usage(evdev_to_hid_usage(38).unwrap(), false);
+        assert_eq!(
+            state.queue.back().unwrap(),
+            &[0, 0, 0x04, 0x16, 0x07, 0x09, 0x0D, 0x0E]
+        );
+        assert!(!state.key_usage(0x04, true), "duplicate press is ignored");
+        assert!(!state.key_usage(0x1D, false), "non-held release is ignored");
+        assert!(state.release_all());
+        assert_eq!(state.queue.back().unwrap(), &[0; 8]);
+        assert!(!state.release_all());
+
+        state.queue.clear();
+        for _ in 0..KEYBOARD_QUEUE_CAPACITY + 20 {
+            state.key_usage(0x04, true);
+            state.key_usage(0x04, false);
+        }
+        assert_eq!(state.queue.len(), KEYBOARD_QUEUE_CAPACITY);
+    }
+
+    #[test]
+    fn keyboard_hid_class_requests_cover_leds_idle_and_protocol() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Keyboard);
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+        assert_eq!(
+            control(&mut session, 1, 0xA1, 0x03, 0, 0, 1, &[], now),
+            (STATUS_SUCCESS, vec![1])
+        );
+        assert_eq!(
+            control(&mut session, 2, 0x21, 0x0B, 0, 0, 0, &[], now).0,
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            control(&mut session, 3, 0xA1, 0x03, 0, 0, 1, &[], now),
+            (STATUS_SUCCESS, vec![0])
+        );
+        assert_eq!(
+            control(&mut session, 4, 0x21, 0x0A, 0x0700, 0, 0, &[], now).0,
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            control(&mut session, 5, 0xA1, 0x02, 0, 0, 1, &[], now),
+            (STATUS_SUCCESS, vec![7])
+        );
+        assert_eq!(
+            control(&mut session, 6, 0x21, 0x09, 0x0200, 0, 1, &[0x3F], now).0,
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            rt.input
+                .as_ref()
+                .unwrap()
+                .shared
+                .keyboard
+                .lock()
+                .unwrap()
+                .leds,
+            0x1F
+        );
+        assert_eq!(
+            control(&mut session, 7, 0xA1, 0x01, 0x0200, 0, 1, &[], now),
+            (STATUS_SUCCESS, vec![0x1F])
+        );
+        assert_eq!(
+            control(&mut session, 8, 0xA1, 0x01, 0x0100, 0, 8, &[], now).1,
+            vec![0; 8]
+        );
+    }
+
+    #[test]
+    fn tablet_coalesces_motion_accumulates_wheel_and_preserves_click_pairs() {
+        let mut state = TabletState::default();
+        state.abs(u16::MAX, u16::MAX);
+        state.abs(123, 456);
+        assert_eq!(
+            state.take_report().unwrap(),
+            encode_tablet_report(0, 123, 456, 0, 0)
+        );
+        assert_eq!(
+            encode_tablet_report(0, u16::MAX, u16::MAX, 0, 0)[1..5],
+            [0xFF, 0x7F, 0xFF, 0x7F]
+        );
+
+        state.wheel(120, -120);
+        state.wheel(30, -30);
+        let first = state.take_report().unwrap();
+        assert_eq!((first[5] as i8, first[6] as i8), (127, -127));
+        let second = state.take_report().unwrap();
+        assert_eq!((second[5] as i8, second[6] as i8), (23, -23));
+        assert!(state.take_report().is_none());
+
+        for _ in 0..100 {
+            state.abs(1000, 2000);
+            assert!(state.button(0, true));
+            assert!(state.button(0, false));
+        }
+        let reports: Vec<_> = std::iter::from_fn(|| state.take_report()).collect();
+        assert_eq!(reports.len(), 200);
+        for (index, report) in reports.iter().enumerate() {
+            assert_eq!(report[0], u8::from(index % 2 == 0));
+            assert_eq!(&report[1..5], &[0xE8, 0x03, 0xD0, 0x07]);
+        }
+        assert!(state.button(0, true));
+        assert!(state.release_all());
+        assert_eq!(state.take_report().unwrap()[0], 1);
+        assert_eq!(state.take_report().unwrap()[0], 0);
+        assert!(!state.release_all());
+    }
+
+    #[test]
+    fn hid_composite_session_ready_and_concurrent_interrupt_delivery() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::HidComposite);
+        let input = rt.input.as_ref().unwrap();
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+        session
+            .handle_packet(PKT_SET_CONFIGURATION, 1, &[1], now)
+            .unwrap();
+        assert!(!input.is_ready());
+        session.wire.buf.clear();
+
+        session
+            .handle_packet(PKT_START_INTERRUPT_RECEIVING, 2, &[0x81], now)
+            .unwrap();
+        assert!(input.is_ready());
+        session
+            .handle_packet(PKT_START_INTERRUPT_RECEIVING, 3, &[0x82], now)
+            .unwrap();
+        session
+            .handle_packet(PKT_START_INTERRUPT_RECEIVING, 4, &[0x83], now)
+            .unwrap();
+        session.wire.buf.clear();
+
+        input.key_event(46, true);
+        input.tablet_abs(32767, 16384);
+        input.tablet_button(0, true);
+        input.rel_motion(25, -10);
+        input.rel_button(0, true);
+        session.service(now);
+        let packets = parse_all(&std::mem::take(&mut session.wire.buf), true);
+        assert_eq!(packets.len(), 3);
+        assert_eq!(
+            packets.iter().map(|p| p.2[0]).collect::<Vec<_>>(),
+            vec![0x81, 0x82, 0x83]
+        );
+        assert_eq!(&packets[0].2[4..], &[0, 0, 6, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            &packets[1].2[4..],
+            &encode_tablet_report(1, 32767, 16384, 0, 0)
+        );
+        assert_eq!(&packets[2].2[4..], &encode_mouse_report(1, 0, 0, 0, 0));
+
+        session.handle_packet(PKT_RESET, 5, &[], now).unwrap();
+        assert!(!input.is_ready());
+        session
+            .handle_packet(PKT_SET_CONFIGURATION, 6, &[1], now)
+            .unwrap();
+        session
+            .handle_packet(PKT_START_INTERRUPT_RECEIVING, 7, &[0x82], now)
+            .unwrap();
+        assert!(input.is_ready());
+        session
+            .handle_packet(PKT_SET_CONFIGURATION, 8, &[0], now)
+            .unwrap();
+        assert!(!input.is_ready());
+
+        session
+            .handle_packet(PKT_SET_CONFIGURATION, 9, &[1], now)
+            .unwrap();
+        session
+            .handle_packet(PKT_START_INTERRUPT_RECEIVING, 10, &[0x83], now)
+            .unwrap();
+        assert!(input.is_ready());
+        rt.clear_ready();
+        assert!(!input.is_ready());
     }
 
     // -- UVC ---------------------------------------------------------------
@@ -5152,6 +6561,139 @@ mod tests {
         drop(source);
         let _ = std::fs::remove_file(&qemu_path);
         let _ = std::fs::remove_file(&source_path);
+    }
+
+    #[tokio::test]
+    async fn mock_qemu_hid_composite_enumerates_and_resets_readiness_on_disconnect() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "sq-hid-composite-{}-{nanos}.sock",
+            std::process::id()
+        ));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let spec = UsbRedirSpec {
+            device: UsbRedirDevice::HidComposite,
+            path: path.clone(),
+        };
+        let rt = spawn_usbredir(&[spec], None, sd_rx);
+        let input = rt.input.clone().unwrap();
+        let (mut qemu, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (packet_type, _, _) = read_pkt(&mut qemu, false).await;
+        assert_eq!(packet_type, PKT_HELLO);
+        let mut hello = [0u8; HELLO_PAYLOAD_LEN];
+        hello[..9].copy_from_slice(b"qemu 10.1");
+        hello[64..].copy_from_slice(&PEER_CAPS.to_le_bytes());
+        qemu.write_all(&encode_packet(PKT_HELLO, 0, &hello, false))
+            .await
+            .unwrap();
+        let (packet_type, _, payload) = read_pkt(&mut qemu, true).await;
+        assert_eq!(packet_type, PKT_INTERFACE_INFO);
+        assert_eq!(le32(&payload, 0), 3);
+        let (packet_type, _, payload) = read_pkt(&mut qemu, true).await;
+        assert_eq!(packet_type, PKT_EP_INFO);
+        for (index, ep) in [0x81, 0x82, 0x83].into_iter().enumerate() {
+            let slot = ep_to_index(ep);
+            assert_eq!(payload[slot], EP_TYPE_INTERRUPT);
+            assert_eq!(payload[32 + slot], 4);
+            assert_eq!(payload[64 + slot], index as u8);
+            assert_eq!(le16(&payload, 96 + 2 * slot), 8);
+        }
+        let (packet_type, _, payload) = read_pkt(&mut qemu, true).await;
+        assert_eq!(packet_type, PKT_DEVICE_CONNECT);
+        assert_eq!(payload[0], SPEED_HIGH);
+        assert_eq!(le16(&payload, 6), HID_COMPOSITE_PRODUCT_ID);
+
+        qemu.write_all(&encode_packet(PKT_SET_CONFIGURATION, 1, &[1], true))
+            .await
+            .unwrap();
+        let (packet_type, id, payload) = read_pkt(&mut qemu, true).await;
+        assert_eq!(
+            (packet_type, id, payload),
+            (PKT_CONFIGURATION_STATUS, 1, vec![0, 1])
+        );
+        assert!(!input.is_ready());
+        for (id, ep) in [(2, 0x81), (3, 0x82), (4, 0x83)] {
+            qemu.write_all(&encode_packet(
+                PKT_START_INTERRUPT_RECEIVING,
+                id,
+                &[ep],
+                true,
+            ))
+            .await
+            .unwrap();
+            let (packet_type, rid, payload) = read_pkt(&mut qemu, true).await;
+            assert_eq!(packet_type, PKT_INTERRUPT_RECEIVING_STATUS);
+            assert_eq!((rid, payload), (id, vec![STATUS_SUCCESS, ep]));
+        }
+        assert!(input.is_ready());
+
+        input.key_event(46, true);
+        input.tablet_abs(32767, 16384);
+        input.tablet_button(0, true);
+        input.rel_motion(25, -10);
+        input.rel_button(0, true);
+        let mut reports = Vec::new();
+        for _ in 0..3 {
+            let (packet_type, _, payload) = read_pkt(&mut qemu, true).await;
+            assert_eq!(packet_type, PKT_INTERRUPT_PACKET);
+            reports.push(payload);
+        }
+        assert_eq!(reports[0][0], 0x81);
+        assert_eq!(&reports[0][4..], &[0, 0, 6, 0, 0, 0, 0, 0]);
+        assert_eq!(reports[1][0], 0x82);
+        assert_eq!(
+            &reports[1][4..],
+            &encode_tablet_report(1, 32767, 16384, 0, 0)
+        );
+        assert_eq!(reports[2][0], 0x83);
+        assert_eq!(&reports[2][4..], &encode_mouse_report(1, 0, 0, 0, 0));
+
+        let mut reset_and_get = encode_packet(PKT_RESET, 10, &[], true);
+        reset_and_get.extend(encode_packet(PKT_GET_CONFIGURATION, 11, &[], true));
+        qemu.write_all(&reset_and_get).await.unwrap();
+        loop {
+            let (packet_type, id, payload) = read_pkt(&mut qemu, true).await;
+            if packet_type == PKT_CONFIGURATION_STATUS && id == 11 {
+                assert_eq!(payload, vec![STATUS_SUCCESS, 0]);
+                break;
+            }
+        }
+        assert!(!input.is_ready());
+
+        qemu.write_all(&encode_packet(PKT_SET_CONFIGURATION, 12, &[1], true))
+            .await
+            .unwrap();
+        let (_, _, _) = read_pkt(&mut qemu, true).await;
+        qemu.write_all(&encode_packet(
+            PKT_START_INTERRUPT_RECEIVING,
+            13,
+            &[0x82],
+            true,
+        ))
+        .await
+        .unwrap();
+        let (_, _, _) = read_pkt(&mut qemu, true).await;
+        assert!(input.is_ready());
+        drop(qemu);
+        timeout(Duration::from_secs(5), async {
+            while input.is_ready() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disconnect did not clear composite readiness");
+
+        sd_tx.send(true).unwrap();
+        rt.shutdown(Duration::from_secs(2)).await;
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

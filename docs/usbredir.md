@@ -44,9 +44,11 @@ The device engine and the top-level runtime have different feature boundaries:
   An optional Unix-stream sink emits newline-delimited JSON for an external
   haptics consumer. There is no direct physical-controller or browser haptics
   actuator in this tree.
-- Relative pointer motion uses the virtual USB mouse whenever the guest polls
-  it. The current D-Bus integration sends only motion to this handle; buttons
-  and wheel events continue through the existing QEMU mouse path.
+- Relative pointer motion on `USBREDIR_SOCKET` uses the virtual USB mouse
+  whenever the guest polls it. On this legacy integration, only motion uses the
+  handle; buttons and wheel events continue through the existing QEMU mouse path.
+- `USBREDIR_INPUT_SOCKET` connects the full keyboard, absolute-tablet, and
+  relative-pointer composite to D-Bus host input, with pre-boot fallback.
 - The UVC device can enumerate, negotiate, and stream MJPEG. Until a producer
   supplies a frame, it emits a neutral grey placeholder at the negotiated size.
 - `USBREDIR_WEBCAM_SOURCE` feeds raw MJPEG from a Unix socket, FIFO, or file.
@@ -68,6 +70,9 @@ three functions on one `usb-redir` chardev.
 | `mouse` | `1D6B:0106`, full speed | Boot-compatible five-button relative HID mouse with vertical wheel, horizontal AC Pan, and 16-bit motion. Interrupt IN is `0x81`. |
 | `webcam` | `1D6B:0107`, high speed | UVC 1.1 MJPEG camera with VideoControl and VideoStreaming interfaces and bulk IN `0x81`. |
 | `all` | `1D6B:0108`, high speed | Composite mouse on interface 0, DS4-layout gamepad on interface 1, and UVC camera on interfaces 2 and 3 behind an Interface Association Descriptor. |
+| `keyboard` | `1D6B:010A`, full speed | Boot keyboard with interrupt IN `0x81` and a 1 ms poll interval. |
+| `tablet` | `1D6B:010B`, full speed | Absolute five-button tablet with vertical wheel and horizontal AC Pan. |
+| `hid` / `hid-composite` | `1D6B:0109`, high speed | One 1000 Hz keyboard, absolute tablet, and relative mouse on interfaces 0–2. `USBREDIR_INPUT_SOCKET` selects this personality automatically. |
 
 The composite gamepad uses the DS4 report layout but cannot use Sony's VID/PID
 inside the composite device. Guests therefore bind it as a generic HID
@@ -193,10 +198,11 @@ export ENABLE_RAW_POINTER=false
 This does not disable the USB relative mouse. `ENABLE_RAW_POINTER` controls the
 older `virtio-input-host-pci` fallback, not the `usbredir` engine.
 
-The engine API can encode button and wheel reports, but the current top-level
-D-Bus integration calls only its relative-motion method. Pointer buttons and
-wheel events therefore remain on the normal QEMU mouse channel even when USB
-relative motion is active.
+For the legacy `USBREDIR_SOCKET=mouse|all` integration, the top-level D-Bus
+integration calls only the relative-motion method. Pointer buttons and wheel
+events therefore remain on the normal QEMU mouse channel even when USB relative
+motion is active. Use `USBREDIR_INPUT_SOCKET` (section 8) for complete keyboard,
+tablet, relative-button, and wheel routing.
 
 ## 5. UVC 1.1 MJPEG Webcam
 
@@ -294,6 +300,10 @@ controls differ.
 For `USBREDIR_DEVICE=all`, replace the DS4-specific gamepad column with the
 guest's generic HID controller support. The mouse and camera retain their
 standard class drivers.
+
+The composite HID keyboard and tablet bind through `AppleUSBHID` on macOS,
+`hidusb` on Windows 11, and `usbhid` on Linux. They use only standard in-box
+class drivers; SIP can remain enabled on macOS.
 
 Native OS privacy rules still apply. For example, a macOS application can
 require camera permission even though the virtual camera needs no custom
@@ -427,7 +437,8 @@ Sony-identified dedicated DS4.
 | Variable | Default and parsing | Purpose |
 |---|---|---|
 | `USBREDIR_SOCKET` | Empty: all USB redirection tasks are disabled. Whitespace around entries, kinds, and paths is trimmed. | One socket path, or comma-separated `path` / `kind=path` entries. Each function and each path may appear once. |
-| `USBREDIR_DEVICE` | `gamepad`. Values are trimmed and case-insensitive. | Default personality for entries without `kind=`. Accepts `gamepad`, `mouse`, `webcam`, and `all`. Aliases: `ds4`, `uvc`, and `composite`. An empty value also selects `gamepad`. |
+| `USBREDIR_DEVICE` | `gamepad`. Values are trimmed and case-insensitive. | Default personality for entries without `kind=`. Accepts `gamepad`, `mouse`, `webcam`, `all`, `keyboard`, `tablet`, and `hid-composite`. Aliases: `ds4`, `uvc`, `composite`, and `hid`. An empty value also selects `gamepad`. |
+| `USBREDIR_INPUT_SOCKET` | Empty: composite input is disabled. Whitespace is trimmed. | One dedicated QEMU chardev path for the 1000 Hz keyboard + tablet + relative-mouse composite. See section 8 for QEMU flags and readiness fallback. |
 | `ENABLE_GAMEPAD` | `false`. Accepts `1`, `0`, `true`, `false`, `yes`, and `no`, case-insensitively. | Enables Selkies gamepad events for the USB slot-0 feeder. A configured USB gamepad without this setting logs a warning and receives no Selkies input. |
 | `GAMEPAD_SLOTS` | `1`; valid configured range is 1 through 4. | USB redirection replaces slot 0 only. Keep it at `1` for this path. |
 | `ENABLE_RAW_POINTER` | `false`; uses the same boolean parser. | Controls the legacy uinput relative-pointer bridge. Keep it `false` for a uinput-free USB configuration. |
@@ -440,9 +451,94 @@ Invalid device names, duplicate functions, duplicate paths, empty entries, and
 `all` combined with another entry containing the same function are rejected.
 A plain path in a multi-entry list uses `USBREDIR_DEVICE` as its personality.
 
-## 8. Troubleshooting and Verification
+## 8. Single-Chardev 1000 Hz Composite HID Input
 
-### 8.1 Check sidecar negotiation first
+`USBREDIR_INPUT_SOCKET` enables a dedicated `1D6B:0109` device named
+`Selkies 1000Hz HID Composite` (serial `SQ-HID-0001`). It needs no QEMU patch
+and exposes three functions on one `usb-redir` chardev:
+
+| Interface | Function | Interrupt IN | High-speed `bInterval` |
+|---|---|---|---|
+| 0 | Boot keyboard, 8-byte report, LEDs, idle and protocol controls | `0x81` | 4 = 1 ms |
+| 1 | Absolute tablet, five buttons, 0–32767 X/Y, vertical wheel and AC Pan | `0x82` | 4 = 1 ms |
+| 2 | Relative five-button mouse for pointer lock and unaccelerated motion | `0x83` | 4 = 1 ms |
+
+The dedicated `keyboard` and `tablet` personalities use full-speed `bInterval=1`,
+also 1 ms. Composite motion coalesces to the latest absolute position and
+accumulates wheel deltas; discrete key and button transitions remain ordered.
+Keyboard tracking supports six-key rollover reporting and recovery.
+
+Set this only on the `selkies-qemu` sidecar:
+
+```sh
+export USBREDIR_INPUT_SOCKET=/run/vmshare/usbredir-input.sock
+export ENABLE_RAW_POINTER=false
+```
+
+The socket directory must be shared at the same path with QEMU. Keep the
+existing QEMU `usb-tablet` and D-Bus display devices: they provide the automatic
+fallback. `ENABLE_RAW_POINTER=false` only avoids the older uinput bridge; it is
+not required to enable USB input.
+
+### 8.1 `dockur/windows`
+
+Append these QEMU arguments through the VM's `ARGUMENTS` setting:
+
+```yaml
+environment:
+  ARGUMENTS: >-
+    -device qemu-xhci,id=usbinputhci
+    -chardev socket,id=usbinput,path=/run/vmshare/usbredir-input.sock,server=on,wait=off
+    -device usb-redir,chardev=usbinput,bus=usbinputhci.0
+```
+
+### 8.2 `dockurr/macos`
+
+A dedicated controller avoids consuming the remaining ports on the primary
+macOS xHCI controller:
+
+```yaml
+environment:
+  ARGUMENTS: >-
+    -device nec-usb-xhci,id=usbinputhci
+    -chardev socket,id=usbinput,path=/run/vmshare/usbredir-input.sock,server=on,wait=off
+    -device usb-redir,chardev=usbinput,bus=usbinputhci.0
+```
+
+### 8.3 Proxmox
+
+Add the equivalent single line to the VM configuration, then share the socket
+path with the sidecar:
+
+```text
+args: -device qemu-xhci,id=usbinputhci -chardev socket,id=usbinput,path=/run/vmshare/usbredir-input.sock,server=on,wait=off -device usb-redir,chardev=usbinput,bus=usbinputhci.0
+```
+
+In every example QEMU is the chardev server and `selkies-qemu` connects to it.
+Do not reverse those roles. If adding a second controller is unnecessary, an
+existing xHCI controller with a free root-hub port can be used instead.
+
+### 8.4 Automatic pre-boot and disconnect fallback
+
+The USB input handle starts not ready. Before the guest OS HID driver binds —
+for example in BIOS/OVMF, boot pickers, or FileVault unlock — browser keyboard
+and pointer events continue through the existing QEMU D-Bus `Keyboard`/`Mouse`
+interfaces. The handle becomes ready only after `SET_CONFIGURATION(1)` and an
+interrupt IN polling request on at least one composite HID interface.
+
+On the D-Bus-to-USB transition, held D-Bus keys and buttons are released first.
+On USB reset, `SET_CONFIGURATION(0)`, or chardev disconnect, USB-held input is
+released and subsequent events return to D-Bus. Focus loss releases both paths.
+Multi-touch and `SetUIInfo` resize messages always remain on D-Bus.
+
+`USBREDIR_INPUT_SOCKET` is independent of legacy `USBREDIR_SOCKET`, so existing
+`gamepad`, `mouse`, `webcam`, and `all` profiles remain available. Use a unique
+path and do not combine the dedicated composite with another keyboard/tablet
+personality.
+
+## 9. Troubleshooting and Verification
+
+### 9.1 Check sidecar negotiation first
 
 Normal startup messages include:
 
@@ -466,7 +562,7 @@ Use `LOG_LEVEL=debug` to see hello capabilities, feeder attachment, and live
 source/sink connection diagnostics. Device readiness still depends on the guest
 selecting the configuration and starting interrupt or bulk transfers.
 
-### 8.2 Windows 10/11 verification
+### 9.2 Windows 10/11 verification
 
 List connected devices:
 
@@ -478,7 +574,7 @@ Filter for all supported virtual USB identities in PowerShell:
 
 ```powershell
 Get-PnpDevice -PresentOnly | Where-Object {
-    $_.InstanceId -match 'VID_054C&PID_09CC|VID_1D6B&PID_010[678]'
+    $_.InstanceId -match 'VID_054C&PID_09CC|VID_1D6B&PID_010[6789AB]'
 }
 ```
 
@@ -487,14 +583,16 @@ Expected results:
 - `VID_054C&PID_09CC` for the dedicated DualShock 4.
 - `VID_1D6B&PID_0106` for the mouse.
 - `VID_1D6B&PID_0107` for the webcam.
-- `VID_1D6B&PID_0108` for the composite device.
+- `VID_1D6B&PID_0108` for the gamepad/mouse/camera composite device.
+- `VID_1D6B&PID_0109` for the 1000 Hz HID composite.
+- `VID_1D6B&PID_010A` and `VID_1D6B&PID_010B` for the dedicated keyboard and tablet.
 
 Confirm that a gamepad appears as a game controller and a webcam appears as a
 camera. The camera uses the in-box `usbvideo.sys` driver. If a device has an
 error state, inspect the sidecar hello and capability logs before installing
 anything; no vendor driver package is required.
 
-### 8.3 macOS 14/15 verification
+### 9.3 macOS 14/15 verification
 
 Run:
 
@@ -509,7 +607,7 @@ Check `GCController` for the dedicated DS4, the native pointer for the mouse,
 and a UVC camera application for video. Grant camera privacy permission to the
 application when requested.
 
-### 8.4 Linux verification
+### 9.4 Linux verification
 
 List devices and their driver tree:
 
@@ -525,20 +623,23 @@ lsusb -d 054c:09cc
 lsusb -d 1d6b:0106
 lsusb -d 1d6b:0107
 lsusb -d 1d6b:0108
+lsusb -d 1d6b:0109
+lsusb -d 1d6b:010a
+lsusb -d 1d6b:010b
 ```
 
 The dedicated gamepad should bind to `hid-playstation` or `hid-sony`, depending
 on the kernel. Other mouse functions use `usbhid`, and the camera uses
 `uvcvideo`. The composite gamepad normally uses the generic HID path.
 
-### 8.5 Functional checks and common limitations
+### 9.5 Functional checks and common limitations
 
 | Check | Expected result and next step |
 |---|---|
 | Gamepad does not respond | Set `ENABLE_GAMEPAD=true` and `GAMEPAD_SLOTS=1`, then connect browser gamepad slot 0. Look for `usbredir DS4 feeder attached to Selkies gamepad` at debug level and confirm the guest polls interrupt IN. |
 | Rumble does not move a physical controller | Direct actuation is not implemented. Configure `USBREDIR_RUMBLE_SOCKET` and a consumer for its JSON weak/strong motor updates. Check the sink connection diagnostics when no JSON arrives. |
 | Pointer Lock does not use the USB mouse | Generate unaccelerated relative pointer motion and confirm the guest is polling the mouse. When not ready, the D-Bus input path uses its normal fallback. Keep `ENABLE_RAW_POINTER=false` only when uinput avoidance is required; it is not needed to enable USB motion. |
-| Mouse buttons or wheel use another path | This is expected in the current integration. Only relative motion is routed to the USB handle; buttons and wheel remain on QEMU's mouse interface. |
+| Legacy mouse buttons or wheel use another path | With `USBREDIR_SOCKET=mouse|all`, only relative motion uses that USB handle; buttons and wheel remain on QEMU's mouse interface. Use `USBREDIR_INPUT_SOCKET` for full pointer routing. |
 | Camera is visible but always grey | No complete MJPEG frame has arrived. Check `USBREDIR_WEBCAM_SOURCE` or Selkies discovery, the source connection logs, SOI/EOI framing, the 4 MiB frame cap, and the committed resolution. Before the first frame, grey is expected and does not indicate a descriptor failure. |
 | Camera selects another frame rate or format | The engine supports MJPEG format 1 at 640x480 or 1280x720, nominally 30 FPS. Probe negotiation clamps unsupported choices to those values. |
 | DS4 identity becomes generic | `USBREDIR_DEVICE=all` intentionally uses the composite VID/PID and generic HID identity. Move the gamepad to its own `gamepad=...` socket and QEMU `usb-redir` device for native DS4 matching. |

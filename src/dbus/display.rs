@@ -42,7 +42,7 @@ use crate::qmp::{
 use crate::types::{
     ClipboardEvent, DisplayEvent, InputEvent, TouchKind, ViewerCountFn, is_native_xrgb_pixman,
 };
-use crate::usbredir::UsbRedirMouseHandle;
+use crate::usbredir::{UsbRedirInput, UsbRedirMouseHandle};
 
 pub const DBUS_CONSOLE_OBJ: &str = "/org/qemu/Display1/Console_0";
 pub const DBUS_CONSOLE_1_OBJ: &str = "/org/qemu/Display1/Console_1";
@@ -149,8 +149,30 @@ pub struct DBusInputState {
     mouse_is_absolute: bool,
     rel_mouse: Option<RelativeMouseHandle>,
     usb_mouse: Option<UsbRedirMouseHandle>,
+    usb_input: Option<Arc<UsbRedirInput>>,
+    using_usbredir: bool,
+    usb_relative: [bool; 2],
     fastframe_resize: Option<mpsc::Sender<(u32, u32, u32)>>,
     key_pacer: HidKeyPacer,
+}
+
+fn normalize_hid_axis(value: u32, size: u32) -> u16 {
+    let Some(max) = size.checked_sub(1).filter(|&max| max > 0) else {
+        return 0;
+    };
+    let value = u64::from(value.min(max));
+    ((value * 32767 + u64::from(max) / 2) / u64::from(max)) as u16
+}
+
+fn linux_button_to_hid(button: u32) -> Option<u8> {
+    match button {
+        0x110 => Some(0), // BTN_LEFT
+        0x111 => Some(1), // BTN_RIGHT
+        0x112 => Some(2), // BTN_MIDDLE
+        0x113 => Some(3), // BTN_SIDE
+        0x114 => Some(4), // BTN_EXTRA
+        _ => None,
+    }
 }
 
 impl DBusInputState {
@@ -186,6 +208,9 @@ impl DBusInputState {
             mouse_is_absolute,
             rel_mouse,
             usb_mouse: None,
+            usb_input: None,
+            using_usbredir: false,
+            usb_relative: [false; 2],
             fastframe_resize: None,
             key_pacer: HidKeyPacer::new(HID_KEY_GAP, HID_KEY_BURST),
         }
@@ -195,6 +220,25 @@ impl DBusInputState {
     /// (`USBREDIR_DEVICE=mouse|all`) whenever the guest is polling it.
     pub fn set_usb_mouse(&mut self, usb_mouse: Option<UsbRedirMouseHandle>) {
         self.usb_mouse = usb_mouse;
+    }
+
+    /// Routes keyboard and pointer input through the single-chardev composite HID
+    /// whenever its guest driver is configured and polling.
+    pub fn set_usb_input(&mut self, usb_input: Option<Arc<UsbRedirInput>>) {
+        self.usb_input = usb_input;
+        self.using_usbredir = false;
+    }
+
+    async fn update_input_path(&mut self, use_usbredir: bool) {
+        if self.using_usbredir == use_usbredir {
+            return;
+        }
+        if use_usbredir {
+            self.release_dbus_all().await;
+        } else if let Some(input) = &self.usb_input {
+            input.release_all();
+        }
+        self.using_usbredir = use_usbredir;
     }
 
     /// Mirrors validated `InputEvent::Resize` to the `FastFrame` guest
@@ -208,11 +252,22 @@ impl DBusInputState {
     }
 
     pub async fn handle_event(&mut self, ev: InputEvent) -> Result<bool, String> {
+        let use_usbredir = self
+            .usb_input
+            .as_ref()
+            .is_some_and(|input| input.is_ready());
+        self.update_input_path(use_usbredir).await;
         match ev {
             InputEvent::Key {
                 evdev_code,
                 pressed,
             } => {
+                if use_usbredir {
+                    if let Some(input) = &self.usb_input {
+                        input.key_event(evdev_code, pressed);
+                    }
+                    return Ok(pressed);
+                }
                 let Some(qemu_key) = evdev_to_qemu_key_number(evdev_code) else {
                     return Ok(false);
                 };
@@ -248,8 +303,22 @@ impl DBusInputState {
                 surface_h,
             } => {
                 let slot = Self::console_slot(console_idx);
+                self.usb_relative[slot] = false;
                 let (gx, gy) = self.scale_pointer(console_idx, x, y, surface_w, surface_h);
                 self.last_abs[slot] = (gx, gy);
+                if use_usbredir {
+                    let gw = self.guest_w[slot].load(Ordering::Relaxed);
+                    let gh = self.guest_h[slot].load(Ordering::Relaxed);
+                    let width = if gw == 0 { surface_w } else { gw };
+                    let height = if gh == 0 { surface_h } else { gh };
+                    if let Some(input) = &self.usb_input {
+                        input.tablet_abs(
+                            normalize_hid_axis(gx, width),
+                            normalize_hid_axis(gy, height),
+                        );
+                    }
+                    return Ok(true);
+                }
                 let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
                 c.call_no_reply(
@@ -268,6 +337,7 @@ impl DBusInputState {
                 dy,
             } => {
                 let slot = Self::console_slot(console_idx);
+                self.usb_relative[slot] = true;
                 self.rel_accum[slot].0 += dx;
                 self.rel_accum[slot].1 += dy;
                 let ix = self.rel_accum[slot].0.trunc() as i32;
@@ -276,6 +346,13 @@ impl DBusInputState {
                 self.rel_accum[slot].1 -= f64::from(iy);
                 if ix == 0 && iy == 0 {
                     return Ok(false);
+                }
+
+                if use_usbredir {
+                    if let Some(input) = &self.usb_input {
+                        input.rel_motion(ix, iy);
+                    }
+                    return Ok(true);
                 }
 
                 // Opt-in `usbredir` USB HID mouse: genuine relative deltas with no
@@ -344,6 +421,24 @@ impl DBusInputState {
                 linux_button,
                 pressed,
             } => {
+                if use_usbredir {
+                    let slot = Self::console_slot(console_idx);
+                    if let (Some(input), Some(btn)) =
+                        (&self.usb_input, linux_button_to_hid(linux_button))
+                    {
+                        if !pressed {
+                            // Release on both pointer interfaces so a button pressed before
+                            // entering/exiting pointer-lock can never stick.
+                            input.tablet_button(btn, false);
+                            input.rel_button(btn, false);
+                        } else if self.usb_relative[slot] {
+                            input.rel_button(btn, true);
+                        } else {
+                            input.tablet_button(btn, true);
+                        }
+                    }
+                    return Ok(true);
+                }
                 let Some(btn) = linux_button_to_qemu(linux_button) else {
                     return Ok(false);
                 };
@@ -370,6 +465,19 @@ impl DBusInputState {
                 vertical_steps,
                 horizontal_steps,
             } => {
+                if use_usbredir {
+                    let slot = Self::console_slot(console_idx);
+                    let vertical = vertical_steps.clamp(-127, 127) as i8;
+                    let horizontal = horizontal_steps.clamp(-127, 127) as i8;
+                    if let Some(input) = &self.usb_input {
+                        if self.usb_relative[slot] {
+                            input.rel_wheel(vertical, horizontal);
+                        } else {
+                            input.tablet_wheel(vertical, horizontal);
+                        }
+                    }
+                    return Ok(vertical != 0 || horizontal != 0);
+                }
                 // Wheel presses ONLY (no Release: QEMU HID tablet wheel has no button-map bit).
                 let obj = dbus_console_path(console_idx);
                 let mut kicked = false;
@@ -516,7 +624,14 @@ impl DBusInputState {
                 Ok(false)
             }
             InputEvent::ReleaseAll => {
-                self.release_all().await;
+                if use_usbredir {
+                    if let Some(input) = &self.usb_input {
+                        input.release_all();
+                    }
+                } else {
+                    self.release_dbus_all().await;
+                }
+                self.using_usbredir = false;
                 Ok(false)
             }
         }
@@ -564,9 +679,8 @@ impl DBusInputState {
         (sx.round() as u32, sy.round() as u32)
     }
 
-    /// Releases every tracked held key and mouse button so a viewer/Wayland
-    /// disconnect never leaves stuck modifiers or dragged buttons in the guest.
-    pub async fn release_all(&mut self) {
+    /// Releases every key and button held on the legacy D-Bus path.
+    async fn release_dbus_all(&mut self) {
         let keys: Vec<u32> = self.pressed_keys.drain().collect();
         let btns: Vec<(u32, u32)> = self.pressed_buttons.drain().collect();
         let mut c = self.client.lock().await;
@@ -593,6 +707,16 @@ impl DBusInputState {
                 )
                 .await;
         }
+    }
+
+    /// Releases every tracked input on disconnect or focus loss, on both paths.
+    pub async fn release_all(&mut self) {
+        self.release_dbus_all().await;
+        if let Some(input) = &self.usb_input {
+            input.release_all();
+        }
+        self.using_usbredir = false;
+        self.usb_relative = [false; 2];
     }
 
     /// Releases both Meta/Super keys regardless of tracked state on connect.
@@ -1448,6 +1572,7 @@ pub async fn run_dbus_display_loop(
     mut clipboard: Option<DbusClipboardChannels>,
     viewers: ViewerCountFn,
     usb_mouse: Option<UsbRedirMouseHandle>,
+    usb_input: Option<Arc<UsbRedirInput>>,
     fastframe: Option<FastFrameLink>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -1463,6 +1588,7 @@ pub async fn run_dbus_display_loop(
             clipboard.as_mut(),
             Arc::clone(&viewers),
             usb_mouse.clone(),
+            usb_input.clone(),
             fastframe.as_ref(),
             shutdown.clone(),
         )
@@ -1554,6 +1680,7 @@ async fn run_dbus_session(
     mut clipboard: Option<&mut DbusClipboardChannels>,
     viewers: ViewerCountFn,
     usb_mouse: Option<UsbRedirMouseHandle>,
+    usb_input: Option<Arc<UsbRedirInput>>,
     fastframe: Option<&FastFrameLink>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (Result<(), String>, mpsc::Receiver<InputEvent>) {
@@ -1752,6 +1879,7 @@ async fn run_dbus_session(
         rel_mouse,
     );
     input_state.set_usb_mouse(usb_mouse);
+    input_state.set_usb_input(usb_input);
     input_state.set_fastframe_resize(fastframe.and_then(|l| l.resize_tx.clone()));
     input_state.release_meta().await;
 
@@ -2965,6 +3093,246 @@ mod tests {
         assert_eq!(rel.iface, DBUS_KEYBOARD_IFACE);
         assert_eq!(rel.member, "Release");
         assert_eq!(u32::from_le_bytes(rel.body[0..4].try_into().unwrap()), 0x1E);
+    }
+
+    #[tokio::test]
+    async fn usbredir_input_preboot_handoff_pointer_routing_and_disconnect_fallback() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let client = Arc::new(Mutex::new(writer));
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let input = UsbRedirInput::new_for_test(false);
+        let mut state = DBusInputState::new(
+            client,
+            Arc::new(AtomicU32::new(1920)),
+            Arc::new(AtomicU32::new(1080)),
+        );
+        state.key_pacer = HidKeyPacer::new(Duration::ZERO, HID_KEY_BURST);
+        state.set_usb_input(Some(input.clone()));
+
+        state
+            .handle_event(InputEvent::Key {
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        let message = qemu.read_message().await.unwrap();
+        assert_eq!(
+            (message.iface.as_str(), message.member.as_str()),
+            (DBUS_KEYBOARD_IFACE, "Press")
+        );
+        state
+            .handle_event(InputEvent::PointerButton {
+                console_idx: 0,
+                linux_button: 0x110,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        let message = qemu.read_message().await.unwrap();
+        assert_eq!(
+            (message.iface.as_str(), message.member.as_str()),
+            (DBUS_MOUSE_IFACE, "Press")
+        );
+
+        input.set_ready_for_test(true);
+        assert!(
+            state
+                .handle_event(InputEvent::Key {
+                    evdev_code: 46,
+                    pressed: true,
+                })
+                .await
+                .unwrap()
+        );
+        assert!(state.using_usbredir);
+        for (iface, member) in [
+            (DBUS_KEYBOARD_IFACE, "Release"),
+            (DBUS_MOUSE_IFACE, "Release"),
+        ] {
+            let message = qemu.read_message().await.unwrap();
+            assert_eq!(
+                (message.iface.as_str(), message.member.as_str()),
+                (iface, member)
+            );
+        }
+        assert_eq!(
+            input.take_keyboard_reports_for_test(),
+            vec![[0, 0, 6, 0, 0, 0, 0, 0]]
+        );
+
+        assert!(
+            state
+                .handle_event(InputEvent::PointerMotionAbs {
+                    console_idx: 0,
+                    x: 1919.0,
+                    y: 1079.0,
+                    surface_w: 1920,
+                    surface_h: 1080,
+                })
+                .await
+                .unwrap()
+        );
+        state
+            .handle_event(InputEvent::PointerButton {
+                console_idx: 0,
+                linux_button: 0x110,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        state
+            .handle_event(InputEvent::PointerButton {
+                console_idx: 0,
+                linux_button: 0x110,
+                pressed: false,
+            })
+            .await
+            .unwrap();
+        state
+            .handle_event(InputEvent::PointerAxis {
+                console_idx: 0,
+                vertical_steps: 2,
+                horizontal_steps: -1,
+            })
+            .await
+            .unwrap();
+        let tablet = input.take_tablet_reports_for_test();
+        assert_eq!(tablet.len(), 3);
+        assert_eq!(tablet[0], [1, 0xFF, 0x7F, 0xFF, 0x7F, 0, 0]);
+        assert_eq!(tablet[1][0], 0);
+        assert_eq!((tablet[2][5] as i8, tablet[2][6] as i8), (2, -1));
+
+        state
+            .handle_event(InputEvent::PointerMotionRel {
+                console_idx: 0,
+                dx: 5.0,
+                dy: -3.0,
+            })
+            .await
+            .unwrap();
+        for pressed in [true, false] {
+            state
+                .handle_event(InputEvent::PointerButton {
+                    console_idx: 0,
+                    linux_button: 0x111,
+                    pressed,
+                })
+                .await
+                .unwrap();
+        }
+        state
+            .handle_event(InputEvent::PointerAxis {
+                console_idx: 0,
+                vertical_steps: -2,
+                horizontal_steps: 1,
+            })
+            .await
+            .unwrap();
+        let relative = input.take_relative_reports_for_test();
+        assert_eq!(relative.len(), 3);
+        assert_eq!(relative[0][0], 2);
+        assert_eq!(relative[1][0], 0);
+        assert_eq!(i16::from_le_bytes([relative[2][1], relative[2][2]]), 5);
+        assert_eq!(i16::from_le_bytes([relative[2][3], relative[2][4]]), -3);
+        assert_eq!((relative[2][5] as i8, relative[2][6] as i8), (-2, 1));
+
+        state
+            .handle_event(InputEvent::Touch {
+                console_idx: 0,
+                kind: TouchKind::Begin,
+                slot: 1,
+                x: 10.0,
+                y: 20.0,
+                surface_w: 1920,
+                surface_h: 1080,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            qemu.read_message().await.unwrap().iface,
+            DBUS_MULTITOUCH_IFACE
+        );
+        state
+            .handle_event(InputEvent::Resize {
+                console_idx: 0,
+                width: 1280,
+                height: 720,
+                scale_120: 120,
+            })
+            .await
+            .unwrap();
+        assert_eq!(qemu.read_message().await.unwrap().member, "SetUIInfo");
+        assert_eq!(qemu.read_message().await.unwrap().member, "Apply");
+
+        input.set_ready_for_test(false);
+        state
+            .handle_event(InputEvent::Key {
+                evdev_code: 32,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert!(!state.using_usbredir);
+        assert_eq!(input.take_keyboard_reports_for_test(), vec![[0; 8]]);
+        let message = qemu.read_message().await.unwrap();
+        assert_eq!(
+            (message.iface.as_str(), message.member.as_str()),
+            (DBUS_KEYBOARD_IFACE, "Press")
+        );
+        state.handle_event(InputEvent::ReleaseAll).await.unwrap();
+        assert_eq!(qemu.read_message().await.unwrap().member, "Release");
+
+        assert_eq!(normalize_hid_axis(0, 1920), 0);
+        assert_eq!(normalize_hid_axis(960, 1920), 16392);
+        assert_eq!(normalize_hid_axis(1919, 1920), 32767);
+        assert_eq!(normalize_hid_axis(5000, 1920), 32767);
+        assert_eq!(normalize_hid_axis(0, 0), 0);
+    }
+
+    #[tokio::test]
+    async fn usbredir_release_all_bypasses_dbus_and_clears_every_interface() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let input = UsbRedirInput::new_for_test(true);
+        let mut state = DBusInputState::new(
+            Arc::new(Mutex::new(writer)),
+            Arc::new(AtomicU32::new(1920)),
+            Arc::new(AtomicU32::new(1080)),
+        );
+        state.set_usb_input(Some(input.clone()));
+        for (evdev_code, pressed) in [(125, true), (46, true)] {
+            state
+                .handle_event(InputEvent::Key {
+                    evdev_code,
+                    pressed,
+                })
+                .await
+                .unwrap();
+        }
+        state
+            .handle_event(InputEvent::PointerButton {
+                console_idx: 0,
+                linux_button: 0x110,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        input.take_keyboard_reports_for_test();
+        input.take_tablet_reports_for_test();
+
+        state.handle_event(InputEvent::ReleaseAll).await.unwrap();
+        assert!(!state.using_usbredir);
+        assert_eq!(input.take_keyboard_reports_for_test(), vec![[0; 8]]);
+        assert_eq!(input.take_tablet_reports_for_test()[0][0], 0);
+        assert!(
+            timeout(Duration::from_millis(20), qemu.read_message())
+                .await
+                .is_err(),
+            "USB ReleaseAll must not emit D-Bus Keyboard/Mouse calls"
+        );
     }
 
     #[tokio::test]

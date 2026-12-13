@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tracing::Level;
 
@@ -321,6 +321,13 @@ pub enum UsbRedirDevice {
     /// High-speed composite device (`1D6B:0108`): relative mouse + DS4-layout
     /// generic HID gamepad + UVC webcam on a single `usb-redir` chardev.
     All,
+    /// Boot-compatible USB HID keyboard (`1D6B:010A`).
+    Keyboard,
+    /// Absolute five-button USB HID tablet (`1D6B:010B`).
+    Tablet,
+    /// High-speed 1000 Hz keyboard + absolute tablet + relative mouse
+    /// (`1D6B:0109`) on a single `usb-redir` chardev.
+    HidComposite,
 }
 
 impl UsbRedirDevice {
@@ -330,6 +337,9 @@ impl UsbRedirDevice {
             Self::Mouse => "mouse",
             Self::Webcam => "webcam",
             Self::All => "all",
+            Self::Keyboard => "keyboard",
+            Self::Tablet => "tablet",
+            Self::HidComposite => "hid-composite",
         }
     }
 
@@ -340,15 +350,38 @@ impl UsbRedirDevice {
             "mouse" => Ok(Self::Mouse),
             "webcam" | "uvc" => Ok(Self::Webcam),
             "all" | "composite" => Ok(Self::All),
+            "keyboard" => Ok(Self::Keyboard),
+            "tablet" => Ok(Self::Tablet),
+            "hid" | "hid-composite" => Ok(Self::HidComposite),
             other => Err(format!(
-                "USBREDIR_DEVICE {other:?} must be gamepad, mouse, webcam or all"
+                "USBREDIR_DEVICE {other:?} must be gamepad, mouse, webcam, all, keyboard, tablet or hid-composite"
             )),
         }
     }
 
     /// Reports whether this personality includes the relative HID mouse.
     pub fn has_mouse(self) -> bool {
+        matches!(self, Self::Mouse | Self::All | Self::HidComposite)
+    }
+
+    /// Reports whether this personality uses the legacy relative-mouse handle.
+    pub fn has_legacy_mouse(self) -> bool {
         matches!(self, Self::Mouse | Self::All)
+    }
+
+    /// Reports whether this personality includes the boot keyboard.
+    pub fn has_keyboard(self) -> bool {
+        matches!(self, Self::Keyboard | Self::HidComposite)
+    }
+
+    /// Reports whether this personality includes the absolute tablet.
+    pub fn has_tablet(self) -> bool {
+        matches!(self, Self::Tablet | Self::HidComposite)
+    }
+
+    /// Reports whether this personality uses the composite input handle.
+    pub fn has_hid_input(self) -> bool {
+        self.has_keyboard() || self.has_tablet()
     }
 
     /// Reports whether this personality includes the DS4 gamepad.
@@ -448,6 +481,8 @@ pub struct Config {
     pub usbredir_socket: String,
     /// Default device personality for `USBREDIR_SOCKET` (`USBREDIR_DEVICE`).
     pub usbredir_device: UsbRedirDevice,
+    /// Dedicated single-chardev 1000 Hz composite HID input socket.
+    pub usbredir_input_socket: Option<PathBuf>,
     /// Raw MJPEG Unix socket, FIFO, or file feeding the virtual UVC webcam.
     /// Empty disables the feeder unless `ENABLE_WEBCAM=1` selects Selkies'
     /// default `selkies_webcam0.sock` discovery path.
@@ -552,6 +587,7 @@ impl fmt::Debug for Config {
             .field("raw_pointer_pci_bus", &self.raw_pointer_pci_bus)
             .field("usbredir_socket", &self.usbredir_socket)
             .field("usbredir_device", &self.usbredir_device)
+            .field("usbredir_input_socket", &self.usbredir_input_socket)
             .field("usbredir_webcam_source", &self.usbredir_webcam_source)
             .field("usbredir_rumble_socket", &self.usbredir_rumble_socket)
             .field("fastframe_listen", &self.fastframe_listen)
@@ -874,6 +910,7 @@ impl Config {
             raw_pointer_pci_bus: get("QEMU_RAW_POINTER_BUS").trim().to_string(),
             usbredir_socket: get("USBREDIR_SOCKET").trim().to_string(),
             usbredir_device: UsbRedirDevice::parse(&get("USBREDIR_DEVICE"))?,
+            usbredir_input_socket: parse_usbredir_input_socket(getenv("USBREDIR_INPUT_SOCKET"))?,
             usbredir_webcam_source: get("USBREDIR_WEBCAM_SOURCE").trim().to_string(),
             usbredir_rumble_socket: get("USBREDIR_RUMBLE_SOCKET").trim().to_string(),
             fastframe_listen: get("FASTFRAME_LISTEN").trim().to_string(),
@@ -1037,6 +1074,20 @@ impl Config {
             shm_poll_interval: std::time::Duration::from_millis(self.fastframe_shm_poll_ms),
         }
     }
+}
+
+fn parse_usbredir_input_socket(raw: Option<String>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let path = raw.trim();
+    if path.is_empty() {
+        return Ok(None);
+    }
+    if path.contains('\0') {
+        return Err("USBREDIR_INPUT_SOCKET must not contain a NUL byte".to_string());
+    }
+    Ok(Some(PathBuf::from(path)))
 }
 
 fn parse_file_transfer_mode(raw: &str) -> Result<FileTransferMode, String> {
@@ -1545,6 +1596,10 @@ mod tests {
             ("uvc", UsbRedirDevice::Webcam),
             ("all", UsbRedirDevice::All),
             ("COMPOSITE", UsbRedirDevice::All),
+            ("keyboard", UsbRedirDevice::Keyboard),
+            (" Tablet ", UsbRedirDevice::Tablet),
+            ("hid", UsbRedirDevice::HidComposite),
+            ("HID-COMPOSITE", UsbRedirDevice::HidComposite),
         ] {
             let cfg = load(&[
                 ("QMP_SOCKET", "/run/shm/qmp.sock"),
@@ -1566,7 +1621,7 @@ mod tests {
             "gamepad=/run/a.sock,mouse=/run/b.sock"
         );
 
-        for bad in ["keyboard", "1", "gamepad,mouse"] {
+        for bad in ["joystick", "1", "gamepad,mouse"] {
             assert!(
                 load(&[
                     ("QMP_SOCKET", "/run/shm/qmp.sock"),
@@ -1592,6 +1647,31 @@ mod tests {
                 "expected USBREDIR_SOCKET={bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn usbredir_input_socket_is_optional_trimmed_and_validated() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+        let load =
+            |pairs: &[(&str, &str)]| Config::load_with_reader(map_env(pairs), |_| Ok(Vec::new()));
+
+        assert_eq!(load(&[qmp]).unwrap().usbredir_input_socket, None);
+        assert_eq!(
+            load(&[qmp, ("USBREDIR_INPUT_SOCKET", "  ")])
+                .unwrap()
+                .usbredir_input_socket,
+            None
+        );
+        assert_eq!(
+            load(&[qmp, ("USBREDIR_INPUT_SOCKET", " /run/vmshare/hid.sock ")])
+                .unwrap()
+                .usbredir_input_socket,
+            Some(PathBuf::from("/run/vmshare/hid.sock"))
+        );
+        assert!(
+            load(&[qmp, ("USBREDIR_INPUT_SOCKET", "/bad\0path")]).is_err(),
+            "NUL-containing socket paths must be rejected"
+        );
     }
 
     #[test]

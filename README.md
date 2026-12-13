@@ -178,7 +178,8 @@ All configuration is environment-first for container deployments.
 | `FASTFRAME_SHM_POLL_MS` | `1` | No | Active `SQSH` poll cadence in milliseconds (`1`–`100`, clamped; backs off `4×` when idle). |
 | `FASTFRAME_MAX_FRAME_BYTES` | `67108864` | No | Maximum accepted `SQFF` frame payload in bytes (`1048576`–`67108864`). |
 | `USBREDIR_SOCKET` | _(empty)_ | No | Opt-in QEMU `usb-redir` chardev Unix socket(s) (`path` or comma-separated `gamepad=/path,mouse=/path,webcam=/path`) for zero-driver virtual USB devices on xHCI ([`docs/usbredir.md`](docs/usbredir.md)). |
-| `USBREDIR_DEVICE` | `gamepad` | No | Default virtual USB personality for `USBREDIR_SOCKET`: `gamepad` (DS4 v2 `054C:09CC`), `mouse` (HID `EV_REL`), `webcam` (UVC 1.1 MJPEG), or `all` (composite). |
+| `USBREDIR_DEVICE` | `gamepad` | No | Default virtual USB personality for `USBREDIR_SOCKET`: `gamepad`, `mouse`, `webcam`, `all`, `keyboard`, `tablet`, or `hid-composite` (alias `hid`). |
+| `USBREDIR_INPUT_SOCKET` | _(empty)_ | No | Dedicated single-chardev 1000 Hz composite keyboard + absolute tablet + relative mouse (`1D6B:0109`) with automatic pre-boot/disconnect D-Bus input fallback ([`docs/usbredir.md`](docs/usbredir.md)). |
 | `USBREDIR_WEBCAM_SOURCE` | _(auto)_ | No | Raw MJPEG Unix socket, FIFO, or file feeding the UVC 1.1 virtual webcam (auto-discovers `selkies_webcam0.sock` when `ENABLE_WEBCAM=1`). |
 | `USBREDIR_RUMBLE_SOCKET` | _(empty)_ | No | Optional Unix-stream socket receiving rate-limited (`16 ms`) newline-JSON DS4 v2 motor/lightbar rumble updates. |
 | `G_DBUS_COOKIE_SHA1_KEYRING_DIR` | _(auto)_ | No | Keyring directory override for cross-container `DBUS_COOKIE_SHA1` authentication (e.g. `/run/vmshare/dbus-keyrings`, mode `0700`, on a shared IPC volume mounted at both `/run/vmshare` and `/run/shm`). |

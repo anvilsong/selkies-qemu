@@ -27,7 +27,8 @@ use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
 use selkies_qemu::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, InputEvent};
 use selkies_qemu::usbredir::{
-    UsbRedirMouseHandle, UsbRedirRuntime, spawn_from_config, spawn_webcam_feeder_from_config,
+    UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime, spawn_from_config,
+    spawn_webcam_feeder_from_config,
 };
 use selkies_qemu::wayland::run_wayland_client;
 use tokio::sync::{mpsc, watch};
@@ -337,6 +338,7 @@ async fn async_main(cli: CliArgs) -> ExitCode {
         spawn_webcam_feeder_from_config(&cfg, runtime, shutdown_rx.clone());
     }
     let usb_mouse = usbredir.as_ref().and_then(|rt| rt.mouse.clone());
+    let usb_input = usbredir.as_ref().and_then(|rt| rt.input.clone());
     let usb_gamepad = usbredir.as_ref().is_some_and(|rt| rt.gamepad.is_some());
 
     let result = match cfg.backend {
@@ -346,6 +348,7 @@ async fn async_main(cli: CliArgs) -> ExitCode {
                 shutdown_tx.clone(),
                 shutdown_rx,
                 usb_mouse,
+                usb_input,
                 usb_gamepad,
             )
             .await
@@ -375,6 +378,7 @@ async fn run_dbus_backend(
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     usb_mouse: Option<UsbRedirMouseHandle>,
+    usb_input: Option<Arc<UsbRedirInput>>,
     usb_gamepad: bool,
 ) -> Result<(), String> {
     if cfg.dbus_display_server == DbusDisplayServer::X11 {
@@ -506,6 +510,7 @@ async fn run_dbus_backend(
             dbus_clip,
             viewers,
             usb_mouse,
+            usb_input,
             fastframe_link,
             sd_dbus,
         )
