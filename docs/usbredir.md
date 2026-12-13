@@ -347,6 +347,17 @@ For one device on the requested socket:
 -device usb-redir,chardev=usb0,bus=xhci.0
 ```
 
+If the VM's primary `xhci.0` controller has no free root-hub ports (for
+example, `dockurr/macos` fills all four ports on `xhci.0`, including
+`usb-tablet` on port 4), add a dedicated secondary xHCI controller and attach
+the redirector(s) to it so existing boot/input devices are untouched:
+
+```text
+-device nec-usb-xhci,id=usbredirhci
+-chardev socket,id=usb0,path=/run/vmshare/usbredir.sock,server=on,wait=off
+-device usb-redir,chardev=usb0,bus=usbredirhci.0
+```
+
 QEMU listens on `/run/vmshare/usbredir.sock`; the sidecar connects to it. Do
 not reverse the server/client roles. The socket directory must be visible at
 the same path in both environments and accessible to both processes.

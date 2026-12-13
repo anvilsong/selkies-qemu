@@ -409,13 +409,18 @@ pub fn spawn_relative_mouse_bridge(
     Some((handle, task))
 }
 
-/// Returns `true` for permanent `/dev/uinput` open failures (`ENOENT`, `EACCES`,
-/// `EPERM`) where retrying hotplug would spin fruitlessly.
+/// Returns `true` for permanent `/dev/uinput` or QEMU `/dev/input/event*`
+/// open failures (`ENOENT`, `EACCES`, `EPERM`) where retrying QMP `device_add`
+/// would spin fruitlessly and stall QEMU's main loop.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn is_non_retryable_uinput_error(err: &str) -> bool {
     let low = err.to_ascii_lowercase();
-    low.contains("open /dev/uinput:")
+    let is_device_open = low.contains("open /dev/uinput:")
+        || low.contains("could not open '/dev/input/event")
+        || low.contains("open /dev/input/event");
+    is_device_open
         && (low.contains("no such file")
+            || low.contains("not found")
             || low.contains("permission denied")
             || low.contains("operation not permitted"))
 }
@@ -1121,11 +1126,39 @@ mod tests {
         assert!(is_non_retryable_uinput_error(
             "open /dev/uinput: Operation not permitted (os error 1)"
         ));
+        assert!(is_non_retryable_uinput_error(
+            "qmp hotplug_virtio_input (sq-relmouse): Could not open '/dev/input/event5': Operation not permitted"
+        ));
+        assert!(is_non_retryable_uinput_error(
+            "qmp hotplug_virtio_input (sq-relmouse): Could not open '/dev/input/event5': Permission denied"
+        ));
+        assert!(is_non_retryable_uinput_error(
+            "qmp hotplug_virtio_input (sq-relmouse): Could not open '/dev/input/event5': No such file or directory"
+        ));
         assert!(!is_non_retryable_uinput_error(
             "qmp hotplug_virtio_input (sq-relmouse): Duplicate ID 'sq-relmouse'"
         ));
         assert!(!is_non_retryable_uinput_error(
             "timed out waiting for event* under /sys/devices/virtual/input/input9"
+        ));
+    }
+
+    #[test]
+    fn classifies_non_retryable_qemu_evdev_open_errors() {
+        assert!(is_non_retryable_uinput_error(
+            "qmp hotplug_virtio_input (sq-relmouse): Could not open '/dev/input/event5': Operation not permitted"
+        ));
+        assert!(is_non_retryable_uinput_error(
+            "qmp hotplug_virtio_input (sq-relmouse): Could not open '/dev/input/event5': Permission denied"
+        ));
+        assert!(is_non_retryable_uinput_error(
+            "qmp hotplug_virtio_input (sq-relmouse): Could not open '/dev/input/event5': No such file or directory"
+        ));
+        assert!(is_non_retryable_uinput_error(
+            "qmp hotplug_virtio_input (sq-relmouse): open /dev/input/event5: not found"
+        ));
+        assert!(!is_non_retryable_uinput_error(
+            "qmp hotplug_virtio_input (sq-relmouse): Device or resource busy"
         ));
     }
 

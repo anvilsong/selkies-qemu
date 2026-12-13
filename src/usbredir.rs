@@ -1565,8 +1565,12 @@ pub struct UvcProbe {
     pub max_payload_transfer_size: u32,
 }
 
-/// UVC 1.1 probe/commit control length.
+/// UVC 1.0 probe/commit control length (minimum valid payload).
 pub const UVC_PROBE_LEN: usize = 26;
+/// UVC 1.1 probe/commit control length (advertised by `bcdUVC = 0x0110`).
+pub const UVC_PROBE_LEN_1_1: usize = 34;
+/// UVC 1.5 probe/commit control length (accepted and zero-padded on `GET_*`).
+pub const UVC_PROBE_LEN_1_5: usize = 48;
 pub const UVC_REQUEST_ERROR_NONE: u8 = 0x00;
 pub const UVC_REQUEST_ERROR_OUT_OF_RANGE: u8 = 0x04;
 pub const UVC_REQUEST_ERROR_INVALID_REQUEST: u8 = 0x06;
@@ -1624,6 +1628,27 @@ impl UvcProbe {
         o
     }
 
+    /// Encodes the probe/commit control for a host `GET_*` request of `wLength`
+    /// bytes: 26-byte UVC 1.0 base, 34-byte UVC 1.1 extension (48 MHz clock +
+    /// FID/EOF framing info), and zero-padded up to 48 bytes for UVC 1.5 hosts.
+    pub fn encode_for_len(&self, requested_len: usize) -> Vec<u8> {
+        let len = if requested_len == 0 {
+            UVC_PROBE_LEN_1_1
+        } else {
+            requested_len.clamp(UVC_PROBE_LEN, UVC_PROBE_LEN_1_5)
+        };
+        let mut out = vec![0u8; len];
+        out[..UVC_PROBE_LEN].copy_from_slice(&self.encode());
+        if len >= UVC_PROBE_LEN_1_1 {
+            out[26..30].copy_from_slice(&48_000_000u32.to_le_bytes()); // dwClockFrequency
+            out[30] = 0x03; // bmFramingInfo: FID + EOF supported
+            out[31] = 1; // bPreferedVersion
+            out[32] = 1; // bMinVersion
+            out[33] = 1; // bMaxVersion
+        }
+        out
+    }
+
     /// Decodes up to 26 bytes (missing trailing fields read as zero).
     pub fn decode(data: &[u8]) -> Self {
         let mut b = [0u8; UVC_PROBE_LEN];
@@ -1646,7 +1671,10 @@ impl UvcProbe {
 }
 
 fn decode_uvc_set_cur(data: &[u8]) -> Result<UvcProbe, u8> {
-    if data.len() != UVC_PROBE_LEN {
+    if !matches!(
+        data.len(),
+        UVC_PROBE_LEN | UVC_PROBE_LEN_1_1 | UVC_PROBE_LEN_1_5
+    ) {
         return Err(UVC_REQUEST_ERROR_INVALID_REQUEST);
     }
     let probe = UvcProbe::decode(data);
@@ -1669,6 +1697,49 @@ pub const UVC_BFH_EOH: u8 = 0x80;
 /// payload, the EOF bit.
 pub fn frame_uvc_mjpeg_packets(mjpeg: &[u8], fid: bool, max_payload: usize) -> Vec<Vec<u8>> {
     frame_uvc_mjpeg_packets_at(mjpeg, fid, max_payload, 0, 0, 0)
+}
+
+/// Pads a complete JPEG (`0xFF 0xD8` .. `0xFF 0xD9`) with one or more valid
+/// ITU-T T.81 COM segments (`0xFF 0xFE`) right before EOI so its byte length is
+/// a non-zero multiple of `body` (`dwMaxPayloadTransferSize - 12`). This ensures
+/// every UVC Bulk IN transfer fills `dwMaxPayloadTransferSize` (required by
+/// macOS Sonoma `UVCAssistant` / `AppleUSBVideo`, which drops short bulk
+/// transfers). Non-JPEG slices are returned unchanged.
+fn pad_jpeg_for_uvc_bulk<'a>(mjpeg: &'a [u8], body: usize) -> std::borrow::Cow<'a, [u8]> {
+    if body < 4
+        || mjpeg.len() < 4
+        || !mjpeg.starts_with(&[0xFF, 0xD8])
+        || !mjpeg.ends_with(&[0xFF, 0xD9])
+    {
+        return std::borrow::Cow::Borrowed(mjpeg);
+    }
+    let rem = mjpeg.len() % body;
+    if rem == 0 {
+        return std::borrow::Cow::Borrowed(mjpeg);
+    }
+    let mut pad = body - rem;
+    if pad < 4 {
+        pad += body;
+    }
+    let mut out = Vec::with_capacity(mjpeg.len() + pad);
+    out.extend_from_slice(&mjpeg[..mjpeg.len() - 2]);
+    let mut remaining = pad;
+    while remaining > 0 {
+        // Max single COM segment: 2-byte marker + 65535-byte length field = 65537 bytes.
+        // Leave >= 4 bytes if another segment will follow.
+        let seg_total = if remaining <= 65_537 {
+            remaining
+        } else {
+            65_537.min(remaining - 4)
+        };
+        let seg_len = (seg_total - 2) as u16;
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.resize(out.len() + (seg_total - 4), 0);
+        remaining -= seg_total;
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    std::borrow::Cow::Owned(out)
 }
 
 fn frame_uvc_mjpeg_packets_at(
@@ -1855,8 +1926,10 @@ impl UvcSession {
         let stc = (elapsed.as_nanos() * u128::from(UVC_CLOCK_HZ) / 1_000_000_000) as u32;
         let sof = ((elapsed.as_micros() / 125) & 0x7FF) as u16;
         let max_payload = self.commit.max_payload_transfer_size.max(512) as usize;
+        let body = max_payload.max(UVC_PAYLOAD_HEADER_LEN + 1) - UVC_PAYLOAD_HEADER_LEN;
+        let padded = pad_jpeg_for_uvc_bulk(&frame, body);
         self.chunks.extend(frame_uvc_mjpeg_packets_at(
-            &frame,
+            &padded,
             self.fid,
             max_payload,
             pts,
@@ -2478,9 +2551,10 @@ impl<'a> Session<'a> {
         let Some(u) = &mut self.uvc else {
             return Ctrl::Stall;
         };
+        let req_len = usize::from(s.length);
         match (selector, s.request) {
             (VS_PROBE_CONTROL | VS_COMMIT_CONTROL, GET_LEN) => {
-                Ctrl::In((UVC_PROBE_LEN as u16).to_le_bytes().to_vec())
+                Ctrl::In((UVC_PROBE_LEN_1_1 as u16).to_le_bytes().to_vec())
             }
             (VS_PROBE_CONTROL | VS_COMMIT_CONTROL, GET_INFO) => Ctrl::In(vec![0x03]),
             (VS_PROBE_CONTROL, SET_CUR) => match decode_uvc_set_cur(data) {
@@ -2494,16 +2568,16 @@ impl<'a> Session<'a> {
                     Ctrl::Stall
                 }
             },
-            (VS_PROBE_CONTROL, GET_CUR) => Ctrl::In(u.probe.encode().to_vec()),
+            (VS_PROBE_CONTROL, GET_CUR) => Ctrl::In(u.probe.encode_for_len(req_len)),
             (VS_PROBE_CONTROL, GET_MIN | GET_DEF) => {
-                Ctrl::In(UvcProbe::for_frame(1).encode().to_vec())
+                Ctrl::In(UvcProbe::for_frame(1).encode_for_len(req_len))
             }
-            (VS_PROBE_CONTROL, GET_MAX) => Ctrl::In(
-                UvcProbe::for_frame(UVC_FRAME_SIZES.len() as u8)
-                    .encode()
-                    .to_vec(),
-            ),
-            (VS_PROBE_CONTROL, GET_RES) => Ctrl::In(vec![0; UVC_PROBE_LEN]),
+            (VS_PROBE_CONTROL, GET_MAX) => {
+                Ctrl::In(UvcProbe::for_frame(UVC_FRAME_SIZES.len() as u8).encode_for_len(req_len))
+            }
+            (VS_PROBE_CONTROL, GET_RES) => {
+                Ctrl::In(vec![0; req_len.clamp(UVC_PROBE_LEN, UVC_PROBE_LEN_1_5)])
+            }
             (VS_COMMIT_CONTROL, SET_CUR) => match decode_uvc_set_cur(data) {
                 Ok(proposed) => {
                     u.commit = UvcProbe::negotiate(&proposed);
@@ -2517,7 +2591,7 @@ impl<'a> Session<'a> {
                     Ctrl::Stall
                 }
             },
-            (VS_COMMIT_CONTROL, GET_CUR) => Ctrl::In(u.commit.encode().to_vec()),
+            (VS_COMMIT_CONTROL, GET_CUR) => Ctrl::In(u.commit.encode_for_len(req_len)),
             _ => {
                 u.vc_error = UVC_REQUEST_ERROR_INVALID_REQUEST;
                 Ctrl::Stall
@@ -4194,7 +4268,7 @@ mod tests {
         let (_, max) = control(&mut s, 2, 0xA1, 0x83, 0x0100, 1, 26, &[], t0);
         assert_eq!(UvcProbe::decode(&max).frame_index, 2);
         let (_, len) = control(&mut s, 3, 0xA1, 0x85, 0x0100, 1, 2, &[], t0);
-        assert_eq!(len, vec![26, 0]);
+        assert_eq!(len, vec![UVC_PROBE_LEN_1_1 as u8, 0]);
         let (_, info) = control(&mut s, 4, 0xA1, 0x86, 0x0200, 1, 1, &[], t0);
         assert_eq!(info, vec![3]);
 
@@ -4360,6 +4434,249 @@ mod tests {
         assert!(cam.is_streaming());
         let (_, error) = control(&mut session, 31, 0xA1, 0x81, 0x0200, 0, 1, &[], now);
         assert_eq!(error, [UVC_REQUEST_ERROR_NONE]);
+    }
+
+    fn strip_trailing_com_pad(jpeg: &[u8], expected_original: &[u8]) {
+        assert!(jpeg.ends_with(&[0xFF, 0xD9]));
+        assert!(jpeg.len() >= expected_original.len());
+        let prefix_len = expected_original.len() - 2;
+        assert_eq!(&jpeg[..prefix_len], &expected_original[..prefix_len]);
+        let mut cursor = prefix_len;
+        let eoi = jpeg.len() - 2;
+        while cursor < eoi {
+            assert_eq!(&jpeg[cursor..cursor + 2], &[0xFF, 0xFE]);
+            let seg_len = usize::from(u16::from_be_bytes([jpeg[cursor + 2], jpeg[cursor + 3]]));
+            assert!(seg_len >= 2);
+            cursor += 2 + seg_len;
+        }
+        assert_eq!(cursor, eoi);
+    }
+
+    #[test]
+    fn pad_jpeg_for_uvc_bulk_pads_to_exact_multiple_with_valid_com() {
+        let body = UVC_MAX_PAYLOAD_TRANSFER as usize - UVC_PAYLOAD_HEADER_LEN;
+        for len in [
+            100usize,
+            body - 3,
+            body - 2,
+            body - 1,
+            body,
+            body + 1,
+            20_000,
+        ] {
+            let orig = mjpeg_test_frame(len, 0x2A);
+            let padded = pad_jpeg_for_uvc_bulk(&orig, body);
+            assert_eq!(padded.len() % body, 0, "len={len}");
+            strip_trailing_com_pad(&padded, &orig);
+        }
+        // Non-JPEG slices pass through untouched.
+        let raw = vec![0x11u8; 500];
+        assert_eq!(pad_jpeg_for_uvc_bulk(&raw, body).as_ref(), raw.as_slice());
+    }
+
+    #[test]
+    fn uvc_1_1_34_byte_and_1_5_48_byte_probe_commit_and_bulk_streaming() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Webcam);
+        let cam = UsbRedirWebcamHandle {
+            shared: Arc::clone(rt.webcam.as_ref().unwrap()),
+        };
+        let now = Instant::now();
+        let mut session = Session::new(&rt, now);
+        handshake(&mut session, now);
+
+        // GET_LEN reports UVC 1.1 34-byte probe/commit struct.
+        let (status, len_bytes) = control(&mut session, 1, 0xA1, 0x85, 0x0100, 1, 2, &[], now);
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(len_bytes, (UVC_PROBE_LEN_1_1 as u16).to_le_bytes());
+
+        // UVC 1.1 34-byte VS_PROBE SET_CUR / GET_CUR (matches macOS Sonoma AppleUSBVideo).
+        let probe34 = UvcProbe::for_frame(1).encode_for_len(UVC_PROBE_LEN_1_1);
+        assert_eq!(probe34.len(), UVC_PROBE_LEN_1_1);
+        assert_eq!(
+            control(
+                &mut session,
+                2,
+                0x21,
+                0x01,
+                0x0100,
+                1,
+                UVC_PROBE_LEN_1_1 as u16,
+                &probe34,
+                now,
+            )
+            .0,
+            STATUS_SUCCESS
+        );
+        let (status, got34) = control(
+            &mut session,
+            3,
+            0xA1,
+            0x81,
+            0x0100,
+            1,
+            UVC_PROBE_LEN_1_1 as u16,
+            &[],
+            now,
+        );
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(got34.len(), UVC_PROBE_LEN_1_1);
+        assert_eq!(le32(&got34, 26), 48_000_000);
+        assert_eq!(got34[30], 0x03);
+        assert_eq!(&got34[31..34], &[1, 1, 1]);
+
+        // UVC 1.5 48-byte VS_PROBE SET_CUR / GET_CUR also succeeds and zero-pads trailing bytes.
+        let probe48 = UvcProbe::for_frame(2).encode_for_len(UVC_PROBE_LEN_1_5);
+        assert_eq!(probe48.len(), UVC_PROBE_LEN_1_5);
+        assert_eq!(
+            control(
+                &mut session,
+                4,
+                0x21,
+                0x01,
+                0x0100,
+                1,
+                UVC_PROBE_LEN_1_5 as u16,
+                &probe48,
+                now,
+            )
+            .0,
+            STATUS_SUCCESS
+        );
+        let (status, got48) = control(
+            &mut session,
+            5,
+            0xA1,
+            0x81,
+            0x0100,
+            1,
+            UVC_PROBE_LEN_1_5 as u16,
+            &[],
+            now,
+        );
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(got48.len(), UVC_PROBE_LEN_1_5);
+        assert_eq!(UvcProbe::decode(&got48).frame_index, 2);
+        assert!(got48[34..].iter().all(|&b| b == 0));
+
+        // 34-byte VS_COMMIT SET_CUR starts streaming and delivers Bulk IN MJPEG.
+        let commit34 = UvcProbe::for_frame(1).encode_for_len(UVC_PROBE_LEN_1_1);
+        assert_eq!(
+            control(
+                &mut session,
+                6,
+                0x21,
+                0x01,
+                0x0200,
+                1,
+                UVC_PROBE_LEN_1_1 as u16,
+                &commit34,
+                now,
+            )
+            .0,
+            STATUS_SUCCESS
+        );
+        assert!(cam.is_streaming());
+        assert_eq!(cam.negotiated_resolution(), Some((640, 480)));
+        let frame = mjpeg_test_frame(1024, 0x5A);
+        cam.push_mjpeg_frame(frame.clone());
+
+        let len = UVC_MAX_PAYLOAD_TRANSFER.to_le_bytes();
+        let bulk = [0x81, 0, len[0], len[1], 0, 0, 0, 0, len[2], len[3]];
+        session
+            .handle_packet(PKT_BULK_PACKET, 50, &bulk, now)
+            .unwrap();
+        session.service(now);
+        let pkts = parse_all(&std::mem::take(&mut session.wire.buf), true);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].0, PKT_BULK_PACKET);
+        let uvc = &pkts[0].2[10..];
+        assert_eq!(uvc.len(), UVC_MAX_PAYLOAD_TRANSFER as usize);
+        assert_eq!(uvc[0], UVC_PAYLOAD_HEADER_LEN as u8);
+        assert_ne!(uvc[1] & UVC_BFH_EOF, 0);
+        strip_trailing_com_pad(&uvc[UVC_PAYLOAD_HEADER_LEN..], &frame);
+    }
+
+    #[tokio::test]
+    async fn mock_qemu_uvc_34_byte_probe_commit_streams_mjpeg() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let qemu_path =
+            std::env::temp_dir().join(format!("sq-uvc34-qemu-{}-{nanos}.sock", std::process::id()));
+        let qemu_listener = tokio::net::UnixListener::bind(&qemu_path).unwrap();
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let spec = UsbRedirSpec {
+            device: UsbRedirDevice::Webcam,
+            path: qemu_path.clone(),
+        };
+        let rt = spawn_usbredir(&[spec], None, sd_rx);
+        let cam = rt.webcam.clone().unwrap();
+
+        let (mut qemu, _) = qemu_listener.accept().await.unwrap();
+        let (packet_type, _, _) = read_pkt(&mut qemu, false).await;
+        assert_eq!(packet_type, PKT_HELLO);
+        let mut hello = [0u8; HELLO_PAYLOAD_LEN];
+        hello[..9].copy_from_slice(b"qemu 10.1");
+        hello[64..].copy_from_slice(&PEER_CAPS.to_le_bytes());
+        qemu.write_all(&encode_packet(PKT_HELLO, 0, &hello, false))
+            .await
+            .unwrap();
+        for expected in [PKT_INTERFACE_INFO, PKT_EP_INFO, PKT_DEVICE_CONNECT] {
+            let (packet_type, _, _) = read_pkt(&mut qemu, true).await;
+            assert_eq!(packet_type, expected);
+        }
+
+        // 34-byte VS_PROBE SET_CUR + GET_CUR + 34-byte VS_COMMIT SET_CUR.
+        let probe34 = UvcProbe::for_frame(1).encode_for_len(UVC_PROBE_LEN_1_1);
+        let mut set_probe = vec![0x00, 0x01, 0x21, 0, 0x00, 0x01, 1, 0, 34, 0];
+        set_probe.extend_from_slice(&probe34);
+        qemu.write_all(&encode_packet(PKT_CONTROL_PACKET, 1, &set_probe, true))
+            .await
+            .unwrap();
+        let (t, id, reply) = read_pkt(&mut qemu, true).await;
+        assert_eq!((t, id, reply[3]), (PKT_CONTROL_PACKET, 1, STATUS_SUCCESS));
+
+        let get_probe = [0x80, 0x81, 0xA1, 0, 0x00, 0x01, 1, 0, 34, 0];
+        qemu.write_all(&encode_packet(PKT_CONTROL_PACKET, 2, &get_probe, true))
+            .await
+            .unwrap();
+        let (t, id, reply) = read_pkt(&mut qemu, true).await;
+        assert_eq!((t, id, reply[3]), (PKT_CONTROL_PACKET, 2, STATUS_SUCCESS));
+        assert_eq!(reply[10..].len(), UVC_PROBE_LEN_1_1);
+
+        let mut set_commit = vec![0x00, 0x01, 0x21, 0, 0x00, 0x02, 1, 0, 34, 0];
+        set_commit.extend_from_slice(&reply[10..]);
+        qemu.write_all(&encode_packet(PKT_CONTROL_PACKET, 3, &set_commit, true))
+            .await
+            .unwrap();
+        let (t, id, reply) = read_pkt(&mut qemu, true).await;
+        assert_eq!((t, id, reply[3]), (PKT_CONTROL_PACKET, 3, STATUS_SUCCESS));
+
+        let jpeg = mjpeg_test_frame(2048, 0x33);
+        cam.push_mjpeg_frame(jpeg.clone());
+        let len = UVC_MAX_PAYLOAD_TRANSFER.to_le_bytes();
+        let bulk = [0x81, 0, len[0], len[1], 0, 0, 0, 0, len[2], len[3]];
+        qemu.write_all(&encode_packet(PKT_BULK_PACKET, 10, &bulk, true))
+            .await
+            .unwrap();
+        let (t, id, payload) = read_pkt(&mut qemu, true).await;
+        assert_eq!((t, id), (PKT_BULK_PACKET, 10));
+        let uvc = &payload[10..];
+        assert_eq!(uvc.len(), UVC_MAX_PAYLOAD_TRANSFER as usize);
+        assert_eq!(uvc[0], UVC_PAYLOAD_HEADER_LEN as u8);
+        assert_ne!(uvc[1] & UVC_BFH_EOF, 0);
+        strip_trailing_com_pad(&uvc[UVC_PAYLOAD_HEADER_LEN..], &jpeg);
+
+        sd_tx.send(true).unwrap();
+        let (t, _, _) = read_pkt(&mut qemu, true).await;
+        assert_eq!(t, PKT_DEVICE_DISCONNECT);
+        qemu.write_all(&encode_packet(PKT_DEVICE_DISCONNECT_ACK, 0, &[], true))
+            .await
+            .unwrap();
+        rt.shutdown(Duration::from_secs(2)).await;
+        let _ = std::fs::remove_file(&qemu_path);
     }
 
     #[test]
@@ -4793,13 +5110,15 @@ mod tests {
         assert_eq!((type1, id1), (PKT_BULK_PACKET, 101));
         let uvc0 = &payload0[10..];
         let uvc1 = &payload1[10..];
+        assert_eq!(uvc0.len(), UVC_MAX_PAYLOAD_TRANSFER as usize);
+        assert_eq!(uvc1.len(), UVC_MAX_PAYLOAD_TRANSFER as usize);
         assert_eq!(uvc0[0], UVC_PAYLOAD_HEADER_LEN as u8);
         assert_eq!(uvc0[1] & (UVC_BFH_FID | UVC_BFH_EOF), 0);
         assert_eq!(uvc1[1] & (UVC_BFH_FID | UVC_BFH_EOF), UVC_BFH_EOF);
         let mut assembled = Vec::new();
         assembled.extend_from_slice(&uvc0[UVC_PAYLOAD_HEADER_LEN..]);
         assembled.extend_from_slice(&uvc1[UVC_PAYLOAD_HEADER_LEN..]);
-        assert_eq!(assembled, first);
+        strip_trailing_com_pad(&assembled, &first);
 
         let second = mjpeg_test_frame(4096, 0x77);
         for chunk in second.chunks(113) {
@@ -4816,11 +5135,12 @@ mod tests {
         let (packet_type, id, payload) = read_pkt(&mut qemu, true).await;
         assert_eq!((packet_type, id), (PKT_BULK_PACKET, 102));
         let uvc = &payload[10..];
+        assert_eq!(uvc.len(), UVC_MAX_PAYLOAD_TRANSFER as usize);
         assert_eq!(
             uvc[1] & (UVC_BFH_FID | UVC_BFH_EOF),
             UVC_BFH_FID | UVC_BFH_EOF
         );
-        assert_eq!(&uvc[UVC_PAYLOAD_HEADER_LEN..], second);
+        strip_trailing_com_pad(&uvc[UVC_PAYLOAD_HEADER_LEN..], &second);
 
         sd_tx.send(true).unwrap();
         let (packet_type, _, _) = read_pkt(&mut qemu, true).await;
