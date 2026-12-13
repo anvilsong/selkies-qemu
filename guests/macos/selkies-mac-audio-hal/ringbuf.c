@@ -74,7 +74,8 @@ size_t sk_ring_read(sk_ring_t *rb, int16_t *out, size_t n) {
         return 0;
     }
     size_t got = 0;
-    for (;;) {
+    unsigned attempt = 0;
+    for (; attempt < 8; attempt++) {
         uint64_t r = atomic_load_explicit(&rb->r, memory_order_acquire);
         uint64_t w = atomic_load_explicit(&rb->w, memory_order_acquire);
         uint64_t avail = w - r;
@@ -87,6 +88,7 @@ size_t sk_ring_read(sk_ring_t *rb, int16_t *out, size_t n) {
                                                     memory_order_acquire))
             break;
     }
+    if (attempt == 8) got = 0;
     if (got < n) {
         memset(out + got * SK_RING_CHANNELS, 0, (n - got) * SK_RING_CHANNELS * sizeof(int16_t));
         atomic_fetch_add_explicit(&rb->underrun_frames, n - got, memory_order_relaxed);

@@ -67,6 +67,7 @@ namespace SelkiesQemu.WinCapture
 
         public const byte FlagKeyframe = 0x01;
         public const byte FlagRawTiles = 0x02;
+        public const byte FlagRelease = 0x80;
 
         /// <summary>Largest inbound payload we are willing to skip over before declaring the stream corrupt.</summary>
         public const uint MaxInboundPayload = 64u * 1024u * 1024u;
@@ -943,8 +944,6 @@ namespace SelkiesQemu.WinCapture
             currentWidth = frame.Width;
             currentHeight = frame.Height;
             geometryReady = true;
-            Sqff.PutU32(memory, Magic);
-            Sqff.PutU32(memory + 4, Version);
             Sqff.PutU32(memory + 12, activeSlot);
             Sqff.PutU32(memory + 16, consoleIdx);
             Sqff.PutU32(memory + 20, (uint)frame.Width);
@@ -958,6 +957,16 @@ namespace SelkiesQemu.WinCapture
             Sqff.PutU32(memory + 52, (uint)dirtyY);
             Sqff.PutU32(memory + 56, (uint)dirtyW);
             Sqff.PutU32(memory + 60, (uint)dirtyH);
+            Sqff.PutU32(memory + 4, Version);
+            Sqff.PutU32(memory, Magic);
+            PublishSequence();
+        }
+
+        public void Invalidate()
+        {
+            if (memory == null) return;
+            Sqff.PutU32(memory, 0);
+            geometryReady = false;
             PublishSequence();
         }
 
@@ -2421,12 +2430,7 @@ namespace SelkiesQemu.WinCapture
             IntPtr resource;
             int hr = acquire(dupl, timeoutMs, &info, out resource);
             if (hr == HResults.DXGI_ERROR_WAIT_TIMEOUT) return CaptureStatus.Timeout;
-            if (hr < 0)
-            {
-                LastHr = hr;
-                LastOp = "AcquireNextFrame";
-                return CaptureStatus.Lost;
-            }
+            if (hr < 0) return Fail(hr, "AcquireNextFrame");
             CaptureStatus status;
             try
             {
@@ -2436,11 +2440,7 @@ namespace SelkiesQemu.WinCapture
             {
                 Com.Release(ref resource);
                 int rh = releaseFrame(dupl);
-                if (rh < 0)
-                {
-                    LastHr = rh;
-                    LastOp = "ReleaseFrame";
-                }
+                if (rh < 0) status = Fail(rh, "ReleaseFrame");
             }
             return status;
         }
@@ -2665,6 +2665,7 @@ namespace SelkiesQemu.WinCapture
         {
             LastHr = hr;
             LastOp = op;
+            if (hr == HResults.DXGI_ERROR_ACCESS_LOST && ShmPublisher != null) ShmPublisher.Invalidate();
             return CaptureStatus.Lost;
         }
 
@@ -2711,6 +2712,7 @@ namespace SelkiesQemu.WinCapture
         volatile bool alive = true;
 
         public long LastSendTicks;
+        public volatile bool CaptureSuspended;
 
         Session(Socket socket, byte consoleIdx, Action<int, int> onResize)
         {
@@ -2790,11 +2792,17 @@ namespace SelkiesQemu.WinCapture
 
         public bool SendHeartbeat(uint seq)
         {
+            if (CaptureSuspended) return false;
+            return SendHeartbeat(seq, 0);
+        }
+
+        public bool SendHeartbeat(uint seq, byte flags)
+        {
             lock (sendLock)
             {
                 fixed (byte* p = control)
                 {
-                    Sqff.WriteHeader(p, Sqff.MsgHeartbeat, consoleIdx, 0, 0, 0, 0, seq, 0, 0);
+                    Sqff.WriteHeader(p, Sqff.MsgHeartbeat, consoleIdx, flags, 0, 0, 0, seq, 0, 0);
                 }
                 return Send(control, Sqff.HeaderSize);
             }
@@ -2824,7 +2832,7 @@ namespace SelkiesQemu.WinCapture
                     switch (type)
                     {
                         case Sqff.MsgHeartbeat:
-                            SendHeartbeat(Sqff.GetU32(header, 20));
+                            if (!CaptureSuspended) SendHeartbeat(Sqff.GetU32(header, 20));
                             break;
                         case Sqff.MsgResizeCmd:
                             {
@@ -3022,6 +3030,7 @@ namespace SelkiesQemu.WinCapture
         readonly Stats stats = new Stats();
         volatile bool stop;
         volatile Session session;
+        bool accessLostRecovery;
         uint seq;
         int oversizeWarnings;
         string sticky;
@@ -3030,6 +3039,29 @@ namespace SelkiesQemu.WinCapture
         {
             this.opts = opts;
             encoder = opts.Ivshmem ? null : new FrameEncoder(opts.Lz4, (byte)opts.ConsoleIdx);
+        }
+
+        void SuspendForAccessLost(Session s)
+        {
+            bool announce = !accessLostRecovery;
+            accessLostRecovery = true;
+            if (s == null) return;
+            s.CaptureSuspended = true;
+            if (announce) s.SendHeartbeat(0, Sqff.FlagRelease);
+        }
+
+        void ResumeAfterAccessLost(Session s)
+        {
+            if (!accessLostRecovery) return;
+            accessLostRecovery = false;
+            if (s != null) s.CaptureSuspended = false;
+        }
+
+        void RestoreSuspendedSession(Session s)
+        {
+            if (!accessLostRecovery || s == null) return;
+            s.CaptureSuspended = true;
+            s.SendHeartbeat(0, Sqff.FlagRelease);
         }
 
         public int Run()
@@ -3140,10 +3172,12 @@ namespace SelkiesQemu.WinCapture
                                     {
                                         controlFailures = 0;
                                         session = control;
+                                        RestoreSuspendedSession(control);
                                         Log.Info("connected SQSH control channel (no pixel traffic)");
                                     }
                                 }
-                                if (control != null && now - control.LastSendTicks > freq) control.SendHeartbeat(0);
+                                if (!accessLostRecovery && control != null && now - control.LastSendTicks > freq)
+                                    control.SendHeartbeat(0);
                             }
 
                             if (!dup.IsReady)
@@ -3202,6 +3236,7 @@ namespace SelkiesQemu.WinCapture
                             {
                                 Log.Info("duplication lost ({0}: {1}); recreating + keyframe",
                                     dup.LastOp, HResults.Name(dup.LastHr));
+                                if (dup.LastHr == HResults.DXGI_ERROR_ACCESS_LOST) SuspendForAccessLost(control);
                                 dup.Reset();
                                 keyframePending = true;
                                 nextInit = acquired + freq * 30 / 1000;
@@ -3209,6 +3244,7 @@ namespace SelkiesQemu.WinCapture
                             }
 
                             keyframePending = false;
+                            ResumeAfterAccessLost(control);
                             keyTimeouts = 0;
                             lastPublish = acquired;
                             stats.AddSqsh(frame, publisher);
@@ -3261,6 +3297,7 @@ namespace SelkiesQemu.WinCapture
 
         void RunSession(Session s, Pacer pacer)
         {
+            RestoreSuspendedSession(s);
             long freq = Stopwatch.Frequency;
             long interval = freq / opts.Fps;
             long slack = Math.Min(freq * 15 / 10000, interval / 4);   // wake 1.5 ms (or 1/4 frame) early
@@ -3273,7 +3310,7 @@ namespace SelkiesQemu.WinCapture
             while (!stop && s.Alive)
             {
                 long now = Stopwatch.GetTimestamp();
-                if (now - s.LastSendTicks > heartbeatEvery) s.SendHeartbeat(0);
+                if (!accessLostRecovery && now - s.LastSendTicks > heartbeatEvery) s.SendHeartbeat(0);
 
                 if (!dup.IsReady)
                 {
@@ -3322,6 +3359,7 @@ namespace SelkiesQemu.WinCapture
                 else if (st == CaptureStatus.Lost)
                 {
                     Log.Info("duplication lost ({0}: {1}); recreating + keyframe", dup.LastOp, HResults.Name(dup.LastHr));
+                    if (dup.LastHr == HResults.DXGI_ERROR_ACCESS_LOST) SuspendForAccessLost(s);
                     dup.Reset();
                     keyframePending = true;
                     nextInit = acquired + freq * 30 / 1000;   // let a mode switch settle for 30 ms
@@ -3347,6 +3385,7 @@ namespace SelkiesQemu.WinCapture
                 }
                 seq++;
                 if (!s.Send(encoder.Buffer, len)) break;
+                ResumeAfterAccessLost(s);
                 keyframePending = false;
                 keyTimeouts = 0;
                 stats.Add(frame, len, encoder);
@@ -3416,6 +3455,11 @@ namespace SelkiesQemu.WinCapture
                 Sqff.WriteHeader(p, Sqff.MsgHeartbeat, 0, 0, 0, 0, 0, 0, 0, 0);
             }
             Check(h[5] == 8 && Sqff.GetU32(h, 24) == 0 && Sqff.HasMagic(h), "heartbeat header");
+            fixed (byte* p = h)
+            {
+                Sqff.WriteHeader(p, Sqff.MsgHeartbeat, 0, Sqff.FlagRelease, 0, 0, 0, 0, 0, 0);
+            }
+            Check(h[7] == 0x80, "heartbeat explicit-release flag");
             Check(Sqff.MsgResizeCmd == 7 && Sqff.MsgFrameRawBgra == 1 && Sqff.MsgAudioInPcm48k == 6, "msg type ids");
         }
 
@@ -3899,6 +3943,17 @@ namespace SelkiesQemu.WinCapture
                 Check(PixelsEqual(shm, 2 * SqshPublisher.HeaderLength, resizedExpected) &&
                       publisher.LastCopiedBytes == 0 && publisher.LastCopyTicks == 0,
                     "idle keepalive does not copy or modify pixels");
+
+                publisher.Invalidate();
+                Check(Sqff.GetU32(shm, 0) == 0 && Sqff.GetU32(shm, 8) == 5,
+                    "ACCESS_LOST invalidation clears magic and advances seq");
+                Check(!publisher.Keepalive() && Sqff.GetU32(shm, 8) == 5,
+                    "invalidated SQSH rejects active-capture keepalive");
+                fixed (byte* resizedPtr = resizedSource) publisher.Publish(frame, resizedPtr, Pitch2);
+                Check(Sqff.GetU32(shm, 0) == SqshPublisher.Magic && Sqff.GetU32(shm, 4) == 1 &&
+                      Sqff.GetU32(shm, 8) == 6 && Sqff.GetU32(shm, 20) == W2 && Sqff.GetU32(shm, 24) == H2 &&
+                      Sqff.GetU32(shm, 12) == 0 && PixelsEqual(shm, SqshPublisher.HeaderLength, resizedExpected),
+                    "recovery keyframe re-arms SQSH before advancing seq");
             }
         }
 

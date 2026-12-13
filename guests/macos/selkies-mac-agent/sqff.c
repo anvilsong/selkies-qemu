@@ -697,6 +697,10 @@ int sqff_read_all(int fd, void *buf, size_t len, int timeout_ms) {
 }
 
 int sqff_send_msg(int fd, const sqff_hdr_t *hdr, const void *payload) {
+    return sqff_send_msg_timeout(fd, hdr, payload, 30000);
+}
+
+int sqff_send_msg_timeout(int fd, const sqff_hdr_t *hdr, const void *payload, int timeout_ms) {
     uint8_t h[SQFF_HDR_LEN];
     sqff_hdr_pack(hdr, h);
     if (hdr->payload_len && !payload) return -1;
@@ -716,12 +720,12 @@ int sqff_send_msg(int fd, const sqff_hdr_t *hdr, const void *payload) {
     // Finish a partial vectored write.
     size_t done = (size_t)n;
     if (done < SQFF_HDR_LEN) {
-        if (sqff_write_all(fd, h + done, SQFF_HDR_LEN - done, 30000) != 0) return -1;
+        if (sqff_write_all(fd, h + done, SQFF_HDR_LEN - done, timeout_ms) != 0) return -1;
         done = SQFF_HDR_LEN;
     }
     size_t pd = done - SQFF_HDR_LEN;
     if (pd < hdr->payload_len)
-        return sqff_write_all(fd, (const uint8_t *)payload + pd, hdr->payload_len - pd, 30000);
+        return sqff_write_all(fd, (const uint8_t *)payload + pd, hdr->payload_len - pd, timeout_ms);
     return 0;
 }
 

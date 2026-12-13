@@ -65,6 +65,7 @@ install: all
 	sudo rm -rf $(INSTALL_DIR)/SelkiesAudio.driver
 	sudo cp -R $(BUNDLE) $(INSTALL_DIR)/
 	sudo chown -R root:wheel $(INSTALL_DIR)/SelkiesAudio.driver
+	sudo chmod -R u=rwX,go=rX $(INSTALL_DIR)/SelkiesAudio.driver
 	sudo killall -9 coreaudiod || true
 
 clean:

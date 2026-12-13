@@ -4,7 +4,7 @@
 //   1. lock-free ring buffer semantics (+ concurrent SPSC stress)
 //   2. full AudioServerPlugIn lifecycle, loading the real built bundle through
 //      CFPlugIn (exercises Info.plist factory registration), driving the mic
-//      and speaker data paths over temporary Unix sockets.
+//      and speaker data paths over dedicated loopback TCP ports.
 //
 // Usage: test_hal [path/to/SelkiesAudio.driver]
 
@@ -16,14 +16,13 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -245,12 +244,15 @@ static long long ring_fill(AudioObjectID dev) {
     return n;
 }
 
-static int unix_connect(const char *path) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un sa;
+static int tcp_connect(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    sa.sin_len = sizeof sa;
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(port);
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
     if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
@@ -273,22 +275,54 @@ static int read_exact(int fd, void *buf, size_t len, int timeout_ms) {
     return 0;
 }
 
-static int wait_for_socket(const char *path, int timeout_ms) {
+static int wait_for_port(uint16_t port, int timeout_ms) {
     for (int t = 0; t < timeout_ms; t += 10) {
-        struct stat st;
-        if (stat(path, &st) == 0 && S_ISSOCK(st.st_mode)) return 0;
+        int fd = tcp_connect(port);
+        if (fd >= 0) {
+            close(fd);
+            return 0;
+        }
         sleep_ms(10);
     }
     return -1;
 }
 
+static int choose_test_ports(uint16_t *mic_port, uint16_t *spk_port) {
+    int fds[2] = {-1, -1};
+    uint16_t ports[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        fds[i] = socket(AF_INET, SOCK_STREAM, 0);
+        if (fds[i] < 0) goto fail;
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sin_len = sizeof sa;
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(fds[i], (struct sockaddr *)&sa, sizeof sa) != 0) goto fail;
+        socklen_t sl = sizeof sa;
+        if (getsockname(fds[i], (struct sockaddr *)&sa, &sl) != 0) goto fail;
+        ports[i] = ntohs(sa.sin_port);
+    }
+    close(fds[0]);
+    close(fds[1]);
+    *mic_port = ports[0];
+    *spk_port = ports[1];
+    return 0;
+fail:
+    for (int i = 0; i < 2; i++)
+        if (fds[i] >= 0) close(fds[i]);
+    return -1;
+}
+
 static void test_driver(const char *bundle_path) {
     printf("[2] AudioServerPlugIn lifecycle (%s)\n", bundle_path);
-    char mic_path[104], spk_path[104];
-    snprintf(mic_path, sizeof mic_path, "/tmp/selkies-hal-test-mic-%d.sock", (int)getpid());
-    snprintf(spk_path, sizeof spk_path, "/tmp/selkies-hal-test-spk-%d.sock", (int)getpid());
-    setenv("SELKIES_AUDIO_MIC_SOCK", mic_path, 1);
-    setenv("SELKIES_AUDIO_SPK_SOCK", spk_path, 1);
+    uint16_t mic_port = 0, spk_port = 0;
+    CHECK(choose_test_ports(&mic_port, &spk_port) == 0 && mic_port != spk_port, "reserve ephemeral TCP ports");
+    char mic_env[8], spk_env[8];
+    snprintf(mic_env, sizeof mic_env, "%u", (unsigned)mic_port);
+    snprintf(spk_env, sizeof spk_env, "%u", (unsigned)spk_port);
+    setenv("SELKIES_AUDIO_MIC_PORT", mic_env, 1);
+    setenv("SELKIES_AUDIO_SPK_PORT", spk_env, 1);
 
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)bundle_path, (CFIndex)strlen(bundle_path), true);
     CFPlugInRef plugin = url ? CFPlugInCreate(NULL, url) : NULL;
@@ -348,7 +382,7 @@ static void test_driver(const char *bundle_path) {
     cyc.mNominalIOBufferFrameSize = 512;
     AudioServerPlugInHostInterface *hostp = &g_host;
     CHECK(vt->Initialize(g_drv, hostp) == noErr, "Initialize");
-    CHECK(wait_for_socket(mic_path, 3000) == 0 && wait_for_socket(spk_path, 3000) == 0, "sockets not created");
+    CHECK(wait_for_port(mic_port, 3000) == 0 && wait_for_port(spk_port, 3000) == 0, "loopback ports not listening");
 
     // ---- Enumerate plug-in & devices ----
     AudioObjectID devs[4] = {0};
@@ -467,11 +501,13 @@ static void test_driver(const char *bundle_path) {
     UInt32 running = 0;
     get_prop(mic, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal, sizeof running, &running, NULL);
     CHECK(running == 1, "device running after StartIO");
+    UInt64 first_seed = 0;
     {
         Float64 st0 = -1;
         UInt64 ht0 = 0, seed = 0;
-        CHECK(vt->GetZeroTimeStamp(g_drv, mic, 1, &st0, &ht0, &seed) == noErr && st0 == 0.0 && seed == 1,
-              "initial zero timestamp");
+        CHECK(vt->GetZeroTimeStamp(g_drv, mic, 1, &st0, &ht0, &seed) == noErr && st0 == 0.0 && seed == 2,
+              "initial zero timestamp and clock seed");
+        first_seed = seed;
         UInt32 period = 0;
         get_prop(mic, kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal, sizeof period, &period, NULL);
         sleep_ms((int)(period * 1000.0 / 48000.0) + 40);
@@ -486,7 +522,7 @@ static void test_driver(const char *bundle_path) {
               "zero timestamp advanced by one period (st=%f, dt=%.0f ns, expect %.0f)", st1, ns, expect_ns);
     }
 
-    // ---- Virtual microphone: 1 kHz sine over the Unix socket -> ReadInput ----
+    // ---- Virtual microphone: 1 kHz sine over loopback TCP -> ReadInput ----
     {
         enum { N = 4800 };  // 100 ms
         static int16_t sine[N * 2];
@@ -498,8 +534,8 @@ static void test_driver(const char *bundle_path) {
         // Drain anything stale, then send in odd-sized pieces to exercise frame re-alignment.
         static float scratch[N * 2];
         vt->DoIOOperation(g_drv, mic, mic_stream, 1, kAudioServerPlugInIOOperationReadInput, N, &cyc, scratch, NULL);
-        int fd = unix_connect(mic_path);
-        CHECK(fd >= 0, "connect mic socket");
+        int fd = tcp_connect(mic_port);
+        CHECK(fd >= 0, "connect mic TCP port");
         const uint8_t *bytes = (const uint8_t *)sine;
         size_t left = sizeof sine, off = 0;
         while (fd >= 0 && left) {
@@ -537,10 +573,10 @@ static void test_driver(const char *bundle_path) {
         if (fd >= 0) close(fd);
     }
 
-    // ---- Virtual speaker: WriteMix -> speaker ring -> Unix socket ----
+    // ---- Virtual speaker: WriteMix -> speaker ring -> loopback TCP ----
     {
-        int fd = unix_connect(spk_path);
-        CHECK(fd >= 0, "connect speaker socket");
+        int fd = tcp_connect(spk_port);
+        CHECK(fd >= 0, "connect speaker TCP port");
         sleep_ms(100);  // let the bridge thread accept us
         enum { M = 960 };
         static float mix[M * 2];
@@ -583,11 +619,17 @@ static void test_driver(const char *bundle_path) {
     get_prop(mic, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal, sizeof running, &running, NULL);
     CHECK(running == 0, "device stopped");
     CHECK(vt->StopIO(g_drv, mic, 1) != noErr, "unbalanced StopIO must fail");
+    CHECK(vt->StartIO(g_drv, mic, 1) == noErr, "restart StartIO");
+    Float64 restarted_sample = -1;
+    UInt64 restarted_host = 0, restarted_seed = 0;
+    CHECK(vt->GetZeroTimeStamp(g_drv, mic, 1, &restarted_sample, &restarted_host, &restarted_seed) == noErr &&
+              restarted_sample == 0.0 && restarted_seed == first_seed + 1,
+          "StartIO establishes a new clock seed");
+    CHECK(vt->StopIO(g_drv, mic, 1) == noErr, "StopIO after clock restart");
 
 release:
     CHECK(vt->Release(g_drv) == 0, "final Release must drop refcount to 0");
-    struct stat st;
-    CHECK(stat(mic_path, &st) != 0 && stat(spk_path, &st) != 0, "sockets removed after Release");
+    CHECK(tcp_connect(mic_port) < 0 && tcp_connect(spk_port) < 0, "loopback listeners closed after Release");
     g_drv = NULL;
     CFRelease(plugin);
     CFRelease(url);

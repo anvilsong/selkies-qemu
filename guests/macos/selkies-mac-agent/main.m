@@ -31,7 +31,10 @@
 
 #define SELKIES_AGENT_VERSION "1.0.0"
 #define SELKIES_DEFAULT_PORT 47100
-#define SELKIES_DEFAULT_MIC_SOCK "/tmp/selkies-audio-mic.sock"
+#define SELKIES_DEFAULT_SPK_PORT 47101
+#define SELKIES_DEFAULT_MIC_PORT 47102
+#define SELKIES_AUDIO_CHUNK_BYTES 960u
+#define SELKIES_AUDIO_SEND_TIMEOUT_MS 200
 #define SELKIES_MAX_PAYLOAD (256u * 1024u * 1024u)
 
 // ===========================================================================
@@ -46,10 +49,14 @@ typedef struct agent_opts {
     int hidpi;
     int second_display;
     int no_virtual_display;
+    int no_video;
     int no_audio;
     const char *shm_path;
     const char *mic_sock;
     const char *spk_sock;
+    uint16_t mic_port;
+    uint16_t spk_port;
+    int spk_port_set;
     int probe;
     int self_test;
 } agent_opts_t;
@@ -66,14 +73,17 @@ static void usage(FILE *f) {
             "  --hidpi                HiDPI (2x backing) virtual display\n"
             "  --second-display       also create console 1 (secondary virtual display)\n"
             "  --no-virtual-display   capture the existing main display instead\n"
-            "  --no-audio             do not capture system audio\n"
+            "  --no-video             disable displays, capture, SQSH, and clipboard (no screen TCC)\n"
+            "  --no-audio             disable speaker and microphone bridging\n"
             "  --shm <path>           publish console 0 video into an SQSH region at <path>\n"
-            "  --mic-sock <path>      SelkiesAudio.driver mic socket (default " SELKIES_DEFAULT_MIC_SOCK ")\n"
-            "  --spk-sock <path>      read speaker PCM from SelkiesAudio.driver instead of ScreenCaptureKit\n"
+            "  --mic-port <n>         SelkiesAudio.driver mic loopback port (default %d)\n"
+            "  --spk-port <n>         SelkiesAudio.driver speaker loopback port (default %d)\n"
+            "  --mic-sock <path>      legacy SelkiesAudio.driver mic Unix socket\n"
+            "  --spk-sock <path>      legacy speaker Unix socket; enables speaker bridging\n"
             "  --probe                print runtime API availability and exit (no displays, no TCC prompts)\n"
             "  --self-test            run deterministic unit + loopback tests and exit\n"
             "  --help                 show this help\n",
-            SELKIES_DEFAULT_PORT);
+            SELKIES_DEFAULT_PORT, SELKIES_DEFAULT_MIC_PORT, SELKIES_DEFAULT_SPK_PORT);
 }
 
 static int parse_u32(const char *s, uint32_t lo, uint32_t hi, uint32_t *out) {
@@ -91,17 +101,23 @@ static int parse_opts(int argc, char **argv, agent_opts_t *o) {
     o->fps = 60;
     o->width = 1920;
     o->height = 1080;
-    o->mic_sock = SELKIES_DEFAULT_MIC_SOCK;
-    enum { O_HOST = 1, O_PORT, O_FPS, O_W, O_H, O_HIDPI, O_SECOND, O_NOVD, O_NOAUDIO, O_SHM, O_MIC, O_SPK, O_PROBE, O_SELF, O_HELP };
+    o->mic_port = SELKIES_DEFAULT_MIC_PORT;
+    o->spk_port = SELKIES_DEFAULT_SPK_PORT;
+    enum {
+        O_HOST = 1, O_PORT, O_FPS, O_W, O_H, O_HIDPI, O_SECOND, O_NOVD, O_NOVIDEO, O_NOAUDIO, O_SHM,
+        O_MIC, O_SPK, O_MICPORT, O_SPKPORT, O_PROBE, O_SELF, O_HELP
+    };
     static const struct option lo[] = {
         {"host", required_argument, 0, O_HOST},       {"port", required_argument, 0, O_PORT},
         {"fps", required_argument, 0, O_FPS},         {"width", required_argument, 0, O_W},
         {"height", required_argument, 0, O_H},        {"hidpi", no_argument, 0, O_HIDPI},
         {"second-display", no_argument, 0, O_SECOND}, {"no-virtual-display", no_argument, 0, O_NOVD},
-        {"no-audio", no_argument, 0, O_NOAUDIO},      {"shm", required_argument, 0, O_SHM},
-        {"mic-sock", required_argument, 0, O_MIC},    {"spk-sock", required_argument, 0, O_SPK},
-        {"probe", no_argument, 0, O_PROBE},           {"self-test", no_argument, 0, O_SELF},
-        {"help", no_argument, 0, O_HELP},             {0, 0, 0, 0},
+        {"no-video", no_argument, 0, O_NOVIDEO},      {"no-audio", no_argument, 0, O_NOAUDIO},
+        {"shm", required_argument, 0, O_SHM},         {"mic-sock", required_argument, 0, O_MIC},
+        {"spk-sock", required_argument, 0, O_SPK},    {"mic-port", required_argument, 0, O_MICPORT},
+        {"spk-port", required_argument, 0, O_SPKPORT},{"probe", no_argument, 0, O_PROBE},
+        {"self-test", no_argument, 0, O_SELF},        {"help", no_argument, 0, O_HELP},
+        {0, 0, 0, 0},
     };
     int c;
     uint32_t v;
@@ -124,10 +140,22 @@ static int parse_opts(int argc, char **argv, agent_opts_t *o) {
             case O_HIDPI: o->hidpi = 1; break;
             case O_SECOND: o->second_display = 1; break;
             case O_NOVD: o->no_virtual_display = 1; break;
+            case O_NOVIDEO: o->no_video = 1; break;
             case O_NOAUDIO: o->no_audio = 1; break;
             case O_SHM: o->shm_path = optarg; break;
             case O_MIC: o->mic_sock = optarg; break;
             case O_SPK: o->spk_sock = optarg; break;
+            case O_MICPORT:
+                if (parse_u32(optarg, 1, 65535, &v)) return -1;
+                o->mic_port = (uint16_t)v;
+                o->mic_sock = NULL;
+                break;
+            case O_SPKPORT:
+                if (parse_u32(optarg, 1, 65535, &v)) return -1;
+                o->spk_port = (uint16_t)v;
+                o->spk_sock = NULL;
+                o->spk_port_set = 1;
+                break;
             case O_PROBE: o->probe = 1; break;
             case O_SELF: o->self_test = 1; break;
             case O_HELP: usage(stdout); exit(0);
@@ -148,15 +176,17 @@ static int64_t mono_ms(void) {
 // ===========================================================================
 
 typedef struct mic_fwd {
-    char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    const char *path;
+    uint16_t port;
     int fd;
     int64_t next_try_ms;
 } mic_fwd_t;
 
-static void mic_fwd_init(mic_fwd_t *m, const char *path) {
+static void mic_fwd_init(mic_fwd_t *m, const char *path, uint16_t port) {
     memset(m, 0, sizeof *m);
+    m->path = path;
+    m->port = port;
     m->fd = -1;
-    snprintf(m->path, sizeof m->path, "%s", path ? path : SELKIES_DEFAULT_MIC_SOCK);
 }
 
 static void mic_fwd_close(mic_fwd_t *m) {
@@ -180,6 +210,10 @@ static int unix_connect(const char *path) {
     return fd;
 }
 
+static int audio_connect(const char *path, uint16_t port) {
+    return path ? unix_connect(path) : sqff_tcp_connect("127.0.0.1", port, 200);
+}
+
 // Forward whole s16le stereo frames; never blocks for more than a few ms.
 static int mic_fwd_write(mic_fwd_t *m, const uint8_t *pcm, size_t len) {
     len &= ~(size_t)3;  // whole frames only
@@ -188,7 +222,7 @@ static int mic_fwd_write(mic_fwd_t *m, const uint8_t *pcm, size_t len) {
         int64_t now = mono_ms();
         if (now < m->next_try_ms) return -1;
         m->next_try_ms = now + 1000;
-        m->fd = unix_connect(m->path);
+        m->fd = audio_connect(m->path, m->port);
         if (m->fd < 0) return -1;
         sqff_set_nonblocking(m->fd, 1);
     }
@@ -222,11 +256,24 @@ static int link_sink(void *ctx, sqff_hdr_t *hdr, const void *payload) {
     pthread_mutex_lock(&l->lock);
     int rc = -1;
     if (l->fd >= 0) {
-        rc = sqff_send_msg(l->fd, hdr, payload);
+        rc = hdr->msg_type == SQFF_MSG_AUDIO_OUT_PCM48K
+                 ? sqff_send_msg_timeout(l->fd, hdr, payload, SELKIES_AUDIO_SEND_TIMEOUT_MS)
+                 : sqff_send_msg(l->fd, hdr, payload);
         if (rc != 0) shutdown(l->fd, SHUT_RDWR);  // reader thread owns close()
     }
     pthread_mutex_unlock(&l->lock);
     return rc;
+}
+
+static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t sink) {
+    while (*have >= SELKIES_AUDIO_CHUNK_BYTES) {
+        sqff_hdr_t h = sqff_hdr_make(SQFF_MSG_AUDIO_OUT_PCM48K, 0, (*seq)++);
+        h.payload_len = SELKIES_AUDIO_CHUNK_BYTES;
+        if (sink.fn(sink.ctx, &h, buf) != 0) return -1;
+        *have -= SELKIES_AUDIO_CHUNK_BYTES;
+        memmove(buf, buf + SELKIES_AUDIO_CHUNK_BYTES, *have);
+    }
+    return 0;
 }
 
 @interface SelkiesAgent : NSObject
@@ -250,64 +297,67 @@ static int link_sink(void *ctx, sqff_hdr_t *hdr, const void *payload) {
 
 - (BOOL)start {
     agent_opts_t o = self.opts;
-    self.displays = [[SelkiesVirtualDisplayManager alloc] initWithQueue:dispatch_get_main_queue()];
     self.captures = [NSMutableArray array];
-    mic_fwd_init(&_mic, o.mic_sock);
+    mic_fwd_init(&_mic, o.mic_sock, o.mic_port);
 
-    int consoles = o.second_display ? 2 : 1;
-    CGDirectDisplayID ids[2] = {0, 0};
-    CGSize px[2];
-    for (int i = 0; i < consoles; i++) {
-        if (o.no_virtual_display) {
-            ids[i] = i == 0 ? CGMainDisplayID() : kCGNullDirectDisplay;
-            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(ids[i]);
-            px[i] = mode ? CGSizeMake(CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode)) : CGSizeZero;
-            if (mode) CGDisplayModeRelease(mode);
-            if (i > 0) break;
-            continue;
+    if (!o.no_video) {
+        self.displays = [[SelkiesVirtualDisplayManager alloc] initWithQueue:dispatch_get_main_queue()];
+        int consoles = o.second_display ? 2 : 1;
+        CGDirectDisplayID ids[2] = {0, 0};
+        CGSize px[2];
+        for (int i = 0; i < consoles; i++) {
+            if (o.no_virtual_display) {
+                ids[i] = i == 0 ? CGMainDisplayID() : kCGNullDirectDisplay;
+                CGDisplayModeRef mode = CGDisplayCopyDisplayMode(ids[i]);
+                px[i] = mode ? CGSizeMake(CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode)) : CGSizeZero;
+                if (mode) CGDisplayModeRelease(mode);
+                if (i > 0) break;
+                continue;
+            }
+            SelkiesDisplayConfig cfg = {o.width, o.height, o.fps, o.hidpi ? YES : NO};
+            NSString *err = nil;
+            if (![self.displays createConsole:(uint8_t)i config:cfg error:&err]) {
+                fprintf(stderr, "selkies: console %d virtual display failed: %s\n", i, err.UTF8String);
+                if (i == 0) return NO;
+                consoles = 1;
+                break;
+            }
+            ids[i] = [self.displays displayIDForConsole:(uint8_t)i];
+            px[i] = [self.displays pixelSizeForConsole:(uint8_t)i];
         }
-        SelkiesDisplayConfig cfg = {o.width, o.height, o.fps, o.hidpi ? YES : NO};
-        NSString *err = nil;
-        if (![self.displays createConsole:(uint8_t)i config:cfg error:&err]) {
-            fprintf(stderr, "selkies: console %d virtual display failed: %s\n", i, err.UTF8String);
-            if (i == 0) return NO;
-            consoles = 1;
-            break;
+        if (o.no_virtual_display) consoles = 1;
+
+        if (o.shm_path) {
+            uint32_t s = o.hidpi ? 2 : 1;
+            uint32_t mw = MAX((uint32_t)px[0].width, MAX(o.width, 3840u) * s);
+            uint32_t mh = MAX((uint32_t)px[0].height, MAX(o.height, 2160u) * s);
+            _shmOpen = sqsh_open(&_shm, o.shm_path, mw, mh, 0) == 0;
+            if (!_shmOpen) fprintf(stderr, "selkies: cannot open SQSH region %s, using TCP video\n", o.shm_path);
         }
-        ids[i] = [self.displays displayIDForConsole:(uint8_t)i];
-        px[i] = [self.displays pixelSizeForConsole:(uint8_t)i];
-    }
-    if (o.no_virtual_display) consoles = 1;
 
-    if (o.shm_path) {
-        uint32_t s = o.hidpi ? 2 : 1;
-        uint32_t mw = MAX((uint32_t)px[0].width, MAX(o.width, 3840u) * s);
-        uint32_t mh = MAX((uint32_t)px[0].height, MAX(o.height, 2160u) * s);
-        _shmOpen = sqsh_open(&_shm, o.shm_path, mw, mh, 0) == 0;
-        if (!_shmOpen) fprintf(stderr, "selkies: cannot open SQSH region %s, using TCP video\n", o.shm_path);
-    }
+        for (int i = 0; i < consoles; i++) {
+            BOOL audio = (i == 0) && !o.no_audio && !o.spk_sock && !o.spk_port_set;
+            SelkiesCapture *cap = [[SelkiesCapture alloc] initWithConsole:(uint8_t)i
+                                                                     sink:[self sink]
+                                                                      fps:o.fps
+                                                             captureAudio:audio
+                                                                      shm:(i == 0 && _shmOpen) ? &_shm : NULL];
+            [self.captures addObject:cap];
+            [cap startWithDisplayID:ids[i]
+                         pixelWidth:(uint32_t)px[i].width
+                        pixelHeight:(uint32_t)px[i].height
+                         completion:^(NSError *error) {
+                           if (error) fprintf(stderr, "selkies: capture %d failed: %s\n", i, error.description.UTF8String);
+                         }];
+        }
 
-    for (int i = 0; i < consoles; i++) {
-        BOOL audio = (i == 0) && !o.no_audio && !o.spk_sock;
-        SelkiesCapture *cap = [[SelkiesCapture alloc] initWithConsole:(uint8_t)i
-                                                                 sink:[self sink]
-                                                                  fps:o.fps
-                                                         captureAudio:audio
-                                                                  shm:(i == 0 && _shmOpen) ? &_shm : NULL];
-        [self.captures addObject:cap];
-        [cap startWithDisplayID:ids[i]
-                     pixelWidth:(uint32_t)px[i].width
-                    pixelHeight:(uint32_t)px[i].height
-                     completion:^(NSError *error) {
-                       if (error) fprintf(stderr, "selkies: capture %d failed: %s\n", i, error.description.UTF8String);
-                     }];
+        self.clipboard = [[SelkiesClipboard alloc] initWithPasteboard:[NSPasteboard generalPasteboard] sink:[self sink]];
+        [self.clipboard startPollingEveryMs:250];
     }
-
-    self.clipboard = [[SelkiesClipboard alloc] initWithPasteboard:[NSPasteboard generalPasteboard] sink:[self sink]];
-    [self.clipboard startPollingEveryMs:250];
 
     [NSThread detachNewThreadSelector:@selector(linkLoop) toTarget:self withObject:nil];
-    if (o.spk_sock) [NSThread detachNewThreadSelector:@selector(speakerLoop) toTarget:self withObject:nil];
+    if (!o.no_audio && (o.no_video || o.spk_sock || o.spk_port_set))
+        [NSThread detachNewThreadSelector:@selector(speakerLoop) toTarget:self withObject:nil];
 
     dispatch_source_t hb = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -345,6 +395,7 @@ static int link_sink(void *ctx, sqff_hdr_t *hdr, const void *payload) {
             continue;
         }
         fprintf(stderr, "selkies: connected to sidecar\n");
+        sqff_set_nonblocking(fd, 1);
         pthread_mutex_lock(&g_link.lock);
         g_link.fd = fd;
         pthread_mutex_unlock(&g_link.lock);
@@ -376,7 +427,9 @@ static int link_sink(void *ctx, sqff_hdr_t *hdr, const void *payload) {
                     });
                     break;
                 }
-                case SQFF_MSG_AUDIO_IN_PCM48K: mic_fwd_write(&_mic, payload.data, payload.len); break;
+                case SQFF_MSG_AUDIO_IN_PCM48K:
+                    if (!self.opts.no_audio) mic_fwd_write(&_mic, payload.data, payload.len);
+                    break;
                 case SQFF_MSG_HEARTBEAT: break;
                 default: break;  // ignore unknown/unsupported types for forward compatibility
             }
@@ -390,30 +443,32 @@ static int link_sink(void *ctx, sqff_hdr_t *hdr, const void *payload) {
     }
 }
 
-// Optional: forward SelkiesAudio.driver "Virtual Speaker" PCM as AudioOutPcm48k.
+// Forward SelkiesAudio.driver "Virtual Speaker" PCM as exact 5 ms messages.
 - (void)speakerLoop {
-    uint8_t buf[4 * 960 + 4];
+    uint8_t buf[SELKIES_AUDIO_CHUNK_BYTES + 16384];
     size_t have = 0;
     uint32_t seq = 0;
     for (;;) {
-        int fd = unix_connect(self.opts.spk_sock);
+        int fd = audio_connect(self.opts.spk_sock, self.opts.spk_port);
         if (fd < 0) {
             sleep(1);
             continue;
         }
         have = 0;
+        uint8_t prime[SELKIES_AUDIO_CHUNK_BYTES] = {0};
+        sqff_hdr_t first = sqff_hdr_make(SQFF_MSG_AUDIO_OUT_PCM48K, 0, seq++);
+        first.payload_len = SELKIES_AUDIO_CHUNK_BYTES;
+        if (link_sink(&g_link, &first, prime) != 0) {
+            close(fd);
+            sleep(1);
+            continue;
+        }
         for (;;) {
-            ssize_t n = read(fd, buf + have, sizeof buf - 4 - have);
+            ssize_t n = read(fd, buf + have, sizeof buf - have);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             have += (size_t)n;
-            size_t whole = have & ~(size_t)3;
-            if (whole >= 4 * 240) {  // ~5 ms chunks
-                sqff_hdr_t h = sqff_hdr_make(SQFF_MSG_AUDIO_OUT_PCM48K, 0, seq++);
-                h.payload_len = (uint32_t)whole;
-                link_sink(&g_link, &h, buf);
-                memmove(buf, buf + whole, have - whole);
-                have -= whole;
-            }
+            if (speaker_flush(buf, &have, &seq, [self sink]) != 0) break;
         }
         close(fd);
         sleep(1);
@@ -962,8 +1017,23 @@ static void test_tcp(void) {
     sqff_tile_encoder_free(&e);
 }
 
+typedef struct audio_chunk_test {
+    sqff_hdr_t hdr[4];
+    uint8_t payload[4][SELKIES_AUDIO_CHUNK_BYTES];
+    int count;
+} audio_chunk_test_t;
+
+static int audio_chunk_sink(void *ctx, sqff_hdr_t *hdr, const void *payload) {
+    audio_chunk_test_t *t = (audio_chunk_test_t *)ctx;
+    if (t->count >= 4 || hdr->payload_len != SELKIES_AUDIO_CHUNK_BYTES) return -1;
+    t->hdr[t->count] = *hdr;
+    memcpy(t->payload[t->count], payload, SELKIES_AUDIO_CHUNK_BYTES);
+    t->count++;
+    return 0;
+}
+
 static void test_audio_bridge(void) {
-    printf("[6] Audio conversion + virtual-mic socket bridge\n");
+    printf("[6] Loopback TCP audio + exact 960-byte chunks\n");
     float planar_l[4] = {0.0f, 0.5f, -1.0f, 2.0f}, planar_r[4] = {-0.5f, 1.0f, -2.0f, 0.25f};
     int16_t out[8];
     selkies_f32_to_s16_stereo(planar_l, planar_r, 1, 4, out);
@@ -974,30 +1044,43 @@ static void test_audio_bridge(void) {
     const int16_t exp2[8] = {8192, -8192, 4096, -4096, 0, 0, 32767, -32768};
     CHECK(memcmp(out, exp2, sizeof out) == 0, "interleaved f32 -> s16");
 
-    // AudioInPcm48k forwarding into a stand-in SelkiesAudio.driver socket.
-    char path[104];
-    snprintf(path, sizeof path, "/tmp/selkies-mic-selftest-%d.sock", (int)getpid());
-    unlink(path);
-    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
-    int ok = lfd >= 0 && bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(lfd, 1) == 0;
-    CHECK(ok, "bind mic test socket");
+    // AudioInPcm48k forwarding into a stand-in SelkiesAudio.driver TCP listener.
+    uint16_t mic_port = 0;
+    int lfd = sqff_tcp_listen_loopback(&mic_port);
+    CHECK(lfd >= 0 && mic_port != 0, "bind mic loopback TCP listener");
     mic_fwd_t m;
-    mic_fwd_init(&m, path);
+    mic_fwd_init(&m, NULL, mic_port);
     int16_t pcm[480 * 2];
     for (int i = 0; i < 480; i++) pcm[2 * i] = pcm[2 * i + 1] = (int16_t)(sin(2 * M_PI * 1000.0 * i / 48000.0) * 16000);
     CHECK(mic_fwd_write(&m, (uint8_t *)pcm, sizeof pcm + 3) == (int)sizeof pcm, "mic forward write (whole frames)");
     int afd = accept(lfd, NULL, NULL);
     int16_t back[480 * 2];
     CHECK(afd >= 0 && sqff_read_all(afd, back, sizeof back, 2000) == 1 && memcmp(back, pcm, sizeof pcm) == 0,
-          "mic socket received exact PCM");
+          "mic TCP listener received exact PCM");
     if (afd >= 0) close(afd);
     mic_fwd_close(&m);
     if (lfd >= 0) close(lfd);
-    unlink(path);
+
+    uint8_t stream[3 * SELKIES_AUDIO_CHUNK_BYTES];
+    uint8_t chunks[3 * SELKIES_AUDIO_CHUNK_BYTES];
+    for (size_t i = 0; i < sizeof stream; i++) stream[i] = (uint8_t)(i * 37u + 11u);
+    memcpy(chunks, stream, 2500);
+    size_t have = 2500;
+    uint32_t seq = 0;
+    audio_chunk_test_t sent;
+    memset(&sent, 0, sizeof sent);
+    sqff_sink_t sink = {audio_chunk_sink, &sent};
+    CHECK(speaker_flush(chunks, &have, &seq, sink) == 0 && sent.count == 2 && have == 580 && seq == 2,
+          "2500 bytes emit two 960-byte messages and retain 580");
+    CHECK(sent.hdr[0].msg_type == SQFF_MSG_AUDIO_OUT_PCM48K && sent.hdr[0].payload_len == 960 &&
+              sent.hdr[1].payload_len == 960 && sent.hdr[0].seq == 0 && sent.hdr[1].seq == 1 &&
+              memcmp(sent.payload[0], stream, 960) == 0 && memcmp(sent.payload[1], stream + 960, 960) == 0,
+          "960-byte chunk headers and payload boundaries");
+    memcpy(chunks + have, stream + 2500, 380);
+    have += 380;
+    CHECK(speaker_flush(chunks, &have, &seq, sink) == 0 && sent.count == 3 && have == 0 && seq == 3 &&
+              memcmp(sent.payload[2], stream + 1920, 960) == 0,
+          "retained remainder joins the next read into exactly 960 bytes");
 }
 
 static int g_clip_sent;
@@ -1048,6 +1131,30 @@ static void test_clipboard(void) {
     }
 }
 
+static void test_options(void) {
+    printf("[8] --no-video and loopback audio options\n");
+    agent_opts_t o;
+    char *defaults[] = {"agent", "--no-video"};
+    opterr = 0;
+    optind = 1;
+    optreset = 1;
+    CHECK(parse_opts(2, defaults, &o) == 0 && o.no_video && !o.no_audio && !o.spk_sock && !o.mic_sock &&
+              o.spk_port == SELKIES_DEFAULT_SPK_PORT && o.mic_port == SELKIES_DEFAULT_MIC_PORT,
+          "--no-video uses loopback TCP audio defaults");
+
+    char *custom[] = {"agent", "--no-video", "--spk-port", "49011", "--mic-port", "49012"};
+    optind = 1;
+    optreset = 1;
+    CHECK(parse_opts(6, custom, &o) == 0 && o.no_video && o.spk_port_set && o.spk_port == 49011 &&
+              o.mic_port == 49012,
+          "--spk-port and --mic-port overrides");
+
+    char *invalid[] = {"agent", "--spk-port", "0"};
+    optind = 1;
+    optreset = 1;
+    CHECK(parse_opts(3, invalid, &o) != 0, "port zero must be rejected");
+}
+
 static int run_self_test(void) {
     int64_t t0 = mono_ms();
     test_lz4();
@@ -1057,7 +1164,8 @@ static int run_self_test(void) {
     test_tcp();
     test_audio_bridge();
     test_clipboard();
-    printf("[8] Runtime macOS API probe\n");
+    test_options();
+    printf("[9] Runtime macOS API probe\n");
     int probe_rc = run_probe(0);
     CHECK(probe_rc == 0, "runtime API probe failed");
     printf("self-test: %d passed, %d failed (%lld ms)\n", g_pass, g_fail, (long long)(mono_ms() - t0));

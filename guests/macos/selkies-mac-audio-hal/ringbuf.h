@@ -8,7 +8,8 @@
 //    real-time IO thread.
 //  * Underrun: read zero-fills the part of the request that was not available.
 //  * Overrun: write drops the OLDEST frames (producer advances the read index
-//    with a CAS; the consumer validates its copy with a CAS and retries).
+//    with a CAS; the consumer validates its copy with at most 8 CAS attempts,
+//    then returns an underrun instead of spinning under sustained overruns).
 
 #ifndef SELKIES_RINGBUF_H
 #define SELKIES_RINGBUF_H

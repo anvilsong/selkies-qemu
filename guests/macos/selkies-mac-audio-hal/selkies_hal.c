@@ -4,14 +4,13 @@
 // (no KEXT, works with SIP enabled) exposing two virtual 48 kHz stereo devices:
 //
 //   * "Selkies Virtual Microphone" (input,  UID com.selkies.audio.mic)
-//       s16le stereo PCM written by selkies-mac-agent into the Unix socket
-//       /tmp/selkies-audio-mic.sock -> lock-free ring -> Float32 ReadInput.
+//       s16le stereo PCM written by selkies-mac-agent over loopback TCP
+//       -> lock-free ring -> Float32 ReadInput.
 //   * "Selkies Virtual Speaker"    (output, UID com.selkies.audio.speaker)
-//       Float32 WriteMix -> s16le lock-free ring -> streamed to every client
-//       connected to /tmp/selkies-audio-spk.sock.
+//       Float32 WriteMix -> s16le lock-free ring -> nonblocking loopback TCP.
 //
 // Written from scratch against the public <CoreAudio/AudioServerPlugIn.h> API.
-// Socket paths can be overridden with SELKIES_AUDIO_MIC_SOCK / SELKIES_AUDIO_SPK_SOCK.
+// Ports can be overridden with SELKIES_AUDIO_MIC_PORT / SELKIES_AUDIO_SPK_PORT.
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -21,6 +20,8 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -28,8 +29,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <syslog.h>
 #include <unistd.h>
 
@@ -54,15 +53,14 @@ enum {
 #define SK_BYTES_PER_FRAME (SK_CHANNELS * (UInt32)sizeof(Float32))
 #define SK_ZTS_PERIOD 16384u           // frames between zero time stamps
 #define SK_RING_FRAMES SK_RING_DEFAULT_FRAMES
-#define SK_SPK_TRIM_ON_CONNECT 4800u   // keep <=100 ms of backlog for a new speaker client
+#define SK_SPK_TRIM_ON_CONNECT 480u
 #define SK_MAX_CLIENTS 4
 #define SK_CHUNK_FRAMES 256u
+#define SK_SPK_PORT_DEFAULT 47101u
+#define SK_MIC_PORT_DEFAULT 47102u
 
 // Custom property: frames currently buffered in the device's ring (CFNumber).
 #define kSelkiesPropertyRingFill 'srbf'
-
-#define SK_DEFAULT_MIC_SOCK "/tmp/selkies-audio-mic.sock"
-#define SK_DEFAULT_SPK_SOCK "/tmp/selkies-audio-spk.sock"
 
 // ---------------------------------------------------------------------------
 // State
@@ -79,6 +77,7 @@ typedef struct sk_device {
     _Atomic uint32_t io_clients;
     _Atomic bool stream_active;
     uint64_t anchor_host;
+    _Atomic uint64_t clock_seed;
     _Atomic uint64_t ts_count;
     sk_ring_t ring;
 } sk_device_t;
@@ -93,14 +92,14 @@ typedef struct sk_driver {
     pthread_t io_thread;
     bool io_thread_running;
     _Atomic bool stop;
-    char mic_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
-    char spk_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    uint16_t mic_port;
+    uint16_t spk_port;
 } sk_driver_t;
 
 static sk_driver_t gSK = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
-    .mic = {.device = kObj_MicDevice, .stream = kObj_MicStream, .is_input = true},
-    .spk = {.device = kObj_SpkDevice, .stream = kObj_SpkStream, .is_input = false},
+    .mic = {.device = kObj_MicDevice, .stream = kObj_MicStream, .is_input = true, .clock_seed = 1},
+    .spk = {.device = kObj_SpkDevice, .stream = kObj_SpkStream, .is_input = false, .clock_seed = 1},
 };
 
 static sk_device_t *sk_dev(AudioObjectID id) {
@@ -146,23 +145,21 @@ typedef struct sk_client {
     size_t npartial;
 } sk_client_t;
 
-static int sk_listen_unix(const char *path) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+static int sk_listen_loopback(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    struct sockaddr_un sa;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in sa;
     memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof sa.sun_path) {
-        close(fd);
-        return -1;
-    }
-    strcpy(sa.sun_path, path);
-    unlink(path);
+    sa.sin_len = sizeof sa;
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(port);
     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(fd, SK_MAX_CLIENTS) != 0) {
         close(fd);
         return -1;
     }
-    chmod(path, 0666);  // coreaudiod runs as _coreaudiod; agent runs as the user
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     return fd;
@@ -180,7 +177,11 @@ static void sk_accept(int lfd, sk_client_t *clients, bool speaker) {
         if (fd < 0) return;
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        if (speaker) {
+            for (int i = 0; i < SK_MAX_CLIENTS; i++) sk_client_close(&clients[i]);
+        }
         int slot = -1;
         for (int i = 0; i < SK_MAX_CLIENTS; i++)
             if (clients[i].fd < 0) {
@@ -220,29 +221,20 @@ static void sk_mic_ingest(sk_client_t *c) {
     }
 }
 
-static int sk_write_full(int fd, const uint8_t *p, size_t len, int timeout_ms) {
-    while (len) {
-        ssize_t n = write(fd, p, len);
-        if (n > 0) {
-            p += n;
-            len -= (size_t)n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-            if (poll(&pfd, 1, timeout_ms) <= 0) return -1;
-            continue;
-        }
+static int sk_spk_write(int fd, const uint8_t *p, size_t len) {
+    for (;;) {
+        ssize_t n = send(fd, p, len, MSG_DONTWAIT);
+        if (n >= 0) return 0;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
         return -1;
     }
-    return 0;
 }
 
 static void sk_spk_drain(sk_client_t *clients) {
     bool any = false;
     for (int i = 0; i < SK_MAX_CLIENTS; i++) any |= clients[i].fd >= 0;
-    if (!any) return;  // keep data; the ring drops the oldest frames when full
+    if (!any) return;
     int16_t tmp[1024 * SK_CHANNELS];
     for (;;) {
         size_t avail = sk_ring_available(&gSK.spk.ring);
@@ -251,7 +243,7 @@ static void sk_spk_drain(sk_client_t *clients) {
         size_t got = sk_ring_read(&gSK.spk.ring, tmp, avail);
         if (got == 0) return;
         for (int i = 0; i < SK_MAX_CLIENTS; i++)
-            if (clients[i].fd >= 0 && sk_write_full(clients[i].fd, (const uint8_t *)tmp, got * 4, 20) != 0)
+            if (clients[i].fd >= 0 && sk_spk_write(clients[i].fd, (const uint8_t *)tmp, got * 4) != 0)
                 sk_client_close(&clients[i]);
     }
 }
@@ -259,19 +251,31 @@ static void sk_spk_drain(sk_client_t *clients) {
 static void *sk_io_thread(void *arg) {
     (void)arg;
     pthread_setname_np("SelkiesAudio.sockets");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     int mic_l = -1, spk_l = -1;
     sk_client_t mic_c[SK_MAX_CLIENTS], spk_c[SK_MAX_CLIENTS];
     for (int i = 0; i < SK_MAX_CLIENTS; i++) mic_c[i].fd = spk_c[i].fd = -1;
     uint64_t next_bind = 0;
+    uint64_t next_log = 0;
 
     while (!atomic_load(&gSK.stop)) {
         uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now_ns >= next_log && atomic_load(&gSK.spk.io_clients) > 0) {
+            int connected = 0;
+            for (int i = 0; i < SK_MAX_CLIENTS; i++) connected += spk_c[i].fd >= 0;
+            if (connected > 0) {
+                syslog(LOG_NOTICE, "SelkiesAudio: active speaker clients %d w %llu r %llu", connected,
+                       (unsigned long long)atomic_load(&gSK.spk.ring.w),
+                       (unsigned long long)atomic_load(&gSK.spk.ring.r));
+                next_log = now_ns + 1000000000ull;
+            }
+        }
         if ((mic_l < 0 || spk_l < 0) && now_ns >= next_bind) {
-            if (mic_l < 0) mic_l = sk_listen_unix(gSK.mic_path);
-            if (spk_l < 0) spk_l = sk_listen_unix(gSK.spk_path);
+            if (mic_l < 0) mic_l = sk_listen_loopback(gSK.mic_port);
+            if (spk_l < 0) spk_l = sk_listen_loopback(gSK.spk_port);
             if (mic_l < 0 || spk_l < 0) {
-                syslog(LOG_WARNING, "SelkiesAudio: cannot bind %s / %s (errno %d), retrying", gSK.mic_path,
-                       gSK.spk_path, errno);
+                syslog(LOG_WARNING, "SelkiesAudio: cannot bind loopback ports %u / %u (errno %d), retrying",
+                       (unsigned)gSK.mic_port, (unsigned)gSK.spk_port, errno);
                 next_bind = now_ns + 2000000000ull;
             }
         }
@@ -284,7 +288,7 @@ static void *sk_io_thread(void *arg) {
             if (mic_c[i].fd >= 0) pfd[n] = (struct pollfd){.fd = mic_c[i].fd, .events = POLLIN}, owner[n++] = &mic_c[i];
             if (spk_c[i].fd >= 0) pfd[n] = (struct pollfd){.fd = spk_c[i].fd, .events = POLLIN}, owner[n++] = &spk_c[i];
         }
-        int rc = poll(pfd, n, 5);  // 5 ms cadence also paces the speaker drain
+        int rc = poll(pfd, n, 5);
         if (rc > 0) {
             for (nfds_t i = 0; i < n; i++) {
                 if (!pfd[i].revents) continue;
@@ -308,14 +312,8 @@ static void *sk_io_thread(void *arg) {
         sk_client_close(&mic_c[i]);
         sk_client_close(&spk_c[i]);
     }
-    if (mic_l >= 0) {
-        close(mic_l);
-        unlink(gSK.mic_path);
-    }
-    if (spk_l >= 0) {
-        close(spk_l);
-        unlink(gSK.spk_path);
-    }
+    if (mic_l >= 0) close(mic_l);
+    if (spk_l >= 0) close(spk_l);
     return NULL;
 }
 
@@ -447,10 +445,14 @@ static void sk_init_device_strings(void) {
     gSK.spk.stream_name = CFSTR("Selkies Speaker Output");
 }
 
-static void sk_path_from_env(char *dst, size_t cap, const char *env, const char *def) {
+static uint16_t sk_port_from_env(const char *env, uint16_t fallback) {
     const char *v = getenv(env);
-    if (!v || !*v || strlen(v) >= cap) v = def;
-    strlcpy(dst, v, cap);
+    if (!v || !*v) return fallback;
+    char *end = NULL;
+    errno = 0;
+    unsigned long port = strtoul(v, &end, 10);
+    if (errno || !end || *end || port == 0 || port > 65535) return fallback;
+    return (uint16_t)port;
 }
 
 static OSStatus SK_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPlugInHostRef inHost) {
@@ -467,8 +469,8 @@ static OSStatus SK_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPl
     if (!gSK.spk.ring.buf && sk_ring_init(&gSK.spk.ring, SK_RING_FRAMES) != 0) rc = kAudioHardwareUnspecifiedError;
     atomic_store(&gSK.mic.stream_active, true);
     atomic_store(&gSK.spk.stream_active, true);
-    sk_path_from_env(gSK.mic_path, sizeof gSK.mic_path, "SELKIES_AUDIO_MIC_SOCK", SK_DEFAULT_MIC_SOCK);
-    sk_path_from_env(gSK.spk_path, sizeof gSK.spk_path, "SELKIES_AUDIO_SPK_SOCK", SK_DEFAULT_SPK_SOCK);
+    gSK.mic_port = sk_port_from_env("SELKIES_AUDIO_MIC_PORT", SK_MIC_PORT_DEFAULT);
+    gSK.spk_port = sk_port_from_env("SELKIES_AUDIO_SPK_PORT", SK_SPK_PORT_DEFAULT);
     if (rc == noErr && !gSK.io_thread_running) {
         atomic_store(&gSK.stop, false);
         if (pthread_create(&gSK.io_thread, NULL, sk_io_thread, NULL) == 0)
@@ -775,6 +777,7 @@ static OSStatus SK_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID in
     if (atomic_load(&d->io_clients) == 0) {
         d->anchor_host = mach_absolute_time();
         atomic_store(&d->ts_count, 0);
+        atomic_fetch_add_explicit(&d->clock_seed, 1, memory_order_release);
     }
     atomic_fetch_add(&d->io_clients, 1);
     pthread_mutex_unlock(&gSK.lock);
@@ -814,7 +817,7 @@ static OSStatus SK_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, AudioOb
     }
     *outSampleTime = (Float64)count * SK_ZTS_PERIOD;
     *outHostTime = d->anchor_host + (UInt64)((Float64)count * ticks_per_period);
-    *outSeed = 1;
+    *outSeed = atomic_load_explicit(&d->clock_seed, memory_order_acquire);
     return noErr;
 }
 

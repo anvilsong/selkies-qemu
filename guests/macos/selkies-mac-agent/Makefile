@@ -48,9 +48,10 @@ $(foreach a,$(ARCHS),$(eval $(call ARCH_RULES,$(a))))
 
 $(UNIVERSAL): $(SLICES)
 	lipo -create $^ -output $@
-	codesign -s - --force $@ >/dev/null 2>&1 || true
+	codesign -s - --force --timestamp=none $@
 
 verify: $(UNIVERSAL)
+	codesign --verify --strict --verbose=1 $(UNIVERSAL)
 	@file $(UNIVERSAL)
 	@lipo $(UNIVERSAL) -verify_arch x86_64 arm64 && echo "universal OK: x86_64 + arm64"
 

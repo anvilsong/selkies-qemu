@@ -39,13 +39,17 @@ TCP stream.
 5. **Recovering from errors.** `DXGI_ERROR_WAIT_TIMEOUT` blocks for up to 100 ms per call and never
    busy-spins. `DXGI_ERROR_ACCESS_LOST`, `INVALID_CALL`, a removed device, a mode change, or the secure
    desktop (UAC or the lock screen) all release and recreate the device, duplication and staging
-   texture, and the next frame sent is a keyframe.
+   texture, and the next frame sent is a keyframe. On `ACCESS_LOST`, SQSH magic is cleared and its
+   sequence is advanced immediately, so the sidecar stops consuming the frozen frame. The control
+   channel sends a heartbeat with explicit-release flag `0x80` and suppresses normal capture
+   heartbeats until the recovery keyframe re-arms SQSH or is sent over TCP.
 6. **Reading from the sidecar.** A background reader thread on the same TCP connection handles:
    - **`ResizeCmd` (7):** switches the captured display to `width x height` using
      `ChangeDisplaySettingsExW(CDS_UPDATEREGISTRY)`. It prefers the `--fps` refresh rate, then 120 Hz,
      then the highest rate available. The mode change raises `ACCESS_LOST`, and capture re-syncs
      automatically with a keyframe.
-   - **`Heartbeat` (8):** echoed back. The daemon also sends its own heartbeat after 1 s with no traffic.
+   - **`Heartbeat` (8):** echoed back while capture is active. The daemon also sends its own heartbeat
+     after 1 s with no traffic. During `ACCESS_LOST` recovery only the explicit `0x80` release is sent.
 7. **Reconnecting.** If the sidecar goes away, the daemon reconnects every 500 ms. The TCP connection
    uses `NoDelay`, a 4 MiB send buffer and a reused, pinned send buffer, so there are no large
    allocations per frame.
@@ -111,7 +115,7 @@ encoding and do not change SQSH pixels. `--shm-file` replaces the device mapping
 pre-sized local file for testing; it does not create or resize the file.
 
 `--self-test` checks the following and exits `0` only if every check passes:
-- the exact SQFF header bytes;
+- the exact SQFF header bytes and the heartbeat explicit-release flag `0x80`;
 - the x64 sizes and field offsets of every interop struct;
 - LZ4 known vectors (byte-identical to the reference liblz4 output);
 - 234 LZ4 encode/decode round trips (RLE and overlapping matches, incompressible data, desktop-like
@@ -120,7 +124,8 @@ pre-sized local file for testing; it does not create or resize the file.
 - dirty-rect clamping, merging and coverage;
 - full SQFF frame messages, parsed back exactly as the sidecar would parse them;
 - the exact 64-byte SQSH header, x64 `IVSHMEM_MMAP` layout and IOCTL values, page-aligned slot math for
-  1920x1080 and 1280x720, and synthetic keyframe/dirty-rect/geometry-flip publishes with pixel checks.
+  1920x1080 and 1280x720, synthetic keyframe/dirty-rect/geometry-flip publishes with pixel checks,
+  and `ACCESS_LOST` invalidation/re-arm with monotonic sequence checks.
 
 On Windows it also lists the DXGI outputs and tries one live duplication; a failed duplication only
 produces a warning and does not fail the test.

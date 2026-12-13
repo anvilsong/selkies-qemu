@@ -194,6 +194,7 @@ int sqff_read_all(int fd, void *buf, size_t len, int timeout_ms);
 
 // Send header (+ payload of hdr->payload_len bytes). 0 ok, -1 error.
 int sqff_send_msg(int fd, const sqff_hdr_t *hdr, const void *payload);
+int sqff_send_msg_timeout(int fd, const sqff_hdr_t *hdr, const void *payload, int timeout_ms);
 // Receive one message; payload is stored in `payload` (grown as needed,
 // rejected if > max_payload). 1 ok, 0 EOF, -1 error, -2 protocol error.
 int sqff_recv_msg(int fd, sqff_hdr_t *hdr, sqff_buf_t *payload, uint32_t max_payload, int timeout_ms);
