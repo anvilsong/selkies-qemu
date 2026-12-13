@@ -8,7 +8,7 @@ if not exist "%CSC%" set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.
 if not exist "%CSC%" goto :nocsc
 
 pushd "%~dp0"
-"%CSC%" /nologo /target:exe /optimize+ /unsafe+ /platform:x64 /out:SelkiesWinCapture.exe SelkiesWinCapture.cs
+"%CSC%" /nologo /langversion:5 /target:exe /optimize+ /unsafe+ /platform:x64 /warnaserror+ /out:SelkiesWinCapture.exe SelkiesWinCapture.cs
 if errorlevel 1 goto :buildfail
 echo Built %~dp0SelkiesWinCapture.exe
 

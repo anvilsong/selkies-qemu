@@ -2,7 +2,8 @@
 #
 # selkies-mac-agent build: x86_64 + arm64 slices and a universal binary.
 #   make all    -> build/selkies-mac-agent-{x86_64,arm64} + build/selkies-mac-agent (universal)
-#   make test   -> --self-test + --probe on native arm64 AND under `arch -x86_64` (Rosetta)
+#   make test   -> self-test/probe/version/check on native arm64 and Rosetta x86_64
+#   make install/uninstall -> /usr/local/bin (use ../install.sh for LaunchAgent setup)
 #   make clean
 
 CC        := clang
@@ -18,15 +19,17 @@ FRAMEWORKS := -framework Foundation -framework AppKit -framework CoreGraphics \
               -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
               -framework CoreAudio
 
-C_SRCS    := sqff.c
+C_SRCS    := sqff.c logging.c
 M_SRCS    := main.m display.m capture.m clipboard.m
-HDRS      := sqff.h display.h capture.h clipboard.h
+HDRS      := sqff.h display.h capture.h clipboard.h logging.h
 
 UNIVERSAL := $(BUILD)/$(NAME)
 SLICES    := $(foreach a,$(ARCHS),$(BUILD)/$(NAME)-$(a))
 NATIVE    := $(shell uname -m)
+PREFIX    ?= /usr/local
+SUDO      = $(if $(filter 0,$(shell id -u)),,sudo)
 
-.PHONY: all test clean verify
+.PHONY: all test clean verify install uninstall
 .DEFAULT_GOAL := all
 
 all: $(UNIVERSAL) verify
@@ -54,18 +57,30 @@ verify: $(UNIVERSAL)
 	codesign --verify --strict --verbose=1 $(UNIVERSAL)
 	@file $(UNIVERSAL)
 	@lipo $(UNIVERSAL) -verify_arch x86_64 arm64 && echo "universal OK: x86_64 + arm64"
+	@plutil -lint com.selkies.mac-agent.plist
 
 test: $(UNIVERSAL)
 	@echo "== $(NATIVE) (native) self-test =="
 	./$(UNIVERSAL) --self-test
 	@echo "== $(NATIVE) (native) probe =="
 	./$(UNIVERSAL) --probe
+	./$(UNIVERSAL) --version
+	./$(UNIVERSAL) --check --no-video
 ifeq ($(NATIVE),arm64)
 	@echo "== x86_64 (Rosetta) self-test =="
 	arch -x86_64 ./$(UNIVERSAL) --self-test
 	@echo "== x86_64 (Rosetta) probe =="
 	arch -x86_64 ./$(UNIVERSAL) --probe
+	arch -x86_64 ./$(UNIVERSAL) --version
+	arch -x86_64 ./$(UNIVERSAL) --check --no-video
 endif
+
+install: all
+	$(SUDO) install -d -m 0755 $(PREFIX)/bin
+	$(SUDO) install -m 0755 $(UNIVERSAL) $(PREFIX)/bin/$(NAME)
+
+uninstall:
+	$(SUDO) rm -f $(PREFIX)/bin/$(NAME)
 
 clean:
 	rm -rf $(BUILD)

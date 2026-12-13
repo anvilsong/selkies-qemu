@@ -13,6 +13,7 @@
     uint64_t _pngHash;
     uint32_t _seq;
     dispatch_source_t _timer;
+    dispatch_queue_t _queue;
 }
 
 + (BOOL)probe:(NSMutableString *)report {
@@ -30,6 +31,7 @@
     if ((self = [super init])) {
         _pb = pasteboard;
         _sink = sink;
+        _queue = dispatch_queue_create("selkies.clipboard", DISPATCH_QUEUE_SERIAL);
         _lastChangeCount = -1;  // first poll publishes the existing clipboard
     }
     return self;
@@ -78,7 +80,7 @@
 
 - (void)startPollingEveryMs:(uint32_t)intervalMs {
     [self stop];
-    _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _queue);
     uint64_t ns = (uint64_t)(intervalMs ? intervalMs : 250) * NSEC_PER_MSEC;
     dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns), ns, ns / 10);
     __weak SelkiesClipboard *weakSelf = self;
@@ -91,6 +93,10 @@
 - (void)stop {
     if (_timer) dispatch_source_cancel(_timer);
     _timer = nil;
+}
+
+- (dispatch_queue_t)dispatchQueue {
+    return _queue;
 }
 
 - (BOOL)applyRemoteText:(const uint8_t *)utf8 length:(size_t)len {

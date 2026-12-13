@@ -4,6 +4,8 @@
 
 #import "capture.h"
 
+#import "logging.h"
+
 #import <CoreAudio/CoreAudio.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -11,6 +13,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,6 +45,8 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
     dispatch_queue_t _videoQueue;
     dispatch_queue_t _audioQueue;
     uint32_t _width, _height;
+    CGDirectDisplayID _displayID;
+    uint32_t _recoveryAttempts;
 
     // Video encoder state (touched only on _videoQueue).
     sqff_tile_encoder_t _enc;
@@ -49,7 +54,8 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
     size_t _prevCap;
     uint32_t _prevW, _prevH, _prevStride;
     uint32_t _videoSeq;
-    volatile int _forceKey;
+    _Atomic int _forceKey;
+    uint64_t _videoEncodeErrors;
 
     // Audio state (touched only on _audioQueue).
     int16_t *_pcm;
@@ -103,7 +109,8 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
         _fps = fps < 1 ? 60 : (fps > 120 ? 120 : fps);
         _audio = captureAudio;
         _shm = shm;
-        _forceKey = 1;
+        atomic_store(&_forceKey, 1);
+        _displayID = kCGNullDirectDisplay;
         _videoQueue = dispatch_queue_create("selkies.capture.video", DISPATCH_QUEUE_SERIAL);
         _audioQueue = dispatch_queue_create("selkies.capture.audio", DISPATCH_QUEUE_SERIAL);
         if (sqff_tile_encoder_init(&_enc) != 0) return nil;
@@ -136,9 +143,19 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
                 pixelWidth:(uint32_t)width
                pixelHeight:(uint32_t)height
                 completion:(void (^)(NSError *))completion {
+    [_stream stopCaptureWithCompletionHandler:nil];
+    _stream = nil;
+    _displayID = displayID;
     _width = width;
     _height = height;
+    _recoveryAttempts = 0;
+    atomic_store(&_forceKey, 1);
+    [self startCurrentDisplayWithCompletion:completion];
+}
+
+- (void)startCurrentDisplayWithCompletion:(void (^)(NSError *))completion {
     __weak SelkiesCapture *weakSelf = self;
+    CGDirectDisplayID displayID = _displayID;
     [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
       SelkiesCapture *strongSelf = weakSelf;
       if (!strongSelf) return;
@@ -149,10 +166,9 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
       SCDisplay *target = nil;
       for (SCDisplay *d in content.displays)
           if (d.displayID == displayID) target = d;
-      if (!target) target = content.displays.firstObject;
       if (!target) {
           if (completion)
-              completion([NSError errorWithDomain:@"selkies" code:1 userInfo:@{NSLocalizedDescriptionKey : @"no display"}]);
+              completion([NSError errorWithDomain:@"selkies" code:1 userInfo:@{NSLocalizedDescriptionKey : @"requested display is unavailable"}]);
           return;
       }
       [strongSelf startStreamOn:target completion:completion];
@@ -169,7 +185,7 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
         return;
     }
     if (_audio && ![stream addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:_audioQueue error:&err]) {
-        NSLog(@"selkies: audio output unavailable: %@", err);
+        selkies_log("selkies: audio output unavailable: %s\n", err.description.UTF8String);
     }
     _stream = stream;
     [stream startCaptureWithCompletionHandler:^(NSError *startErr) {
@@ -180,18 +196,19 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
 - (void)updatePixelWidth:(uint32_t)width pixelHeight:(uint32_t)height {
     _width = width;
     _height = height;
-    _forceKey = 1;
+    atomic_store(&_forceKey, 1);
     [_stream updateConfiguration:[self configurationFor:width height:height]
                completionHandler:^(NSError *err) {
-                 if (err) NSLog(@"selkies: capture reconfigure failed: %@", err);
+                 if (err) selkies_log("selkies: capture reconfigure failed: %s\n", err.description.UTF8String);
                }];
 }
 
 - (void)requestKeyframe {
-    _forceKey = 1;
+    atomic_store(&_forceKey, 1);
 }
 
 - (void)stop {
+    _displayID = kCGNullDirectDisplay;
     [_stream stopCaptureWithCompletionHandler:nil];
     _stream = nil;
 }
@@ -199,7 +216,40 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
 // ---- SCStreamDelegate ----
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    NSLog(@"selkies: capture stream stopped: %@", error);
+    __weak SelkiesCapture *weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [weakSelf recoverStream:stream error:error];
+    });
+}
+
+- (void)recoverStream:(SCStream *)stream error:(NSError *)error {
+    if (stream && stream != _stream) return;
+    BOOL permission = [error.domain isEqualToString:SCStreamErrorDomain] && error.code == -3801;
+    selkies_log("selkies: capture %u stream stopped: %s\n", _console, error.description.UTF8String);
+    _stream = nil;
+    if (permission) {
+        if (self.permissionHandler) self.permissionHandler(error);
+        return;
+    }
+    if (_displayID == kCGNullDirectDisplay) return;
+    if (_recoveryAttempts >= 3) {
+        selkies_log("selkies: capture %u recovery stopped after three attempts\n", _console);
+        return;
+    }
+    uint32_t attempt = ++_recoveryAttempts;
+    int64_t delay = (int64_t)(1u << (attempt - 1)) * NSEC_PER_SEC;
+    selkies_log("selkies: capture %u recovery attempt %u/3\n", _console, attempt);
+    __weak SelkiesCapture *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+      SelkiesCapture *strongSelf = weakSelf;
+      if (!strongSelf || strongSelf->_displayID == kCGNullDirectDisplay) return;
+      [strongSelf startCurrentDisplayWithCompletion:^(NSError *startError) {
+        if (!startError) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          [weakSelf recoverStream:nil error:startError];
+        });
+      }];
+    });
 }
 
 // ---- SCStreamOutput ----
@@ -233,7 +283,7 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
     }
 
     size_t need = (size_t)bpr * h;
-    int key = _forceKey;
+    int key = atomic_exchange(&_forceKey, 0);
     if (w != _prevW || h != _prevH || bpr != _prevStride || !_prev) {
         if (_prevCap < need) {
             free(_prev);
@@ -245,19 +295,26 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
         _prevStride = bpr;
         key = 1;
     }
+    int dirty = -1;
+    sqff_hdr_t hdr;
     if (_prev) {
-        _forceKey = 0;
-        sqff_hdr_t hdr;
-        int dirty = sqff_diff_encode_tiles(&_enc, base, key ? NULL : _prev, w, h, bpr, _console, _videoSeq, key, &hdr);
-        if (dirty > 0) {
-            _videoSeq++;
-            if (_sink.fn(_sink.ctx, &hdr, _enc.payload.data) == 0)
-                memcpy(_prev, base, need);
-            else
-                _forceKey = 1;  // link down: resync with a keyframe later
-        }
+        dirty = sqff_diff_encode_tiles(&_enc, base, key ? NULL : _prev, w, h, bpr, _console, _videoSeq, key, &hdr);
+        if (dirty > 0) memcpy(_prev, base, need);
     }
     CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+
+    if (dirty < 0) {
+        atomic_store(&_forceKey, 1);
+        if ((_videoEncodeErrors++ % 120) == 0)
+            selkies_log("selkies: capture %u dropped an oversized or unencodable frame (%ux%u, payload cap %u MiB)\n",
+                        _console, w, h, SQFF_MAX_FRAME_PAYLOAD / (1024u * 1024u));
+        return;
+    }
+    if (dirty > 0) {
+        _videoSeq++;
+        if (!_sink.fn || _sink.fn(_sink.ctx, &hdr, _enc.payload.data) != 0)
+            atomic_store(&_forceKey, 1);  // link down: resync with a keyframe later
+    }
 }
 
 - (void)handleAudio:(CMSampleBufferRef)sb {

@@ -2,8 +2,8 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!--
   LaunchAgent template for selkies-mac-agent.
-  1. Replace __SIDECAR_HOST__ with the host name the guest uses to reach the
-     selkies-qemu sidecar (and adjust the port if needed).
+  1. Replace __SIDECAR_HOST__, __SIDECAR_PORT__, __LOG_FILE__, and the
+     optional __NO_VIDEO_OPTION__ marker (../install.sh does this safely).
   2. Install:  cp com.selkies.mac-agent.plist ~/Library/LaunchAgents/
                launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.selkies.mac-agent.plist
   Runs inside the logged-in Aqua session (required for CGVirtualDisplay,
@@ -20,7 +20,7 @@
 		<string>--host</string>
 		<string>__SIDECAR_HOST__</string>
 		<string>--port</string>
-		<string>47100</string>
+		<string>__SIDECAR_PORT__</string>
 		<string>--fps</string>
 		<string>60</string>
 		<string>--width</string>
@@ -28,8 +28,13 @@
 		<string>--height</string>
 		<string>1080</string>
 		<string>--hidpi</string>
-		<string>--mic-sock</string>
-		<string>/tmp/selkies-audio-mic.sock</string>
+		<string>--spk-port</string>
+		<string>47101</string>
+		<string>--mic-port</string>
+		<string>47102</string>
+		<string>--log-file</string>
+		<string>__LOG_FILE__</string>
+		<!-- __NO_VIDEO_OPTION__ -->
 	</array>
 	<key>LimitLoadToSessionType</key>
 	<string>Aqua</string>
@@ -42,8 +47,8 @@
 	<key>ProcessType</key>
 	<string>Interactive</string>
 	<key>StandardOutPath</key>
-	<string>/tmp/selkies-mac-agent.log</string>
+	<string>/tmp/selkies-mac-agent.launchd.log</string>
 	<key>StandardErrorPath</key>
-	<string>/tmp/selkies-mac-agent.log</string>
+	<string>/tmp/selkies-mac-agent.launchd.log</string>
 </dict>
 </plist>

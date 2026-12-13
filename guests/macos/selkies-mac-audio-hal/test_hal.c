@@ -26,6 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pcm_writer.h"
 #include "ringbuf.h"
 
 #define FACTORY_UUID "6E1B5C2A-8F43-4D0B-9C7E-3A1F2D5B8C64"
@@ -190,7 +191,103 @@ static void test_ring(void) {
 }
 
 // ===========================================================================
-// 2. AudioServerPlugIn lifecycle
+// 2. Speaker partial-write framing
+// ===========================================================================
+
+typedef struct scripted_send {
+    const ssize_t *results;
+    size_t count;
+    size_t next;
+    uint8_t received[128];
+    size_t received_len;
+} scripted_send_t;
+
+static ssize_t scripted_send_fn(void *ctx, const uint8_t *bytes, size_t len) {
+    scripted_send_t *s = (scripted_send_t *)ctx;
+    if (s->next >= s->count) {
+        errno = EIO;
+        return -1;
+    }
+    ssize_t result = s->results[s->next++];
+    if (result < 0) {
+        errno = EAGAIN;
+        return -1;
+    }
+    if ((size_t)result > len || s->received_len + (size_t)result > sizeof s->received) {
+        errno = EIO;
+        return -1;
+    }
+    memcpy(s->received + s->received_len, bytes, (size_t)result);
+    s->received_len += (size_t)result;
+    return result;
+}
+
+static void reset_writer_test(sk_pcm_writer_t *w, sk_pcm_write_stats_t *stats, scripted_send_t *script,
+                              const ssize_t *results, size_t count) {
+    sk_pcm_writer_reset(w);
+    atomic_store(&stats->eagain_events, 0);
+    atomic_store(&stats->short_writes, 0);
+    atomic_store(&stats->dropped_frames, 0);
+    memset(script, 0, sizeof *script);
+    script->results = results;
+    script->count = count;
+}
+
+static void test_speaker_writer(void) {
+    printf("[2] speaker partial-write stereo framing and drop counters\n");
+    const uint8_t old_frames[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    const uint8_t new_frames[8] = {20, 21, 22, 23, 24, 25, 26, 27};
+    uint8_t expect[sizeof old_frames + sizeof new_frames];
+    sk_pcm_writer_t writer;
+    sk_pcm_write_stats_t stats;
+    scripted_send_t script;
+
+    const ssize_t stalled_tail[] = {5, -1, 3, 8};
+    reset_writer_test(&writer, &stats, &script, stalled_tail, sizeof stalled_tail / sizeof stalled_tail[0]);
+    CHECK(sk_pcm_writer_write(&writer, &stats, scripted_send_fn, &script, old_frames, sizeof old_frames) == 0 &&
+              writer.npending == 3 && script.received_len == 5,
+          "misaligned short write retains exactly the partial-frame tail");
+    CHECK(atomic_load(&stats.dropped_frames) == 1 && atomic_load(&stats.eagain_events) == 1 &&
+              atomic_load(&stats.short_writes) == 1,
+          "EAGAIN and short-write drop counters increment");
+    CHECK(sk_pcm_writer_write(&writer, &stats, scripted_send_fn, &script, new_frames, sizeof new_frames) == 0 &&
+              writer.npending == 0 && script.next == 4,
+          "pending tail completes before newer frames");
+    memcpy(expect, old_frames, 8);
+    memcpy(expect + 8, new_frames, sizeof new_frames);
+    CHECK(script.received_len == 16 && memcmp(script.received, expect, 16) == 0,
+          "dropping whole frames never corrupts stereo L/R alignment");
+
+    const ssize_t aligned_short[] = {4, 8};
+    reset_writer_test(&writer, &stats, &script, aligned_short, 2);
+    CHECK(sk_pcm_writer_write(&writer, &stats, scripted_send_fn, &script, old_frames, sizeof old_frames) == 0 &&
+              writer.npending == 0 && atomic_load(&stats.dropped_frames) == 2,
+          "aligned short write drops only unsent whole frames");
+    memcpy(expect, old_frames, 4);
+    memcpy(expect + 4, new_frames, sizeof new_frames);
+    CHECK(sk_pcm_writer_write(&writer, &stats, scripted_send_fn, &script, new_frames, sizeof new_frames) == 0 &&
+              script.received_len == sizeof old_frames && memcmp(script.received, expect, sizeof old_frames) == 0,
+          "next frame starts on a four-byte boundary after an aligned short write");
+
+    const ssize_t backpressured[] = {-1, 4};
+    reset_writer_test(&writer, &stats, &script, backpressured, 2);
+    CHECK(sk_pcm_writer_write(&writer, &stats, scripted_send_fn, &script, old_frames, 4) == 0 &&
+              atomic_load(&stats.dropped_frames) == 1 && atomic_load(&stats.eagain_events) == 1 &&
+              writer.npending == 0,
+          "pre-write EAGAIN drops one complete frame");
+    CHECK(sk_pcm_writer_write(&writer, &stats, scripted_send_fn, &script, old_frames, 4) == 0 &&
+              script.received_len == 4 && memcmp(script.received, old_frames, 4) == 0,
+          "writer recovers after backpressure without a residual");
+
+    const ssize_t eof_send[] = {0};
+    reset_writer_test(&writer, &stats, &script, eof_send, 1);
+    errno = 0;
+    CHECK(sk_pcm_writer_write(&writer, &stats, scripted_send_fn, &script, old_frames, 4) == -1 && errno == EIO,
+          "zero-byte send signals hard disconnect with EIO");
+}
+
+// ===========================================================================
+// 3. AudioServerPlugIn lifecycle
 // ===========================================================================
 
 static int g_props_changed;
@@ -217,6 +314,53 @@ static AudioServerPlugInHostInterface g_host = {
 };
 
 static AudioServerPlugInDriverRef g_drv;
+
+typedef struct clock_restart {
+    AudioObjectID device;
+    _Atomic int done;
+    int status;
+} clock_restart_t;
+
+static void *restart_clock(void *arg) {
+    clock_restart_t *test = (clock_restart_t *)arg;
+    AudioServerPlugInDriverInterface *vt = *g_drv;
+    test->status = 0;
+    for (int i = 0; i < 200; i++) {
+        if (vt->StartIO(g_drv, test->device, 100 + i) != noErr ||
+            vt->StopIO(g_drv, test->device, 100 + i) != noErr) {
+            test->status = -1;
+            break;
+        }
+    }
+    atomic_store_explicit(&test->done, 1, memory_order_release);
+    return NULL;
+}
+
+static void test_clock_restarts(AudioObjectID device) {
+    clock_restart_t test = {.device = device, .done = 0, .status = 0};
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, restart_clock, &test) == 0, "create clock restart stress thread");
+    AudioServerPlugInDriverInterface *vt = *g_drv;
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    uint64_t reads = 0, invalid = 0;
+    do {
+        Float64 sample = -1;
+        UInt64 host = 0, seed = 0;
+        OSStatus rc = vt->GetZeroTimeStamp(g_drv, device, 1, &sample, &host, &seed);
+        uint64_t now = mach_absolute_time();
+        double period_ns = 16384.0 * 1e9 / 48000.0;
+        double age_ns = host <= now ? (double)(now - host) * tb.numer / tb.denom : -1.0;
+        if (rc != noErr || sample < 0 || fmod(sample, 16384.0) != 0.0 || seed < 2 || age_ns < 0 ||
+            age_ns > period_ns + 1000000.0)
+            invalid++;
+        reads++;
+    } while (!atomic_load_explicit(&test.done, memory_order_acquire));
+    pthread_join(thread, NULL);
+    CHECK(test.status == 0, "200 concurrent StartIO/StopIO restart cycles");
+    CHECK(reads > 0 && invalid == 0, "seqlocked zero timestamps stay internally consistent (%llu reads, %llu invalid)",
+          (unsigned long long)reads, (unsigned long long)invalid);
+}
 
 static OSStatus get_prop(AudioObjectID obj, AudioObjectPropertySelector sel, AudioObjectPropertyScope scope,
                          UInt32 size, void *out, UInt32 *outSize) {
@@ -315,7 +459,7 @@ fail:
 }
 
 static void test_driver(const char *bundle_path) {
-    printf("[2] AudioServerPlugIn lifecycle (%s)\n", bundle_path);
+    printf("[3] AudioServerPlugIn lifecycle (%s)\n", bundle_path);
     uint16_t mic_port = 0, spk_port = 0;
     CHECK(choose_test_ports(&mic_port, &spk_port) == 0 && mic_port != spk_port, "reserve ephemeral TCP ports");
     char mic_env[8], spk_env[8];
@@ -626,6 +770,7 @@ static void test_driver(const char *bundle_path) {
               restarted_sample == 0.0 && restarted_seed == first_seed + 1,
           "StartIO establishes a new clock seed");
     CHECK(vt->StopIO(g_drv, mic, 1) == noErr, "StopIO after clock restart");
+    test_clock_restarts(mic);
 
 release:
     CHECK(vt->Release(g_drv) == 0, "final Release must drop refcount to 0");
@@ -646,6 +791,7 @@ int main(int argc, char **argv) {
 #endif
     printf("test_hal (%s)\n", arch);
     test_ring();
+    test_speaker_writer();
     test_driver(bundle);
     printf("test_hal: %d passed, %d failed\n", g_pass, g_fail);
     printf("test_hal: %s\n", g_fail == 0 ? "PASS" : "FAIL");

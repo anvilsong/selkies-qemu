@@ -42,6 +42,10 @@ extern "C" {
 #define SQFF_HDR_LEN 32u
 #define SQFF_TILE_HDR_LEN 20u
 #define SQFF_TILE_SIZE 64u
+#define SQFF_MAX_FRAME_DIMENSION 8192u
+#define SQFF_MAX_FRAME_PAYLOAD (64u * 1024u * 1024u)
+#define SQFF_MAX_AUDIO_PAYLOAD (1u * 1024u * 1024u)
+#define SQFF_SEND_TIMEOUT_MS 2000
 
 #define SQFF_FLAG_KEYFRAME 0x01u
 #define SQFF_FLAG_UNCOMPRESSED_TILES 0x02u
@@ -76,6 +80,8 @@ void sqff_hdr_pack(const sqff_hdr_t *h, uint8_t out[SQFF_HDR_LEN]);
 int sqff_hdr_unpack(const uint8_t in[SQFF_HDR_LEN], sqff_hdr_t *h);
 // Convenience initializer (version = 1, everything else zero except args).
 sqff_hdr_t sqff_hdr_make(uint8_t msg_type, uint8_t console_idx, uint32_t seq);
+// Validate outbound video dimensions and payload against the host protocol caps.
+int sqff_frame_payload_valid(const sqff_hdr_t *hdr);
 
 static inline void sqff_put_u32le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v;
@@ -165,8 +171,10 @@ uint32_t sqsh_slot_size_for(uint32_t max_w, uint32_t max_h);
 size_t sqsh_region_size_for(uint32_t max_w, uint32_t max_h);
 // Initialize header inside an existing mapping of `size` bytes.
 int sqsh_init(sqsh_t *s, void *base, size_t size, uint32_t max_w, uint32_t max_h, uint32_t console_idx);
-// Open/mmap `path` (regular file is grown if needed; device files are used as-is) and init.
+// Open an existing path without creating it. Regular files are grown if needed.
 int sqsh_open(sqsh_t *s, const char *path, uint32_t max_w, uint32_t max_h, uint32_t console_idx);
+// Create a missing regular file when requested by the self-test fixture.
+int sqsh_open_create(sqsh_t *s, const char *path, uint32_t max_w, uint32_t max_h, uint32_t console_idx);
 void sqsh_close(sqsh_t *s);
 // Copy frame into inactive slot, fence, update dims, flip active_slot, bump seq.
 // Returns new seq or -1 if the frame does not fit in a slot.
@@ -195,6 +203,9 @@ int sqff_read_all(int fd, void *buf, size_t len, int timeout_ms);
 // Send header (+ payload of hdr->payload_len bytes). 0 ok, -1 error.
 int sqff_send_msg(int fd, const sqff_hdr_t *hdr, const void *payload);
 int sqff_send_msg_timeout(int fd, const sqff_hdr_t *hdr, const void *payload, int timeout_ms);
+// Audio sends distinguish a pre-header timeout (1, safe to drop) from a hard
+// error or partial-frame timeout (-1, connection framing is no longer safe).
+int sqff_send_audio_msg_timeout(int fd, const sqff_hdr_t *hdr, const void *payload, int timeout_ms);
 // Receive one message; payload is stored in `payload` (grown as needed,
 // rejected if > max_payload). 1 ok, 0 EOF, -1 error, -2 protocol error.
 int sqff_recv_msg(int fd, sqff_hdr_t *hdr, sqff_buf_t *payload, uint32_t max_payload, int timeout_ms);

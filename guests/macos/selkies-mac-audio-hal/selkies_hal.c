@@ -32,6 +32,7 @@
 #include <syslog.h>
 #include <unistd.h>
 
+#include "pcm_writer.h"
 #include "ringbuf.h"
 
 #define SK_EXPORT __attribute__((visibility("default")))
@@ -76,9 +77,9 @@ typedef struct sk_device {
     CFStringRef stream_name;
     _Atomic uint32_t io_clients;
     _Atomic bool stream_active;
-    uint64_t anchor_host;
+    _Atomic uint32_t clock_sequence;
+    _Atomic uint64_t anchor_host;
     _Atomic uint64_t clock_seed;
-    _Atomic uint64_t ts_count;
     sk_ring_t ring;
 } sk_device_t;
 
@@ -94,6 +95,8 @@ typedef struct sk_driver {
     _Atomic bool stop;
     uint16_t mic_port;
     uint16_t spk_port;
+    bool debug;
+    sk_pcm_write_stats_t spk_stats;
 } sk_driver_t;
 
 static sk_driver_t gSK = {
@@ -143,6 +146,7 @@ typedef struct sk_client {
     int fd;
     uint8_t partial[4];
     size_t npartial;
+    sk_pcm_writer_t writer;
 } sk_client_t;
 
 static int sk_listen_loopback(uint16_t port) {
@@ -169,6 +173,7 @@ static void sk_client_close(sk_client_t *c) {
     if (c->fd >= 0) close(c->fd);
     c->fd = -1;
     c->npartial = 0;
+    sk_pcm_writer_reset(&c->writer);
 }
 
 static void sk_accept(int lfd, sk_client_t *clients, bool speaker) {
@@ -194,6 +199,7 @@ static void sk_accept(int lfd, sk_client_t *clients, bool speaker) {
         }
         clients[slot].fd = fd;
         clients[slot].npartial = 0;
+        sk_pcm_writer_reset(&clients[slot].writer);
         if (speaker) sk_ring_trim(&gSK.spk.ring, SK_SPK_TRIM_ON_CONNECT);
     }
 }
@@ -221,14 +227,13 @@ static void sk_mic_ingest(sk_client_t *c) {
     }
 }
 
-static int sk_spk_write(int fd, const uint8_t *p, size_t len) {
-    for (;;) {
-        ssize_t n = send(fd, p, len, MSG_DONTWAIT);
-        if (n >= 0) return 0;
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
-        return -1;
-    }
+static ssize_t sk_spk_send(void *ctx, const uint8_t *p, size_t len) {
+    int fd = (int)(intptr_t)ctx;
+    return send(fd, p, len, MSG_DONTWAIT);
+}
+
+static int sk_spk_write(sk_client_t *c, const uint8_t *p, size_t len) {
+    return sk_pcm_writer_write(&c->writer, &gSK.spk_stats, sk_spk_send, (void *)(intptr_t)c->fd, p, len);
 }
 
 static void sk_spk_drain(sk_client_t *clients) {
@@ -243,7 +248,7 @@ static void sk_spk_drain(sk_client_t *clients) {
         size_t got = sk_ring_read(&gSK.spk.ring, tmp, avail);
         if (got == 0) return;
         for (int i = 0; i < SK_MAX_CLIENTS; i++)
-            if (clients[i].fd >= 0 && sk_spk_write(clients[i].fd, (const uint8_t *)tmp, got * 4) != 0)
+            if (clients[i].fd >= 0 && sk_spk_write(&clients[i], (const uint8_t *)tmp, got * 4) != 0)
                 sk_client_close(&clients[i]);
     }
 }
@@ -254,21 +259,38 @@ static void *sk_io_thread(void *arg) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     int mic_l = -1, spk_l = -1;
     sk_client_t mic_c[SK_MAX_CLIENTS], spk_c[SK_MAX_CLIENTS];
-    for (int i = 0; i < SK_MAX_CLIENTS; i++) mic_c[i].fd = spk_c[i].fd = -1;
+    for (int i = 0; i < SK_MAX_CLIENTS; i++) {
+        mic_c[i].fd = spk_c[i].fd = -1;
+        mic_c[i].npartial = spk_c[i].npartial = 0;
+        sk_pcm_writer_reset(&mic_c[i].writer);
+        sk_pcm_writer_reset(&spk_c[i].writer);
+    }
     uint64_t next_bind = 0;
     uint64_t next_log = 0;
+    uint64_t previous[7] = {0};
 
     while (!atomic_load(&gSK.stop)) {
         uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (now_ns >= next_log && atomic_load(&gSK.spk.io_clients) > 0) {
-            int connected = 0;
-            for (int i = 0; i < SK_MAX_CLIENTS; i++) connected += spk_c[i].fd >= 0;
-            if (connected > 0) {
-                syslog(LOG_NOTICE, "SelkiesAudio: active speaker clients %d w %llu r %llu", connected,
-                       (unsigned long long)atomic_load(&gSK.spk.ring.w),
-                       (unsigned long long)atomic_load(&gSK.spk.ring.r));
-                next_log = now_ns + 1000000000ull;
+        if (now_ns >= next_log) {
+            uint64_t current[7] = {
+                atomic_load(&gSK.spk_stats.dropped_frames), atomic_load(&gSK.spk_stats.eagain_events),
+                atomic_load(&gSK.spk_stats.short_writes),   atomic_load(&gSK.spk.ring.overrun_frames),
+                atomic_load(&gSK.spk.ring.underrun_frames), atomic_load(&gSK.mic.ring.overrun_frames),
+                atomic_load(&gSK.mic.ring.underrun_frames),
+            };
+            if (gSK.debug || memcmp(current, previous, sizeof current) != 0) {
+                int connected = 0;
+                for (int i = 0; i < SK_MAX_CLIENTS; i++) connected += spk_c[i].fd >= 0;
+                syslog(LOG_NOTICE,
+                       "SelkiesAudio: speaker clients %d, dropped %llu, EAGAIN %llu, short writes %llu, "
+                       "spk overrun/underrun %llu/%llu, mic overrun/underrun %llu/%llu",
+                       connected, (unsigned long long)current[0], (unsigned long long)current[1],
+                       (unsigned long long)current[2], (unsigned long long)current[3],
+                       (unsigned long long)current[4], (unsigned long long)current[5],
+                       (unsigned long long)current[6]);
+                memcpy(previous, current, sizeof previous);
             }
+            next_log = now_ns + 1000000000ull;
         }
         if ((mic_l < 0 || spk_l < 0) && now_ns >= next_bind) {
             if (mic_l < 0) mic_l = sk_listen_loopback(gSK.mic_port);
@@ -471,6 +493,8 @@ static OSStatus SK_Initialize(AudioServerPlugInDriverRef inDriver, AudioServerPl
     atomic_store(&gSK.spk.stream_active, true);
     gSK.mic_port = sk_port_from_env("SELKIES_AUDIO_MIC_PORT", SK_MIC_PORT_DEFAULT);
     gSK.spk_port = sk_port_from_env("SELKIES_AUDIO_SPK_PORT", SK_SPK_PORT_DEFAULT);
+    const char *debug = getenv("SELKIES_AUDIO_DEBUG");
+    gSK.debug = debug && *debug && strcmp(debug, "0") != 0;
     if (rc == noErr && !gSK.io_thread_running) {
         atomic_store(&gSK.stop, false);
         if (pthread_create(&gSK.io_thread, NULL, sk_io_thread, NULL) == 0)
@@ -775,9 +799,10 @@ static OSStatus SK_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID in
     if (!d) return kAudioHardwareBadObjectError;
     pthread_mutex_lock(&gSK.lock);
     if (atomic_load(&d->io_clients) == 0) {
-        d->anchor_host = mach_absolute_time();
-        atomic_store(&d->ts_count, 0);
-        atomic_fetch_add_explicit(&d->clock_seed, 1, memory_order_release);
+        atomic_fetch_add_explicit(&d->clock_sequence, 1, memory_order_acq_rel);
+        atomic_store_explicit(&d->anchor_host, mach_absolute_time(), memory_order_relaxed);
+        atomic_fetch_add_explicit(&d->clock_seed, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&d->clock_sequence, 1, memory_order_release);
     }
     atomic_fetch_add(&d->io_clients, 1);
     pthread_mutex_unlock(&gSK.lock);
@@ -806,18 +831,20 @@ static OSStatus SK_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, AudioOb
     sk_device_t *d = sk_dev(inDeviceObjectID);
     if (!d || !outSampleTime || !outHostTime || !outSeed) return kAudioHardwareBadObjectError;
     const Float64 ticks_per_period = gSK.host_ticks_per_frame * SK_ZTS_PERIOD;
-    const uint64_t now = mach_absolute_time();
-    uint64_t count = atomic_load_explicit(&d->ts_count, memory_order_relaxed);
-    if (now > d->anchor_host) {
-        uint64_t elapsed = (uint64_t)((Float64)(now - d->anchor_host) / ticks_per_period);
-        if (elapsed > count) {
-            count = elapsed;
-            atomic_store_explicit(&d->ts_count, count, memory_order_relaxed);
-        }
+    uint64_t anchor = 0, now = 0, seed = 0;
+    for (;;) {
+        uint32_t sequence = atomic_load_explicit(&d->clock_sequence, memory_order_acquire);
+        if (sequence & 1u) continue;
+        now = mach_absolute_time();
+        anchor = atomic_load_explicit(&d->anchor_host, memory_order_relaxed);
+        seed = atomic_load_explicit(&d->clock_seed, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        if (sequence == atomic_load_explicit(&d->clock_sequence, memory_order_acquire)) break;
     }
+    uint64_t count = now > anchor ? (uint64_t)((Float64)(now - anchor) / ticks_per_period) : 0;
     *outSampleTime = (Float64)count * SK_ZTS_PERIOD;
-    *outHostTime = d->anchor_host + (UInt64)((Float64)count * ticks_per_period);
-    *outSeed = atomic_load_explicit(&d->clock_seed, memory_order_acquire);
+    *outHostTime = anchor + (UInt64)((Float64)count * ticks_per_period);
+    *outSeed = seed;
     return noErr;
 }
 

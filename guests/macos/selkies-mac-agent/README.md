@@ -1,127 +1,189 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # selkies-mac-agent
 
-User-space macOS guest agent for selkies-qemu. It runs inside the macOS guest's
-logged-in session and talks to the selkies-qemu sidecar over a single TCP
-connection using the **SQFF v1** framing. It can also publish video through an
-**SQSH** shared-memory region (ivshmem-plain).
+`selkies-mac-agent` is an Apache-2.0 user-space macOS 13+ guest agent. It runs
+inside the logged-in desktop session and exchanges video, audio, clipboard,
+resize, and heartbeat messages with the sidecar over one SQFF v1 TCP connection.
+Console 0 can alternatively publish video into an SQSH ivshmem-plain region.
+Runtime dependencies are Apple system frameworks only.
 
-| Feature | Implementation |
+## Build, test, and install
+
+```sh
+make clean all
+make test
+sudo make install       # /usr/local/bin/selkies-mac-agent only
+sudo make uninstall     # remove that binary only
+```
+
+For the HAL plus per-user LaunchAgent installation, use `../install.sh` and
+`../uninstall.sh` instead. The build creates separate x86_64/arm64 objects and
+executables, combines them into `build/selkies-mac-agent`, ad-hoc signs it, and
+runs `codesign --verify --strict`. Flags include `-Wall -Wextra -Werror` and
+`-mmacosx-version-min=13.0`.
+
+`make test` runs `--self-test`, `--probe`, `--version`, and `--check --no-video`
+natively; on Apple Silicon it repeats all four through `arch -x86_64` Rosetta.
+
+## Command line
+
+```text
+selkies-mac-agent --host <sidecar-host> [options]
+```
+
+`--host` is required only for normal operation, not for `--version`, `--probe`,
+`--check`, or `--self-test`.
+
+| Option | Meaning |
 |---|---|
-| Virtual displays | Private `CGVirtualDisplay` API, 60–120 Hz, HiDPI (2x backing), live resize via `applySettings:`, optional second screen (`console_idx=1`, distinct `serialNum`, non-zero `vendorID`) |
-| Video | `ScreenCaptureKit` at up to 120 FPS, BGRA, `queueDepth=3`, 64×64 dirty tiles, pure-C LZ4 raw blocks (`msg_type=2`), raw fallback (`msg_type=1`), or SQSH shared memory |
-| Audio out | `ScreenCaptureKit` system audio at 48 kHz stereo by default, or `SelkiesAudio.driver` speaker PCM over loopback TCP (`--spk-port`, default `47101`). Sent as exact 960-byte / 5 ms `msg_type=5` messages |
-| Audio in | `msg_type=6` PCM is forwarded to the `SelkiesAudio.driver` virtual microphone over loopback TCP (`--mic-port`, default `47102`) |
-| Clipboard | `NSPasteboard` UTF-8 text (`msg_type=3`) and PNG (`msg_type=4`) in both directions. A `changeCount` check plus an FNV-1a payload hash stops content the sidecar sent from being echoed back |
+| `--host <name>` | Sidecar DNS name or address. |
+| `--port <n>` | Sidecar TCP port, 1–65535; default 47100. |
+| `--fps <n>` | Capture rate, 1–120; default 60. |
+| `--width <n>` | Virtual display width in points, 320–8192; default 1920. |
+| `--height <n>` | Virtual display height in points, 200–8192; default 1080. |
+| `--hidpi` | Use 2x backing pixels. Backing width and height may not exceed 8192, so logical dimensions are limited to 4096 in this mode. |
+| `--second-display` | Create console 1 with a distinct virtual display identity. |
+| `--no-virtual-display` | Capture the existing main display instead of creating one; console 1 is disabled. |
+| `--no-video` | Audio + bidirectional clipboard only (no Screen Recording TCC required); disables virtual displays, ScreenCaptureKit capture, and SQSH. |
+| `--strict-video` | Do not automatically fall back to `--no-video` when Screen Recording permission is absent or SCStream returns `-3801`. |
+| `--no-audio` | Disable speaker and microphone bridging and ScreenCaptureKit audio capture. |
+| `--shm <path>` | Publish console 0 to an existing SQSH device/file. Production never creates a missing path; an undersized existing regular file is grown. |
+| `--spk-port <n>` | Read HAL speaker PCM from loopback TCP port `n`; default 47101. Setting the option also selects HAL speaker bridging in video mode. |
+| `--mic-port <n>` | Write HAL microphone PCM to loopback TCP port `n`; default 47102. |
+| `--spk-sock <path>` | Legacy HAL speaker Unix socket; also selects HAL speaker bridging. |
+| `--mic-sock <path>` | Legacy HAL microphone Unix socket. A corresponding `--*-port` option selects TCP again. |
+| `--log-file <path>` | Append diagnostics to this file. Rotate before exceeding 5 MiB and retain one `.1` backup (5 MiB × 2); no `.2` file is created. |
+| `--probe` | Print runtime class/selector availability and exit. No display, shareable-content enumeration, general pasteboard, TCC prompt, or audio stream is touched. |
+| `--check` | Print preflight diagnostics and exit; details below. |
+| `--version` | Print `selkies-mac-agent 1.1.0` and exit. |
+| `--self-test` | Run deterministic unit and loopback tests and exit. |
+| `--help` | Print command help and exit. |
 
-Runtime dependencies are system frameworks only. Minimum macOS version is 13.0.
-The HAL listeners and default agent audio connections use `INADDR_LOOPBACK`
-with `TCP_NODELAY`. Legacy `--mic-sock` and `--spk-sock` Unix-socket options
-remain available for older driver bundles; specifying a port option selects
-TCP instead.
+The default video configuration captures system audio through ScreenCaptureKit.
+Selecting `--spk-port`/`SELKIES_SPK_PORT` or `--spk-sock` instead reads the HAL
+virtual speaker. `--no-video` always enables the HAL speaker bridge unless
+`--no-audio` is present. The microphone bridge is active by default whenever
+audio is enabled. HAL speaker messages are exact 960-byte/5 ms chunks; one
+silent chunk primes a newly connected bridge.
 
-## Build & test
+### Environment defaults
 
-```sh
-make all     # build/selkies-mac-agent-{x86_64,arm64} + universal build/selkies-mac-agent
-make test    # --self-test and --probe, native arm64 AND `arch -x86_64` (Rosetta)
-make clean
+Explicit CLI values take precedence:
+
+| Variable | Equivalent/default |
+|---|---|
+| `SELKIES_HOST` | `--host`; unset by default. |
+| `SELKIES_PORT` | `--port`; 47100. |
+| `SELKIES_FPS` | `--fps`; 60. |
+| `SELKIES_WIDTH` | `--width`; 1920. |
+| `SELKIES_HEIGHT` | `--height`; 1080. |
+| `SELKIES_NO_VIDEO` | `1/true/yes/on` enables no-video, `0/false/no/off` disables it (case-insensitive). |
+| `SELKIES_SPK_PORT` | `--spk-port`; 47101. Setting it also selects HAL speaker bridging in video mode. |
+| `SELKIES_MIC_PORT` | `--mic-port`; 47102. |
+| `SELKIES_LOG_FILE` | `--log-file`; unset by default. |
+
+Invalid nonempty numeric/boolean environment values are rejected instead of
+silently selecting a different configuration.
+
+## Screen Recording and runtime recovery
+
+Video requires **System Settings → Privacy & Security → Screen Recording**.
+Startup preflight and `SCStreamErrorDomain` error `-3801` print those setup
+instructions. Unless `--strict-video` is present, the agent stops capture,
+releases virtual displays and SQSH state, and continues in `--no-video` (audio + clipboard)
+mode without dropping the sidecar connection. After granting permission,
+restart the agent to re-enable video. A video-enabled, non-strict startup calls
+`CGRequestScreenCaptureAccess()` when preflight is denied so macOS can present
+the permission onboarding; `--no-video`, `--probe`, and `--check --no-video` do
+not request it.
+
+Transient `SCStream` stops receive at most three automatic recovery attempts,
+with 1, 2, and 4 second delays. Permission errors do not consume these retries.
+Resizing beyond the current virtual-display maximum recreates the display and
+restarts capture with a fresh `SCContentFilter` for the new display ID.
+
+Clipboard polling, image conversion, hashing, and SQFF sends run on a dedicated
+serial queue, not the main RunLoop. Video pixel buffers are unlocked after
+dirty-tile encoding and previous-frame copying, before any SQSH-return handling
+or socket send. Keyframe requests are atomic.
+
+## Preflight and logs
+
+`--check` reports:
+
+- agent and macOS versions and `/usr/bin/csrutil status` (SIP);
+- `/Library/Audio/Plug-Ins/HAL/SelkiesAudio.driver` presence;
+- Screen Recording preflight, skipped with `--no-video`;
+- `CGVirtualDisplay`, ScreenCaptureKit/CoreAudio, and NSPasteboard runtime API
+  probes without creating displays or streams;
+- optional sidecar reachability when `--host`/`SELKIES_HOST` is set. This opens
+  a TCP connection and closes it without sending data.
+
+`--check` never connects to speaker or microphone ports. Missing HAL or TCC is
+reported as a warning because audio-only fallback is valid; unavailable required
+video APIs fail a video check, and an explicitly configured unreachable sidecar
+fails the check. `--strict-video` also requires granted TCC.
+
+`--log-file` diagnostics are mutex-serialized and rotated at 5 MiB with one
+backup. The supplied LaunchAgent adds `--log-file`; its separate early-output
+file is `/tmp/selkies-mac-agent.launchd.log`.
+
+## Protocol and backpressure limits
+
+SQFF v1 uses a 32-byte little-endian header followed by `payload_len` bytes:
+
+```text
+0 "SQFF" | 4 version=1 | 5 msg_type | 6 console_idx | 7 flags
+8 width | 12 height | 16 stride | 20 seq | 24 payload_len | 28 rect_count
 ```
 
-Flags: `-O2 -fobjc-arc -Wall -Wextra -Werror -mmacosx-version-min=13.0`.
-The universal binary is ad-hoc signed and verified.
-
-`--self-test` is deterministic and runs headless. It covers:
-
-1. The LZ4 codec: round trips on empty, 1/12/13-byte, all-zeros, repeating-pattern, UI-tile, incompressible and max-offset (65535) inputs. It enforces the MFLIMIT and LASTLITERALS rules, decodes a spec vector, rejects corrupt streams, and runs a 40k-iteration mutation fuzz that checks no bytes are written past the end of the output buffer.
-2. The exact SQFF 32-byte little-endian header bytes.
-3. The tile differencer: keyframe, identical frame (0 tiles), a single 64×64 tile, a partial edge tile and the raw fallback. Every case is decoded and must match bit for bit.
-4. SQSH double buffering through a separate reader mapping: slot 0→1→0, monotonic `seq`, pixel-exact data.
-5. A loopback TCP (`INADDR_LOOPBACK`) exchange of all eight message types, both directions, with a non-blocking receiver.
-6. Float-to-s16 conversion, virtual-mic forwarding through a loopback TCP listener, and exact 960-byte speaker chunking with a retained sub-chunk remainder.
-7. Clipboard echo suppression, using a private `pasteboardWithUniqueName` pasteboard.
-8. `--no-video` parsing, default speaker/microphone ports, custom port parsing, and invalid-port rejection.
-9. The runtime API probe.
-
-`--probe` only checks classes and selectors. It never creates a display, never
-starts a stream, never enumerates shareable content and never reads the general
-pasteboard, so it cannot trigger a Screen Recording or pasteboard privacy prompt.
-
-## Run
-
-Normal display, capture, clipboard, and audio mode:
-
-```sh
-selkies-mac-agent --host <sidecar-host> --port 47100 --fps 120 --width 1920 --height 1080 --hidpi \
-                  [--second-display] [--shm /path/to/region] [--spk-port 47101] [--mic-port 47102]
-```
-
-The first capture-enabled run asks for **Screen Recording** permission
-(System Settings → Privacy & Security).
-
-Audio-only mode without any Screen Recording TCC requirement:
-
-```sh
-selkies-mac-agent --no-video --host <sidecar-host> --port 47100 \
-                  --spk-port 47101 --mic-port 47102
-```
-
-`--no-video` skips virtual-display creation, SQSH setup, `SelkiesCapture` /
-`SCStream`, and general-pasteboard startup. It keeps the sidecar link,
-speaker and microphone TCP bridges, and once-per-second heartbeat running.
-Speaker bridging is enabled by default in this mode; `--no-audio` disables
-both audio directions. Every speaker message contains exactly 960 bytes (240
-stereo frames, 5 ms). One silent 5 ms message primes the sidecar's lazy audio
-sink when the speaker bridge connects. Audio sends have a 200 ms bounded
-timeout; a stall closes the sidecar link so the normal reconnect logic can recover.
-
-`com.selkies.mac-agent.plist` is a LaunchAgent template: replace
-`__SIDECAR_HOST__`, copy it to `~/Library/LaunchAgents/`, then run
-`launchctl bootstrap gui/$(id -u) <plist>`.
-
-## Wire contract
-
-### SQFF v1 (32-byte LE header, then `payload_len` bytes)
-
-```
-0 magic "SQFF" | 4 version=1 | 5 msg_type | 6 console_idx | 7 flags(bit0=keyframe)
-8 width | 12 height | 16 stride(=width*4) | 20 seq | 24 payload_len | 28 rect_count
-```
-
-| msg_type | name | direction | payload |
+| Type | Name | Direction | Payload and limit |
 |---|---|---|---|
-| 1 | FrameRawBGRA | guest→sidecar | `height*stride` BGRA bytes |
-| 2 | FrameLz4Tiles | guest→sidecar | `rect_count` × `[x,y,w,h,comp_len:u32 LE][LZ4 raw block]`. Each block decodes to exactly `w*h*4` bytes. There is no frame header and no size prefix |
-| 3 | ClipboardText | both | UTF-8 |
-| 4 | ClipboardPng | both | PNG file bytes |
-| 5 | AudioOutPcm48k | guest→sidecar | 48 kHz stereo s16le interleaved; HAL bridge emits exactly 960 bytes per message |
-| 6 | AudioInPcm48k | sidecar→guest | 48 kHz stereo s16le, forwarded to `SelkiesAudio.driver` |
-| 7 | ResizeCmd | sidecar→guest | none (`width`, `height`, `console_idx` in header) |
-| 8 | Heartbeat | both | none (the agent sends one per second) |
+| 1 | FrameRawBGRA | guest→sidecar | `height*stride` BGRA bytes. |
+| 2 | FrameLz4Tiles | guest→sidecar | `[x,y,w,h,compressed_len]` + raw LZ4 block per dirty tile. |
+| 3 | ClipboardText | both | UTF-8, at most 16 MiB. |
+| 4 | ClipboardPng | both | PNG bytes, at most 16 MiB. |
+| 5 | AudioOutPcm48k | guest→sidecar | 48 kHz stereo s16le, at most 1 MiB; HAL path emits 960 bytes. |
+| 6 | AudioInPcm48k | sidecar→guest | 48 kHz stereo s16le, at most 1 MiB. |
+| 7 | ResizeCmd | sidecar→guest | Empty; dimensions and console are in the header. |
+| 8 | Heartbeat | both | Empty; agent sends one per second. |
 
-Tiles are 64×64; tiles on the right and bottom edges are smaller. If the
-compressed tiles would be larger than a raw frame, the agent sends
-`FrameRawBGRA` instead, with the keyframe flag set. Payloads larger than
-256 MiB are rejected.
+Every video frame is limited to 8192 pixels in either dimension and a 64 MiB
+payload. The encoder rejects excess dimensions/raw sizes before allocation, and
+the outbound sink validates the completed header before sending. Oversized
+frames are logged and dropped without disconnecting the sidecar. Generic inbound
+payloads are capped at 64 MiB, with the tighter type-specific limits above.
+Tiles are at most 64×64; incompressible input falls back to a raw keyframe.
 
-### SQSH (64-byte LE header at offset 0 of the shared region)
+Non-audio sends have a 2000 ms total wall-clock budget shared by header and
+payload. Audio sends have a 200 ms budget. `ETIMEDOUT`/`EAGAIN` before any header
+byte drops only that audio chunk and increments a counter. Hard socket errors
+or any mid-message timeout shut down the socket so the reader can reconnect
+without TCP framing desynchronization.
 
-```
-0 "SQSH" | 4 version=1 | 8 seq (atomic) | 12 active_slot (atomic) | 16 console_idx
-20 width | 24 height | 28 stride | 32 pixman_format (0 = PIXMAN_X8R8G8B8)
-36 slot0_offset (>= 4096) | 40 slot1_offset | 44 slot_size (page aligned)
-48 dirty_x | 52 dirty_y | 56 dirty_w | 60 dirty_h
-```
+### SQSH
 
-The writer copies the frame into slot `1 - active_slot` and issues a release
-fence. It then updates `width`, `height`, `stride`, `pixman_format`, and the
-dirty rectangle, stores `active_slot` with release ordering, and finally
-increments `seq` with release ordering (matching `src/fastframe.rs`
-`SqshHeader`). A reader loads `seq` and `active_slot` with acquire ordering
-and reads the active slot.
+The 64-byte SQSH header contains magic/version, atomic sequence and active slot,
+console/dimensions/stride, pixel format, page-aligned slot offsets/size, and the
+dirty rectangle. The writer copies into the inactive slot, publishes metadata,
+then flips the slot and sequence with release ordering. Video dimensions and
+the 64 MiB payload limit apply to SQSH as well as TCP. `sqsh_open()` requires an
+existing path; only the self-test uses `sqsh_open_create()` for its fixture.
 
-## Files
+## LaunchAgent template
 
-`sqff.[ch]` (wire format, LZ4, tiles, SQSH, TCP), `display.[hm]`, `capture.[hm]`,
-`clipboard.[hm]`, `main.m` (CLI, runtime, self-test), `Makefile`,
-`com.selkies.mac-agent.plist`.
+`com.selkies.mac-agent.plist` targets `/usr/local/bin/selkies-mac-agent`, uses
+`--spk-port 47101 --mic-port 47102`, and supports `--log-file`. It contains no
+legacy Unix-socket argument. Replace `__SIDECAR_HOST__`, `__SIDECAR_PORT__`,
+`__LOG_FILE__`, and optionally the `__NO_VIDEO_OPTION__` comment marker, then
+bootstrap in the logged-in user's `gui/<uid>` domain. `../install.sh` performs
+these substitutions and validates the resulting plist.
+
+## Self-test coverage
+
+The eleven test groups cover: LZ4 spec/interoperability and 40k mutation cases;
+exact SQFF headers; 16 MiB clipboard, 8192 px/64 MiB video, and 1 MiB audio caps;
+bit-exact dirty tiles; SQSH publishing and no-create behavior; bidirectional
+loopback TCP; exact 960-byte audio framing and pre-header timeout recovery;
+pasteboard echo suppression and oversized PNG rejection; CLI/environment/
+`--version` parsing; 5 MiB × 2 log rotation; and runtime API availability.

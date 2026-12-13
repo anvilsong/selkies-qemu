@@ -22,6 +22,8 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
 
 @interface SelkiesCapture : NSObject
 
+@property(nonatomic, copy, nullable) void (^permissionHandler)(NSError *error);
+
 // Runtime introspection only. Never starts a stream, never enumerates
 // shareable content, never triggers the Screen Recording / audio TCC prompt.
 + (BOOL)probe:(NSMutableString *)report;
@@ -34,7 +36,8 @@ size_t selkies_f32_to_s16_stereo(const float *left, const float *right, size_t s
                    captureAudio:(BOOL)captureAudio
                             shm:(nullable sqsh_t *)shm;
 
-// Start capturing `displayID` at the given pixel size (asynchronous).
+// Start capturing `displayID` at the given pixel size (asynchronous). Reusing
+// this method after virtual-display recreation refreshes the SCContentFilter.
 - (void)startWithDisplayID:(CGDirectDisplayID)displayID
                 pixelWidth:(uint32_t)width
                pixelHeight:(uint32_t)height

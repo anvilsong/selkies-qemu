@@ -22,6 +22,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime;
@@ -79,6 +80,11 @@ namespace SelkiesQemu.WinCapture
         /// <summary>Sidecar dimension cap (fastframe.rs MAX_DIM).</summary>
         public const int MaxDim = 8192;
 
+        public static bool IsValidResize(uint width, uint height)
+        {
+            return width >= 64 && height >= 64 && width <= MaxDim && height <= MaxDim;
+        }
+
         public static void WriteHeader(byte* p, byte msgType, byte consoleIdx, byte flags,
             uint width, uint height, uint stride, uint seq, uint payloadLen, uint rectCount)
         {
@@ -117,9 +123,111 @@ namespace SelkiesQemu.WinCapture
     // =============================================================================================
     // Logging
     // =============================================================================================
+    internal sealed class LogWriter : IDisposable
+    {
+        readonly object gate = new object();
+        readonly string path;
+        readonly long maxBytes;
+        readonly int maxBackups;
+        FileStream stream;
+
+        public LogWriter(string path, long maxBytes, int maxBackups)
+        {
+            if (string.IsNullOrEmpty(path)) throw new ArgumentException("log path must not be empty", "path");
+            if (maxBytes <= 0) throw new ArgumentOutOfRangeException("maxBytes");
+            if (maxBackups < 0) throw new ArgumentOutOfRangeException("maxBackups");
+            this.path = Path.GetFullPath(path);
+            this.maxBytes = maxBytes;
+            this.maxBackups = maxBackups;
+            string parent = Path.GetDirectoryName(this.path);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            OpenActive();
+        }
+
+        void OpenActive()
+        {
+            stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        }
+
+        public void WriteLine(string msg)
+        {
+            string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "] " + msg;
+            byte[] data = Encoding.UTF8.GetBytes(line + Environment.NewLine);
+            lock (gate)
+            {
+                if (stream == null) throw new ObjectDisposedException("LogWriter");
+                if (stream.Length > 0 && (stream.Length >= maxBytes || data.LongLength > maxBytes - stream.Length))
+                    Rotate();
+                stream.Write(data, 0, data.Length);
+                stream.Flush();
+            }
+        }
+
+        void Rotate()
+        {
+            stream.Dispose();
+            stream = null;
+            for (int i = maxBackups - 1; i >= 1; i--)
+            {
+                string source = path + "." + i;
+                if (!File.Exists(source)) continue;
+                string destination = path + "." + (i + 1);
+                if (File.Exists(destination)) File.Delete(destination);
+                File.Move(source, destination);
+            }
+            if (maxBackups > 0)
+            {
+                string first = path + ".1";
+                if (File.Exists(first)) File.Delete(first);
+                if (File.Exists(path)) File.Move(path, first);
+            }
+            else if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+            OpenActive();
+        }
+
+        public void Dispose()
+        {
+            lock (gate)
+            {
+                if (stream != null)
+                {
+                    stream.Dispose();
+                    stream = null;
+                }
+            }
+        }
+    }
+
     internal static class Log
     {
+        const long DefaultMaxBytes = 5L * 1024L * 1024L;
+        const int DefaultMaxBackups = 2;
         static readonly object Gate = new object();
+        static LogWriter writer;
+
+        public static void Open(string path)
+        {
+            lock (Gate)
+            {
+                if (writer != null) writer.Dispose();
+                writer = new LogWriter(path, DefaultMaxBytes, DefaultMaxBackups);
+            }
+        }
+
+        public static void Close()
+        {
+            lock (Gate)
+            {
+                if (writer != null)
+                {
+                    writer.Dispose();
+                    writer = null;
+                }
+            }
+        }
 
         public static void Info(string fmt, params object[] args)
         {
@@ -127,6 +235,17 @@ namespace SelkiesQemu.WinCapture
             lock (Gate)
             {
                 Console.WriteLine(DateTime.Now.ToString("HH:mm:ss.fff") + " " + msg);
+                if (writer == null) return;
+                try
+                {
+                    writer.WriteLine(msg);
+                }
+                catch (Exception e)
+                {
+                    Console.Error.WriteLine("log-file write failed; file logging disabled: " + e.Message);
+                    writer.Dispose();
+                    writer = null;
+                }
             }
         }
 
@@ -151,7 +270,10 @@ namespace SelkiesQemu.WinCapture
         public bool Ivshmem;
         public bool HostSpecified;
         public string ShmFile;
+        public string LogFile;
         public bool SelfTest;
+        public bool Check;
+        public bool Version;
         public bool Help;
 
         public const string Usage =
@@ -167,8 +289,11 @@ namespace SelkiesQemu.WinCapture
             "  --lz4 | --raw            dirty-rect LZ4 tiles or raw BGRA    (default --lz4)\n" +
             "  --ivshmem                publish zero-copy SQSH frames through ivshmem\n" +
             "  --shm-file <path>        use a pre-sized memory-mapped file with --ivshmem\n" +
+            "  --log-file <path>        also log to a file, rotated at 5 MiB with 2 backups\n" +
             "  --stats-interval <sec>   stats period, 0 disables            (default 5)\n" +
+            "  --check                  run non-destructive preflight diagnostics and exit\n" +
             "  --self-test              run built-in tests and exit 0 on pass\n" +
+            "  --version                print version information and exit\n" +
             "  --help                   show this help\n" +
             "\n" +
             "With --ivshmem, omit --host for standalone operation with no TCP socket. An explicit\n" +
@@ -198,6 +323,12 @@ namespace SelkiesQemu.WinCapture
                     case "--self-test":
                         o.SelfTest = true;
                         break;
+                    case "--check":
+                        o.Check = true;
+                        break;
+                    case "--version":
+                        o.Version = true;
+                        break;
                     case "--lz4":
                         o.Lz4 = true;
                         break;
@@ -211,6 +342,11 @@ namespace SelkiesQemu.WinCapture
                         if (!TakeValue(args, ref i, ref val, a, out error)) return false;
                         if (val.Length == 0) { error = "--shm-file must not be empty"; return false; }
                         o.ShmFile = val;
+                        break;
+                    case "--log-file":
+                        if (!TakeValue(args, ref i, ref val, a, out error)) return false;
+                        if (val.Length == 0) { error = "--log-file must not be empty"; return false; }
+                        o.LogFile = val;
                         break;
                     case "--host":
                         if (!TakeValue(args, ref i, ref val, a, out error)) return false;
@@ -1149,6 +1285,35 @@ namespace SelkiesQemu.WinCapture
             return ok;
         }
 
+        public static bool TryGetDeviceSize(out ulong size, out string error)
+        {
+            size = 0;
+            error = null;
+            IntPtr deviceHandle = IntPtr.Zero;
+            try
+            {
+                deviceHandle = OpenDeviceHandle();
+                ulong driverSize;
+                uint returned;
+                if (!Native.DeviceIoControl(deviceHandle, Native.IOCTL_IVSHMEM_REQUEST_SIZE, null, 0,
+                    &driverSize, (uint)sizeof(ulong), out returned, IntPtr.Zero) || returned != sizeof(ulong))
+                    throw Win32("IOCTL_IVSHMEM_REQUEST_SIZE");
+                size = driverSize;
+                return true;
+            }
+            catch (Exception e)
+            {
+                size = 0;
+                error = e.Message;
+                return false;
+            }
+            finally
+            {
+                if (deviceHandle != IntPtr.Zero && deviceHandle != Native.INVALID_HANDLE_VALUE)
+                    Native.CloseHandle(deviceHandle);
+            }
+        }
+
         static IntPtr OpenDeviceHandle()
         {
             Guid guid = Guids.GUID_DEVINTERFACE_IVSHMEM;
@@ -1956,6 +2121,9 @@ namespace SelkiesQemu.WinCapture
         [DllImport("kernel32.dll", ExactSpelling = true)]
         public static extern bool CloseHandle(IntPtr handle);
 
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        public static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
         public static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security,
             uint creationDisposition, uint flagsAndAttributes, IntPtr templateFile);
@@ -2076,7 +2244,14 @@ namespace SelkiesQemu.WinCapture
 
         public static int Enumerate(out List<OutputInfo> list)
         {
+            List<string> adapters;
+            return Enumerate(out list, out adapters);
+        }
+
+        public static int Enumerate(out List<OutputInfo> list, out List<string> adapters)
+        {
             list = new List<OutputInfo>();
+            adapters = new List<string>();
             IntPtr factory;
             Guid iid = Guids.IDXGIFactory1;
             int hr = Native.CreateDXGIFactory1(ref iid, out factory);
@@ -2095,6 +2270,7 @@ namespace SelkiesQemu.WinCapture
                         string adapterName = "?";
                         if (Com.Fn<AdapterGetDesc1Fn>(adapter, Slots.IDXGIAdapter1_GetDesc1)(adapter, &ad) >= 0)
                             adapterName = Native.Str(ad.Description, 128);
+                        adapters.Add(adapterName);
 
                         for (uint o = 0; ; o++)
                         {
@@ -2240,6 +2416,11 @@ namespace SelkiesQemu.WinCapture
         /// --fps target, then 120 Hz, then the highest available. Falls back to the nearest size.</summary>
         public static bool ApplyResize(string deviceName, int width, int height, int preferredHz)
         {
+            if (!Sqff.IsValidResize((uint)width, (uint)height))
+            {
+                Log.Info("resize {0}x{1} ignored (valid range is 64..{2} per dimension)", width, height, Sqff.MaxDim);
+                return false;
+            }
             DEVMODEW dm = new DEVMODEW();
             int bestIndex = -1;
             long bestScore = long.MinValue;
@@ -2836,19 +3017,19 @@ namespace SelkiesQemu.WinCapture
                             break;
                         case Sqff.MsgResizeCmd:
                             {
-                                int w = (int)Sqff.GetU32(header, 8);
-                                int h = (int)Sqff.GetU32(header, 12);
+                                uint w = Sqff.GetU32(header, 8);
+                                uint h = Sqff.GetU32(header, 12);
                                 if (header[6] != consoleIdx)
                                 {
                                     Log.Info("resize for console {0} ignored (this is console {1})", header[6], consoleIdx);
                                 }
-                                else if (w < 64 || h < 64 || w > 16384 || h > 16384)
+                                else if (!Sqff.IsValidResize(w, h))
                                 {
-                                    Log.Info("resize {0}x{1} ignored (out of range)", w, h);
+                                    Log.Info("resize {0}x{1} ignored (valid range is 64..{2} per dimension)", w, h, Sqff.MaxDim);
                                 }
                                 else if (onResize != null)
                                 {
-                                    onResize(w, h);
+                                    onResize((int)w, (int)h);
                                 }
                                 break;
                             }
@@ -3396,6 +3577,146 @@ namespace SelkiesQemu.WinCapture
     }
 
     // =============================================================================================
+    // Non-destructive preflight diagnostics
+    // =============================================================================================
+    internal static class Preflight
+    {
+        static int failures;
+
+        public static int Run(Options o)
+        {
+            failures = 0;
+            Log.Info("PRE-FLIGHT SelkiesWinCapture 1.1.0");
+            bool windows = Native.IsWindows;
+            Report(windows, "OS: " + Environment.OSVersion.VersionString);
+            Report(IntPtr.Size == 8, "64-bit process: " + (IntPtr.Size == 8 ? "yes" : "no"));
+            Report(Environment.Is64BitOperatingSystem, "64-bit OS: " +
+                (Environment.Is64BitOperatingSystem ? "yes" : "no"));
+
+            if (windows) CheckSession();
+            else Log.Info("[INFO] Session: Windows session diagnostics unavailable");
+
+            if (windows) CheckDxgi();
+            else Report(false, "DXGI: requires Windows");
+
+            CheckIvshmem(o, windows);
+            if (o.HostSpecified || !o.Ivshmem) CheckTcp(o.Host, o.Port);
+            else Log.Info("[INFO] FastFrame TCP: skipped (standalone --ivshmem; pass --host to probe)");
+
+            Log.Info(failures == 0 ? "PRE-FLIGHT PASS" : "PRE-FLIGHT FAIL (" + failures + " critical checks failed)");
+            return failures == 0 ? 0 : 1;
+        }
+
+        static void Report(bool ok, string message)
+        {
+            Log.Info("{0}{1}", ok ? "[OK] " : "[FAIL] ", message);
+            if (!ok) failures++;
+        }
+
+        static void CheckSession()
+        {
+            try
+            {
+                uint sessionId;
+                using (Process current = Process.GetCurrentProcess())
+                {
+                    if (!Native.ProcessIdToSessionId((uint)current.Id, out sessionId))
+                    {
+                        Report(false, "Session: ProcessIdToSessionId failed (Win32 error " +
+                            Marshal.GetLastWin32Error() + ")");
+                        return;
+                    }
+                }
+                if (sessionId == 0)
+                    Log.Info("[WARN] Session ID: 0; DXGI Desktop Duplication requires an interactive session");
+                else
+                    Report(true, "Session ID: " + sessionId + " (interactive)");
+            }
+            catch (Exception e)
+            {
+                Report(false, "Session: " + e.Message);
+            }
+        }
+
+        static void CheckDxgi()
+        {
+            try
+            {
+                List<OutputInfo> outputs;
+                List<string> adapters;
+                int hr = Displays.Enumerate(out outputs, out adapters);
+                if (hr < 0)
+                {
+                    Report(false, "DXGI enumeration: " + HResults.Name(hr));
+                    return;
+                }
+                for (int i = 0; i < adapters.Count; i++) Log.Info("[INFO] adapter {0}: {1}", i, adapters[i]);
+                foreach (OutputInfo output in outputs) Log.Info("[INFO] output {0}", output);
+                string why;
+                OutputInfo selected = Displays.Select(outputs, "auto", null, out why);
+                if (selected == null) Report(false, "--output auto: " + why);
+                else Report(selected.Attached, "--output auto: " + selected);
+            }
+            catch (Exception e)
+            {
+                Report(false, "DXGI enumeration: " + e.Message);
+            }
+        }
+
+        static void CheckIvshmem(Options o, bool windows)
+        {
+            if (!windows)
+            {
+                if (o.Ivshmem) Report(false, "ivshmem: requires Windows");
+                else Log.Info("[INFO] ivshmem: skipped (not Windows)");
+                return;
+            }
+            ulong size;
+            string error;
+            if (!SharedMemoryMapping.TryGetDeviceSize(out size, out error))
+            {
+                if (o.Ivshmem) Report(false, "ivshmem: " + error);
+                else Log.Info("[INFO] ivshmem: unavailable (optional): {0}", error);
+                return;
+            }
+            Log.Info("[OK] ivshmem: Red Hat device present, BAR {0} MiB ({1} bytes)",
+                ((double)size / (1024.0 * 1024.0)).ToString("F1"), size);
+            if (o.Ivshmem && size < SqshPublisher.HeaderLength)
+                Report(false, "ivshmem BAR is too small for the SQSH header");
+        }
+
+        static void CheckTcp(string host, int port)
+        {
+            TcpClient client = null;
+            try
+            {
+                IPAddress literal;
+                bool v6 = IPAddress.TryParse(host, out literal) && literal.AddressFamily == AddressFamily.InterNetworkV6;
+                client = new TcpClient(v6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork);
+                IAsyncResult async = client.BeginConnect(host, port, null, null);
+                using (WaitHandle wait = async.AsyncWaitHandle)
+                {
+                    if (!wait.WaitOne(1500))
+                    {
+                        Report(false, "FastFrame TCP " + host + ":" + port + ": unreachable (1500 ms timeout)");
+                        return;
+                    }
+                }
+                client.EndConnect(async);
+                Report(true, "FastFrame TCP " + host + ":" + port + ": reachable (probe sent no data)");
+            }
+            catch (Exception e)
+            {
+                Report(false, "FastFrame TCP " + host + ":" + port + ": unreachable (" + e.Message + ")");
+            }
+            finally
+            {
+                if (client != null) client.Close();
+            }
+        }
+    }
+
+    // =============================================================================================
     // Self test
     // =============================================================================================
     internal static unsafe class SelfTest
@@ -3414,21 +3735,27 @@ namespace SelkiesQemu.WinCapture
         public static int Run(Options o)
         {
             failures = 0;
-            Console.WriteLine("[1/7] SQFF header encoding");
+            Console.WriteLine("[1/10] SQFF header encoding");
             TestHeader();
-            Console.WriteLine("[2/7] x64 struct layouts");
+            Console.WriteLine("[2/10] x64 struct layouts");
             TestLayouts();
-            Console.WriteLine("[3/7] LZ4 known vectors + round trips");
+            Console.WriteLine("[3/10] LZ4 known vectors + round trips");
             TestLz4();
-            Console.WriteLine("[4/7] dirty rect normalization");
+            Console.WriteLine("[4/10] dirty rect normalization");
             TestRects();
-            Console.WriteLine("[5/7] SQFF frame messages (lz4 / raw / fallback)");
+            Console.WriteLine("[5/10] SQFF frame messages (lz4 / raw / fallback)");
             TestFrameMessages();
-            Console.WriteLine("[6/7] DXGI outputs");
+            Console.WriteLine("[6/10] DXGI outputs");
             if (Native.IsWindows) TestDxgi(o);
             else Console.WriteLine("  skipped (not Windows)");
-            Console.WriteLine("[7/7] SQSH ivshmem header layout, double-buffer slot alignment, and dirty-rect publish");
+            Console.WriteLine("[7/10] SQSH ivshmem header layout, double-buffer slot alignment, and dirty-rect publish");
             TestSqsh();
+            Console.WriteLine("[8/10] ResizeCmd bounds");
+            TestResizeBounds();
+            Console.WriteLine("[9/10] command-line options");
+            TestOptions();
+            Console.WriteLine("[10/10] rotating log file");
+            TestLogRotation();
 
             Console.WriteLine(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (" + failures + " failures)");
             return failures == 0 ? 0 : 1;
@@ -3461,6 +3788,86 @@ namespace SelkiesQemu.WinCapture
             }
             Check(h[7] == 0x80, "heartbeat explicit-release flag");
             Check(Sqff.MsgResizeCmd == 7 && Sqff.MsgFrameRawBgra == 1 && Sqff.MsgAudioInPcm48k == 6, "msg type ids");
+        }
+
+        static void TestResizeBounds()
+        {
+            Check(Sqff.MaxDim == 8192, "resize maximum matches SQSH and the sidecar");
+            Check(Sqff.IsValidResize(1920, 1080), "accept 1920x1080");
+            Check(Sqff.IsValidResize(8192, 8192), "accept 8192x8192");
+            Check(!Sqff.IsValidResize(16384, 8640), "reject 16384x8640");
+            Check(!Sqff.IsValidResize(8193, 1080), "reject width above 8192");
+            Check(!Sqff.IsValidResize(0, 1080), "reject 0x1080");
+            Check(!Sqff.IsValidResize(63, 64), "reject dimensions below 64");
+        }
+
+        static void TestOptions()
+        {
+            Options parsed;
+            string error;
+            bool ok = Options.TryParse(new[] { "--version" }, out parsed, out error);
+            Check(ok && parsed.Version && !parsed.Check, "parse --version: " + error);
+
+            string logPath = Path.Combine("logs", "capture.log");
+            ok = Options.TryParse(new[]
+            {
+                "--check", "--log-file", logPath, "--ivshmem", "--shm-file=shared.bin",
+                "--host", "sidecar.example.invalid", "--port", "20000"
+            }, out parsed, out error);
+            Check(ok && parsed.Check && parsed.LogFile == logPath && parsed.Ivshmem &&
+                parsed.ShmFile == "shared.bin" && parsed.Host == "sidecar.example.invalid" &&
+                parsed.HostSpecified && parsed.Port == 20000, "parse diagnostics and endpoint options: " + error);
+
+            ok = Options.TryParse(new[] { "--log-file" }, out parsed, out error);
+            Check(!ok && error != null, "--log-file requires a value");
+            ok = Options.TryParse(new[] { "--shm-file", "shared.bin" }, out parsed, out error);
+            Check(!ok && error != null, "--shm-file still requires --ivshmem");
+        }
+
+        static void TestLogRotation()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "SelkiesWinCapture-" + Guid.NewGuid().ToString("N"));
+            string logPath = Path.Combine(tempRoot, "nested", "capture.log");
+            try
+            {
+                using (LogWriter writer = new LogWriter(logPath, 256, 2))
+                {
+                    for (int i = 0; i < 18; i++) writer.WriteLine("rotation-entry-" + i.ToString("00"));
+                }
+                Check(File.Exists(logPath) && File.Exists(logPath + ".1") && File.Exists(logPath + ".2"),
+                    "active log and two backups exist");
+                Check(!File.Exists(logPath + ".3"), "old backups are deleted");
+                string active = File.ReadAllText(logPath);
+                string first = File.ReadAllText(logPath + ".1");
+                string second = File.ReadAllText(logPath + ".2");
+                Check(active.Contains("rotation-entry-17") && !active.Contains("rotation-entry-14"),
+                    "active log contains newest entries");
+                Check(first.Contains("rotation-entry-10") && first.Contains("rotation-entry-14"),
+                    ".1 contains the previous generation");
+                Check(second.Contains("rotation-entry-05") && second.Contains("rotation-entry-09"),
+                    ".2 contains the older generation");
+                Check(new FileInfo(logPath).Length <= 256 && new FileInfo(logPath + ".1").Length <= 256 &&
+                    new FileInfo(logPath + ".2").Length <= 256, "all rotated files are size-bounded");
+                Check(active.StartsWith("[", StringComparison.Ordinal) && active.Length > 27 &&
+                    active[25] == ' ' && active.Contains("] rotation-entry-"),
+                    "log lines include full timestamps");
+            }
+            catch (Exception e)
+            {
+                Check(false, "rotating log exception: " + e.Message);
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+                }
+                catch (Exception e)
+                {
+                    Check(false, "temporary log cleanup: " + e.Message);
+                }
+            }
+            Check(!Directory.Exists(tempRoot), "temporary log directory removed");
         }
 
         static void Layout(Type t, int size, string[] fields, int[] offsets)
@@ -4048,6 +4455,8 @@ namespace SelkiesQemu.WinCapture
     // =============================================================================================
     internal static class Program
     {
+        const string VersionString = "SelkiesWinCapture 1.1.0 (C# 5, DXGI Desktop Duplication, SQFF v1 + SQSH v1)";
+
         static int Main(string[] args)
         {
             Options o;
@@ -4063,23 +4472,52 @@ namespace SelkiesQemu.WinCapture
                 Console.Write(Options.Usage);
                 return 0;
             }
-            if (o.SelfTest)
+            if (o.Version)
             {
-                if (Native.IsWindows) Native.EnableDpiAwareness();
-                return SelfTest.Run(o);
+                Console.WriteLine(VersionString);
+                return 0;
             }
-            if (!Native.IsWindows)
+            if (o.LogFile != null)
             {
-                Console.Error.WriteLine("error: capture requires Windows (use --self-test elsewhere)");
-                return 1;
+                try
+                {
+                    Log.Open(o.LogFile);
+                }
+                catch (Exception e)
+                {
+                    Console.Error.WriteLine("error: cannot open --log-file: " + e.Message);
+                    return 1;
+                }
             }
-            if (IntPtr.Size != 8)
+            try
             {
-                Console.Error.WriteLine("error: must run as a 64-bit process (build with /platform:x64)");
-                return 1;
+                if (o.SelfTest)
+                {
+                    if (Native.IsWindows) Native.EnableDpiAwareness();
+                    return SelfTest.Run(o);
+                }
+                if (o.Check)
+                {
+                    if (Native.IsWindows) Native.EnableDpiAwareness();
+                    return Preflight.Run(o);
+                }
+                if (!Native.IsWindows)
+                {
+                    Console.Error.WriteLine("error: capture requires Windows (use --check or --self-test elsewhere)");
+                    return 1;
+                }
+                if (IntPtr.Size != 8)
+                {
+                    Console.Error.WriteLine("error: must run as a 64-bit process (build with /platform:x64)");
+                    return 1;
+                }
+                Native.EnableDpiAwareness();
+                return new CaptureDaemon(o).Run();
             }
-            Native.EnableDpiAwareness();
-            return new CaptureDaemon(o).Run();
+            finally
+            {
+                Log.Close();
+            }
         }
     }
 }

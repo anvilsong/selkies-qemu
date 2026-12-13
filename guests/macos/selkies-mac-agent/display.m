@@ -4,6 +4,8 @@
 
 #import "display.h"
 
+#import "logging.h"
+
 #define SELKIES_VENDOR_ID 0x5E1Cu
 #define SELKIES_PRODUCT_BASE 0x1000u
 #define SELKIES_SERIAL_BASE 0x5E1C0001u
@@ -115,7 +117,7 @@ static uint32_t clampFps(uint32_t fps) { return fps < 1 ? 60 : (fps > 120 ? 120 
     desc.serialNum = SELKIES_SERIAL_BASE + idx;  // distinct per console => distinct display identity
     desc.terminationHandler = ^(id _Nullable unused, CGVirtualDisplay *_Nullable d) {
       (void)unused;
-      NSLog(@"selkies: virtual display %u terminated", d ? d.displayID : 0);
+      selkies_log("selkies: virtual display %u terminated\n", d ? d.displayID : 0);
     };
 
     CGVirtualDisplay *display = [[dispCls alloc] initWithDescriptor:desc];
@@ -132,8 +134,8 @@ static uint32_t clampFps(uint32_t fps) { return fps < 1 ? 60 : (fps > 120 ? 120 
     _cfg[idx] = cfg;
     _maxPixW[idx] = maxW;
     _maxPixH[idx] = maxH;
-    NSLog(@"selkies: console %u -> virtual display %u (%ux%u @%u Hz%s)", idx, display.displayID, cfg.width, cfg.height,
-          cfg.fps, cfg.hidpi ? ", HiDPI" : "");
+    selkies_log("selkies: console %u -> virtual display %u (%ux%u @%u Hz%s)\n", idx, display.displayID, cfg.width,
+                cfg.height, cfg.fps, cfg.hidpi ? ", HiDPI" : "");
     return YES;
 }
 
@@ -147,7 +149,7 @@ static uint32_t clampFps(uint32_t fps) { return fps < 1 ? 60 : (fps > 120 ? 120 
     if (w * scale > _maxPixW[idx] || h * scale > _maxPixH[idx]) {
         NSString *err = nil;
         BOOL ok = [self createConsole:idx config:cfg error:&err];
-        if (!ok) NSLog(@"selkies: resize re-create failed: %@", err);
+        if (!ok) selkies_log("selkies: resize re-create failed: %s\n", err.UTF8String);
         return ok;
     }
     CGVirtualDisplaySettings *settings = [self settingsFor:cfg];

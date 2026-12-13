@@ -7,7 +7,9 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -20,6 +22,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,15 +30,16 @@
 #import "capture.h"
 #import "clipboard.h"
 #import "display.h"
+#import "logging.h"
 #include "sqff.h"
 
-#define SELKIES_AGENT_VERSION "1.0.0"
+#define SELKIES_AGENT_VERSION "1.1.0"
 #define SELKIES_DEFAULT_PORT 47100
 #define SELKIES_DEFAULT_SPK_PORT 47101
 #define SELKIES_DEFAULT_MIC_PORT 47102
 #define SELKIES_AUDIO_CHUNK_BYTES 960u
 #define SELKIES_AUDIO_SEND_TIMEOUT_MS 200
-#define SELKIES_MAX_PAYLOAD (256u * 1024u * 1024u)
+#define SELKIES_MAX_PAYLOAD SQFF_MAX_FRAME_PAYLOAD
 
 // ===========================================================================
 // Options
@@ -50,6 +54,7 @@ typedef struct agent_opts {
     int second_display;
     int no_virtual_display;
     int no_video;
+    int strict_video;
     int no_audio;
     const char *shm_path;
     const char *mic_sock;
@@ -58,7 +63,10 @@ typedef struct agent_opts {
     uint16_t spk_port;
     int spk_port_set;
     int probe;
+    int check;
     int self_test;
+    int show_version;
+    const char *log_file;
 } agent_opts_t;
 
 static void usage(FILE *f) {
@@ -73,16 +81,23 @@ static void usage(FILE *f) {
             "  --hidpi                HiDPI (2x backing) virtual display\n"
             "  --second-display       also create console 1 (secondary virtual display)\n"
             "  --no-virtual-display   capture the existing main display instead\n"
-            "  --no-video             disable displays, capture, SQSH, and clipboard (no screen TCC)\n"
+            "  --no-video             audio + bidirectional clipboard only (no Screen Recording TCC required)\n"
+            "  --strict-video         do not fall back to --no-video when Screen Recording is denied\n"
             "  --no-audio             disable speaker and microphone bridging\n"
             "  --shm <path>           publish console 0 video into an SQSH region at <path>\n"
             "  --mic-port <n>         SelkiesAudio.driver mic loopback port (default %d)\n"
             "  --spk-port <n>         SelkiesAudio.driver speaker loopback port (default %d)\n"
             "  --mic-sock <path>      legacy SelkiesAudio.driver mic Unix socket\n"
             "  --spk-sock <path>      legacy speaker Unix socket; enables speaker bridging\n"
+            "  --log-file <path>      append diagnostics with 5 MiB x 2 rotation\n"
             "  --probe                print runtime API availability and exit (no displays, no TCC prompts)\n"
+            "  --check                preflight diagnostics; optional TCP check when --host is set\n"
+            "  --version              print version and exit\n"
             "  --self-test            run deterministic unit + loopback tests and exit\n"
-            "  --help                 show this help\n",
+            "  --help                 show this help\n\n"
+            "Environment defaults: SELKIES_HOST, SELKIES_PORT, SELKIES_FPS, SELKIES_WIDTH,\n"
+            "SELKIES_HEIGHT, SELKIES_NO_VIDEO, SELKIES_SPK_PORT, SELKIES_MIC_PORT,\n"
+            "SELKIES_LOG_FILE. Explicit command-line options take precedence.\n",
             SELKIES_DEFAULT_PORT, SELKIES_DEFAULT_MIC_PORT, SELKIES_DEFAULT_SPK_PORT);
 }
 
@@ -95,6 +110,55 @@ static int parse_u32(const char *s, uint32_t lo, uint32_t hi, uint32_t *out) {
     return 0;
 }
 
+static int env_u32(const char *name, uint32_t lo, uint32_t hi, uint32_t *out) {
+    const char *value = getenv(name);
+    if (!value || !*value) return 0;
+    if (parse_u32(value, lo, hi, out) != 0) {
+        fprintf(stderr, "selkies-mac-agent: invalid %s value %s\n", name, value);
+        return -1;
+    }
+    return 0;
+}
+
+static int env_no_video(int *no_video) {
+    const char *value = getenv("SELKIES_NO_VIDEO");
+    if (!value || !*value) return 0;
+    char lowered[16];
+    size_t len = strlen(value);
+    if (len >= sizeof lowered) return -1;
+    for (size_t i = 0; i <= len; i++) lowered[i] = (char)tolower((unsigned char)value[i]);
+    if (!strcmp(lowered, "1") || !strcmp(lowered, "true") || !strcmp(lowered, "yes") || !strcmp(lowered, "on")) {
+        *no_video = 1;
+        return 0;
+    }
+    if (!strcmp(lowered, "0") || !strcmp(lowered, "false") || !strcmp(lowered, "no") || !strcmp(lowered, "off")) {
+        *no_video = 0;
+        return 0;
+    }
+    fprintf(stderr, "selkies-mac-agent: invalid SELKIES_NO_VIDEO value %s\n", value);
+    return -1;
+}
+
+static int apply_env_defaults(agent_opts_t *o) {
+    uint32_t value;
+    o->host = getenv("SELKIES_HOST");
+    o->log_file = getenv("SELKIES_LOG_FILE");
+    if (env_u32("SELKIES_PORT", 1, 65535, &value) != 0) return -1;
+    if (getenv("SELKIES_PORT") && *getenv("SELKIES_PORT")) o->port = (uint16_t)value;
+    if (env_u32("SELKIES_FPS", 1, 120, &o->fps) != 0 ||
+        env_u32("SELKIES_WIDTH", 320, SQFF_MAX_FRAME_DIMENSION, &o->width) != 0 ||
+        env_u32("SELKIES_HEIGHT", 200, SQFF_MAX_FRAME_DIMENSION, &o->height) != 0 ||
+        env_u32("SELKIES_SPK_PORT", 1, 65535, &value) != 0)
+        return -1;
+    if (getenv("SELKIES_SPK_PORT") && *getenv("SELKIES_SPK_PORT")) {
+        o->spk_port = (uint16_t)value;
+        o->spk_port_set = 1;
+    }
+    if (env_u32("SELKIES_MIC_PORT", 1, 65535, &value) != 0) return -1;
+    if (getenv("SELKIES_MIC_PORT") && *getenv("SELKIES_MIC_PORT")) o->mic_port = (uint16_t)value;
+    return env_no_video(&o->no_video);
+}
+
 static int parse_opts(int argc, char **argv, agent_opts_t *o) {
     memset(o, 0, sizeof *o);
     o->port = SELKIES_DEFAULT_PORT;
@@ -103,19 +167,22 @@ static int parse_opts(int argc, char **argv, agent_opts_t *o) {
     o->height = 1080;
     o->mic_port = SELKIES_DEFAULT_MIC_PORT;
     o->spk_port = SELKIES_DEFAULT_SPK_PORT;
+    if (apply_env_defaults(o) != 0) return -1;
     enum {
-        O_HOST = 1, O_PORT, O_FPS, O_W, O_H, O_HIDPI, O_SECOND, O_NOVD, O_NOVIDEO, O_NOAUDIO, O_SHM,
-        O_MIC, O_SPK, O_MICPORT, O_SPKPORT, O_PROBE, O_SELF, O_HELP
+        O_HOST = 1, O_PORT, O_FPS, O_W, O_H, O_HIDPI, O_SECOND, O_NOVD, O_NOVIDEO, O_STRICT, O_NOAUDIO, O_SHM,
+        O_MIC, O_SPK, O_MICPORT, O_SPKPORT, O_LOG, O_PROBE, O_CHECK, O_VERSION, O_SELF, O_HELP
     };
     static const struct option lo[] = {
         {"host", required_argument, 0, O_HOST},       {"port", required_argument, 0, O_PORT},
         {"fps", required_argument, 0, O_FPS},         {"width", required_argument, 0, O_W},
         {"height", required_argument, 0, O_H},        {"hidpi", no_argument, 0, O_HIDPI},
         {"second-display", no_argument, 0, O_SECOND}, {"no-virtual-display", no_argument, 0, O_NOVD},
-        {"no-video", no_argument, 0, O_NOVIDEO},      {"no-audio", no_argument, 0, O_NOAUDIO},
-        {"shm", required_argument, 0, O_SHM},         {"mic-sock", required_argument, 0, O_MIC},
-        {"spk-sock", required_argument, 0, O_SPK},    {"mic-port", required_argument, 0, O_MICPORT},
-        {"spk-port", required_argument, 0, O_SPKPORT},{"probe", no_argument, 0, O_PROBE},
+        {"no-video", no_argument, 0, O_NOVIDEO},      {"strict-video", no_argument, 0, O_STRICT},
+        {"no-audio", no_argument, 0, O_NOAUDIO},      {"shm", required_argument, 0, O_SHM},
+        {"mic-sock", required_argument, 0, O_MIC},    {"spk-sock", required_argument, 0, O_SPK},
+        {"mic-port", required_argument, 0, O_MICPORT},{"spk-port", required_argument, 0, O_SPKPORT},
+        {"log-file", required_argument, 0, O_LOG},    {"probe", no_argument, 0, O_PROBE},
+        {"check", no_argument, 0, O_CHECK},           {"version", no_argument, 0, O_VERSION},
         {"self-test", no_argument, 0, O_SELF},        {"help", no_argument, 0, O_HELP},
         {0, 0, 0, 0},
     };
@@ -141,6 +208,7 @@ static int parse_opts(int argc, char **argv, agent_opts_t *o) {
             case O_SECOND: o->second_display = 1; break;
             case O_NOVD: o->no_virtual_display = 1; break;
             case O_NOVIDEO: o->no_video = 1; break;
+            case O_STRICT: o->strict_video = 1; break;
             case O_NOAUDIO: o->no_audio = 1; break;
             case O_SHM: o->shm_path = optarg; break;
             case O_MIC: o->mic_sock = optarg; break;
@@ -156,13 +224,23 @@ static int parse_opts(int argc, char **argv, agent_opts_t *o) {
                 o->spk_sock = NULL;
                 o->spk_port_set = 1;
                 break;
+            case O_LOG: o->log_file = optarg; break;
             case O_PROBE: o->probe = 1; break;
+            case O_CHECK: o->check = 1; break;
+            case O_VERSION: o->show_version = 1; break;
             case O_SELF: o->self_test = 1; break;
             case O_HELP: usage(stdout); exit(0);
             default: return -1;
         }
     }
-    return optind == argc ? 0 : -1;
+    if (optind != argc) return -1;
+    uint32_t scale = o->hidpi ? 2u : 1u;
+    if (o->width * scale > SQFF_MAX_FRAME_DIMENSION || o->height * scale > SQFF_MAX_FRAME_DIMENSION) {
+        fprintf(stderr, "selkies-mac-agent: HiDPI backing dimensions must not exceed %u pixels\n",
+                SQFF_MAX_FRAME_DIMENSION);
+        return -1;
+    }
+    return 0;
 }
 
 static int64_t mono_ms(void) {
@@ -247,19 +325,60 @@ typedef struct agent_link {
     pthread_mutex_t lock;
     int fd;
     atomic_uint heartbeat_seq;
+    _Atomic uint64_t audio_dropped;
+    _Atomic uint64_t video_dropped;
+    int64_t last_audio_drop_log;
+    int64_t last_video_drop_log;
 } agent_link_t;
 
-static agent_link_t g_link = {PTHREAD_MUTEX_INITIALIZER, -1, 0};
+static agent_link_t g_link = {.lock = PTHREAD_MUTEX_INITIALIZER, .fd = -1};
+
+static void log_audio_drop(agent_link_t *l, const char *reason) {
+    int64_t now = mono_ms();
+    if (now - l->last_audio_drop_log >= 1000) {
+        selkies_log("selkies: dropped audio chunk (%s), total %llu\n", reason,
+                    (unsigned long long)atomic_load(&l->audio_dropped));
+        l->last_audio_drop_log = now;
+    }
+}
 
 static int link_sink(void *ctx, sqff_hdr_t *hdr, const void *payload) {
     agent_link_t *l = (agent_link_t *)ctx;
     pthread_mutex_lock(&l->lock);
     int rc = -1;
+    BOOL video = hdr->msg_type == SQFF_MSG_FRAME_RAW_BGRA || hdr->msg_type == SQFF_MSG_FRAME_LZ4_TILES;
+    if (video && !sqff_frame_payload_valid(hdr)) {
+        uint64_t drops = atomic_fetch_add(&l->video_dropped, 1) + 1;
+        int64_t now = mono_ms();
+        if (now - l->last_video_drop_log >= 1000) {
+            selkies_log("selkies: dropped oversized video frame %ux%u payload %u (total %llu)\n", hdr->width,
+                        hdr->height, hdr->payload_len, (unsigned long long)drops);
+            l->last_video_drop_log = now;
+        }
+        errno = ERANGE;
+        pthread_mutex_unlock(&l->lock);
+        return -1;
+    }
     if (l->fd >= 0) {
-        rc = hdr->msg_type == SQFF_MSG_AUDIO_OUT_PCM48K
-                 ? sqff_send_msg_timeout(l->fd, hdr, payload, SELKIES_AUDIO_SEND_TIMEOUT_MS)
-                 : sqff_send_msg(l->fd, hdr, payload);
-        if (rc != 0) shutdown(l->fd, SHUT_RDWR);  // reader thread owns close()
+        if (hdr->msg_type == SQFF_MSG_AUDIO_OUT_PCM48K) {
+            if (hdr->payload_len > SQFF_MAX_AUDIO_PAYLOAD) {
+                atomic_fetch_add(&l->audio_dropped, 1);
+                log_audio_drop(l, "payload exceeds 1 MiB");
+                rc = 0;
+            } else {
+                int sent = sqff_send_audio_msg_timeout(l->fd, hdr, payload, SELKIES_AUDIO_SEND_TIMEOUT_MS);
+                if (sent == 1) {
+                    atomic_fetch_add(&l->audio_dropped, 1);
+                    log_audio_drop(l, "pre-header backpressure");
+                    rc = 0;
+                } else {
+                    rc = sent;
+                }
+            }
+        } else {
+            rc = sqff_send_msg(l->fd, hdr, payload);
+        }
+        if (rc != 0) shutdown(l->fd, SHUT_RDWR);  // hard error or partial-frame timeout
     }
     pthread_mutex_unlock(&l->lock);
     return rc;
@@ -276,6 +395,17 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
     return 0;
 }
 
+static BOOL is_screen_recording_error(NSError *error) {
+    return [error.domain isEqualToString:SCStreamErrorDomain] && error.code == -3801;
+}
+
+static void log_screen_recording_onboarding(void) {
+    selkies_log("selkies: Screen Recording permission is required for video.\n"
+                "  Open System Settings -> Privacy & Security -> Screen Recording,\n"
+                "  enable selkies-mac-agent, then restart the agent.\n"
+                "  Audio + clipboard mode is available now; --strict-video disables this fallback.\n");
+}
+
 @interface SelkiesAgent : NSObject
 @property(nonatomic) agent_opts_t opts;
 @property(nonatomic, strong) SelkiesVirtualDisplayManager *displays;
@@ -287,6 +417,7 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
     dispatch_source_t _heartbeat;
     sqsh_t _shm;
     BOOL _shmOpen;
+    BOOL _speakerStarted;
     mic_fwd_t _mic;
 }
 
@@ -295,8 +426,40 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
     return s;
 }
 
+- (void)startSpeakerBridge {
+    if (_speakerStarted || self.opts.no_audio) return;
+    _speakerStarted = YES;
+    [NSThread detachNewThreadSelector:@selector(speakerLoop) toTarget:self withObject:nil];
+}
+
+- (void)handleScreenRecordingError:(NSError *)error {
+    (void)error;
+    log_screen_recording_onboarding();
+    if (self.opts.strict_video || self.opts.no_video) return;
+    agent_opts_t updated = self.opts;
+    updated.no_video = 1;
+    self.opts = updated;
+    for (SelkiesCapture *capture in self.captures) [capture stop];
+    [self.captures removeAllObjects];
+    [self.displays destroyAll];
+    self.displays = nil;
+    if (_shmOpen) sqsh_close(&_shm);
+    _shmOpen = NO;
+    selkies_log("selkies: continuing in --no-video mode (audio + clipboard)\n");
+    [self startSpeakerBridge];
+}
+
 - (BOOL)start {
     agent_opts_t o = self.opts;
+    if (!o.no_video && !CGPreflightScreenCaptureAccess()) {
+        log_screen_recording_onboarding();
+        if (!o.strict_video) {
+            CGRequestScreenCaptureAccess();
+            o.no_video = 1;
+            self.opts = o;
+            selkies_log("selkies: starting in --no-video mode (audio + clipboard)\n");
+        }
+    }
     self.captures = [NSMutableArray array];
     mic_fwd_init(&_mic, o.mic_sock, o.mic_port);
 
@@ -317,7 +480,7 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
             SelkiesDisplayConfig cfg = {o.width, o.height, o.fps, o.hidpi ? YES : NO};
             NSString *err = nil;
             if (![self.displays createConsole:(uint8_t)i config:cfg error:&err]) {
-                fprintf(stderr, "selkies: console %d virtual display failed: %s\n", i, err.UTF8String);
+                selkies_log("selkies: console %d virtual display failed: %s\n", i, err.UTF8String);
                 if (i == 0) return NO;
                 consoles = 1;
                 break;
@@ -332,7 +495,7 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
             uint32_t mw = MAX((uint32_t)px[0].width, MAX(o.width, 3840u) * s);
             uint32_t mh = MAX((uint32_t)px[0].height, MAX(o.height, 2160u) * s);
             _shmOpen = sqsh_open(&_shm, o.shm_path, mw, mh, 0) == 0;
-            if (!_shmOpen) fprintf(stderr, "selkies: cannot open SQSH region %s, using TCP video\n", o.shm_path);
+            if (!_shmOpen) selkies_log("selkies: cannot open SQSH region %s, using TCP video\n", o.shm_path);
         }
 
         for (int i = 0; i < consoles; i++) {
@@ -342,22 +505,31 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
                                                                       fps:o.fps
                                                              captureAudio:audio
                                                                       shm:(i == 0 && _shmOpen) ? &_shm : NULL];
+            __weak SelkiesAgent *weakAgent = self;
+            cap.permissionHandler = ^(NSError *error) {
+              [weakAgent handleScreenRecordingError:error];
+            };
             [self.captures addObject:cap];
             [cap startWithDisplayID:ids[i]
                          pixelWidth:(uint32_t)px[i].width
                         pixelHeight:(uint32_t)px[i].height
                          completion:^(NSError *error) {
-                           if (error) fprintf(stderr, "selkies: capture %d failed: %s\n", i, error.description.UTF8String);
+                           if (!error) return;
+                           selkies_log("selkies: capture %d failed: %s\n", i, error.description.UTF8String);
+                           if (is_screen_recording_error(error)) {
+                               dispatch_async(dispatch_get_main_queue(), ^{
+                                 [weakAgent handleScreenRecordingError:error];
+                               });
+                           }
                          }];
         }
-
-        self.clipboard = [[SelkiesClipboard alloc] initWithPasteboard:[NSPasteboard generalPasteboard] sink:[self sink]];
-        [self.clipboard startPollingEveryMs:250];
     }
 
+    self.clipboard = [[SelkiesClipboard alloc] initWithPasteboard:[NSPasteboard generalPasteboard] sink:[self sink]];
+    [self.clipboard startPollingEveryMs:250];
+
     [NSThread detachNewThreadSelector:@selector(linkLoop) toTarget:self withObject:nil];
-    if (!o.no_audio && (o.no_video || o.spk_sock || o.spk_port_set))
-        [NSThread detachNewThreadSelector:@selector(speakerLoop) toTarget:self withObject:nil];
+    if (!o.no_audio && (o.no_video || o.spk_sock || o.spk_port_set)) [self startSpeakerBridge];
 
     dispatch_source_t hb = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
                                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -377,12 +549,25 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
         [self.captures[console] requestKeyframe];
         return;
     }
+    CGDirectDisplayID previousID = [self.displays displayIDForConsole:console];
     if (![self.displays resizeConsole:console width:w height:h]) {
-        fprintf(stderr, "selkies: resize console %u to %ux%u failed\n", console, w, h);
+        selkies_log("selkies: resize console %u to %ux%u failed\n", console, w, h);
         return;
     }
+    CGDirectDisplayID currentID = [self.displays displayIDForConsole:console];
     CGSize px = [self.displays pixelSizeForConsole:console];
-    [self.captures[console] updatePixelWidth:(uint32_t)px.width pixelHeight:(uint32_t)px.height];
+    if (currentID != previousID) {
+        [self.captures[console] startWithDisplayID:currentID
+                                       pixelWidth:(uint32_t)px.width
+                                      pixelHeight:(uint32_t)px.height
+                                       completion:^(NSError *error) {
+                                         if (error)
+                                             selkies_log("selkies: display filter refresh failed: %s\n",
+                                                         error.description.UTF8String);
+                                       }];
+    } else {
+        [self.captures[console] updatePixelWidth:(uint32_t)px.width pixelHeight:(uint32_t)px.height];
+    }
 }
 
 - (void)linkLoop {
@@ -394,7 +579,7 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
             sleep(1);
             continue;
         }
-        fprintf(stderr, "selkies: connected to sidecar\n");
+        selkies_log("selkies: connected to sidecar\n");
         sqff_set_nonblocking(fd, 1);
         pthread_mutex_lock(&g_link.lock);
         g_link.fd = fd;
@@ -419,15 +604,22 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
                 case SQFF_MSG_CLIPBOARD_PNG: {
                     NSData *d = [NSData dataWithBytes:payload.data length:payload.len];
                     BOOL png = h.msg_type == SQFF_MSG_CLIPBOARD_PNG;
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                      if (png)
-                          [self.clipboard applyRemotePNG:d.bytes length:d.length];
-                      else
-                          [self.clipboard applyRemoteText:d.bytes length:d.length];
-                    });
+                    SelkiesClipboard *clipboard = self.clipboard;
+                    if (clipboard) {
+                        dispatch_async(clipboard.dispatchQueue, ^{
+                          if (png)
+                              [clipboard applyRemotePNG:d.bytes length:d.length];
+                          else
+                              [clipboard applyRemoteText:d.bytes length:d.length];
+                        });
+                    }
                     break;
                 }
                 case SQFF_MSG_AUDIO_IN_PCM48K:
+                    if (h.payload_len > SQFF_MAX_AUDIO_PAYLOAD) {
+                        selkies_log("selkies: dropped inbound audio payload above 1 MiB\n");
+                        break;
+                    }
                     if (!self.opts.no_audio) mic_fwd_write(&_mic, payload.data, payload.len);
                     break;
                 case SQFF_MSG_HEARTBEAT: break;
@@ -438,7 +630,7 @@ static int speaker_flush(uint8_t *buf, size_t *have, uint32_t *seq, sqff_sink_t 
         g_link.fd = -1;
         pthread_mutex_unlock(&g_link.lock);
         close(fd);
-        fprintf(stderr, "selkies: sidecar link lost, reconnecting\n");
+        selkies_log("selkies: sidecar link lost, reconnecting\n");
         sleep(1);
     }
 }
@@ -507,6 +699,62 @@ static int run_probe(int verbose_header) {
         printf("%s", r.UTF8String);
         printf("probe: %s\n", d && c && p ? "PASS" : "FAIL");
         return d && c && p ? 0 : 1;
+    }
+}
+
+static int run_check(const agent_opts_t *o) {
+    @autoreleasepool {
+        NSOperatingSystemVersion version = [[NSProcessInfo processInfo] operatingSystemVersion];
+        printf("selkies-mac-agent %s check\nmacOS: %ld.%ld.%ld\n", SELKIES_AGENT_VERSION,
+               (long)version.majorVersion, (long)version.minorVersion, (long)version.patchVersion);
+        FILE *sip = popen("/usr/bin/csrutil status 2>&1", "r");
+        char line[256] = "unavailable";
+        if (sip) {
+            if (!fgets(line, sizeof line, sip)) snprintf(line, sizeof line, "unavailable");
+            pclose(sip);
+        }
+        line[strcspn(line, "\r\n")] = 0;
+        printf("SIP: %s\n", line);
+
+        const char *bundle = "/Library/Audio/Plug-Ins/HAL/SelkiesAudio.driver";
+        struct stat st;
+        BOOL present = stat(bundle, &st) == 0 && S_ISDIR(st.st_mode);
+        printf("SelkiesAudio.driver: %s (%s)\n", present ? "present" : "not installed", bundle);
+
+        BOOL granted = NO;
+        if (o->no_video) {
+            printf("Screen Recording TCC: SKIPPED (--no-video)\n");
+        } else {
+            granted = CGPreflightScreenCaptureAccess();
+            printf("Screen Recording TCC: %s\n", granted ? "granted" : "not granted (audio-only fallback available)");
+            if (!granted)
+                printf("  Enable in System Settings -> Privacy & Security -> Screen Recording, then restart.\n");
+        }
+
+        NSMutableString *report = [NSMutableString string];
+        [report appendString:@"CGVirtualDisplay:\n"];
+        BOOL displays = [SelkiesVirtualDisplayManager probe:report];
+        [report appendString:@"ScreenCaptureKit / CoreAudio:\n"];
+        BOOL capture = [SelkiesCapture probe:report];
+        [report appendString:@"NSPasteboard:\n"];
+        BOOL pasteboard = [SelkiesClipboard probe:report];
+        printf("%s", report.UTF8String);
+        BOOL ok = o->no_video || (displays && capture && pasteboard);
+        if (o->strict_video && !o->no_video && !granted) ok = NO;
+
+        if (o->host) {
+            int fd = sqff_tcp_connect(o->host, o->port, 500);
+            printf("Sidecar TCP %s:%u: %s (no data sent)\n", o->host, o->port, fd >= 0 ? "reachable" : "unreachable");
+            if (fd >= 0)
+                close(fd);
+            else
+                ok = NO;
+        } else {
+            printf("Sidecar TCP: SKIPPED (--host not set)\n");
+        }
+        printf("Audio streams: not contacted by --check\n");
+        printf("check: %s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
     }
 }
 
@@ -720,8 +968,37 @@ static void test_header(void) {
           "msg_type numbering");
 }
 
+static void test_protocol_caps(void) {
+    printf("[3] Protocol payload caps and outbound frame guards\n");
+    CHECK(SELKIES_CLIP_MAX_PNG == 16u * 1024u * 1024u, "clipboard PNG cap must be 16 MiB");
+    CHECK(SQFF_MAX_FRAME_DIMENSION == 8192u && SQFF_MAX_FRAME_PAYLOAD == 64u * 1024u * 1024u,
+          "video caps must be 8192 px and 64 MiB");
+    CHECK(SQFF_MAX_AUDIO_PAYLOAD == 1024u * 1024u, "audio cap must be 1 MiB");
+    CHECK(SQFF_SEND_TIMEOUT_MS == 2000, "non-audio send budget must be 2000 ms");
+    sqff_hdr_t h = sqff_hdr_make(SQFF_MSG_FRAME_RAW_BGRA, 0, 1);
+    h.width = h.height = 4096;
+    h.stride = h.width * 4;
+    h.payload_len = SQFF_MAX_FRAME_PAYLOAD;
+    CHECK(sqff_frame_payload_valid(&h), "64 MiB raw frame at valid dimensions must pass");
+    h.width = 8193;
+    h.stride = h.width * 4;
+    CHECK(!sqff_frame_payload_valid(&h), "8193 px frame dimension accepted");
+    h = sqff_hdr_make(SQFF_MSG_FRAME_LZ4_TILES, 0, 2);
+    h.width = h.height = 1024;
+    h.stride = h.width * 4;
+    h.payload_len = SQFF_MAX_FRAME_PAYLOAD + 1u;
+    CHECK(!sqff_frame_payload_valid(&h), "video payload above 64 MiB accepted");
+    sqff_tile_encoder_t encoder;
+    CHECK(sqff_tile_encoder_init(&encoder) == 0, "frame guard encoder init");
+    CHECK(sqff_diff_encode_tiles(&encoder, (const uint8_t *)1, NULL, 8193, 1, 8193 * 4, 0, 1, 1, &h) == -1,
+          "encoder rejects oversized dimensions before reading pixels");
+    CHECK(sqff_diff_encode_tiles(&encoder, (const uint8_t *)1, NULL, 8192, 2049, 8192 * 4, 0, 1, 1, &h) == -1,
+          "encoder rejects raw frames above 64 MiB before allocation");
+    sqff_tile_encoder_free(&encoder);
+}
+
 static void test_tiles(void) {
-    printf("[3] 64x64 dirty-tile differencer\n");
+    printf("[4] 64x64 dirty-tile differencer\n");
     const uint32_t W = 200, H = 130, S = W * 4 + 64;  // padded source stride, partial edge tiles
     uint8_t *a = calloc((size_t)S * H, 1), *b = calloc((size_t)S * H, 1);
     uint8_t *recon = calloc((size_t)W * 4 * H, 1);
@@ -794,15 +1071,24 @@ static void test_tiles(void) {
 }
 
 static void test_sqsh(void) {
-    printf("[4] SQSH ivshmem double buffer\n");
+    printf("[5] SQSH ivshmem double buffer\n");
     char path[] = "/tmp/selkies-sqsh-selftest-XXXXXX";
     int tfd = mkstemp(path);
     CHECK(tfd >= 0, "mkstemp");
     if (tfd < 0) return;
     close(tfd);
     const uint32_t W = 96, H = 70;
+    char missing[] = "/tmp/selkies-sqsh-missing-XXXXXX";
+    int missing_fd = mkstemp(missing);
+    CHECK(missing_fd >= 0, "create nonexistent-path fixture");
+    if (missing_fd >= 0) close(missing_fd);
+    unlink(missing);
+    errno = 0;
+    sqsh_t absent;
+    CHECK(sqsh_open(&absent, missing, W, H, 1) == -1 && errno == ENOENT && access(missing, F_OK) != 0,
+          "production sqsh_open fails without creating a missing region");
     sqsh_t s;
-    CHECK(sqsh_open(&s, path, W, H, 1) == 0, "sqsh_open");
+    CHECK(sqsh_open_create(&s, path, W, H, 1) == 0, "sqsh_open_create self-test fixture");
     // Independent "reader" mapping, like the host side of ivshmem.
     int rfd = open(path, O_RDONLY);
     size_t region = sqsh_region_size_for(W, H);
@@ -900,7 +1186,7 @@ static NSData *make_png(void) {
 }
 
 static void test_tcp(void) {
-    printf("[5] Loopback TCP SQFF exchange\n");
+    printf("[6] Loopback TCP SQFF exchange\n");
     sqff_ignore_sigpipe();
     const uint32_t W = 256, H = 192;
     uint8_t *frame = malloc((size_t)W * 4 * H);
@@ -1033,7 +1319,7 @@ static int audio_chunk_sink(void *ctx, sqff_hdr_t *hdr, const void *payload) {
 }
 
 static void test_audio_bridge(void) {
-    printf("[6] Loopback TCP audio + exact 960-byte chunks\n");
+    printf("[7] Loopback TCP audio + exact 960-byte chunks\n");
     float planar_l[4] = {0.0f, 0.5f, -1.0f, 2.0f}, planar_r[4] = {-0.5f, 1.0f, -2.0f, 0.25f};
     int16_t out[8];
     selkies_f32_to_s16_stereo(planar_l, planar_r, 1, 4, out);
@@ -1081,6 +1367,56 @@ static void test_audio_bridge(void) {
     CHECK(speaker_flush(chunks, &have, &seq, sink) == 0 && sent.count == 3 && have == 0 && seq == 3 &&
               memcmp(sent.payload[2], stream + 1920, 960) == 0,
           "retained remainder joins the next read into exactly 960 bytes");
+
+    int sv[2] = {-1, -1};
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "audio backpressure socketpair");
+    if (sv[0] >= 0) {
+        sqff_set_nonblocking(sv[0], 1);
+        sqff_set_nonblocking(sv[1], 1);
+        uint8_t padding[16384] = {0};
+        for (;;) {
+            ssize_t n = write(sv[0], padding, sizeof padding);
+            if (n > 0 || (n < 0 && errno == EINTR)) continue;
+            break;
+        }
+        CHECK(errno == EAGAIN || errno == EWOULDBLOCK, "fill audio socket to deterministic backpressure");
+        pthread_mutex_lock(&g_link.lock);
+        g_link.fd = sv[0];
+        pthread_mutex_unlock(&g_link.lock);
+        uint64_t before = atomic_load(&g_link.audio_dropped);
+        sqff_hdr_t audio = sqff_hdr_make(SQFF_MSG_AUDIO_OUT_PCM48K, 0, 10);
+        audio.payload_len = SELKIES_AUDIO_CHUNK_BYTES;
+        CHECK(link_sink(&g_link, &audio, stream) == 0 && atomic_load(&g_link.audio_dropped) == before + 1,
+              "pre-header audio timeout drops one chunk without failing the sink");
+        int socket_error = 0;
+        socklen_t error_len = sizeof socket_error;
+        CHECK(getsockopt(sv[0], SOL_SOCKET, SO_ERROR, &socket_error, &error_len) == 0 && socket_error == 0,
+              "audio backpressure does not shutdown the SQFF socket");
+        for (;;) {
+            ssize_t n = read(sv[1], padding, sizeof padding);
+            if (n > 0 || (n < 0 && errno == EINTR)) continue;
+            break;
+        }
+        sqff_hdr_t heartbeat = sqff_hdr_make(SQFF_MSG_HEARTBEAT, 0, 11);
+        CHECK(sqff_send_msg(sv[0], &heartbeat, NULL) == 0,
+              "SQFF socket sends the next message after an audio-only drop");
+        for (;;) {
+            ssize_t n = write(sv[0], padding, sizeof padding);
+            if (n > 0 || (n < 0 && errno == EINTR)) continue;
+            break;
+        }
+        sqff_set_nonblocking(sv[0], 0);
+        int64_t started = mono_ms();
+        int timeout_rc = sqff_send_audio_msg_timeout(sv[0], &audio, stream, 25);
+        int flags = fcntl(sv[0], F_GETFL, 0);
+        CHECK(timeout_rc == 1 && mono_ms() - started < 500 && flags >= 0 && !(flags & O_NONBLOCK),
+              "bounded audio timeout works on blocking sockets and restores flags");
+        pthread_mutex_lock(&g_link.lock);
+        g_link.fd = -1;
+        pthread_mutex_unlock(&g_link.lock);
+        close(sv[0]);
+        close(sv[1]);
+    }
 }
 
 static int g_clip_sent;
@@ -1094,7 +1430,7 @@ static int clip_sink(void *ctx, sqff_hdr_t *hdr, const void *payload) {
 }
 
 static void test_clipboard(void) {
-    printf("[7] NSPasteboard bridge echo suppression (private pasteboard)\n");
+    printf("[8] NSPasteboard bridge echo suppression (private pasteboard)\n");
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
         if (!pb) {
@@ -1127,45 +1463,123 @@ static void test_clipboard(void) {
         CHECK([clip poll] == 1, "text after PNG not sent");
         uint8_t junk[4] = {1, 2, 3, 4};
         CHECK(![clip applyRemotePNG:junk length:4], "non-PNG payload accepted");
+        CHECK(![clip applyRemotePNG:junk length:SELKIES_CLIP_MAX_PNG + 1u], "PNG above 16 MiB accepted");
         [pb releaseGlobally];
     }
 }
 
-static void test_options(void) {
-    printf("[8] --no-video and loopback audio options\n");
-    agent_opts_t o;
-    char *defaults[] = {"agent", "--no-video"};
+static const char *const option_env[] = {"SELKIES_HOST",     "SELKIES_PORT",    "SELKIES_FPS",
+                                         "SELKIES_WIDTH",    "SELKIES_HEIGHT",  "SELKIES_NO_VIDEO",
+                                         "SELKIES_SPK_PORT", "SELKIES_MIC_PORT", "SELKIES_LOG_FILE"};
+
+static void reset_getopt(void) {
     opterr = 0;
     optind = 1;
     optreset = 1;
+}
+
+static void test_options(void) {
+    printf("[9] CLI, environment defaults, and loopback audio options\n");
+    char *saved[sizeof option_env / sizeof option_env[0]] = {0};
+    for (size_t i = 0; i < sizeof option_env / sizeof option_env[0]; i++) {
+        const char *value = getenv(option_env[i]);
+        if (value) saved[i] = strdup(value);
+        unsetenv(option_env[i]);
+    }
+    agent_opts_t o;
+    char *defaults[] = {"agent", "--no-video"};
+    reset_getopt();
     CHECK(parse_opts(2, defaults, &o) == 0 && o.no_video && !o.no_audio && !o.spk_sock && !o.mic_sock &&
               o.spk_port == SELKIES_DEFAULT_SPK_PORT && o.mic_port == SELKIES_DEFAULT_MIC_PORT,
           "--no-video uses loopback TCP audio defaults");
 
     char *custom[] = {"agent", "--no-video", "--spk-port", "49011", "--mic-port", "49012"};
-    optind = 1;
-    optreset = 1;
+    reset_getopt();
     CHECK(parse_opts(6, custom, &o) == 0 && o.no_video && o.spk_port_set && o.spk_port == 49011 &&
               o.mic_port == 49012,
           "--spk-port and --mic-port overrides");
 
     char *invalid[] = {"agent", "--spk-port", "0"};
-    optind = 1;
-    optreset = 1;
+    reset_getopt();
     CHECK(parse_opts(3, invalid, &o) != 0, "port zero must be rejected");
+
+    char *version[] = {"agent", "--version", "--strict-video", "--log-file", "/tmp/selkies-option-test.log"};
+    reset_getopt();
+    CHECK(parse_opts(5, version, &o) == 0 && o.show_version && o.strict_video &&
+              !strcmp(o.log_file, "/tmp/selkies-option-test.log") && !strcmp(SELKIES_AGENT_VERSION, "1.1.0"),
+          "--version, --strict-video, and --log-file parsing");
+
+    setenv("SELKIES_HOST", "sidecar.example", 1);
+    setenv("SELKIES_PORT", "47300", 1);
+    setenv("SELKIES_FPS", "75", 1);
+    setenv("SELKIES_WIDTH", "1600", 1);
+    setenv("SELKIES_HEIGHT", "900", 1);
+    setenv("SELKIES_NO_VIDEO", "YES", 1);
+    setenv("SELKIES_SPK_PORT", "47301", 1);
+    setenv("SELKIES_MIC_PORT", "47302", 1);
+    setenv("SELKIES_LOG_FILE", "/tmp/selkies-env-test.log", 1);
+    char *empty[] = {"agent"};
+    reset_getopt();
+    CHECK(parse_opts(1, empty, &o) == 0 && !strcmp(o.host, "sidecar.example") && o.port == 47300 && o.fps == 75 &&
+              o.width == 1600 && o.height == 900 && o.no_video && o.spk_port == 47301 && o.mic_port == 47302 &&
+              o.spk_port_set && !strcmp(o.log_file, "/tmp/selkies-env-test.log"),
+          "all SELKIES_* environment defaults are applied");
+    char *override[] = {"agent", "--host", "cli.example", "--port", "47400"};
+    reset_getopt();
+    CHECK(parse_opts(5, override, &o) == 0 && !strcmp(o.host, "cli.example") && o.port == 47400,
+          "CLI host and port override environment defaults");
+    setenv("SELKIES_PORT", "0", 1);
+    reset_getopt();
+    CHECK(parse_opts(1, empty, &o) != 0, "invalid environment port is rejected");
+
+    for (size_t i = 0; i < sizeof option_env / sizeof option_env[0]; i++) {
+        if (saved[i]) {
+            setenv(option_env[i], saved[i], 1);
+            free(saved[i]);
+        } else {
+            unsetenv(option_env[i]);
+        }
+    }
+}
+
+static void test_log_rotation(void) {
+    printf("[10] Size-based diagnostic log rotation\n");
+    char directory[] = "/tmp/selkies-log-test-XXXXXX";
+    CHECK(mkdtemp(directory) != NULL, "create log rotation fixture");
+    char path[256], backup[256], extra[256];
+    snprintf(path, sizeof path, "%s/agent.log", directory);
+    snprintf(backup, sizeof backup, "%s.1", path);
+    snprintf(extra, sizeof extra, "%s.2", path);
+    CHECK(selkies_log_open(path) == 0, "open diagnostic log");
+    char line[1024];
+    memset(line, 'x', sizeof line - 1);
+    line[sizeof line - 1] = 0;
+    for (int i = 0; i < 5200; i++) selkies_log("%s\n", line);
+    selkies_log_close();
+    struct stat current_st, backup_st;
+    CHECK(stat(path, &current_st) == 0 && stat(backup, &backup_st) == 0 && current_st.st_size > 0 &&
+              backup_st.st_size > 0 && current_st.st_size <= SELKIES_LOG_MAX_BYTES &&
+              backup_st.st_size <= SELKIES_LOG_MAX_BYTES,
+          "5 MiB limit retains one current and one rotated log");
+    CHECK(access(extra, F_OK) != 0, "rotation never creates a third log file");
+    unlink(path);
+    unlink(backup);
+    rmdir(directory);
 }
 
 static int run_self_test(void) {
     int64_t t0 = mono_ms();
     test_lz4();
     test_header();
+    test_protocol_caps();
     test_tiles();
     test_sqsh();
     test_tcp();
     test_audio_bridge();
     test_clipboard();
     test_options();
-    printf("[9] Runtime macOS API probe\n");
+    test_log_rotation();
+    printf("[11] Runtime macOS API probe\n");
     int probe_rc = run_probe(0);
     CHECK(probe_rc == 0, "runtime API probe failed");
     printf("self-test: %d passed, %d failed (%lld ms)\n", g_pass, g_fail, (long long)(mono_ms() - t0));
@@ -1187,8 +1601,17 @@ int main(int argc, char **argv) {
             return 2;
         }
         setvbuf(stdout, NULL, _IOLBF, 0);
+        if (o.show_version) {
+            printf("selkies-mac-agent %s\n", SELKIES_AGENT_VERSION);
+            return 0;
+        }
         if (o.self_test) return run_self_test();
         if (o.probe) return run_probe(1);
+        if (o.check) return run_check(&o);
+        if (o.log_file && selkies_log_open(o.log_file) != 0) {
+            fprintf(stderr, "selkies-mac-agent: cannot open log file %s: %s\n", o.log_file, strerror(errno));
+            return 2;
+        }
         if (!o.host) {
             fprintf(stderr, "selkies-mac-agent: --host is required (see --help)\n");
             return 2;

@@ -45,9 +45,10 @@ TCP stream.
    heartbeats until the recovery keyframe re-arms SQSH or is sent over TCP.
 6. **Reading from the sidecar.** A background reader thread on the same TCP connection handles:
    - **`ResizeCmd` (7):** switches the captured display to `width x height` using
-     `ChangeDisplaySettingsExW(CDS_UPDATEREGISTRY)`. It prefers the `--fps` refresh rate, then 120 Hz,
-     then the highest rate available. The mode change raises `ACCESS_LOST`, and capture re-syncs
-     automatically with a keyframe.
+     `ChangeDisplaySettingsExW(CDS_UPDATEREGISTRY)`. Requests must be between 64 and 8192 pixels in
+     each dimension; oversized or undersized requests are rejected before any display-mode call. It
+     prefers the `--fps` refresh rate, then 120 Hz, then the highest rate available. The mode change
+     raises `ACCESS_LOST`, and capture re-syncs automatically with a keyframe.
    - **`Heartbeat` (8):** echoed back while capture is active. The daemon also sends its own heartbeat
      after 1 s with no traffic. During `ACCESS_LOST` recovery only the explicit `0x80` release is sent.
 7. **Reconnecting.** If the sidecar goes away, the daemon reconnects every 500 ms. The TCP connection
@@ -86,10 +87,46 @@ build.bat --test     :: builds, then runs SelkiesWinCapture.exe --self-test
 `build.bat` runs exactly:
 
 ```bat
-C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /target:exe /optimize+ /unsafe+ /platform:x64 /out:SelkiesWinCapture.exe SelkiesWinCapture.cs
+C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /langversion:5 /target:exe /optimize+ /unsafe+ /platform:x64 /warnaserror+ /out:SelkiesWinCapture.exe SelkiesWinCapture.cs
 ```
 
-This compiler supports C# 5 only, so the source deliberately avoids all C# 6+ syntax.
+This compiler supports C# 5 only, so the source deliberately avoids all C# 6+ syntax. Warnings are
+promoted to errors in both `build.bat` and the installer.
+
+## Automated installation and removal
+
+Run PowerShell as Administrator. The installer uses a prebuilt `SelkiesWinCapture.exe` beside the
+script when available; otherwise it compiles `SelkiesWinCapture.cs` with the in-box compiler. It runs
+`--check`, creates or replaces an interactive logon task for the installing user, and starts it unless
+`-SkipStart` is supplied. The task runs hidden at highest privilege and restarts after failures.
+
+Install standalone SQSH capture through ivshmem (no pixel-bearing TCP connection):
+
+```powershell
+.\install.ps1 -Mode ivshmem
+```
+
+Install TCP capture with an explicit sidecar address:
+
+```powershell
+.\install.ps1 -Mode tcp -SidecarHost sidecar.example.invalid -Port 19120 -Fps 120
+```
+
+The defaults are `-InstallDir "$env:ProgramFiles\SelkiesWinCapture"`, `-Output auto`, `-TaskName
+SelkiesWinCapture`, and `-LogFile "$env:ProgramData\SelkiesWinCapture\capture.log"`. `-SidecarHost`
+is required in TCP mode and optional in ivshmem mode, where it enables only the control connection.
+Use `-SkipStart` to register without starting.
+
+The uninstaller is also idempotent. It stops the capture process, removes the task and installation
+directory, and succeeds if they are already absent:
+
+```powershell
+.\uninstall.ps1
+.\uninstall.ps1 -PurgeLogs
+```
+
+`-PurgeLogs` additionally removes `$env:ProgramData\SelkiesWinCapture`. Custom installations can pass
+the same `-InstallDir` and `-TaskName` values to the uninstaller.
 
 ## Usage
 
@@ -104,8 +141,12 @@ SelkiesWinCapture.exe [options]
   --lz4 | --raw            dirty-rect LZ4 tiles or raw BGRA    (default --lz4)
   --ivshmem                publish zero-copy SQSH frames through ivshmem
   --shm-file <path>        use a pre-sized memory-mapped file with --ivshmem
+  --log-file <path>        also log to a file, rotated at 5 MiB with 2 backups
   --stats-interval <sec>   stats period, 0 disables            (default 5)
+  --check                  run non-destructive preflight diagnostics and exit
   --self-test              run built-in tests and exit 0 on pass
+  --version                print version information and exit
+  --help                   show option help
 ```
 
 With `--ivshmem`, omit `--host` for pure standalone operation: no TCP socket is created. If `--host`
@@ -113,6 +154,26 @@ is explicitly supplied, the daemon maintains a control-only SQFF connection for 
 `Heartbeat`; pixels still go only through shared memory. `--lz4` and `--raw` select the TCP pixel
 encoding and do not change SQSH pixels. `--shm-file` replaces the device mapping with an existing,
 pre-sized local file for testing; it does not create or resize the file.
+
+`--version` prints the capture version and supported protocol versions, then exits successfully.
+
+`--check` performs non-destructive preflight diagnostics and exits `0` when all critical checks pass,
+or `1` otherwise. It reports the Windows version and architecture, the interactive session ID, all
+DXGI adapters and outputs with resolution/refresh/VDD status, and the output selected by `--output
+auto`. Session 0 produces a warning because Desktop Duplication requires an interactive session. The
+ivshmem check queries the Red Hat device interface and reports its BAR size in MiB; this is
+informational normally and critical when `--ivshmem` is supplied. TCP mode, or an explicit `--host`,
+also enables a 1500 ms reachability probe that connects and closes without sending data:
+
+```bat
+SelkiesWinCapture.exe --check --ivshmem
+SelkiesWinCapture.exe --check --host sidecar.example.invalid --port 19120
+```
+
+`--log-file <path>` adds thread-safe file logging while retaining console output. Parent directories
+are created automatically. Lines have full `[YYYY-MM-DD HH:MM:SS.fff]` timestamps. At 5 MiB the active
+file is rotated to `<path>.1`, an older `.1` becomes `<path>.2`, and the previous `.2` is deleted.
+The active file plus two backups are retained. `--help` lists all options.
 
 `--self-test` checks the following and exits `0` only if every check passes:
 - the exact SQFF header bytes and the heartbeat explicit-release flag `0x80`;
@@ -125,7 +186,12 @@ pre-sized local file for testing; it does not create or resize the file.
 - full SQFF frame messages, parsed back exactly as the sidecar would parse them;
 - the exact 64-byte SQSH header, x64 `IVSHMEM_MMAP` layout and IOCTL values, page-aligned slot math for
   1920x1080 and 1280x720, synthetic keyframe/dirty-rect/geometry-flip publishes with pixel checks,
-  and `ACCESS_LOST` invalidation/re-arm with monotonic sequence checks.
+  and `ACCESS_LOST` invalidation/re-arm with monotonic sequence checks;
+- `ResizeCmd` bounds, including acceptance of 1920x1080 and 8192x8192 and rejection of oversized or
+  zero-sized requests;
+- parsing for `--version`, `--check`, `--log-file`, `--ivshmem`, `--shm-file`, `--host`, and `--port`;
+- deterministic log rotation with a 256-byte test limit and two backups, including size bounds and
+  temporary-file cleanup.
 
 On Windows it also lists the DXGI outputs and tries one live duplication; a failed duplication only
 produces a warning and does not fail the test.
@@ -215,15 +281,9 @@ are written, a memory barrier and an atomic exchange publish the incremented `se
    `host:port` the guest can reach (port `19120` by default), and make sure the guest network path to
    that port is open: a forwarded port, a bridge, or a QEMU `guestfwd` rule.
 3. **Run the daemon in the interactive user session.** Desktop Duplication does not work from a
-   service or from session 0. The simplest setup is a logon task:
-
-   ```bat
-   schtasks /Create /TN SelkiesWinCapture /SC ONLOGON /RL HIGHEST ^
-     /TR "\"C:\SelkiesWinCapture\SelkiesWinCapture.exe\" --host <sidecar-host> --port 19120"
-   ```
-
-   Replace `<sidecar-host>` with the address at which the guest reaches the selkies-qemu sidecar. The
-   connection is outbound only, so no inbound firewall rule is needed in the guest.
+   service or from session 0. Use `install.ps1` from an elevated PowerShell prompt to create the
+   interactive logon task; pass `-Mode tcp -SidecarHost <sidecar-host>` for TCP capture. The connection
+   is outbound only, so no inbound firewall rule is needed in the guest.
 4. Check the log:
    - On startup it should print `duplicating \\.\DISPLAYn (...@120Hz, VDD)`.
    - Every 5 s it prints a stats line.

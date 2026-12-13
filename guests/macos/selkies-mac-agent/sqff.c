@@ -72,6 +72,15 @@ sqff_hdr_t sqff_hdr_make(uint8_t msg_type, uint8_t console_idx, uint32_t seq) {
     return h;
 }
 
+int sqff_frame_payload_valid(const sqff_hdr_t *h) {
+    if (!h || (h->msg_type != SQFF_MSG_FRAME_RAW_BGRA && h->msg_type != SQFF_MSG_FRAME_LZ4_TILES) ||
+        !h->width || !h->height || h->width > SQFF_MAX_FRAME_DIMENSION || h->height > SQFF_MAX_FRAME_DIMENSION ||
+        h->payload_len > SQFF_MAX_FRAME_PAYLOAD || h->stride < (uint64_t)h->width * 4u)
+        return 0;
+    if (h->msg_type == SQFF_MSG_FRAME_RAW_BGRA && (uint64_t)h->stride * h->height != h->payload_len) return 0;
+    return 1;
+}
+
 // ===========================================================================
 // Buffer
 // ===========================================================================
@@ -314,10 +323,12 @@ int sqff_diff_encode_tiles(sqff_tile_encoder_t *e, const uint8_t *cur, const uin
                            uint32_t width, uint32_t height, uint32_t src_stride,
                            uint8_t console_idx, uint32_t seq, int force_keyframe,
                            sqff_hdr_t *hdr) {
-    if (!e || !cur || !hdr || width == 0 || height == 0 || src_stride < width * 4) return -1;
+    if (!e || !cur || !hdr || width == 0 || height == 0 || width > SQFF_MAX_FRAME_DIMENSION ||
+        height > SQFF_MAX_FRAME_DIMENSION || src_stride < width * 4)
+        return -1;
     const size_t row = (size_t)width * 4;
     const size_t raw_size = row * height;
-    if (raw_size > 0xFFFFFFFFu) return -1;
+    if (raw_size > SQFF_MAX_FRAME_PAYLOAD) return -1;
     const int key = force_keyframe || prev == NULL;
     const size_t tile_bound = sqff_lz4_compress_bound(TILE_BYTES);
 
@@ -475,11 +486,12 @@ int sqsh_init(sqsh_t *s, void *base, size_t size, uint32_t max_w, uint32_t max_h
     return 0;
 }
 
-int sqsh_open(sqsh_t *s, const char *path, uint32_t max_w, uint32_t max_h, uint32_t console_idx) {
+static int sqsh_open_impl(sqsh_t *s, const char *path, uint32_t max_w, uint32_t max_h, uint32_t console_idx,
+                          int create) {
     memset(s, 0, sizeof *s);
     s->fd = -1;
     size_t need = sqsh_region_size_for(max_w, max_h);
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = open(path, O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0), 0600);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0) {
@@ -505,6 +517,14 @@ int sqsh_open(sqsh_t *s, const char *path, uint32_t max_w, uint32_t max_h, uint3
     return 0;
 }
 
+int sqsh_open(sqsh_t *s, const char *path, uint32_t max_w, uint32_t max_h, uint32_t console_idx) {
+    return sqsh_open_impl(s, path, max_w, max_h, console_idx, 0);
+}
+
+int sqsh_open_create(sqsh_t *s, const char *path, uint32_t max_w, uint32_t max_h, uint32_t console_idx) {
+    return sqsh_open_impl(s, path, max_w, max_h, console_idx, 1);
+}
+
 void sqsh_close(sqsh_t *s) {
     if (s->mapped && s->base) munmap(s->base, s->size);
     if (s->fd >= 0) close(s->fd);
@@ -515,9 +535,11 @@ void sqsh_close(sqsh_t *s) {
 int64_t sqsh_publish(sqsh_t *s, const uint8_t *frame, uint32_t width, uint32_t height, uint32_t src_stride,
                      uint32_t flags) {
     (void)flags;
-    if (!s || !s->base || !frame || width == 0 || height == 0 || src_stride < width * 4) return -1;
+    if (!s || !s->base || !frame || width == 0 || height == 0 || width > SQFF_MAX_FRAME_DIMENSION ||
+        height > SQFF_MAX_FRAME_DIMENSION || src_stride < width * 4)
+        return -1;
     const uint32_t stride = width * 4;
-    if ((uint64_t)stride * height > s->slot_size) return -1;
+    if ((uint64_t)stride * height > SQFF_MAX_FRAME_PAYLOAD || (uint64_t)stride * height > s->slot_size) return -1;
     uint8_t *h = s->base;
     uint32_t active = __atomic_load_n(sqsh_u32(h, 12), __ATOMIC_ACQUIRE) & 1u;
     uint32_t slot = 1u - active;
@@ -644,25 +666,31 @@ static int wait_fd(int fd, short ev, int64_t deadline) {
         int t = -1;
         if (deadline >= 0) {
             int64_t left = deadline - now_ms();
-            if (left <= 0) return -1;
+            if (left <= 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
             t = (int)left;
         }
         struct pollfd pfd = {.fd = fd, .events = ev};
         int rc = poll(&pfd, 1, t);
         if (rc > 0) return 0;
-        if (rc == 0) return -1;
+        if (rc == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
         if (errno != EINTR) return -1;
     }
 }
 
-int sqff_write_all(int fd, const void *buf, size_t len, int timeout_ms) {
+static int write_all_deadline(int fd, const void *buf, size_t len, int64_t deadline, size_t *written) {
     const uint8_t *p = (const uint8_t *)buf;
-    int64_t deadline = timeout_ms < 0 ? -1 : now_ms() + timeout_ms;
     while (len) {
         ssize_t n = write(fd, p, len);
         if (n > 0) {
             p += n;
             len -= (size_t)n;
+            if (written) *written += (size_t)n;
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
@@ -670,9 +698,14 @@ int sqff_write_all(int fd, const void *buf, size_t len, int timeout_ms) {
             if (wait_fd(fd, POLLOUT, deadline) != 0) return -1;
             continue;
         }
+        if (n == 0) errno = EIO;
         return -1;
     }
     return 0;
+}
+
+int sqff_write_all(int fd, const void *buf, size_t len, int timeout_ms) {
+    return write_all_deadline(fd, buf, len, timeout_ms < 0 ? -1 : now_ms() + timeout_ms, NULL);
 }
 
 int sqff_read_all(int fd, void *buf, size_t len, int timeout_ms) {
@@ -696,37 +729,76 @@ int sqff_read_all(int fd, void *buf, size_t len, int timeout_ms) {
     return 1;
 }
 
-int sqff_send_msg(int fd, const sqff_hdr_t *hdr, const void *payload) {
-    return sqff_send_msg_timeout(fd, hdr, payload, 30000);
-}
-
-int sqff_send_msg_timeout(int fd, const sqff_hdr_t *hdr, const void *payload, int timeout_ms) {
+static int send_msg_nonblocking(int fd, const sqff_hdr_t *hdr, const void *payload, int timeout_ms, int audio) {
     uint8_t h[SQFF_HDR_LEN];
     sqff_hdr_pack(hdr, h);
-    if (hdr->payload_len && !payload) return -1;
+    if (hdr->payload_len && !payload) {
+        errno = EINVAL;
+        return -1;
+    }
+    const int64_t deadline = timeout_ms < 0 ? -1 : now_ms() + timeout_ms;
     struct iovec iov[2] = {{.iov_base = h, .iov_len = SQFF_HDR_LEN},
                            {.iov_base = (void *)(uintptr_t)payload, .iov_len = hdr->payload_len}};
     int cnt = hdr->payload_len ? 2 : 1;
     size_t total = SQFF_HDR_LEN + (size_t)hdr->payload_len;
+    size_t done = 0;
     ssize_t n;
     do {
         n = writev(fd, iov, cnt);
     } while (n < 0 && errno == EINTR);
-    if (n < 0) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
-        n = 0;
-    }
-    if ((size_t)n == total) return 0;
-    // Finish a partial vectored write.
-    size_t done = (size_t)n;
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) goto fail;
+    if (n > 0) done = (size_t)n;
+    if (done == total) return 0;
     if (done < SQFF_HDR_LEN) {
-        if (sqff_write_all(fd, h + done, SQFF_HDR_LEN - done, timeout_ms) != 0) return -1;
-        done = SQFF_HDR_LEN;
+        size_t wrote = 0;
+        int rc = write_all_deadline(fd, h + done, SQFF_HDR_LEN - done, deadline, &wrote);
+        done += wrote;
+        if (rc != 0) goto fail;
     }
     size_t pd = done - SQFF_HDR_LEN;
-    if (pd < hdr->payload_len)
-        return sqff_write_all(fd, (const uint8_t *)payload + pd, hdr->payload_len - pd, timeout_ms);
+    if (pd < hdr->payload_len) {
+        size_t wrote = 0;
+        int rc = write_all_deadline(fd, (const uint8_t *)payload + pd, hdr->payload_len - pd, deadline, &wrote);
+        done += wrote;
+        if (rc != 0) goto fail;
+    }
     return 0;
+
+fail:
+    if (audio && done == 0 && (errno == ETIMEDOUT || errno == EAGAIN || errno == EWOULDBLOCK)) return 1;
+    return -1;
+}
+
+static int send_msg_ex(int fd, const sqff_hdr_t *hdr, const void *payload, int timeout_ms, int audio) {
+    if (!hdr) {
+        errno = EINVAL;
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    int restore = (flags & O_NONBLOCK) == 0;
+    if (restore && fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return -1;
+    int rc = send_msg_nonblocking(fd, hdr, payload, timeout_ms, audio);
+    int saved_errno = errno;
+    if (restore) fcntl(fd, F_SETFL, flags);
+    errno = saved_errno;
+    return rc;
+}
+
+int sqff_send_msg(int fd, const sqff_hdr_t *hdr, const void *payload) {
+    return sqff_send_msg_timeout(fd, hdr, payload, SQFF_SEND_TIMEOUT_MS);
+}
+
+int sqff_send_msg_timeout(int fd, const sqff_hdr_t *hdr, const void *payload, int timeout_ms) {
+    return send_msg_ex(fd, hdr, payload, timeout_ms, 0) == 0 ? 0 : -1;
+}
+
+int sqff_send_audio_msg_timeout(int fd, const sqff_hdr_t *hdr, const void *payload, int timeout_ms) {
+    if (!hdr || hdr->msg_type != SQFF_MSG_AUDIO_OUT_PCM48K) {
+        errno = EINVAL;
+        return -1;
+    }
+    return send_msg_ex(fd, hdr, payload, timeout_ms, 1);
 }
 
 int sqff_recv_msg(int fd, sqff_hdr_t *hdr, sqff_buf_t *payload, uint32_t max_payload, int timeout_ms) {
