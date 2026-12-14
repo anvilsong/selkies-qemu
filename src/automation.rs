@@ -2409,9 +2409,14 @@ mod tests {
         let png = encode_png(4, 4, &bgra, Some((1, 0, 3, 4)), 2).unwrap();
         let (width, height, rgb) = decode_test_png(&png);
         assert_eq!((width, height), (2, 2));
-        let reds: Vec<u8> = rgb.chunks_exact(3).map(|p| p[0]).collect();
+        let reds: Vec<u8> = rgb.as_chunks::<3>().0.iter().map(|p| p[0]).collect();
         assert_eq!(reds, [1, 3, 9, 11]);
-        assert!(rgb.chunks_exact(3).all(|p| p[1] == 100 && p[2] == 200));
+        assert!(
+            rgb.as_chunks::<3>()
+                .0
+                .iter()
+                .all(|p| p[1] == 100 && p[2] == 200)
+        );
 
         let png = encode_png(4, 4, &bgra, None, 4).unwrap();
         let (width, height, rgb) = decode_test_png(&png);
