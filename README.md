@@ -1,7 +1,7 @@
 # selkies-qemu
 
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.0.0-2EA043)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.0](https://img.shields.io/badge/Selkies-2.3.0-6E56CF)](https://github.com/selkies-project/selkies)
@@ -71,10 +71,10 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
 
 ## Quick Start
 
-Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.0.0` release notes:
+Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.1.0` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.0.0   # or :latest
+docker pull ghcr.io/anvilsong/selkies-qemu:1.1.0   # or :latest
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
@@ -270,7 +270,10 @@ Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comp
 
 - **FastFrame 120 Hz Capture ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)):** Direct guest-agent capture (`SQFF` v1 over TCP and zero-copy `SQSH` v1 over `ivshmem-plain`) with automatic QEMU `-display dbus` fallback for BIOS, boot, login, and UAC screens.
   - **Guest agents (WIP on [`wip/guest-agents`](https://github.com/anvilsong/selkies-qemu/tree/wip/guest-agents/guests)):** Optional Windows 10/11 DXGI VDD capture agent (`guests/windows/selkies-win-capture/`) and macOS 14/15 `CGVirtualDisplay` + ScreenCaptureKit + pure-C CoreAudio `AudioServerPlugIn` (`guests/macos/`) are being developed on the `wip/guest-agents` branch until finalized; `main` stays strictly host-side pure Rust.
-- **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust (zero `unsafe`) SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) presenting **3/3 zero-driver devices verified on macOS with SIP enabled** — a Sony DualShock 4 v2 gamepad (`054C:09CC`) with `0x05` rumble JSON output, a 7-byte HID relative mouse (`EV_REL`), and a UVC 1.0/1.1/1.5 MJPEG webcam (`640x480` / `1280x720` @ 30 fps, decoded natively by macOS `AVFoundation`) — directly onto QEMU's `xhci.0` controller across macOS, Windows, and Linux.
+- **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust (zero `unsafe`) SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) attaching directly onto QEMU's `xhci.0` controller across macOS (SIP ON), Windows, and Linux with zero guest drivers or QEMU patches:
+  - **1000 Hz Composite HID (`USBREDIR_INPUT_SOCKET`, `1D6B:0109`):** Single-chardev High-Speed (`1 ms`) Boot Keyboard + Absolute 5-Button Tablet + Relative Mouse with automatic pre-boot QEMU D-Bus fallback.
+  - **Peripherals (`USBREDIR_SOCKET`):** Sony DualShock 4 v2 gamepad (`054C:09CC`) with `0x05` rumble JSON output, 7-byte HID relative mouse (`EV_REL`), and UVC 1.0/1.1/1.5 MJPEG webcam (`640x480` / `1280x720` @ 30 fps, decoded natively by macOS `AVFoundation`).
+- **Zero-Guest-Agent Host Automation & Screenshot API ([`docs/automation-api.md`](docs/automation-api.md)):** Opt-in, fail-closed pure-Rust HTTP/1.1 API (`AUTOMATION_SOCKET` `0600` Unix socket and/or `AUTOMATION_LISTEN` + constant-time Bearer `AUTOMATION_TOKEN`) exposing live PNG screenshots (crop + `scale=1|2|4`), ROI `wait-change`, and `1000 Hz` HID mouse/keyboard/batch control for external OCR/VLM/MCP agents with zero guest software.
 
 ---
 
