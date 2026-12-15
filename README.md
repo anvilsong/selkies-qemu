@@ -241,15 +241,15 @@ Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comp
 - **Sustained 60 Hz Motion, Audio Floor & Sidecar Footprint:** **`58.2 FPS`** single-encode `virtio-vga` D-Bus (**2.3×** Stock QEMU VNC `25.2 FPS`), **`3.1 ms`** PulseAudio sink onset floor (`126 ms` end-to-end `hda-duplex`), and **`30.5–51.6 MiB`** sidecar RAM on macOS Wayland (`0 Xvfb`) / **`56.0–76.6 MiB`** on Windows D-Bus (**2.1×** lower active RAM than RDP `158.4 MiB`).
 - **Full Codec & Streaming Mode Parity:** **48/48** live matrix combinations verified with zero crashes across `H.264`/`H.265`/`VP8`/`VP9`/`AV1`/`JPEG`, `CRF`/`CBR`, true `4:4:4` (`I444`), `10-bit`, `Turbo`, `Paint-Overs`, `Multithreaded CPU` (`2.28×` faster encode), `FPS [8–240]`, Dual-Mode WebRTC, and all 7 Webcam Encoders.
 
-![RSI Wave Progression: Baseline through v1.0.0 Zero-Copy SQSH & Endurance](docs/benchmarks/07_rsi_wave_progression.png)
+![RSI Wave Progression: Baseline through v1.1.0 (1000 Hz HID & Zero-Copy SQSH)](docs/benchmarks/07_rsi_wave_progression.png)
 
-![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.0.0 Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
+![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.1.0 Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
 
-![Endurance Audio Soak (58x Fix), macOS SIP-ON Audio & 120 FPS Roofline](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
+![Endurance Audio Soak (58x Fix), v1.1.0 1000 Hz HID & 120 FPS Roofline](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
 
 ![Stock Linux Selkies vs. selkies-qemu Performance Scorecard](docs/benchmarks/05_stock_linux_vs_selkies_qemu_perf.png)
 
-![Stock Linux Selkies vs. selkies-qemu Feature and Codec Parity Heatmap](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
+![Stock Linux Selkies 2.3.0 vs. selkies-qemu v1.1.0 Feature and Codec Parity Matrix](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
 
 <details>
 <summary>Detailed latency, FPS/TTFF/bandwidth, audio &amp; memory charts</summary>
