@@ -4178,6 +4178,9 @@ mod tests {
             Arc::new(AtomicU32::new(1920)),
             Arc::new(AtomicU32::new(1080)),
         );
+        // Capture `started` before the 4-key chord so scheduling jitter under
+        // heavy parallel test load cannot refill burst credit before checking.
+        let started = Instant::now();
         // W + D press, then W + D release: 4 events fit the burst credit.
         for (code, pressed) in [(17, true), (32, true), (17, false), (32, false)] {
             state
@@ -4190,7 +4193,7 @@ mod tests {
         }
         // The pacer granted all four from burst credit (no sleep was booked):
         // a fifth key at the same instant would be the first one paced.
-        assert!(state.key_pacer.reserve(Instant::now()) > Duration::ZERO);
+        assert!(state.key_pacer.reserve(started) > Duration::ZERO);
         for member in ["Press", "Press", "Release", "Release"] {
             let m = qemu.read_message().await.unwrap();
             assert_eq!(m.iface, DBUS_KEYBOARD_IFACE);

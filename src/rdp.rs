@@ -3,7 +3,7 @@
 //! `/from-stdin` password piping, dynamic resolution, clipboard, PulseAudio
 //! `rdpsnd` audio forwarding, and opt-in Files (`/drive:`), Microphone
 //! (`/microphone:`), Webcam (`/dvc:rdpecam` + `selkies_v4l2_interposer.so`),
-//! Printing (`/printer:Selkies` + bundled CUPS), and Multi-Touch (`+multitouch`).
+//! Printing (`/printer:<RDP_PRINTER_NAME>` + bundled CUPS), and Multi-Touch (`+multitouch`).
 //!
 //! Security & FreeRDP 3.x invariants:
 //! - Passwords are ALWAYS piped over child stdin via `/from-stdin`, NEVER
@@ -12,7 +12,7 @@
 //!   `-printer`, `-drives`, `-home-drive`) are omitted so disabled channels stay
 //!   strictly disabled.
 //! - `+drives` and `+home-drive` are NEVER passed; file redirection uses only
-//!   `/drive:Selkies,<file_transfer_dir>` confined to a validated directory.
+//!   `/drive:<RDP_DRIVE_NAME>,<file_transfer_dir>` confined to a validated directory.
 //! - `+async-update` and `+async-channels` are omitted to avoid FreeRDP 3.x
 //!   update-loop deadlocks.
 
@@ -20,7 +20,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -61,6 +61,175 @@ pub async fn wait_cups_ready(
             return Err("shutdown requested".to_string());
         }
     }
+}
+
+const IPP_OP_CUPS_ADD_MODIFY_PRINTER: u16 = 0x4003;
+const IPP_TAG_OPERATION: u8 = 0x01;
+const IPP_TAG_END: u8 = 0x03;
+const IPP_TAG_PRINTER: u8 = 0x04;
+const IPP_TAG_BOOLEAN: u8 = 0x22;
+const IPP_TAG_ENUM: u8 = 0x23;
+const IPP_TAG_TEXT: u8 = 0x41;
+const IPP_TAG_NAME: u8 = 0x42;
+const IPP_TAG_URI: u8 = 0x45;
+const IPP_TAG_CHARSET: u8 = 0x47;
+const IPP_TAG_LANGUAGE: u8 = 0x48;
+const IPP_PSTATE_IDLE: u32 = 3;
+const DEFAULT_SELKIES_DEVICE_URI: &str = "selkies:/tmp/selkies-print";
+
+fn push_ipp_attr(buf: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
+    buf.push(tag);
+    buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    buf.extend_from_slice(name.as_bytes());
+    buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    buf.extend_from_slice(value);
+}
+
+fn extract_selkies_device_uri(printers_conf: &str) -> Option<String> {
+    for line in printers_conf.lines() {
+        if let Some(rest) = line.trim().strip_prefix("DeviceURI ") {
+            let uri = rest.trim();
+            if !uri.is_empty() {
+                return Some(uri.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn encode_cups_add_modify_printer_ipp(
+    printer_name: &str,
+    device_uri: &str,
+    ppd_bytes: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(256 + ppd_bytes.map_or(0, <[u8]>::len));
+    buf.extend_from_slice(&[0x01, 0x01]); // IPP 1.1
+    buf.extend_from_slice(&IPP_OP_CUPS_ADD_MODIFY_PRINTER.to_be_bytes());
+    buf.extend_from_slice(&1u32.to_be_bytes()); // request-id
+
+    buf.push(IPP_TAG_OPERATION);
+    push_ipp_attr(&mut buf, IPP_TAG_CHARSET, "attributes-charset", b"utf-8");
+    push_ipp_attr(
+        &mut buf,
+        IPP_TAG_LANGUAGE,
+        "attributes-natural-language",
+        b"en",
+    );
+    let printer_uri = format!("ipp://localhost/printers/{printer_name}");
+    push_ipp_attr(&mut buf, IPP_TAG_URI, "printer-uri", printer_uri.as_bytes());
+    push_ipp_attr(&mut buf, IPP_TAG_NAME, "requesting-user-name", b"root");
+
+    buf.push(IPP_TAG_PRINTER);
+    push_ipp_attr(&mut buf, IPP_TAG_URI, "device-uri", device_uri.as_bytes());
+    push_ipp_attr(
+        &mut buf,
+        IPP_TAG_TEXT,
+        "printer-info",
+        printer_name.as_bytes(),
+    );
+    push_ipp_attr(&mut buf, IPP_TAG_BOOLEAN, "printer-is-accepting-jobs", &[1]);
+    push_ipp_attr(
+        &mut buf,
+        IPP_TAG_ENUM,
+        "printer-state",
+        &IPP_PSTATE_IDLE.to_be_bytes(),
+    );
+    push_ipp_attr(&mut buf, IPP_TAG_BOOLEAN, "printer-is-shared", &[0]);
+
+    buf.push(IPP_TAG_END);
+    if let Some(ppd) = ppd_bytes {
+        buf.extend_from_slice(ppd);
+    }
+    buf
+}
+
+/// Idempotently registers `printer_name` in Selkies' live bundled `cupsd` via
+/// IPP 1.1 `CUPS-Add-Modify-Printer` (`POST /admin/` over `cups.sock`), using
+/// the live `DeviceURI` from `printers.conf` and `ppd/Selkies.ppd` if present.
+pub(crate) async fn ensure_cups_printer_alias(
+    cups_sock: &Path,
+    printer_name: &str,
+) -> Result<(), String> {
+    if printer_name.is_empty() || printer_name == "Selkies" {
+        return Ok(());
+    }
+    let cups_dir = cups_sock
+        .parent()
+        .ok_or_else(|| format!("CUPS socket {} has no parent dir", cups_sock.display()))?;
+    let device_uri = std::fs::read_to_string(cups_dir.join("printers.conf"))
+        .ok()
+        .and_then(|conf| extract_selkies_device_uri(&conf))
+        .unwrap_or_else(|| DEFAULT_SELKIES_DEVICE_URI.to_string());
+    let ppd_bytes = std::fs::read(cups_dir.join("ppd").join("Selkies.ppd")).ok();
+    let ipp_body =
+        encode_cups_add_modify_printer_ipp(printer_name, &device_uri, ppd_bytes.as_deref());
+
+    let http_req = format!(
+        "POST /admin/ HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Content-Type: application/ipp\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        ipp_body.len()
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = UnixStream::connect(cups_sock)
+            .await
+            .map_err(|e| format!("connect {}: {e}", cups_sock.display()))?;
+        stream
+            .write_all(http_req.as_bytes())
+            .await
+            .map_err(|e| format!("write IPP HTTP headers: {e}"))?;
+        stream
+            .write_all(&ipp_body)
+            .await
+            .map_err(|e| format!("write IPP body: {e}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| format!("flush IPP request: {e}"))?;
+
+        let mut resp = Vec::new();
+        stream
+            .read_to_end(&mut resp)
+            .await
+            .map_err(|e| format!("read IPP HTTP response: {e}"))?;
+
+        // Skip any interim 1xx headers (e.g. `HTTP/1.1 100 Continue`) emitted by cupsd.
+        let mut slice = resp.as_slice();
+        let (head, body) = loop {
+            let sep = slice
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(|| "malformed HTTP response from cupsd".to_string())?;
+            let head = String::from_utf8_lossy(&slice[..sep]);
+            let status_line = head.lines().next().unwrap_or("");
+            let rest = &slice[sep + 4..];
+            if status_line.contains(" 100 ") {
+                slice = rest;
+                continue;
+            }
+            break (head.into_owned(), rest);
+        };
+        let status_line = head.lines().next().unwrap_or("");
+        if !status_line.contains(" 200 ") {
+            return Err(format!("cupsd HTTP error: {status_line}"));
+        }
+        if body.len() < 8 {
+            return Err(format!("short IPP response ({} bytes)", body.len()));
+        }
+        let ipp_status = u16::from_be_bytes([body[2], body[3]]);
+        if ipp_status >= 0x0100 {
+            return Err(format!(
+                "IPP CUPS-Add-Modify-Printer failed: {ipp_status:#06x}"
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "timed out registering CUPS printer alias via IPP".to_string())?
 }
 
 /// Supervises `xfreerdp3` or `wlfreerdp3` for the lifetime of `shutdown`,
@@ -138,6 +307,15 @@ async fn run_rdp_supervisor(
                     sock = %cups_sock.display(),
                     err = %e,
                     "bundled Selkies CUPS socket not accepting before FreeRDP respawn"
+                );
+            } else if cfg.rdp_printer_name != "Selkies"
+                && let Err(e) = ensure_cups_printer_alias(&cups_sock, &cfg.rdp_printer_name).await
+            {
+                warn!(
+                    target: "rdp",
+                    printer = %cfg.rdp_printer_name,
+                    err = %e,
+                    "failed to register CUPS printer alias via IPP"
                 );
             }
         }
@@ -367,6 +545,7 @@ pub(crate) fn rdp_base_args(cfg: &Config, live_size: Option<(u32, u32)>) -> Vec<
     args.extend([
         "/from-stdin".to_string(),
         "/d:.".to_string(),
+        format!("/client-hostname:{}", cfg.rdp_client_hostname),
         format!("/size:{}", effective_rdp_size(cfg, live_size)),
         "+dynamic-resolution".to_string(),
         cert_arg.to_string(),
@@ -400,7 +579,10 @@ pub(crate) fn rdp_sound_args(log_level: LogLevel) -> Vec<String> {
 pub(crate) fn rdp_feature_args(cfg: &Config) -> Vec<String> {
     let mut args = Vec::new();
     if cfg.file_transfers.is_enabled() {
-        args.push(format!("/drive:Selkies,{}", cfg.file_transfer_dir));
+        args.push(format!(
+            "/drive:{},{}",
+            cfg.rdp_drive_name, cfg.file_transfer_dir
+        ));
     }
     if cfg.enable_microphone {
         args.push(format!(
@@ -414,7 +596,10 @@ pub(crate) fn rdp_feature_args(cfg: &Config) -> Vec<String> {
         // Use Windows' in-box "Microsoft IPP Class Driver" so Windows emits
         // native application/pdf over RDP directly into Selkies' bundled CUPS
         // PDF queue with zero Save-As prompt and zero extra PostScript filters.
-        args.push("/printer:Selkies,Microsoft IPP Class Driver".to_string());
+        args.push(format!(
+            "/printer:{},Microsoft IPP Class Driver",
+            cfg.rdp_printer_name
+        ));
     }
     if cfg.enable_multitouch {
         args.push("+multitouch".to_string());
@@ -503,15 +688,27 @@ mod tests {
             ("ENABLE_MULTITOUCH", "1"),
         ]);
         let args = rdp_full_args(&cfg);
-        assert!(args.iter().any(|a| a == "/drive:Selkies,/transfer"));
+        assert!(args.iter().any(|a| a == "/drive:Shared,/transfer"));
+        assert!(args.iter().any(|a| a == "/client-hostname:WORKSTATION"));
         assert!(args.iter().any(|a| {
             a == "/microphone:sys:pulse,dev:SelkiesVirtualMic,format:1,rate:24000,channel:1"
         }));
         assert!(args.iter().any(|a| a == "/dvc:rdpecam"));
         assert!(
             args.iter()
-                .any(|a| a == "/printer:Selkies,Microsoft IPP Class Driver")
+                .any(|a| a == "/printer:HP_LaserJet_Pro_M404n,Microsoft IPP Class Driver")
         );
+        for arg in &args {
+            if arg.starts_with("/printer:")
+                || arg.starts_with("/drive:")
+                || arg.starts_with("/client-hostname:")
+            {
+                assert!(
+                    !arg.to_ascii_lowercase().contains("selkies"),
+                    "guest-visible RDP arg leaked branding: {arg}"
+                );
+            }
+        }
         assert!(args.iter().any(|a| a == "+multitouch"));
         assert!(!args.iter().any(|a| a.contains("/p:")));
         assert!(!args.iter().any(|a| a.contains("hidden-secret")));
@@ -621,5 +818,104 @@ mod tests {
         );
         drop(listener);
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn rdp_custom_stealth_names_override_defaults() {
+        let cfg = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("ENABLE_FILE_TRANSFERS", "both"),
+            ("FILE_TRANSFER_DIR", "/transfer"),
+            ("ENABLE_PRINTING", "1"),
+            ("RDP_PRINTER_NAME", "Brother_HL-L2350DW"),
+            ("RDP_DRIVE_NAME", "Docs"),
+            ("RDP_CLIENT_HOSTNAME", "DESKTOP-99"),
+        ]);
+        let args = rdp_full_args(&cfg);
+        assert!(
+            args.iter()
+                .any(|a| a == "/printer:Brother_HL-L2350DW,Microsoft IPP Class Driver")
+        );
+        assert!(args.iter().any(|a| a == "/drive:Docs,/transfer"));
+        assert!(args.iter().any(|a| a == "/client-hostname:DESKTOP-99"));
+    }
+
+    #[tokio::test]
+    async fn ensure_cups_printer_alias_registers_via_ipp_over_unix_socket() {
+        let base = std::env::temp_dir().join(format!("sq-cups-ipp-{}", std::process::id()));
+        let ppd_dir = base.join("ppd");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&ppd_dir).unwrap();
+        std::fs::write(
+            base.join("printers.conf"),
+            "<DefaultPrinter Selkies>\nDeviceURI selkies:/tmp/selkies-print\n</DefaultPrinter>\n",
+        )
+        .unwrap();
+        let ppd_content = b"*PPD-Adobe: \"4.3\"\n*ModelName: \"Generic PDF\"\n";
+        std::fs::write(ppd_dir.join("Selkies.ppd"), ppd_content).unwrap();
+
+        let sock_path = base.join("cups.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let sep = loop {
+                let n = conn.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF before HTTP header end");
+                req.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            };
+            let head = std::str::from_utf8(&req[..sep]).unwrap();
+            let content_len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let total = sep + 4 + content_len;
+            while req.len() < total {
+                let n = conn.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF before IPP body end");
+                req.extend_from_slice(&chunk[..n]);
+            }
+            // Reply with interim 100 Continue + HTTP 200 + IPP 1.1 successful-ok (0x0000).
+            let ipp_ok: [u8; 9] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03];
+            let resp = format!(
+                "HTTP/1.1 100 Continue\r\n\r\n\
+                 HTTP/1.1 200 OK\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\n\r\n",
+                ipp_ok.len()
+            );
+            conn.write_all(resp.as_bytes()).await.unwrap();
+            conn.write_all(&ipp_ok).await.unwrap();
+            req
+        });
+
+        ensure_cups_printer_alias(&sock_path, "HP_LaserJet_Pro_M404n")
+            .await
+            .unwrap();
+        let req = server.await.unwrap();
+        let sep = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&req[..sep]).unwrap();
+        assert!(head.starts_with("POST /admin/ HTTP/1.1\r\n"));
+        assert!(head.contains("Content-Type: application/ipp\r\n"));
+
+        let body = &req[sep + 4..];
+        assert_eq!(&body[0..4], &[0x01, 0x01, 0x40, 0x03]); // IPP 1.1 CUPS-Add-Modify-Printer
+        let body_lossy = String::from_utf8_lossy(body);
+        assert!(body_lossy.contains("ipp://localhost/printers/HP_LaserJet_Pro_M404n"));
+        assert!(body_lossy.contains("selkies:/tmp/selkies-print"));
+        assert!(body.ends_with(ppd_content));
+
+        // "Selkies" itself is a no-op without touching the socket.
+        ensure_cups_printer_alias(&sock_path, "Selkies")
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

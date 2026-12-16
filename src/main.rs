@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Duration;
 
 use selkies_qemu::automation::{AutomationServerConfig, FrameSnapshotHub};
-use selkies_qemu::config::{Backend, Config, DbusDisplayServer, QemuAudioMode};
+use selkies_qemu::config::{Backend, Config, DbusDisplayServer, QemuAudioMode, RdpDisplayServer};
 use selkies_qemu::dbus::audio::{
     FrameAligner, MIC_RING_CAPACITY, MicRingBuffer, PCM_QUEUE_CAPACITY, PcmDropOldestQueue,
     PulseAudioTuning, run_audio_telemetry, run_pacat_sink_with_tuning,
@@ -34,7 +34,8 @@ use selkies_qemu::usbredir::{
     spawn_webcam_feeder_from_config,
 };
 use selkies_qemu::wayland::run_wayland_client;
-use tokio::sync::{mpsc, watch};
+use selkies_qemu::x11_resize::run_x11_automation_bridge;
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -356,7 +357,7 @@ async fn async_main(cli: CliArgs) -> ExitCode {
             )
             .await
         }
-        Backend::Rdp => run_rdp_backend(cfg, shutdown_tx.clone(), shutdown_rx).await,
+        Backend::Rdp => run_rdp_backend(cfg, shutdown_tx.clone(), shutdown_rx, usb_input).await,
     };
 
     let _ = shutdown_tx.send(true);
@@ -904,7 +905,43 @@ async fn run_rdp_backend(
     cfg: Config,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    usb_input: Option<Arc<UsbRedirInput>>,
 ) -> Result<(), String> {
+    let mut aux_handles = Vec::new();
+    if cfg.automation_enabled() && cfg.rdp_display_server == RdpDisplayServer::X11 {
+        let refresh_notify = Arc::new(Notify::new());
+        let hub = Arc::new(FrameSnapshotHub::with_on_demand_refresh(Arc::clone(
+            &refresh_notify,
+        )));
+        let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
+        let display_num = cfg.display_num.clone();
+        let bridge_hub = Arc::clone(&hub);
+        let bridge_usb = usb_input.clone();
+        let bridge_sd = shutdown_rx.clone();
+        aux_handles.push(tokio::spawn(async move {
+            run_x11_automation_bridge(
+                display_num,
+                bridge_hub,
+                refresh_notify,
+                input_rx,
+                bridge_usb,
+                bridge_sd,
+            )
+            .await;
+        }));
+        let server_cfg = AutomationServerConfig::from_config(&cfg);
+        let server_sd = shutdown_rx.clone();
+        aux_handles.push(tokio::spawn(async move {
+            if let Err(err) = selkies_qemu::automation::run_server(
+                server_cfg, hub, input_tx, usb_input, server_sd,
+            )
+            .await
+            {
+                error!(err = %err, "automation server stopped");
+            }
+        }));
+    }
+
     let cfg_selkies = cfg.clone();
     let sd_selkies = shutdown_rx.clone();
     let selkies_task =
@@ -932,6 +969,9 @@ async fn run_rdp_backend(
     };
 
     let _ = shutdown_tx.send(true);
+    for h in aux_handles {
+        h.abort();
+    }
     outcome
 }
 

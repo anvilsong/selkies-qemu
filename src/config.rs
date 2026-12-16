@@ -4,11 +4,20 @@
 //! `internal/bridge/config.go` implementation while adding Wayland/X11 display
 //! server, RDP certificate mode, QEMU audio mode, and hardware-cursor toggles.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use tracing::Level;
+
+/// Default generic Windows RDPDR printer queue name (`RDP_PRINTER_NAME`).
+pub const DEFAULT_RDP_PRINTER_NAME: &str = "HP_LaserJet_Pro_M404n";
+/// Default generic Windows RDPDR shared drive name (`RDP_DRIVE_NAME`).
+pub const DEFAULT_RDP_DRIVE_NAME: &str = "Shared";
+/// Default generic RDP client hostname (`RDP_CLIENT_HOSTNAME`, max 15 chars).
+pub const DEFAULT_RDP_CLIENT_HOSTNAME: &str = "WORKSTATION";
 
 /// Default multi-codec encoder menu passed to `selkies 2.3.0` (`SELKIES_ENCODER`),
 /// selecting `h264enc` initially while unlocking all 6 software/hardware codecs in
@@ -345,26 +354,72 @@ impl fmt::Display for GamepadProfile {
 
 /// Virtual USB device personality exposed by the opt-in host-side `usbredir`
 /// engine (`USBREDIR_DEVICE`, see [`crate::usbredir`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UsbRedirDevice {
     /// Sony DualShock 4 v2 USB HID gamepad (`054C:09CC`).
     #[default]
     Gamepad,
     /// 5-button 16-bit relative HID mouse with vertical + horizontal wheel
-    /// (`1D6B:0106`).
+    /// (`413C:301A`).
     Mouse,
-    /// UVC 1.1 MJPEG webcam (`1D6B:0107`, `640x480` / `1280x720` @ 30 fps).
+    /// UVC 1.1 MJPEG webcam (`04F2:B604`, `640x480` / `1280x720` @ 30 fps).
     Webcam,
-    /// High-speed composite device (`1D6B:0108`): relative mouse + DS4-layout
+    /// High-speed composite device (`04F2:B605`): relative mouse + DS4-layout
     /// generic HID gamepad + UVC webcam on a single `usb-redir` chardev.
     All,
-    /// Boot-compatible USB HID keyboard (`1D6B:010A`).
+    /// Boot-compatible USB HID keyboard (`413C:2113`).
     Keyboard,
-    /// Absolute five-button USB HID tablet (`1D6B:010B`).
+    /// Absolute five-button USB HID tablet (`413C:2114`).
     Tablet,
     /// High-speed 1000 Hz keyboard + absolute tablet + relative mouse
-    /// (`1D6B:0109`) on a single `usb-redir` chardev.
+    /// (`413C:2113`) on a single `usb-redir` chardev.
     HidComposite,
+}
+
+/// Optional USB device identity overrides (VID/PID and USB string descriptors).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsbIdentityOverride {
+    pub vendor_id: Option<u16>,
+    pub product_id: Option<u16>,
+    pub manufacturer: Option<String>,
+    pub product: Option<String>,
+    pub serial: Option<String>,
+}
+
+impl UsbIdentityOverride {
+    /// Returns a merged override where `higher`'s `Some` fields take precedence.
+    pub fn overlay(&self, higher: &Self) -> Self {
+        Self {
+            vendor_id: higher.vendor_id.or(self.vendor_id),
+            product_id: higher.product_id.or(self.product_id),
+            manufacturer: higher
+                .manufacturer
+                .clone()
+                .or_else(|| self.manufacturer.clone()),
+            product: higher.product.clone().or_else(|| self.product.clone()),
+            serial: higher.serial.clone().or_else(|| self.serial.clone()),
+        }
+    }
+}
+
+/// Resolved USB identity override layers (precedence: `env_override` >
+/// `per_device[kind]` > `file_default` > generic model default).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsbProfileOverrides {
+    pub file_default: UsbIdentityOverride,
+    pub per_device: HashMap<UsbRedirDevice, UsbIdentityOverride>,
+    pub env_override: UsbIdentityOverride,
+}
+
+impl UsbProfileOverrides {
+    /// Resolves the effective identity override for `device`.
+    pub fn resolve(&self, device: UsbRedirDevice) -> UsbIdentityOverride {
+        let base = match self.per_device.get(&device) {
+            Some(dev) => self.file_default.overlay(dev),
+            None => self.file_default.clone(),
+        };
+        base.overlay(&self.env_override)
+    }
 }
 
 impl UsbRedirDevice {
@@ -475,6 +530,12 @@ pub struct Config {
     pub rdp_gfx_mode: RdpGfxMode,
     pub rdp_display_server: RdpDisplayServer,
     pub rdp_cert_mode: RdpCertMode,
+    /// Generic Windows RDPDR printer queue name (`RDP_PRINTER_NAME`).
+    pub rdp_printer_name: String,
+    /// Generic Windows RDPDR shared drive name (`RDP_DRIVE_NAME`).
+    pub rdp_drive_name: String,
+    /// Generic RDP client hostname (`RDP_CLIENT_HOSTNAME`, max 15 chars).
+    pub rdp_client_hostname: String,
 
     // Virtual display & Wayland settings.
     pub display_num: String,
@@ -528,6 +589,10 @@ pub struct Config {
     pub usbredir_webcam_source: String,
     /// Optional Unix-stream sink for newline-delimited DS4 rumble/lightbar JSON.
     pub usbredir_rumble_socket: String,
+    /// Optional JSON profile path for USB identity overrides (`USBREDIR_PROFILE_FILE`).
+    pub usbredir_profile_file: String,
+    /// Resolved USB identity overrides from `USBREDIR_PROFILE_FILE` + `USBREDIR_*` env vars.
+    pub usbredir_profile: UsbProfileOverrides,
 
     // Opt-in `FastFrame` guest-agent fast path (both empty = disabled).
     /// `SQFF` TCP listen address (`FASTFRAME_LISTEN`), e.g. `0.0.0.0:9001`.
@@ -594,6 +659,9 @@ impl fmt::Debug for Config {
             .field("rdp_gfx_mode", &self.rdp_gfx_mode)
             .field("rdp_display_server", &self.rdp_display_server)
             .field("rdp_cert_mode", &self.rdp_cert_mode)
+            .field("rdp_printer_name", &self.rdp_printer_name)
+            .field("rdp_drive_name", &self.rdp_drive_name)
+            .field("rdp_client_hostname", &self.rdp_client_hostname)
             .field("display_num", &self.display_num)
             .field("display_width", &self.display_width)
             .field("display_height", &self.display_height)
@@ -644,6 +712,8 @@ impl fmt::Debug for Config {
             .field("usbredir_input_socket", &self.usbredir_input_socket)
             .field("usbredir_webcam_source", &self.usbredir_webcam_source)
             .field("usbredir_rumble_socket", &self.usbredir_rumble_socket)
+            .field("usbredir_profile_file", &self.usbredir_profile_file)
+            .field("usbredir_profile", &self.usbredir_profile)
             .field("fastframe_listen", &self.fastframe_listen)
             .field("fastframe_shm_path", &self.fastframe_shm_path)
             .field("fastframe_shm_poll_ms", &self.fastframe_shm_poll_ms)
@@ -911,6 +981,15 @@ impl Config {
             rdp_gfx_mode,
             rdp_display_server,
             rdp_cert_mode,
+            rdp_printer_name: env_or(&get, "RDP_PRINTER_NAME", DEFAULT_RDP_PRINTER_NAME)
+                .trim()
+                .to_string(),
+            rdp_drive_name: env_or(&get, "RDP_DRIVE_NAME", DEFAULT_RDP_DRIVE_NAME)
+                .trim()
+                .to_string(),
+            rdp_client_hostname: env_or(&get, "RDP_CLIENT_HOSTNAME", DEFAULT_RDP_CLIENT_HOSTNAME)
+                .trim()
+                .to_string(),
 
             display_num: env_or(&get, "DISPLAY_NUM", ":99").trim().to_string(),
             display_width: parse_positive_u32_env(
@@ -1000,6 +1079,27 @@ impl Config {
             usbredir_input_socket: parse_usbredir_input_socket(getenv("USBREDIR_INPUT_SOCKET"))?,
             usbredir_webcam_source: get("USBREDIR_WEBCAM_SOURCE").trim().to_string(),
             usbredir_rumble_socket: get("USBREDIR_RUMBLE_SOCKET").trim().to_string(),
+            usbredir_profile_file: get("USBREDIR_PROFILE_FILE").trim().to_string(),
+            usbredir_profile: UsbProfileOverrides {
+                file_default: UsbIdentityOverride::default(),
+                per_device: HashMap::new(),
+                env_override: UsbIdentityOverride {
+                    vendor_id: parse_usb_id_env(
+                        "USBREDIR_VENDOR_ID",
+                        getenv("USBREDIR_VENDOR_ID"),
+                    )?,
+                    product_id: parse_usb_id_env(
+                        "USBREDIR_PRODUCT_ID",
+                        getenv("USBREDIR_PRODUCT_ID"),
+                    )?,
+                    manufacturer: parse_usb_string_env(
+                        "USBREDIR_MANUFACTURER",
+                        getenv("USBREDIR_MANUFACTURER"),
+                    )?,
+                    product: parse_usb_string_env("USBREDIR_PRODUCT", getenv("USBREDIR_PRODUCT"))?,
+                    serial: parse_usb_serial_env(getenv("USBREDIR_SERIAL"))?,
+                },
+            },
             fastframe_listen: get("FASTFRAME_LISTEN").trim().to_string(),
             fastframe_shm_path: get("FASTFRAME_SHM_PATH").trim().to_string(),
             fastframe_shm_poll_ms: parse_clamped_u64_env(
@@ -1045,9 +1145,46 @@ impl Config {
                 .into_owned();
         }
 
-        cfg.resolve_secrets(read_file)?;
+        cfg.resolve_secrets(&read_file)?;
+        cfg.load_usb_profile_with_reader(&read_file)?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Loads `USBREDIR_PROFILE_FILE` from disk if configured.
+    pub fn load_usb_profile(&mut self) -> Result<(), String> {
+        self.load_usb_profile_with_reader(|p| fs::read(p))
+    }
+
+    /// Loads `USBREDIR_PROFILE_FILE` using `read_file` if configured.
+    pub fn load_usb_profile_with_reader<R>(&mut self, read_file: R) -> Result<(), String>
+    where
+        R: Fn(&str) -> std::io::Result<Vec<u8>>,
+    {
+        if self.usbredir_profile_file.is_empty() {
+            return Ok(());
+        }
+        let raw = read_file(&self.usbredir_profile_file).map_err(|e| {
+            format!(
+                "read USBREDIR_PROFILE_FILE {:?}: {e}",
+                self.usbredir_profile_file
+            )
+        })?;
+        let text = String::from_utf8(raw).map_err(|e| {
+            format!(
+                "USBREDIR_PROFILE_FILE {:?} is not valid UTF-8: {e}",
+                self.usbredir_profile_file
+            )
+        })?;
+        let parsed = parse_usb_profile_json(&text).map_err(|e| {
+            format!(
+                "USBREDIR_PROFILE_FILE {:?}: {e}",
+                self.usbredir_profile_file
+            )
+        })?;
+        self.usbredir_profile.file_default = parsed.file_default;
+        self.usbredir_profile.per_device = parsed.per_device;
+        Ok(())
     }
 
     /// Reads secret files referenced by `Config` (`RDP_PASSWORD_FILE` and
@@ -1145,6 +1282,9 @@ impl Config {
         if self.wayland_socket.is_empty() {
             self.wayland_socket = "wayland-0".to_string();
         }
+        validate_rdp_printer_name(&self.rdp_printer_name)?;
+        validate_rdp_drive_name(&self.rdp_drive_name)?;
+        validate_rdp_client_hostname(&self.rdp_client_hostname)?;
         validate_file_transfer_dir(&self.file_transfer_dir)?;
         if !self.usbredir_socket.is_empty() {
             crate::usbredir::parse_socket_specs(&self.usbredir_socket, self.usbredir_device)
@@ -1153,8 +1293,17 @@ impl Config {
         if !self.fastframe_listen.is_empty() {
             validate_listen_addr("FASTFRAME_LISTEN", &self.fastframe_listen)?;
         }
-        if self.automation_enabled() && self.backend != Backend::DBus {
-            return Err("AUTOMATION_SOCKET/AUTOMATION_LISTEN require BACKEND=dbus".to_string());
+        if self.automation_enabled() {
+            match self.backend {
+                Backend::DBus => {}
+                Backend::Rdp if self.rdp_display_server == RdpDisplayServer::X11 => {}
+                Backend::Rdp => {
+                    return Err(
+                        "AUTOMATION_SOCKET/AUTOMATION_LISTEN with BACKEND=rdp require RDP_DISPLAY_SERVER=x11"
+                            .to_string(),
+                    );
+                }
+            }
         }
         if let Some(path) = &self.automation_socket
             && (path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0))
@@ -1238,6 +1387,231 @@ fn parse_usbredir_input_socket(raw: Option<String>) -> Result<Option<PathBuf>, S
         return Err("USBREDIR_INPUT_SOCKET must not contain a NUL byte".to_string());
     }
     Ok(Some(PathBuf::from(path)))
+}
+
+const MAX_USB_STRING_UTF16_UNITS: usize = 126;
+
+fn parse_usb_id_hex(name: &str, raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() || hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{name} {raw:?} must be a 16-bit hex ID (e.g. 0x413c)"
+        ));
+    }
+    let val = u16::from_str_radix(hex, 16)
+        .map_err(|_| format!("{name} {raw:?} must be a 16-bit hex ID (e.g. 0x413c)"))?;
+    validate_usb_id_value(name, val)
+}
+
+fn validate_usb_id_value(name: &str, val: u16) -> Result<u16, String> {
+    if val == 0x0000 || val == 0xFFFF {
+        return Err(format!("{name} {val:#06x} must not be 0x0000 or 0xFFFF"));
+    }
+    Ok(val)
+}
+
+fn parse_usb_id_env(name: &str, raw: Option<String>) -> Result<Option<u16>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_usb_id_hex(name, &raw).map(Some)
+}
+
+fn validate_usb_string(name: &str, raw: &str) -> Result<String, String> {
+    if raw.contains('\0') {
+        return Err(format!("{name} must not contain a NUL byte"));
+    }
+    if raw.encode_utf16().count() > MAX_USB_STRING_UTF16_UNITS {
+        return Err(format!(
+            "{name} exceeds USB string descriptor limit ({MAX_USB_STRING_UTF16_UNITS} UTF-16 code units)"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn parse_usb_string_env(name: &str, raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    validate_usb_string(name, &raw).map(Some)
+}
+
+fn parse_usb_serial_value(name: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(String::new());
+    }
+    if trimmed.eq_ignore_ascii_case("random") {
+        return Ok("random".to_string());
+    }
+    validate_usb_string(name, raw)
+}
+
+fn parse_usb_serial_env(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    parse_usb_serial_value("USBREDIR_SERIAL", &raw).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum JsonUsbId {
+    Int(u64),
+    Str(String),
+}
+
+impl JsonUsbId {
+    fn parse(self, name: &str) -> Result<u16, String> {
+        match self {
+            Self::Int(n) => {
+                let val = u16::try_from(n)
+                    .map_err(|_| format!("{name} {n} exceeds 16-bit USB ID range"))?;
+                validate_usb_id_value(name, val)
+            }
+            Self::Str(s) => parse_usb_id_hex(name, &s),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonUsbIdentity {
+    vendor_id: Option<JsonUsbId>,
+    product_id: Option<JsonUsbId>,
+    manufacturer: Option<String>,
+    product: Option<String>,
+    serial: Option<String>,
+}
+
+impl JsonUsbIdentity {
+    fn into_override(self, scope: &str) -> Result<UsbIdentityOverride, String> {
+        Ok(UsbIdentityOverride {
+            vendor_id: self
+                .vendor_id
+                .map(|v| v.parse(&format!("{scope}.vendor_id")))
+                .transpose()?,
+            product_id: self
+                .product_id
+                .map(|v| v.parse(&format!("{scope}.product_id")))
+                .transpose()?,
+            manufacturer: self
+                .manufacturer
+                .map(|s| validate_usb_string(&format!("{scope}.manufacturer"), &s))
+                .transpose()?,
+            product: self
+                .product
+                .map(|s| validate_usb_string(&format!("{scope}.product"), &s))
+                .transpose()?,
+            serial: self
+                .serial
+                .map(|s| parse_usb_serial_value(&format!("{scope}.serial"), &s))
+                .transpose()?,
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonUsbProfileFile {
+    vendor_id: Option<JsonUsbId>,
+    product_id: Option<JsonUsbId>,
+    manufacturer: Option<String>,
+    product: Option<String>,
+    serial: Option<String>,
+    #[serde(rename = "hid-composite")]
+    hid_composite: Option<JsonUsbIdentity>,
+    keyboard: Option<JsonUsbIdentity>,
+    mouse: Option<JsonUsbIdentity>,
+    tablet: Option<JsonUsbIdentity>,
+    webcam: Option<JsonUsbIdentity>,
+    all: Option<JsonUsbIdentity>,
+    gamepad: Option<JsonUsbIdentity>,
+}
+
+/// Parses a strict `USBREDIR_PROFILE_FILE` JSON document into [`UsbProfileOverrides`].
+pub fn parse_usb_profile_json(text: &str) -> Result<UsbProfileOverrides, String> {
+    let raw: JsonUsbProfileFile =
+        serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+    let file_default = JsonUsbIdentity {
+        vendor_id: raw.vendor_id,
+        product_id: raw.product_id,
+        manufacturer: raw.manufacturer,
+        product: raw.product,
+        serial: raw.serial,
+    }
+    .into_override("default")?;
+
+    let mut per_device = HashMap::new();
+    for (kind, entry) in [
+        (UsbRedirDevice::HidComposite, raw.hid_composite),
+        (UsbRedirDevice::Keyboard, raw.keyboard),
+        (UsbRedirDevice::Mouse, raw.mouse),
+        (UsbRedirDevice::Tablet, raw.tablet),
+        (UsbRedirDevice::Webcam, raw.webcam),
+        (UsbRedirDevice::All, raw.all),
+        (UsbRedirDevice::Gamepad, raw.gamepad),
+    ] {
+        if let Some(entry) = entry {
+            per_device.insert(kind, entry.into_override(kind.as_str())?);
+        }
+    }
+
+    Ok(UsbProfileOverrides {
+        file_default,
+        per_device,
+        env_override: UsbIdentityOverride::default(),
+    })
+}
+
+fn validate_rdp_printer_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 63
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(format!(
+            "RDP_PRINTER_NAME {name:?} must match [A-Za-z0-9_.-]{{1,63}}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rdp_drive_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 31
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(format!(
+            "RDP_DRIVE_NAME {name:?} must match [A-Za-z0-9_.-]{{1,31}}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_rdp_client_hostname(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 15
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(format!(
+            "RDP_CLIENT_HOSTNAME {name:?} must match [A-Za-z0-9-]{{1,15}}"
+        ));
+    }
+    Ok(())
 }
 
 fn parse_file_transfer_mode(raw: &str) -> Result<FileTransferMode, String> {
@@ -2000,10 +2374,20 @@ mod tests {
         ])
         .unwrap();
         assert!(remote.automation_allow_remote);
+        // BACKEND=rdp permits automation under RDP_DISPLAY_SERVER=x11 and fails closed on wayland.
+        let rdp_x11 = load(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm.example.com"),
+            ("RDP_DISPLAY_SERVER", "x11"),
+            ("AUTOMATION_SOCKET", "/run/automation.sock"),
+        ])
+        .unwrap();
+        assert!(rdp_x11.automation_enabled());
         assert!(
             load(&[
                 ("BACKEND", "rdp"),
                 ("RDP_HOST", "vm.example.com"),
+                ("RDP_DISPLAY_SERVER", "wayland"),
                 ("AUTOMATION_SOCKET", "/run/automation.sock"),
             ])
             .is_err()
@@ -2088,5 +2472,70 @@ mod tests {
                 "expected {key}={bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parses_rdp_stealth_names_and_usb_profile_precedence() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+        let profile_json = br#"{
+            "vendor_id": "0x046d",
+            "product_id": 50475,
+            "manufacturer": "Logitech",
+            "product": "USB Receiver",
+            "serial": "none",
+            "hid-composite": {
+                "product": "Logitech Unifying",
+                "serial": "random"
+            }
+        }"#;
+        let cfg = Config::load_with_reader(
+            map_env(&[
+                qmp,
+                ("USBREDIR_PROFILE_FILE", "/etc/selkies/usb.json"),
+                ("USBREDIR_PRODUCT", "Env Override Receiver"),
+                ("RDP_PRINTER_NAME", "Brother_HL-L2350DW"),
+                ("RDP_DRIVE_NAME", "Docs"),
+                ("RDP_CLIENT_HOSTNAME", "DESKTOP-42"),
+            ]),
+            |path| {
+                assert_eq!(path, "/etc/selkies/usb.json");
+                Ok(profile_json.to_vec())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(cfg.rdp_printer_name, "Brother_HL-L2350DW");
+        assert_eq!(cfg.rdp_drive_name, "Docs");
+        assert_eq!(cfg.rdp_client_hostname, "DESKTOP-42");
+
+        // Precedence: env > per-device JSON > top-level JSON.
+        let hid = cfg.usbredir_profile.resolve(UsbRedirDevice::HidComposite);
+        assert_eq!(hid.vendor_id, Some(0x046d));
+        assert_eq!(hid.product_id, Some(0xc52b));
+        assert_eq!(hid.manufacturer.as_deref(), Some("Logitech"));
+        assert_eq!(hid.product.as_deref(), Some("Env Override Receiver"));
+        assert_eq!(hid.serial.as_deref(), Some("random"));
+
+        let mouse = cfg.usbredir_profile.resolve(UsbRedirDevice::Mouse);
+        assert_eq!(mouse.vendor_id, Some(0x046d));
+        assert_eq!(mouse.serial.as_deref(), Some(""));
+
+        // Strict validation rejects bad USB IDs, unknown JSON fields, and invalid RDP names.
+        for &(key, bad) in &[
+            ("USBREDIR_VENDOR_ID", "0x0000"),
+            ("USBREDIR_VENDOR_ID", "0xFFFF"),
+            ("USBREDIR_PRODUCT_ID", "nothex"),
+            ("RDP_PRINTER_NAME", "HP LaserJet"),
+            ("RDP_PRINTER_NAME", "HP,LaserJet"),
+            ("RDP_DRIVE_NAME", "Bad/Drive"),
+            ("RDP_CLIENT_HOSTNAME", "WAYTOOLONGHOSTNAME"),
+            ("RDP_CLIENT_HOSTNAME", "bad_name"),
+        ] {
+            assert!(
+                Config::load_with_reader(map_env(&[qmp, (key, bad)]), |_| Ok(Vec::new())).is_err(),
+                "expected {key}={bad:?} to fail validation"
+            );
+        }
+        assert!(parse_usb_profile_json(r#"{"unknown_field": 1}"#).is_err());
     }
 }

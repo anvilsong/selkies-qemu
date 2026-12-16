@@ -72,7 +72,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, UsbRedirDevice};
+use crate::config::{Config, UsbIdentityOverride, UsbProfileOverrides, UsbRedirDevice};
 use crate::gamepad::{
     ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_A, BTN_B, BTN_MODE,
     BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR, BTN_TL, BTN_TR, BTN_X, BTN_Y, EV_ABS, EV_KEY,
@@ -359,13 +359,31 @@ impl Wire {
 
 pub const DS4_VENDOR_ID: u16 = 0x054C;
 pub const DS4_PRODUCT_ID: u16 = 0x09CC;
-pub const SELKIES_USB_VENDOR_ID: u16 = 0x1D6B;
-pub const MOUSE_PRODUCT_ID: u16 = 0x0106;
-pub const WEBCAM_PRODUCT_ID: u16 = 0x0107;
-pub const COMPOSITE_PRODUCT_ID: u16 = 0x0108;
-pub const HID_COMPOSITE_PRODUCT_ID: u16 = 0x0109;
-pub const KEYBOARD_PRODUCT_ID: u16 = 0x010A;
-pub const TABLET_PRODUCT_ID: u16 = 0x010B;
+pub const DEFAULT_HID_VENDOR_ID: u16 = 0x413C;
+pub const DEFAULT_MOUSE_PRODUCT_ID: u16 = 0x301A;
+pub const DEFAULT_KEYBOARD_PRODUCT_ID: u16 = 0x2113;
+pub const DEFAULT_TABLET_PRODUCT_ID: u16 = 0x2114;
+pub const DEFAULT_HID_COMPOSITE_PRODUCT_ID: u16 = 0x2113;
+pub const DEFAULT_WEBCAM_VENDOR_ID: u16 = 0x04F2;
+pub const DEFAULT_WEBCAM_PRODUCT_ID: u16 = 0xB604;
+pub const DEFAULT_COMPOSITE_PRODUCT_ID: u16 = 0xB605;
+
+fn random_usb_serial() -> String {
+    let mut bytes = [0u8; 6];
+    if getrandom::fill(&mut bytes).is_err() {
+        // Fallback using process-unique monotonic entropy if OS CSPRNG fails.
+        let pid = std::process::id().to_le_bytes();
+        bytes[..4].copy_from_slice(&pid);
+        bytes[4] = 0xA5;
+        bytes[5] = 0x5A;
+    }
+    let mut out = String::with_capacity(12);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    out
+}
 
 const DT_DEVICE: u8 = 0x01;
 const DT_CONFIG: u8 = 0x02;
@@ -571,7 +589,7 @@ pub struct DeviceModel {
     pub device_descriptor: Vec<u8>,
     pub config_descriptor: Vec<u8>,
     /// String descriptors `1..=strings.len()` (index 0 is the LANGID table).
-    pub strings: Vec<&'static str>,
+    pub strings: Vec<String>,
     pub interfaces: Vec<InterfaceInfo>,
     pub endpoints: Vec<EndpointInfo>,
     funcs: Vec<Func>,
@@ -583,115 +601,149 @@ fn hid_class_descriptor(report_len: usize) -> [u8; 9] {
 }
 
 impl DeviceModel {
-    /// Builds the model for `kind`.
+    /// Builds the model for `kind` using generic `hid-generic`-safe defaults.
     pub fn for_device(kind: UsbRedirDevice) -> Self {
-        match kind {
-            UsbRedirDevice::Gamepad => Self::build(
-                kind,
-                SPEED_FULL,
-                DS4_VENDOR_ID,
-                DS4_PRODUCT_ID,
-                vec![
+        Self::for_device_with_identity(kind, &UsbIdentityOverride::default())
+    }
+
+    /// Builds the model for `kind` with optional VID/PID and string descriptor
+    /// overrides (empty serial omits `iSerialNumber`, `"random"` generates a
+    /// per-boot 12-hex serial via `getrandom`).
+    pub fn for_device_with_identity(kind: UsbRedirDevice, identity: &UsbIdentityOverride) -> Self {
+        let (speed, default_vid, default_pid, default_mfr, default_prod, default_serial, funcs) =
+            match kind {
+                UsbRedirDevice::Gamepad => (
+                    SPEED_FULL,
+                    DS4_VENDOR_ID,
+                    DS4_PRODUCT_ID,
                     "Sony Interactive Entertainment",
                     "Wireless Controller",
-                    "selkies-ds4-0001",
-                ],
-                vec![Func::Ds4 {
-                    iface: 0,
-                    ep_in: 0x84,
-                    ep_out: 0x03,
-                }],
-            ),
-            UsbRedirDevice::Mouse => Self::build(
-                kind,
-                SPEED_FULL,
-                SELKIES_USB_VENDOR_ID,
-                MOUSE_PRODUCT_ID,
-                vec!["Selkies", "Selkies USB Relative Mouse", "SQ-MOUSE-0001"],
-                vec![Func::Mouse {
-                    iface: 0,
-                    ep_in: 0x81,
-                }],
-            ),
-            UsbRedirDevice::Webcam => Self::build(
-                kind,
-                SPEED_HIGH,
-                SELKIES_USB_VENDOR_ID,
-                WEBCAM_PRODUCT_ID,
-                vec!["Selkies", "Selkies UVC Webcam", "SQ-UVC-0001"],
-                vec![Func::Uvc {
-                    vc_iface: 0,
-                    vs_iface: 1,
-                    ep_in: 0x81,
-                }],
-            ),
-            UsbRedirDevice::All => Self::build(
-                kind,
-                SPEED_HIGH,
-                SELKIES_USB_VENDOR_ID,
-                COMPOSITE_PRODUCT_ID,
-                vec!["Selkies", "Selkies USB Composite", "SQ-COMBO-0001"],
-                vec![
-                    Func::Mouse {
+                    Some(random_usb_serial()),
+                    vec![Func::Ds4 {
+                        iface: 0,
+                        ep_in: 0x84,
+                        ep_out: 0x03,
+                    }],
+                ),
+                UsbRedirDevice::Mouse => (
+                    SPEED_FULL,
+                    DEFAULT_HID_VENDOR_ID,
+                    DEFAULT_MOUSE_PRODUCT_ID,
+                    "Dell",
+                    "Dell MS116 Optical Mouse",
+                    None,
+                    vec![Func::Mouse {
                         iface: 0,
                         ep_in: 0x81,
-                    },
-                    Func::Ds4 {
-                        iface: 1,
-                        ep_in: 0x82,
-                        ep_out: 0x02,
-                    },
-                    Func::Uvc {
-                        vc_iface: 2,
-                        vs_iface: 3,
-                        ep_in: 0x83,
-                    },
-                ],
-            ),
-            UsbRedirDevice::Keyboard => Self::build(
-                kind,
-                SPEED_FULL,
-                SELKIES_USB_VENDOR_ID,
-                KEYBOARD_PRODUCT_ID,
-                vec!["Selkies", "Selkies 1000Hz USB Keyboard", "SQ-KBD-0001"],
-                vec![Func::Keyboard {
-                    iface: 0,
-                    ep_in: 0x81,
-                }],
-            ),
-            UsbRedirDevice::Tablet => Self::build(
-                kind,
-                SPEED_FULL,
-                SELKIES_USB_VENDOR_ID,
-                TABLET_PRODUCT_ID,
-                vec!["Selkies", "Selkies 1000Hz USB Tablet", "SQ-TABLET-0001"],
-                vec![Func::Tablet {
-                    iface: 0,
-                    ep_in: 0x81,
-                }],
-            ),
-            UsbRedirDevice::HidComposite => Self::build(
-                kind,
-                SPEED_HIGH,
-                SELKIES_USB_VENDOR_ID,
-                HID_COMPOSITE_PRODUCT_ID,
-                vec!["Selkies", "Selkies 1000Hz HID Composite", "SQ-HID-0001"],
-                vec![
-                    Func::Keyboard {
+                    }],
+                ),
+                UsbRedirDevice::Webcam => (
+                    SPEED_HIGH,
+                    DEFAULT_WEBCAM_VENDOR_ID,
+                    DEFAULT_WEBCAM_PRODUCT_ID,
+                    "Chicony Electronics Co., Ltd.",
+                    "Integrated Camera",
+                    Some(random_usb_serial()),
+                    vec![Func::Uvc {
+                        vc_iface: 0,
+                        vs_iface: 1,
+                        ep_in: 0x81,
+                    }],
+                ),
+                UsbRedirDevice::All => (
+                    SPEED_HIGH,
+                    DEFAULT_WEBCAM_VENDOR_ID,
+                    DEFAULT_COMPOSITE_PRODUCT_ID,
+                    "Chicony Electronics Co., Ltd.",
+                    "USB Composite Device",
+                    None,
+                    vec![
+                        Func::Mouse {
+                            iface: 0,
+                            ep_in: 0x81,
+                        },
+                        Func::Ds4 {
+                            iface: 1,
+                            ep_in: 0x82,
+                            ep_out: 0x02,
+                        },
+                        Func::Uvc {
+                            vc_iface: 2,
+                            vs_iface: 3,
+                            ep_in: 0x83,
+                        },
+                    ],
+                ),
+                UsbRedirDevice::Keyboard => (
+                    SPEED_FULL,
+                    DEFAULT_HID_VENDOR_ID,
+                    DEFAULT_KEYBOARD_PRODUCT_ID,
+                    "Dell",
+                    "Dell KB216 Wired Keyboard",
+                    None,
+                    vec![Func::Keyboard {
                         iface: 0,
                         ep_in: 0x81,
-                    },
-                    Func::Tablet {
-                        iface: 1,
-                        ep_in: 0x82,
-                    },
-                    Func::Mouse {
-                        iface: 2,
-                        ep_in: 0x83,
-                    },
-                ],
-            ),
-        }
+                    }],
+                ),
+                UsbRedirDevice::Tablet => (
+                    SPEED_FULL,
+                    DEFAULT_HID_VENDOR_ID,
+                    DEFAULT_TABLET_PRODUCT_ID,
+                    "Dell",
+                    "USB Touch Controller",
+                    None,
+                    vec![Func::Tablet {
+                        iface: 0,
+                        ep_in: 0x81,
+                    }],
+                ),
+                UsbRedirDevice::HidComposite => (
+                    SPEED_HIGH,
+                    DEFAULT_HID_VENDOR_ID,
+                    DEFAULT_HID_COMPOSITE_PRODUCT_ID,
+                    "Dell",
+                    "Dell USB Input Device",
+                    None,
+                    vec![
+                        Func::Keyboard {
+                            iface: 0,
+                            ep_in: 0x81,
+                        },
+                        Func::Tablet {
+                            iface: 1,
+                            ep_in: 0x82,
+                        },
+                        Func::Mouse {
+                            iface: 2,
+                            ep_in: 0x83,
+                        },
+                    ],
+                ),
+            };
+
+        let vid = identity.vendor_id.unwrap_or(default_vid);
+        let pid = identity.product_id.unwrap_or(default_pid);
+        let manufacturer = identity
+            .manufacturer
+            .clone()
+            .unwrap_or_else(|| default_mfr.to_string());
+        let product = identity
+            .product
+            .clone()
+            .unwrap_or_else(|| default_prod.to_string());
+        let serial = match identity.serial.as_deref() {
+            Some(s) if s.is_empty() || s.eq_ignore_ascii_case("none") => String::new(),
+            Some(s) if s.eq_ignore_ascii_case("random") => random_usb_serial(),
+            Some(s) => s.to_string(),
+            None => default_serial.unwrap_or_default(),
+        };
+        let strings = if serial.is_empty() {
+            vec![manufacturer, product]
+        } else {
+            vec![manufacturer, product, serial]
+        };
+        Self::build(kind, speed, vid, pid, strings, funcs)
     }
 
     fn build(
@@ -699,7 +751,7 @@ impl DeviceModel {
         speed: u8,
         vid: u16,
         pid: u16,
-        strings: Vec<&'static str>,
+        strings: Vec<String>,
         funcs: Vec<Func>,
     ) -> Self {
         let high = speed == SPEED_HIGH;
@@ -818,11 +870,16 @@ impl DeviceModel {
         };
         let v = vid.to_le_bytes();
         let p = pid.to_le_bytes();
+        let i_serial = if strings.len() >= 3 && !strings[2].is_empty() {
+            3
+        } else {
+            0
+        };
         let device_descriptor = vec![
             18, DT_DEVICE, 0x00, 0x02, // bcdUSB 2.00
             class, subclass, protocol, 64, // bMaxPacketSize0
             v[0], v[1], p[0], p[1], 0x00, 0x01, // bcdDevice 1.00
-            1, 2, 3, 1,
+            1, 2, i_serial, 1,
         ];
         Self {
             kind,
@@ -3991,6 +4048,17 @@ pub fn spawn_usbredir(
     rumble_tx: Option<mpsc::Sender<RumbleState>>,
     shutdown: watch::Receiver<bool>,
 ) -> UsbRedirRuntime {
+    spawn_usbredir_with_profile(specs, rumble_tx, &UsbProfileOverrides::default(), shutdown)
+}
+
+/// Spawns one supervised `usbredir` client per spec using resolved USB identity
+/// overrides from [`UsbProfileOverrides`].
+pub fn spawn_usbredir_with_profile(
+    specs: &[UsbRedirSpec],
+    rumble_tx: Option<mpsc::Sender<RumbleState>>,
+    profile: &UsbProfileOverrides,
+    shutdown: watch::Receiver<bool>,
+) -> UsbRedirRuntime {
     let mut out = UsbRedirRuntime::default();
     for spec in specs {
         let gamepad = spec.device.has_gamepad().then(|| {
@@ -4043,8 +4111,9 @@ pub fn spawn_usbredir(
                 shared: Arc::clone(w),
             });
         }
+        let identity = profile.resolve(spec.device);
         let rt = Arc::new(DeviceRuntime {
-            model: DeviceModel::for_device(spec.device),
+            model: DeviceModel::for_device_with_identity(spec.device, &identity),
             gamepad,
             mouse,
             input,
@@ -4375,7 +4444,7 @@ pub fn spawn_from_config(
     if specs.is_empty() {
         return Ok(None);
     }
-    let mut rt = spawn_usbredir(&specs, None, shutdown.clone());
+    let mut rt = spawn_usbredir_with_profile(&specs, None, &cfg.usbredir_profile, shutdown.clone());
     if !cfg.usbredir_rumble_socket.is_empty()
         && let Some(handle) = rt.rumble.clone()
     {
@@ -5161,7 +5230,10 @@ mod tests {
         let bits = hid_report_bits(MOUSE_REPORT_DESCRIPTOR);
         assert_eq!(bits, vec![(0x80, 0, (MOUSE_REPORT_LEN * 8) as u32)]);
         let m = DeviceModel::for_device(UsbRedirDevice::Mouse);
-        assert_eq!((m.vendor_id(), m.product_id()), (0x1D6B, 0x0106));
+        assert_eq!(
+            (m.vendor_id(), m.product_id()),
+            (DEFAULT_HID_VENDOR_ID, DEFAULT_MOUSE_PRODUCT_ID)
+        );
         assert_eq!(m.endpoints[0].max_packet_size, 8);
 
         assert_eq!(
@@ -5251,9 +5323,11 @@ mod tests {
 
         let model = DeviceModel::for_device(UsbRedirDevice::HidComposite);
         assert_eq!(model.speed, SPEED_HIGH);
-        assert_eq!(model.product_id(), HID_COMPOSITE_PRODUCT_ID);
-        assert_eq!(model.strings[1], "Selkies 1000Hz HID Composite");
-        assert_eq!(model.strings[2], "SQ-HID-0001");
+        assert_eq!(model.vendor_id(), DEFAULT_HID_VENDOR_ID);
+        assert_eq!(model.product_id(), DEFAULT_HID_COMPOSITE_PRODUCT_ID);
+        assert_eq!(model.strings[0], "Dell");
+        assert_eq!(model.strings[1], "Dell USB Input Device");
+        assert_eq!(model.device_descriptor[16], 0);
         assert_eq!(
             model
                 .interfaces
@@ -6629,7 +6703,7 @@ mod tests {
         let (packet_type, _, payload) = read_pkt(&mut qemu, true).await;
         assert_eq!(packet_type, PKT_DEVICE_CONNECT);
         assert_eq!(payload[0], SPEED_HIGH);
-        assert_eq!(le16(&payload, 6), HID_COMPOSITE_PRODUCT_ID);
+        assert_eq!(le16(&payload, 6), DEFAULT_HID_COMPOSITE_PRODUCT_ID);
 
         qemu.write_all(&encode_packet(PKT_SET_CONFIGURATION, 1, &[1], true))
             .await
@@ -6749,5 +6823,85 @@ mod tests {
             advance_phase_deadline(t0, t0 + Duration::from_micros(3_400), period),
             t0 + Duration::from_millis(4)
         );
+    }
+
+    #[test]
+    fn default_usb_models_have_zero_selkies_sq_or_1d6b_fingerprints() {
+        let all_kinds = [
+            UsbRedirDevice::Gamepad,
+            UsbRedirDevice::Mouse,
+            UsbRedirDevice::Webcam,
+            UsbRedirDevice::All,
+            UsbRedirDevice::Keyboard,
+            UsbRedirDevice::Tablet,
+            UsbRedirDevice::HidComposite,
+        ];
+        for kind in all_kinds {
+            let model = DeviceModel::for_device(kind);
+            assert_ne!(
+                model.vendor_id(),
+                0x1D6B,
+                "{kind} must not use Linux Foundation 0x1D6B"
+            );
+            let connect_payload = model.device_connect_payload(10);
+            assert_eq!(le16(&connect_payload, 4), model.vendor_id());
+            assert_eq!(le16(&connect_payload, 6), model.product_id());
+            assert_ne!(le16(&connect_payload, 4), 0x1D6B);
+
+            for (idx, s) in model.strings.iter().enumerate() {
+                let lower = s.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("selkies")
+                        && !lower.contains("sq-hid")
+                        && !lower.contains("sq-"),
+                    "{kind} string[{idx}] leaked branding: {s:?}"
+                );
+                let desc = model.string_descriptor((idx + 1) as u8).unwrap();
+                assert_eq!(desc[1], DT_STRING);
+            }
+            if model.strings.len() < 3 {
+                assert_eq!(model.device_descriptor[16], 0, "{kind} iSerialNumber");
+            } else {
+                assert_eq!(model.device_descriptor[16], 3, "{kind} iSerialNumber");
+                assert_eq!(model.strings[2].len(), 12);
+                assert!(model.strings[2].bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
+    }
+
+    #[test]
+    fn usb_identity_overrides_and_serial_modes_update_connect_and_descriptors() {
+        let mut profile = crate::config::parse_usb_profile_json(
+            r#"{
+                "vendor_id": "0x046d",
+                "product_id": "0xc52b",
+                "manufacturer": "Logitech",
+                "product": "USB Receiver",
+                "serial": ""
+            }"#,
+        )
+        .unwrap();
+        let resolved = profile.resolve(UsbRedirDevice::HidComposite);
+        let model = DeviceModel::for_device_with_identity(UsbRedirDevice::HidComposite, &resolved);
+        assert_eq!(model.vendor_id(), 0x046d);
+        assert_eq!(model.product_id(), 0xc52b);
+        assert_eq!(model.strings, vec!["Logitech", "USB Receiver"]);
+        assert_eq!(model.device_descriptor[16], 0);
+        assert!(model.string_descriptor(3).is_none());
+
+        let payload = model.device_connect_payload(10);
+        assert_eq!(le16(&payload, 4), 0x046d);
+        assert_eq!(le16(&payload, 6), 0xc52b);
+
+        // `USBREDIR_SERIAL=random` generates a 12-hex serial and sets iSerialNumber=3.
+        profile.env_override.serial = Some("random".to_string());
+        let resolved_rand = profile.resolve(UsbRedirDevice::HidComposite);
+        let model_rand =
+            DeviceModel::for_device_with_identity(UsbRedirDevice::HidComposite, &resolved_rand);
+        assert_eq!(model_rand.device_descriptor[16], 3);
+        assert_eq!(model_rand.strings.len(), 3);
+        assert_eq!(model_rand.strings[2].len(), 12);
+        assert!(model_rand.strings[2].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(model_rand.string_descriptor(3).is_some());
     }
 }

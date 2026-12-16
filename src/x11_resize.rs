@@ -1,4 +1,7 @@
-//! Pure-Rust X11 root-resize watcher for `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`).
+#![forbid(unsafe_code)]
+
+//! Pure-Rust X11 root-resize watcher, `GetImage` screenshot capture, and
+//! `XTEST` input injection for `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`).
 //!
 //! `selkies-qemu` runs XLibre `Xvfb` with no window manager so there is zero
 //! desktop chrome or extra package bloat. When Selkies resizes `Xvfb` via
@@ -14,14 +17,18 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::automation::FrameSnapshotHub;
 use crate::selkies::{display_unix_socket, sleep_or_shutdown, wait_shutdown};
+use crate::types::InputEvent;
+use crate::usbredir::UsbRedirInput;
 
 // X11 core request opcodes.
 const OP_CHANGE_WINDOW_ATTRIBUTES: u8 = 2;
@@ -30,8 +37,27 @@ const OP_CONFIGURE_WINDOW: u8 = 12;
 const OP_GET_GEOMETRY: u8 = 14;
 const OP_QUERY_TREE: u8 = 15;
 const OP_SET_INPUT_FOCUS: u8 = 42;
+const OP_GET_IMAGE: u8 = 73;
 const OP_QUERY_EXTENSION: u8 = 98;
 const REVERT_TO_POINTER_ROOT: u8 = 1;
+const IMAGE_FORMAT_ZPIXMAP: u8 = 2;
+const GET_IMAGE_BAND_ROWS: u16 = 256;
+
+// X11 XTEST minor opcode and core event type codes for `FakeInput`.
+const XTEST_OP_FAKE_INPUT: u8 = 2;
+const X11_KEY_PRESS: u8 = 2;
+const X11_KEY_RELEASE: u8 = 3;
+const X11_BUTTON_PRESS: u8 = 4;
+const X11_BUTTON_RELEASE: u8 = 5;
+const X11_MOTION_NOTIFY: u8 = 6;
+const EVDEV_TO_X11_KEYCODE_OFFSET: u32 = 8;
+
+// Linux evdev button codes used by `InputEvent::PointerButton`.
+const BTN_LEFT: u32 = 272;
+const BTN_RIGHT: u32 = 273;
+const BTN_MIDDLE: u32 = 274;
+const BTN_SIDE: u32 = 275;
+const BTN_EXTRA: u32 = 276;
 
 // X11 RANDR minor opcodes & masks.
 const RANDR_OP_QUERY_VERSION: u8 = 0;
@@ -862,6 +888,554 @@ pub(crate) async fn watch_connection<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Encodes an X11 `GetImage` (`ZPixmap`, all planes) request for a sub-rectangle
+/// of `drawable`.
+pub(crate) fn encode_get_image(drawable: u32, x: i16, y: i16, width: u16, height: u16) -> [u8; 20] {
+    let mut buf = [0u8; 20];
+    buf[0] = OP_GET_IMAGE;
+    buf[1] = IMAGE_FORMAT_ZPIXMAP;
+    buf[2..4].copy_from_slice(&5u16.to_le_bytes());
+    buf[4..8].copy_from_slice(&drawable.to_le_bytes());
+    buf[8..10].copy_from_slice(&x.to_le_bytes());
+    buf[10..12].copy_from_slice(&y.to_le_bytes());
+    buf[12..14].copy_from_slice(&width.to_le_bytes());
+    buf[14..16].copy_from_slice(&height.to_le_bytes());
+    buf[16..20].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    buf
+}
+
+/// Encodes an X11 `XTEST` `FakeInput` (minor opcode 2, 36-byte) request.
+pub(crate) fn encode_xtest_fake_input(
+    major_opcode: u8,
+    event_type: u8,
+    detail: u8,
+    root: u32,
+    root_x: i16,
+    root_y: i16,
+) -> [u8; 36] {
+    let mut buf = [0u8; 36];
+    buf[0] = major_opcode;
+    buf[1] = XTEST_OP_FAKE_INPUT;
+    buf[2..4].copy_from_slice(&9u16.to_le_bytes());
+    buf[4] = event_type;
+    buf[5] = detail;
+    buf[12..16].copy_from_slice(&root.to_le_bytes());
+    buf[24..26].copy_from_slice(&root_x.to_le_bytes());
+    buf[26..28].copy_from_slice(&root_y.to_le_bytes());
+    buf
+}
+
+/// Maps a Linux evdev keycode to its standard Xorg/XLibre X11 keycode (`+ 8`).
+pub(crate) fn evdev_to_x11_keycode(evdev_code: u32) -> Option<u8> {
+    let code = evdev_code.checked_add(EVDEV_TO_X11_KEYCODE_OFFSET)?;
+    if (8..=255).contains(&code) {
+        Some(code as u8)
+    } else {
+        None
+    }
+}
+
+/// Maps a Linux `BTN_*` mouse button code to its X11 button number (`1..=9`).
+pub(crate) fn linux_button_to_x11(linux_button: u32) -> Option<u8> {
+    match linux_button {
+        BTN_LEFT => Some(1),
+        BTN_MIDDLE => Some(2),
+        BTN_RIGHT => Some(3),
+        BTN_SIDE => Some(8),
+        BTN_EXTRA => Some(9),
+        _ => None,
+    }
+}
+
+/// Tracks pressed X11 keys and mouse buttons so [`InputEvent::ReleaseAll`]
+/// cleanly releases every held input over `XTEST`.
+#[derive(Debug, Default)]
+pub(crate) struct XTestTracker {
+    pressed_keys: HashSet<u8>,
+    pressed_buttons: HashSet<u8>,
+}
+
+impl XTestTracker {
+    pub(crate) fn has_held(&self) -> bool {
+        !self.pressed_keys.is_empty() || !self.pressed_buttons.is_empty()
+    }
+
+    pub(crate) fn release_all(&mut self, major_opcode: u8, root: u32) -> Vec<[u8; 36]> {
+        let mut out = Vec::new();
+        let mut btns: Vec<u8> = self.pressed_buttons.drain().collect();
+        btns.sort_unstable();
+        for btn in btns {
+            out.push(encode_xtest_fake_input(
+                major_opcode,
+                X11_BUTTON_RELEASE,
+                btn,
+                root,
+                0,
+                0,
+            ));
+        }
+        let mut keys: Vec<u8> = self.pressed_keys.drain().collect();
+        keys.sort_unstable();
+        for keycode in keys {
+            out.push(encode_xtest_fake_input(
+                major_opcode,
+                X11_KEY_RELEASE,
+                keycode,
+                root,
+                0,
+                0,
+            ));
+        }
+        out
+    }
+
+    pub(crate) fn encode_input_event(
+        &mut self,
+        major_opcode: u8,
+        root: u32,
+        event: &InputEvent,
+    ) -> Vec<[u8; 36]> {
+        let mut out = Vec::new();
+        match *event {
+            InputEvent::PointerMotionAbs { x, y, .. } => {
+                let rx = x.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                let ry = y.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                out.push(encode_xtest_fake_input(
+                    major_opcode,
+                    X11_MOTION_NOTIFY,
+                    0,
+                    root,
+                    rx,
+                    ry,
+                ));
+            }
+            InputEvent::PointerMotionRel { dx, dy, .. } => {
+                let rx = dx.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                let ry = dy.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                out.push(encode_xtest_fake_input(
+                    major_opcode,
+                    X11_MOTION_NOTIFY,
+                    1,
+                    root,
+                    rx,
+                    ry,
+                ));
+            }
+            InputEvent::PointerButton {
+                linux_button,
+                pressed,
+                ..
+            } => {
+                if let Some(btn) = linux_button_to_x11(linux_button) {
+                    if pressed {
+                        self.pressed_buttons.insert(btn);
+                    } else {
+                        self.pressed_buttons.remove(&btn);
+                    }
+                    let ev = if pressed {
+                        X11_BUTTON_PRESS
+                    } else {
+                        X11_BUTTON_RELEASE
+                    };
+                    out.push(encode_xtest_fake_input(major_opcode, ev, btn, root, 0, 0));
+                }
+            }
+            InputEvent::PointerAxis {
+                vertical_steps,
+                horizontal_steps,
+                ..
+            } => {
+                let v_btn = if vertical_steps < 0 { 4 } else { 5 };
+                for _ in 0..vertical_steps.unsigned_abs().min(32) {
+                    out.push(encode_xtest_fake_input(
+                        major_opcode,
+                        X11_BUTTON_PRESS,
+                        v_btn,
+                        root,
+                        0,
+                        0,
+                    ));
+                    out.push(encode_xtest_fake_input(
+                        major_opcode,
+                        X11_BUTTON_RELEASE,
+                        v_btn,
+                        root,
+                        0,
+                        0,
+                    ));
+                }
+                let h_btn = if horizontal_steps < 0 { 6 } else { 7 };
+                for _ in 0..horizontal_steps.unsigned_abs().min(32) {
+                    out.push(encode_xtest_fake_input(
+                        major_opcode,
+                        X11_BUTTON_PRESS,
+                        h_btn,
+                        root,
+                        0,
+                        0,
+                    ));
+                    out.push(encode_xtest_fake_input(
+                        major_opcode,
+                        X11_BUTTON_RELEASE,
+                        h_btn,
+                        root,
+                        0,
+                        0,
+                    ));
+                }
+            }
+            InputEvent::Key {
+                evdev_code,
+                pressed,
+            } => {
+                if let Some(keycode) = evdev_to_x11_keycode(evdev_code) {
+                    if pressed {
+                        self.pressed_keys.insert(keycode);
+                    } else {
+                        self.pressed_keys.remove(&keycode);
+                    }
+                    let ev = if pressed {
+                        X11_KEY_PRESS
+                    } else {
+                        X11_KEY_RELEASE
+                    };
+                    out.push(encode_xtest_fake_input(
+                        major_opcode,
+                        ev,
+                        keycode,
+                        root,
+                        0,
+                        0,
+                    ));
+                }
+            }
+            InputEvent::ReleaseAll => {
+                out.extend(self.release_all(major_opcode, root));
+            }
+            InputEvent::Touch { .. }
+            | InputEvent::Resize { .. }
+            | InputEvent::OutputDisable { .. } => {}
+        }
+        out
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> X11Conn<S> {
+    /// Captures the full `width x height` root window in 256-row `GetImage`
+    /// `ZPixmap` bands, returning tightly packed 32-bit BGRA/BGRX pixels.
+    pub(crate) async fn get_image_bgra(
+        &mut self,
+        root: u32,
+        width: u16,
+        height: u16,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if width == 0 || height == 0 {
+            return Err("zero-sized X11 GetImage capture".to_string());
+        }
+        let row_bytes = usize::from(width) * 4;
+        let total_bytes = row_bytes
+            .checked_mul(usize::from(height))
+            .ok_or_else(|| "X11 GetImage buffer size overflow".to_string())?;
+        let max_band_rows = (MAX_EXTRA_WORDS as usize / usize::from(width).max(1))
+            .clamp(1, usize::from(GET_IMAGE_BAND_ROWS)) as u16;
+        let mut pixels = Vec::with_capacity(total_bytes);
+        let mut y: u16 = 0;
+        while y < height {
+            let band_h = (height - y).min(max_band_rows);
+            let req = encode_get_image(root, 0, y as i16, width, band_h);
+            let seq = self.send_request(&req).await?;
+            match self.wait_reply(seq, shutdown).await? {
+                Some(ReplyOutcome::Reply { header, extra }) => {
+                    let depth = header[1];
+                    if depth != 24 && depth != 32 {
+                        return Err(format!("unsupported X11 GetImage depth {depth}"));
+                    }
+                    let band_bytes = row_bytes * usize::from(band_h);
+                    if extra.len() < band_bytes {
+                        return Err(format!(
+                            "truncated X11 GetImage band: got {} bytes, expected {band_bytes}",
+                            extra.len()
+                        ));
+                    }
+                    pixels.extend_from_slice(&extra[..band_bytes]);
+                }
+                Some(ReplyOutcome::Error { code, resource }) => {
+                    return Err(format!(
+                        "X11 GetImage error code={code} resource={resource:#x}"
+                    ));
+                }
+                None => return Ok(None),
+            }
+            y = y.saturating_add(band_h);
+        }
+        Ok(Some(pixels))
+    }
+}
+
+fn dispatch_usb_input(usb: &UsbRedirInput, event: &InputEvent) {
+    match *event {
+        InputEvent::PointerMotionAbs {
+            x,
+            y,
+            surface_w,
+            surface_h,
+            ..
+        } => {
+            let max_x = f64::from(surface_w.saturating_sub(1).max(1));
+            let max_y = f64::from(surface_h.saturating_sub(1).max(1));
+            let x_norm = ((x.clamp(0.0, max_x) / max_x) * 32767.0).round() as u16;
+            let y_norm = ((y.clamp(0.0, max_y) / max_y) * 32767.0).round() as u16;
+            usb.tablet_abs(x_norm, y_norm);
+        }
+        InputEvent::PointerMotionRel { dx, dy, .. } => {
+            usb.rel_motion(dx.round() as i32, dy.round() as i32);
+        }
+        InputEvent::PointerButton {
+            linux_button,
+            pressed,
+            ..
+        } => {
+            let btn = match linux_button {
+                BTN_LEFT => Some(0u8),
+                BTN_RIGHT => Some(1u8),
+                BTN_MIDDLE => Some(2u8),
+                BTN_SIDE => Some(3u8),
+                BTN_EXTRA => Some(4u8),
+                _ => None,
+            };
+            if let Some(b) = btn {
+                usb.tablet_button(b, pressed);
+            }
+        }
+        InputEvent::PointerAxis {
+            vertical_steps,
+            horizontal_steps,
+            ..
+        } => {
+            let v = vertical_steps
+                .saturating_neg()
+                .clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+            let h = horizontal_steps.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8;
+            usb.tablet_wheel(v, h);
+        }
+        InputEvent::Key {
+            evdev_code,
+            pressed,
+        } => {
+            usb.key_event(evdev_code, pressed);
+        }
+        InputEvent::ReleaseAll => {
+            usb.release_all();
+        }
+        InputEvent::Touch { .. } | InputEvent::Resize { .. } | InputEvent::OutputDisable { .. } => {
+        }
+    }
+}
+
+/// Runs the pure-Rust X11 automation bridge (`GetImage` on-demand + active
+/// `wait-change` capture and `USBREDIR` / `XTEST` input injection) against
+/// `display_num` (e.g. `":99"`).
+pub async fn run_x11_automation_bridge(
+    display_num: String,
+    hub: Arc<FrameSnapshotHub>,
+    refresh_notify: Arc<Notify>,
+    input_rx: mpsc::Receiver<InputEvent>,
+    usb_input: Option<Arc<UsbRedirInput>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let sock_path = display_unix_socket(&display_num);
+    run_x11_automation_bridge_on_path(
+        &sock_path,
+        hub,
+        refresh_notify,
+        input_rx,
+        usb_input,
+        shutdown,
+    )
+    .await;
+}
+
+/// Supervises the X11 automation bridge against an explicit Unix socket path.
+pub async fn run_x11_automation_bridge_on_path(
+    sock_path: &Path,
+    hub: Arc<FrameSnapshotHub>,
+    refresh_notify: Arc<Notify>,
+    mut input_rx: mpsc::Receiver<InputEvent>,
+    usb_input: Option<Arc<UsbRedirInput>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut backoff = Duration::from_millis(200);
+    while !*shutdown.borrow() {
+        match UnixStream::connect(sock_path).await {
+            Ok(stream) => {
+                backoff = Duration::from_millis(200);
+                if let Err(e) = drive_x11_automation_connection(
+                    stream,
+                    &hub,
+                    &refresh_notify,
+                    &mut input_rx,
+                    usb_input.as_deref(),
+                    &mut shutdown,
+                )
+                .await
+                    && !*shutdown.borrow()
+                {
+                    warn!(
+                        target: "x11-automation",
+                        sock = %sock_path.display(),
+                        err = %e,
+                        "X11 automation bridge disconnected — reconnecting"
+                    );
+                }
+                if !sleep_or_shutdown(Duration::from_millis(300), &mut shutdown).await {
+                    return;
+                }
+            }
+            Err(e) => {
+                // Still drain USB-HID input events even while X11 is starting.
+                while let Ok(ev) = input_rx.try_recv() {
+                    if let Some(usb) = usb_input.as_deref()
+                        && usb.is_ready()
+                    {
+                        dispatch_usb_input(usb, &ev);
+                    }
+                }
+                debug!(
+                    target: "x11-automation",
+                    sock = %sock_path.display(),
+                    err = %e,
+                    "waiting for X11 socket for automation"
+                );
+                if !sleep_or_shutdown(backoff, &mut shutdown).await {
+                    return;
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+async fn drive_x11_automation_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    hub: &FrameSnapshotHub,
+    refresh_notify: &Notify,
+    input_rx: &mut mpsc::Receiver<InputEvent>,
+    usb_input: Option<&UsbRedirInput>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut conn = X11Conn::new(stream);
+    let Some(setup) = conn.handshake(shutdown).await? else {
+        return Ok(());
+    };
+    let xtest_major = conn
+        .query_extension("XTEST", shutdown)
+        .await?
+        .filter(|ext| ext.present)
+        .map(|ext| ext.major_opcode);
+    let mut tracker = XTestTracker::default();
+    let mut root_w = setup.width;
+    let mut root_h = setup.height;
+
+    info!(
+        target: "x11-automation",
+        root = format_args!("{:#x}", setup.root),
+        width = root_w,
+        height = root_h,
+        xtest = xtest_major.is_some(),
+        "X11 automation bridge attached"
+    );
+
+    let mut next_poll: Option<tokio::time::Instant> = None;
+
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let polling = hub.active_waiters() > 0;
+        if polling {
+            next_poll
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_millis(50));
+        } else {
+            next_poll = None;
+        }
+        enum Action {
+            Capture,
+            Input(InputEvent),
+            Shutdown,
+        }
+        let next = if let Some(deadline) = next_poll {
+            tokio::select! {
+                () = refresh_notify.notified() => Action::Capture,
+                () = tokio::time::sleep_until(deadline) => Action::Capture,
+                ev = input_rx.recv() => match ev {
+                    Some(e) => Action::Input(e),
+                    None => Action::Shutdown,
+                },
+                () = wait_shutdown(shutdown) => Action::Shutdown,
+            }
+        } else {
+            tokio::select! {
+                () = refresh_notify.notified() => Action::Capture,
+                ev = input_rx.recv() => match ev {
+                    Some(e) => Action::Input(e),
+                    None => Action::Shutdown,
+                },
+                () = wait_shutdown(shutdown) => Action::Shutdown,
+            }
+        };
+
+        match next {
+            Action::Shutdown => return Ok(()),
+            Action::Capture => {
+                if hub.active_waiters() > 0 {
+                    next_poll = Some(tokio::time::Instant::now() + Duration::from_millis(50));
+                } else {
+                    next_poll = None;
+                }
+                if let Some((w, h)) = conn.get_geometry(setup.root, shutdown).await?
+                    && w > 0
+                    && h > 0
+                {
+                    root_w = w;
+                    root_h = h;
+                }
+                let Some(pixels) = conn
+                    .get_image_bgra(setup.root, root_w, root_h, shutdown)
+                    .await?
+                else {
+                    return Ok(());
+                };
+                let w = u32::from(root_w);
+                let h = u32::from(root_h);
+                hub.update_full_bgra(w, h, w * 4, &pixels)?;
+            }
+            Action::Input(ev) => {
+                if let Some(usb) = usb_input
+                    && usb.is_ready()
+                {
+                    // Drain any keys/buttons previously pressed via XTEST so
+                    // transitioning to USB HID or calling ReleaseAll never
+                    // leaves stuck X11 state.
+                    if let Some(major) = xtest_major
+                        && (tracker.has_held() || matches!(ev, InputEvent::ReleaseAll))
+                    {
+                        for pkt in tracker.release_all(major, setup.root) {
+                            let _ = conn.send_request(&pkt).await?;
+                        }
+                    }
+                    dispatch_usb_input(usb, &ev);
+                } else if let Some(major) = xtest_major {
+                    let packets = tracker.encode_input_event(major, setup.root, &ev);
+                    for pkt in packets {
+                        let _ = conn.send_request(&pkt).await?;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Performs a one-shot X11 handshake + `GetGeometry(root)` query against
 /// `display_num` (e.g. `":99"`) to return the live Xvfb root `(width, height)`.
 ///
@@ -1362,5 +1936,153 @@ mod tests {
         server.await.unwrap();
         let _ = std::fs::remove_file(&sock_path);
         assert_eq!(got, Some((3240, 2016)));
+    }
+
+    #[test]
+    fn xtest_fake_input_encoding_and_evdev_button_mapping() {
+        assert_eq!(evdev_to_x11_keycode(1), Some(9)); // KEY_ESC
+        assert_eq!(evdev_to_x11_keycode(247), Some(255));
+        assert_eq!(evdev_to_x11_keycode(248), None);
+        assert_eq!(linux_button_to_x11(BTN_LEFT), Some(1));
+        assert_eq!(linux_button_to_x11(BTN_MIDDLE), Some(2));
+        assert_eq!(linux_button_to_x11(BTN_RIGHT), Some(3));
+        assert_eq!(linux_button_to_x11(BTN_SIDE), Some(8));
+        assert_eq!(linux_button_to_x11(BTN_EXTRA), Some(9));
+        assert_eq!(linux_button_to_x11(999), None);
+
+        let mut tracker = XTestTracker::default();
+        let abs = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 640.0,
+                y: 360.0,
+                surface_w: 1920,
+                surface_h: 1080,
+            },
+        );
+        assert_eq!(abs.len(), 1);
+        assert_eq!(abs[0][0], 132);
+        assert_eq!(abs[0][1], XTEST_OP_FAKE_INPUT);
+        assert_eq!(abs[0][4], X11_MOTION_NOTIFY);
+        assert_eq!(abs[0][5], 0); // absolute
+        assert_eq!(read_u32_le(&abs[0], 12), 0x49);
+        assert_eq!(i16::from_le_bytes([abs[0][24], abs[0][25]]), 640);
+        assert_eq!(i16::from_le_bytes([abs[0][26], abs[0][27]]), 360);
+
+        let rel = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::PointerMotionRel {
+                console_idx: 0,
+                dx: -12.0,
+                dy: 25.0,
+            },
+        );
+        assert_eq!(rel[0][4], X11_MOTION_NOTIFY);
+        assert_eq!(rel[0][5], 1); // relative
+        assert_eq!(i16::from_le_bytes([rel[0][24], rel[0][25]]), -12);
+        assert_eq!(i16::from_le_bytes([rel[0][26], rel[0][27]]), 25);
+
+        let down_btn = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::PointerButton {
+                console_idx: 0,
+                linux_button: BTN_RIGHT,
+                pressed: true,
+            },
+        );
+        assert_eq!((down_btn[0][4], down_btn[0][5]), (X11_BUTTON_PRESS, 3));
+
+        let down_key = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::Key {
+                evdev_code: 30,
+                pressed: true,
+            },
+        );
+        assert_eq!((down_key[0][4], down_key[0][5]), (X11_KEY_PRESS, 38));
+
+        let wheel = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::PointerAxis {
+                console_idx: 0,
+                vertical_steps: -1,
+                horizontal_steps: 1,
+            },
+        );
+        assert_eq!(wheel.len(), 4);
+        assert_eq!((wheel[0][4], wheel[0][5]), (X11_BUTTON_PRESS, 4));
+        assert_eq!((wheel[1][4], wheel[1][5]), (X11_BUTTON_RELEASE, 4));
+        assert_eq!((wheel[2][4], wheel[2][5]), (X11_BUTTON_PRESS, 7));
+        assert_eq!((wheel[3][4], wheel[3][5]), (X11_BUTTON_RELEASE, 7));
+
+        // ReleaseAll must release both held button (3) and held key (38).
+        let released = tracker.encode_input_event(132, 0x49, &InputEvent::ReleaseAll);
+        assert_eq!(released.len(), 2);
+        assert_eq!((released[0][4], released[0][5]), (X11_BUTTON_RELEASE, 3));
+        assert_eq!((released[1][4], released[1][5]), (X11_KEY_RELEASE, 38));
+    }
+
+    #[tokio::test]
+    async fn get_image_assembles_multiple_256_row_bands_into_bgra() {
+        let (client_stream, mut server_stream) = UnixStream::pair().expect("unix pair");
+        let w: u16 = 4;
+        let h: u16 = 300; // 256 + 44 -> 2 GetImage bands
+
+        let server = tokio::spawn(async move {
+            let mut setup_req = [0u8; 12];
+            server_stream.read_exact(&mut setup_req).await.unwrap();
+            let (hdr, body) = build_setup_reply(0x49, w, h, b"MockXvfb");
+            server_stream.write_all(&hdr).await.unwrap();
+            server_stream.write_all(&body).await.unwrap();
+            server_stream.flush().await.unwrap();
+
+            for (seq, expected_y, expected_h, fill) in
+                [(1u16, 0i16, 256u16, 0x11u8), (2, 256, 44, 0x22)]
+            {
+                let mut req = [0u8; 20];
+                server_stream.read_exact(&mut req).await.unwrap();
+                assert_eq!(req[0], OP_GET_IMAGE);
+                assert_eq!(req[1], IMAGE_FORMAT_ZPIXMAP);
+                assert_eq!(read_u32_le(&req, 4), 0x49);
+                assert_eq!(i16::from_le_bytes([req[10], req[11]]), expected_y);
+                assert_eq!(read_u16_le(&req, 12), w);
+                assert_eq!(read_u16_le(&req, 14), expected_h);
+
+                let band_bytes = usize::from(w) * usize::from(expected_h) * 4;
+                let mut reply = [0u8; 32];
+                reply[0] = PACKET_REPLY;
+                reply[1] = 24; // depth 24
+                reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                reply[4..8].copy_from_slice(&((band_bytes / 4) as u32).to_le_bytes());
+                server_stream.write_all(&reply).await.unwrap();
+                server_stream
+                    .write_all(&vec![fill; band_bytes])
+                    .await
+                    .unwrap();
+                server_stream.flush().await.unwrap();
+            }
+        });
+
+        let mut conn = X11Conn::new(client_stream);
+        let (_tx, mut rx) = watch::channel(false);
+        let setup = conn.handshake(&mut rx).await.unwrap().unwrap();
+        let pixels = conn
+            .get_image_bgra(setup.root, w, h, &mut rx)
+            .await
+            .unwrap()
+            .unwrap();
+        server.await.unwrap();
+
+        let band0 = usize::from(w) * 256 * 4;
+        let band1 = usize::from(w) * 44 * 4;
+        assert_eq!(pixels.len(), band0 + band1);
+        assert!(pixels[..band0].iter().all(|&b| b == 0x11));
+        assert!(pixels[band0..].iter().all(|&b| b == 0x22));
     }
 }

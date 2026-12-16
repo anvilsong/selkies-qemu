@@ -107,6 +107,14 @@ docker pull ghcr.io/anvilsong/selkies-qemu:1.1.0   # or :latest
 
 > **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. `QEMU_HW_CURSOR=auto` (default) hides the Wayland cursor until QEMU supplies a non-empty sprite; set `QEMU_HW_CURSOR=off` for macOS EFI GOP guests whose composited cursor is baked into scanout and must never be duplicated.
 
+> **Optional [`qemu-selkies`](https://github.com/anvilsong/qemu-selkies) Drop-In (Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus framerate, zero-copy EFI GOP `ScanoutMap`, and `0.0 ms/hr` audio drift, drop in the companion `qemu-selkies` binary and pass:
+> ```bash
+> -display dbus,p2p=yes,refresh-rate=120 \
+> -global vmware-svga.force-shadow=on \
+> -device usb-kbd,poll-interval-ms=1 \
+> -audiodev dbus,id=snd0,timer-period=5000,nsamples=720
+> ```
+
 ---
 
 ### Mode 2: Windows / FreeRDP 3.x (`BACKEND=rdp`)
@@ -175,8 +183,8 @@ All configuration is environment-first for container deployments.
 | `QEMU_DBUS_CLIPBOARD` | `0` | No | Set `1` to bridge Selkies Wayland clipboard (`ext_data_control`) to QEMU `org.qemu.Display1.Clipboard` (`qemu-vdagent` UTF-8 text and `image/png`, capped at 16 MiB; requires `qemu-vdagent` in guest). |
 | `QEMU_REFRESH_PUMP` | `auto` | No | QMP `screendump /dev/null` fallback refresh pump mode: `auto` (suppresses redundant dumps when native QEMU updates arrive fast), `on`, or `off`. |
 | `QEMU_REFRESH_BREATHING_GAP_MS` | `60` | No | Minimum delay (`4`–`250` ms) after each fallback QMP `screendump` to protect QEMU BQL headroom for guest audio. |
-| `AUTOMATION_SOCKET` | _(empty)_ | No | Opt-in zero-guest-agent screenshot/input HTTP API on a Unix socket (mode `0600`). Disabled by default; see [`docs/automation-api.md`](docs/automation-api.md). |
-| `AUTOMATION_LISTEN` | _(empty)_ | No | Opt-in automation TCP listen address (`127.0.0.1`, `[::1]`, or `localhost` by default); requires `AUTOMATION_TOKEN`. |
+| `AUTOMATION_SOCKET` | _(empty)_ | No | Opt-in zero-guest-agent screenshot/input HTTP API on a Unix socket (mode `0600`). Supported on `BACKEND=dbus` and `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); disabled by default. See [`docs/automation-api.md`](docs/automation-api.md). |
+| `AUTOMATION_LISTEN` | _(empty)_ | No | Opt-in automation TCP listen address (`127.0.0.1`, `[::1]`, or `localhost` by default) on `BACKEND=dbus` or `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); requires `AUTOMATION_TOKEN`. |
 | `AUTOMATION_TOKEN` | _(empty)_ | With `AUTOMATION_LISTEN` | Non-empty Bearer token required on every automation TCP request (redacted from debug output). Unix sockets use `0600` filesystem permissions instead. |
 | `AUTOMATION_ALLOW_REMOTE` | `0` | No | Set `1` to explicitly permit a non-loopback automation TCP bind; use a trusted network or authenticated TLS tunnel. |
 | `FASTFRAME_LISTEN` | _(empty)_ | No | Opt-in `SQFF` v1 TCP listen address (`host:port`) for 120 Hz guest capture agents ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
@@ -185,7 +193,13 @@ All configuration is environment-first for container deployments.
 | `FASTFRAME_MAX_FRAME_BYTES` | `67108864` | No | Maximum accepted `SQFF` frame payload in bytes (`1048576`–`67108864`). |
 | `USBREDIR_SOCKET` | _(empty)_ | No | Opt-in QEMU `usb-redir` chardev Unix socket(s) (`path` or comma-separated `gamepad=/path,mouse=/path,webcam=/path`) for zero-driver virtual USB devices on xHCI ([`docs/usbredir.md`](docs/usbredir.md)). |
 | `USBREDIR_DEVICE` | `gamepad` | No | Default virtual USB personality for `USBREDIR_SOCKET`: `gamepad`, `mouse`, `webcam`, `all`, `keyboard`, `tablet`, or `hid-composite` (alias `hid`). |
-| `USBREDIR_INPUT_SOCKET` | _(empty)_ | No | Dedicated single-chardev 1000 Hz composite keyboard + absolute tablet + relative mouse (`1D6B:0109`) with automatic pre-boot/disconnect D-Bus input fallback ([`docs/usbredir.md`](docs/usbredir.md)). |
+| `USBREDIR_INPUT_SOCKET` | _(empty)_ | No | Dedicated single-chardev 1000 Hz composite keyboard + absolute tablet + relative mouse (default `0x413c:0x2113` Dell `hid-generic`, overridable via `USBREDIR_*`) with automatic pre-boot/disconnect fallback ([`docs/usbredir.md`](docs/usbredir.md)). |
+| `USBREDIR_VENDOR_ID` | _(model default)_ | No | Optional hex USB Vendor ID override (`0xXXXX` or `XXXX`, rejects `0x0000`/`0xFFFF`; highest precedence over `USBREDIR_PROFILE_FILE`). |
+| `USBREDIR_PRODUCT_ID` | _(model default)_ | No | Optional hex USB Product ID override (`0xXXXX` or `XXXX`, rejects `0x0000`/`0xFFFF`). |
+| `USBREDIR_MANUFACTURER` | _(model default)_ | No | Optional UTF-8 USB manufacturer string override (<= 126 UTF-16 code units). |
+| `USBREDIR_PRODUCT` | _(model default)_ | No | Optional UTF-8 USB product string override (<= 126 UTF-16 code units). |
+| `USBREDIR_SERIAL` | _(model default)_ | No | Optional USB serial override (`""`/`none` omits `iSerialNumber`, `random` generates a per-boot 12-hex serial, or an explicit string <= 126 UTF-16 code units). |
+| `USBREDIR_PROFILE_FILE` | _(empty)_ | No | Optional path to a strict JSON file providing top-level and/or per-device (`hid-composite`, `keyboard`, `mouse`, `tablet`, `webcam`, `all`, `gamepad`) USB identity overrides. |
 | `USBREDIR_WEBCAM_SOURCE` | _(auto)_ | No | Raw MJPEG Unix socket, FIFO, or file feeding the UVC 1.1 virtual webcam (auto-discovers `selkies_webcam0.sock` when `ENABLE_WEBCAM=1`). |
 | `USBREDIR_RUMBLE_SOCKET` | _(empty)_ | No | Optional Unix-stream socket receiving rate-limited (`16 ms`) newline-JSON DS4 v2 motor/lightbar rumble updates. |
 | `G_DBUS_COOKIE_SHA1_KEYRING_DIR` | _(auto)_ | No | Keyring directory override for cross-container `DBUS_COOKIE_SHA1` authentication (e.g. `/run/vmshare/dbus-keyrings`, mode `0700`, on a shared IPC volume mounted at both `/run/vmshare` and `/run/shm`). |
@@ -197,11 +211,14 @@ All configuration is environment-first for container deployments.
 | `RDP_GFX_MODE` | `rfx` | No | FreeRDP GFX pipeline mode: `rfx` (default), `avc444` (crisp 4:4:4 text), `progressive`, or `avc420`. |
 | `RDP_DISPLAY_SERVER` | `x11` | No | Display server for `BACKEND=rdp`: `x11` (`xfreerdp3` + XLibre `SELKIES-FRAMEBUFFER`, default per live A/B benchmark) or `wayland` (`wlfreerdp3`, opt-in). |
 | `RDP_CERT_MODE` | `tofu` | No | FreeRDP TLS certificate verification policy: `tofu` (`/cert:tofu`, default) or `ignore` (`/cert:ignore`, useful across Windows OOBE hostname renames). |
-| `ENABLE_FILE_TRANSFERS` | `none` | No | Confined browser file transfer directions (`none`, `upload`, `download`, or `upload,download`; also reads `SELKIES_FILE_TRANSFERS`). On RDP, maps `/drive:Selkies,<FILE_TRANSFER_DIR>`. |
-| `FILE_TRANSFER_DIR` | `/transfer` | No | Strictly confined transfer directory (must be absolute, never `/` or containing `..`). Shared with Selkies `SELKIES_FILE_MANAGER_PATH` and FreeRDP `/drive:Selkies`. |
+| `RDP_PRINTER_NAME` | `HP_LaserJet_Pro_M404n` | No | Guest-visible FreeRDP redirected printer queue name (`/printer:<name>,Microsoft IPP Class Driver`, `[A-Za-z0-9_.-]{1,63}`; automatically aliased in bundled CUPS). |
+| `RDP_DRIVE_NAME` | `Shared` | No | Guest-visible FreeRDP redirected share name (`/drive:<name>,<FILE_TRANSFER_DIR>`, `[A-Za-z0-9_.-]{1,31}`, visible as `\\tsclient\<name>`). |
+| `RDP_CLIENT_HOSTNAME` | `WORKSTATION` | No | Guest-visible RDP client hostname (`/client-hostname:<name>`, `[A-Za-z0-9-]{1,15}`, exposed in `%CLIENTNAME%` instead of the container hostname). |
+| `ENABLE_FILE_TRANSFERS` | `none` | No | Confined browser file transfer directions (`none`, `upload`, `download`, or `upload,download`; also reads `SELKIES_FILE_TRANSFERS`). On RDP, maps `/drive:<RDP_DRIVE_NAME>,<FILE_TRANSFER_DIR>`. |
+| `FILE_TRANSFER_DIR` | `/transfer` | No | Strictly confined transfer directory (must be absolute, never `/` or containing `..`). Shared with Selkies `SELKIES_FILE_MANAGER_PATH` and FreeRDP `/drive:<RDP_DRIVE_NAME>`. |
 | `ENABLE_MICROPHONE` | `0` | No | Set `1` to enable browser microphone uplink (`SelkiesVirtualMic` PulseAudio source -> FreeRDP `/microphone:sys:pulse` or QEMU `AudioInListener`). |
 | `ENABLE_WEBCAM` | `0` | No | Set `1` to enable browser webcam uplink via `selkies_v4l2_interposer.so` (`LD_PRELOAD`, zero kernel `v4l2loopback` required) + FreeRDP `/dvc:rdpecam` (`BACKEND=rdp`). |
-| `ENABLE_PRINTING` | `0` | No | Set `1` to enable bundled Selkies CUPS PDF print-to-browser (`SELKIES_PRINTING_ENABLED=true`) + FreeRDP `/printer:Selkies` (`BACKEND=rdp`). |
+| `ENABLE_PRINTING` | `0` | No | Set `1` to enable bundled Selkies CUPS PDF print-to-browser (`SELKIES_PRINTING_ENABLED=true`) + FreeRDP `/printer:<RDP_PRINTER_NAME>` (`BACKEND=rdp`). |
 | `ENABLE_MULTITOUCH` | `0` | No | Set `1` to enable multi-touch input (`+multitouch` on FreeRDP, `wl_touch` -> `org.qemu.Display1.MultiTouch` on QEMU D-Bus with `virtio-multitouch-pci`). |
 | `ENABLE_GAMEPAD` | `0` | No | Set `1` on `BACKEND=dbus` (Linux/Windows guests) to bridge Selkies private gamepad sockets (`selkies_event1000..1003.sock`) into per-VM `/dev/uinput` nodes and QMP-hotplug `virtio-input-host-pci` (requires `/dev/uinput` on sidecar and `/dev/input` + `c 13:* rwm` on QEMU). Always locked off on `BACKEND=rdp` and macOS. |
 | `GAMEPAD_PROFILE` | `xbox360` | No | Virtual gamepad profile when `ENABLE_GAMEPAD=1`: `xbox360` (Linux `virtio-input.ko`: `BTN_A..BTN_THUMBR` + 8 axes) or `windows-joystick` (Windows `vioinput` `HidJoystick.c`: 15 buttons in `0x120..0x12E` including D-pad + 6 axes). |
@@ -273,7 +290,7 @@ Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comp
 - **FastFrame 120 Hz Capture ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)):** Direct guest-agent capture (`SQFF` v1 over TCP and zero-copy `SQSH` v1 over `ivshmem-plain`) with automatic QEMU `-display dbus` fallback for BIOS, boot, login, and UAC screens.
   - **Guest agents (WIP on [`wip/guest-agents`](https://github.com/anvilsong/selkies-qemu/tree/wip/guest-agents/guests)):** Optional Windows 10/11 DXGI VDD capture agent (`guests/windows/selkies-win-capture/`) and macOS 14/15 `CGVirtualDisplay` + ScreenCaptureKit + pure-C CoreAudio `AudioServerPlugIn` (`guests/macos/`) are being developed on the `wip/guest-agents` branch until finalized; `main` stays strictly host-side pure Rust.
 - **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust (zero `unsafe`) SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) attaching directly onto QEMU's `xhci.0` controller across macOS (SIP ON), Windows, and Linux with zero guest drivers or QEMU patches:
-  - **1000 Hz Composite HID (`USBREDIR_INPUT_SOCKET`, `1D6B:0109`):** Single-chardev High-Speed (`1 ms`) Boot Keyboard + Absolute 5-Button Tablet + Relative Mouse with automatic pre-boot QEMU D-Bus fallback.
+  - **1000 Hz Composite HID (`USBREDIR_INPUT_SOCKET`, default `0x413c:0x2113` Dell `hid-generic`):** Single-chardev High-Speed (`1 ms`) Boot Keyboard + Absolute 5-Button Tablet + Relative Mouse with automatic pre-boot QEMU D-Bus fallback and full `USBREDIR_*` / `USBREDIR_PROFILE_FILE` customization.
   - **Peripherals (`USBREDIR_SOCKET`):** Sony DualShock 4 v2 gamepad (`054C:09CC`) with `0x05` rumble JSON output, 7-byte HID relative mouse (`EV_REL`), and UVC 1.0/1.1/1.5 MJPEG webcam (`640x480` / `1280x720` @ 30 fps, decoded natively by macOS `AVFoundation`).
 - **Zero-Guest-Agent Host Automation & Screenshot API ([`docs/automation-api.md`](docs/automation-api.md)):** Opt-in, fail-closed pure-Rust HTTP/1.1 API (`AUTOMATION_SOCKET` `0600` Unix socket and/or `AUTOMATION_LISTEN` + constant-time Bearer `AUTOMATION_TOKEN`) exposing live PNG screenshots (crop + `scale=1|2|4`), ROI `wait-change`, and `1000 Hz` HID mouse/keyboard/batch control for external OCR/VLM/MCP agents with zero guest software.
 
@@ -292,10 +309,10 @@ All optional guest capabilities default to **fail-closed (`0` / `none`)** so exi
 | **Clipboard (Binary Images)** | **Locked Off** (`SELKIES_ENABLE_BINARY_CLIPBOARD=false\|locked`; the bundled FreeRDP X11 build has no PNG encoder) | **Opt-in** (`QEMU_DBUS_CLIPBOARD=1` → bidirectional `image/png`, 16 MiB cap) | **Locked Off** (no built-in `qemu-vdagent` transport) |
 | **Dual-Monitor (`Add Screen +`)** | **Locked Off** (`SELKIES_SECOND_SCREEN=false\|locked`; single-head RDP) | **Opt-in** (`ENABLE_SECOND_SCREEN=1` + `virtio-vga,max_outputs=2` → dynamic 2nd `wl_output` bridged to `/org/qemu/Display1/Console_1`) | **Locked Off** (single EFI GOP output) |
 | **Raw Pointer Motion** | **Partial** (XTEST deltas on `Xvfb`; MS-RDP wire is absolute) | **Supported** (`zwp_relative_pointer_v1` → `Mouse.RelMotion` when relative-only, clamped abs fallback with tablet, or **Opt-in** `ENABLE_RAW_POINTER=1` per-VM `/dev/uinput` `EV_REL` `virtio-input-host-pci` for true 3D/FPS unbounded deltas) | **Supported** (`zwp_relative_pointer_v1` → smooth clamped `SetAbsPosition` fallback alongside `usb-tablet`; zero `"Mouse is not relative"` errors) |
-| **Files (`ENABLE_FILE_TRANSFERS`)** | **Opt-in** (`/transfer` ↔ `\\tsclient\Selkies` via `/drive:Selkies,/transfer`, strictly confined) | **Opt-in** (bind-mount `/transfer` to guest shared folder / `virtiofs` / Samba) | **Opt-in** (bind-mount `/transfer` to `/storage/shared` exposed via Samba `\\host.lan\Data`) |
+| **Files (`ENABLE_FILE_TRANSFERS`)** | **Opt-in** (`/transfer` ↔ `\\tsclient\Shared` via `/drive:<RDP_DRIVE_NAME>,/transfer`, strictly confined) | **Opt-in** (bind-mount `/transfer` to guest shared folder / `virtiofs` / Samba) | **Opt-in** (bind-mount `/transfer` to `/storage/shared` exposed via Samba `\\host.lan\Data`) |
 | **Microphone (`ENABLE_MICROPHONE`)** | **Opt-in** (`SelkiesVirtualMic` → `/microphone:sys:pulse`) | **Opt-in** (`SelkiesVirtualMic` → dynamic-rate `parec` → non-blocking `AudioInListener::Read` with `-device hda-duplex`) | **Locked Off** (QEMU `usb-audio` is playback-only; stock `dockurr/macos` lacks virtual `AppleHDA`/`AppleALC`) |
 | **Webcam (`ENABLE_WEBCAM`)** | **Opt-in** (`/dvc:rdpecam` + `LD_PRELOAD` `selkies_v4l2_interposer.so`; **no host `v4l2loopback` needed**) | **Locked Off** (QEMU 11.1 has no emulated USB UVC webcam device; use RDP for webcam) | **Locked Off** (no QEMU UVC device; macOS requires a signed in-guest `CMIOExtension`) |
-| **Printing (`ENABLE_PRINTING`)** | **Opt-in** (bundled Selkies CUPS PDF spool + `/printer:Selkies` → opens PDF in browser) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) |
+| **Printing (`ENABLE_PRINTING`)** | **Opt-in** (bundled Selkies CUPS PDF spool + `/printer:<RDP_PRINTER_NAME>` → opens PDF in browser) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) |
 | **Multi-Touch (`ENABLE_MULTITOUCH`)** | **Opt-in** (`+multitouch` / MS-RDPEI) | **Opt-in** (`wl_touch` → `org.qemu.Display1.MultiTouch` with `-device virtio-multitouch-pci`) | N/A (macOS has no touchscreen HID stack) |
 | **WebRTC & Dual-Mode** | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) |
 | **Sharing (`#shared` / `#player2..4`)** | **Opt-in** (`SELKIES_ENABLE_SHARED=1` server-enforced view-only `Role::Viewer`, `SELKIES_ENABLE_COLLAB=1`; `#player2..4` locked off) | **Opt-in** (`SELKIES_ENABLE_SHARED=1`, `SELKIES_ENABLE_COLLAB=1`; `#player2..4` unlocked only for `ENABLE_GAMEPAD=1` + `GAMEPAD_SLOTS >= n`) | **Opt-in** (`SELKIES_ENABLE_SHARED=1`, `SELKIES_ENABLE_COLLAB=1`; `#player2..4` locked off) |

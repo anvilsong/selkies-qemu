@@ -23,6 +23,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -30,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -84,11 +85,23 @@ pub struct WaitChangeResult {
 pub struct FrameSnapshotHub {
     frame: RwLock<Option<StoredFrame>>,
     change_tx: watch::Sender<u64>,
+    refresh_notify: Option<Arc<Notify>>,
+    active_waiters: AtomicUsize,
 }
 
 impl Default for FrameSnapshotHub {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct ActiveWaiterGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for ActiveWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -98,7 +111,50 @@ impl FrameSnapshotHub {
         Self {
             frame: RwLock::new(None),
             change_tx,
+            refresh_notify: None,
+            active_waiters: AtomicUsize::new(0),
         }
+    }
+
+    /// Creates a hub paired with an on-demand capture producer (used by
+    /// `BACKEND=rdp` X11 capture so idle CPU stays at 0% until a screenshot
+    /// or `wait-change` request arrives).
+    pub fn with_on_demand_refresh(refresh_notify: Arc<Notify>) -> Self {
+        let (change_tx, _) = watch::channel(0);
+        Self {
+            frame: RwLock::new(None),
+            change_tx,
+            refresh_notify: Some(refresh_notify),
+            active_waiters: AtomicUsize::new(0),
+        }
+    }
+
+    /// Number of in-flight `wait_change` requests currently observing this hub.
+    pub fn active_waiters(&self) -> usize {
+        self.active_waiters.load(Ordering::Acquire)
+    }
+
+    /// Signals an on-demand capture producer (when configured) and waits up to
+    /// `timeout` for `frame_seq` to advance. No-op when `refresh_notify` is
+    /// `None` (push-based `BACKEND=dbus`).
+    pub async fn request_refresh(&self, timeout: Duration) {
+        let Some(notify) = self.refresh_notify.as_ref() else {
+            return;
+        };
+        let mut changes = self.change_tx.subscribe();
+        let start_seq = *changes.borrow_and_update();
+        notify.notify_one();
+        let wait = async {
+            loop {
+                if changes.changed().await.is_err() {
+                    return;
+                }
+                if *changes.borrow_and_update() != start_seq {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(timeout, wait).await;
     }
 
     fn read_frame(&self) -> std::sync::RwLockReadGuard<'_, Option<StoredFrame>> {
@@ -275,6 +331,17 @@ impl FrameSnapshotHub {
         };
         let started = Instant::now();
         let deadline = tokio::time::Instant::from_std(started + Duration::from_millis(timeout_ms));
+        self.active_waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter_guard = ActiveWaiterGuard {
+            counter: &self.active_waiters,
+        };
+        if let Some(notify) = self.refresh_notify.as_ref() {
+            notify.notify_one();
+        }
+        // Refresh any stale cached frame before capturing the baseline when an
+        // on-demand producer is attached (no-op for push-based BACKEND=dbus).
+        self.request_refresh(Duration::from_millis(timeout_ms.min(500)))
+            .await;
         let mut baseline = self.capture_wait_baseline(rect, sample_step)?;
         let mut changes = self.change_tx.subscribe();
         let mut latest_seq = baseline.as_ref().map_or(0, |b| b.frame_seq);
@@ -1618,6 +1685,7 @@ pub struct AutomationServerConfig {
     pub listen: Option<String>,
     pub token: Option<String>,
     pub backend: Backend,
+    pub default_input_transport: &'static str,
     pub display_width: u32,
     pub display_height: u32,
 }
@@ -1629,6 +1697,10 @@ impl AutomationServerConfig {
             listen: config.automation_listen.clone(),
             token: config.automation_token.clone(),
             backend: config.backend,
+            default_input_transport: match config.backend {
+                Backend::DBus => "qemu-dbus",
+                Backend::Rdp => "x11-xtest",
+            },
             display_width: config.display_width,
             display_height: config.display_height,
         }
@@ -1650,6 +1722,7 @@ impl std::fmt::Debug for AutomationServerConfig {
             .field("listen", &self.listen)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("backend", &self.backend)
+            .field("default_input_transport", &self.default_input_transport)
             .field("display_width", &self.display_width)
             .field("display_height", &self.display_height)
             .finish()
@@ -2107,7 +2180,7 @@ async fn route_inner(
                     "width": width,
                     "height": height,
                     "backend": state.config.backend.as_str(),
-                    "input_transport": if ready { "usbredir-1000hz" } else { "qemu-dbus" },
+                    "input_transport": if ready { "usbredir-1000hz" } else { state.config.default_input_transport },
                     "usbredir_ready": ready,
                     "frame_seq": state.hub.frame_seq(),
                     "frame_age_ms": frame_age_ms,
@@ -2115,7 +2188,7 @@ async fn route_inner(
                 }),
             ))
         }
-        ("GET", "/api/v1/screenshot") => screenshot(request, &state.hub),
+        ("GET", "/api/v1/screenshot") => screenshot(request, &state.hub).await,
         ("POST", "/api/v1/wait-change") => {
             let req: WaitChangeRequest = if request.body.is_empty() {
                 WaitChangeRequest::default()
@@ -2238,7 +2311,7 @@ fn action_name(action: &Action) -> &'static str {
     }
 }
 
-fn screenshot(request: &Request, hub: &FrameSnapshotHub) -> Result<HttpResponse, ApiError> {
+async fn screenshot(request: &Request, hub: &FrameSnapshotHub) -> Result<HttpResponse, ApiError> {
     if request.query.get("format").is_some_and(|v| v != "png") {
         return Err(ApiError::bad_request("only format=png is supported"));
     }
@@ -2263,6 +2336,7 @@ fn screenshot(request: &Request, hub: &FrameSnapshotHub) -> Result<HttpResponse,
     } else {
         None
     };
+    hub.request_refresh(Duration::from_millis(500)).await;
     let Some((width, height)) = hub.dimensions() else {
         return Err(ApiError::unavailable(
             "no framebuffer has been captured yet",
@@ -2727,6 +2801,7 @@ mod tests {
             listen: None,
             token: token.map(str::to_string),
             backend: Backend::DBus,
+            default_input_transport: "qemu-dbus",
             display_width: 4,
             display_height: 4,
         }
@@ -3044,5 +3119,56 @@ mod tests {
         );
         shutdown_tx.send(true).unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn on_demand_refresh_and_x11_xtest_transport_label() {
+        let notify = Arc::new(Notify::new());
+        let hub = Arc::new(FrameSnapshotHub::with_on_demand_refresh(Arc::clone(
+            &notify,
+        )));
+        assert_eq!(hub.active_waiters(), 0);
+
+        // Producer captures a frame only when notified.
+        let producer_hub = Arc::clone(&hub);
+        let producer_notify = Arc::clone(&notify);
+        let producer = tokio::spawn(async move {
+            producer_notify.notified().await;
+            producer_hub
+                .update_full_bgra(2, 2, 8, &[0x10u8; 16])
+                .unwrap();
+        });
+
+        let mut cfg = test_config(None, None);
+        cfg.backend = Backend::Rdp;
+        cfg.default_input_transport = "x11-xtest";
+        let (state, _input_rx) = test_state(cfg, Arc::clone(&hub));
+
+        let info_req = Request {
+            method: "GET".to_string(),
+            path: "/api/v1/info".to_string(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let info_resp = route_request(info_req, &state).await;
+        assert_eq!(info_resp.status, 200);
+        let info_json: Value = serde_json::from_slice(&info_resp.body).unwrap();
+        assert_eq!(info_json["backend"], "rdp");
+        assert_eq!(info_json["input_transport"], "x11-xtest");
+
+        let shot_req = Request {
+            method: "GET".to_string(),
+            path: "/api/v1/screenshot".to_string(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let shot_resp = route_request(shot_req, &state).await;
+        assert_eq!(shot_resp.status, 200);
+        assert_eq!(shot_resp.content_type, "image/png");
+        assert!(shot_resp.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(hub.frame_seq(), 1);
+        producer.await.unwrap();
     }
 }
