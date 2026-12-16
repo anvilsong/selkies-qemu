@@ -8,9 +8,10 @@
 //!    `/run/shm/audio.sock`).
 //!
 //! Both paths enforce strict 4-byte stereo `s16le` frame alignment
-//! (`PCM_FRAME_BYTES = 4`) and feed a bounded 8-slot drop-oldest queue
-//! (`PCM_QUEUE_CAPACITY = 8`) into `pacat` (`sq_audio` PulseAudio null-sink)
-//! so slow downstream playback never backpressures QEMU.
+//! (`PCM_FRAME_BYTES = 4`) and feed a bounded 2-slot drop-oldest queue
+//! (`PCM_QUEUE_CAPACITY = 2`) into `pacat` (`sq_audio` PulseAudio null-sink)
+//! with a 4 KiB Linux pipe buffer so slow downstream playback never
+//! backpressures QEMU or accumulates standing latency.
 
 use std::collections::VecDeque;
 use std::os::fd::AsFd;
@@ -42,7 +43,11 @@ pub const PCM_CHANNELS: u32 = 2;
 /// One 16-bit little-endian stereo PCM frame (2 bytes * 2 channels).
 pub const PCM_FRAME_BYTES: usize = 4;
 /// Bounded queue depth between audio producer and `pacat`; drops oldest on overflow.
-pub const PCM_QUEUE_CAPACITY: usize = 8;
+/// Kept at 2 (~20 ms) to avoid standing A/V sync lag under bursty QEMU writes.
+pub const PCM_QUEUE_CAPACITY: usize = 2;
+/// Target Linux pipe buffer size for `pacat` stdin (one 4 KiB page = 21.3 ms
+/// of 48 kHz stereo `s16le` PCM, vs the 64 KiB / 341.3 ms kernel default).
+pub const PACAT_PIPE_BYTES: usize = 4096;
 /// Maximum buffered microphone bytes (~500 ms @ 48 kHz s16le stereo) in the
 /// non-blocking `AudioInListener` ring buffer.
 pub const MIC_RING_CAPACITY: usize = 48_000 * PCM_FRAME_BYTES / 2;
@@ -1043,6 +1048,40 @@ pub fn pacat_args() -> Vec<String> {
     pacat_args_for_format(PcmFormat::default())
 }
 
+/// Shrinks a Linux pipe FD's kernel buffer to `size_bytes` via `F_SETPIPE_SZ`
+/// so bursty audio producers cannot accumulate ~341 ms of standing latency
+/// inside the default 64 KiB pipe before `pacat` drains it.
+///
+/// Returns the resulting pipe capacity on Linux, or `Err` if unsupported or
+/// denied (e.g. non-pipe FD or `EPERM`). On non-Linux targets, returns
+/// `Ok(size_bytes)` as a no-op.
+pub fn shrink_pipe_buffer<Fd: AsFd>(fd: &Fd, size_bytes: usize) -> std::io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // Linux ABI constant `F_LINUX_SPECIFIC_BASE (1024) + 7` on all architectures.
+        const F_SETPIPE_SZ: core::ffi::c_int = 1031;
+        unsafe extern "C" {
+            fn fcntl(fd: core::ffi::c_int, cmd: core::ffi::c_int, ...) -> core::ffi::c_int;
+        }
+        let raw_fd = fd.as_fd().as_raw_fd();
+        let target = core::ffi::c_int::try_from(size_bytes).unwrap_or(core::ffi::c_int::MAX);
+        // SAFETY: `raw_fd` is an open descriptor borrowed from `fd`, and
+        // `F_SETPIPE_SZ` takes a single `c_int` argument with no pointer aliasing.
+        let rc = unsafe { fcntl(raw_fd, F_SETPIPE_SZ, target) };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        Ok(size_bytes)
+    }
+}
+
 /// Drains aligned PCM chunks from `queue` into `pacat` connected to PulseAudio's
 /// `sq_audio` null-sink, respawning `pacat` cleanly on transient exit or when
 /// `AudioOutListener.Init` negotiates a new sample rate / channel format.
@@ -1101,6 +1140,11 @@ pub async fn run_pacat_sink_with_tuning(
         let Some(mut stdin) = child.stdin.take() else {
             continue;
         };
+
+        match shrink_pipe_buffer(&stdin, PACAT_PIPE_BYTES) {
+            Ok(actual) => debug!(bytes = actual, "shrunk pacat stdin pipe buffer"),
+            Err(err) => debug!(err = %err, "pacat stdin F_SETPIPE_SZ skipped"),
+        }
 
         // Prime sq_audio immediately with 10 ms of silence so module-null-sink
         // leaves IDLE (2,000 ms virtual lookahead) and locks to 4 ms latency.
@@ -1252,16 +1296,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drop_oldest_queue_preserves_newest_8_chunks() {
+    async fn drop_oldest_queue_preserves_newest_chunks() {
+        assert_eq!(PCM_QUEUE_CAPACITY, 2);
         let q = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
-        for i in 0..12u8 {
+        for i in 0..6u8 {
             q.push(vec![i, i, i, i]);
         }
         assert_eq!(q.dropped_count(), 4);
-        for expected in 4..12u8 {
+        for expected in 4..6u8 {
             let got = q.pop().await.unwrap();
             assert_eq!(got, vec![expected; 4]);
         }
+    }
+
+    #[test]
+    fn shrink_pipe_buffer_handles_fds_safely() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let res = shrink_pipe_buffer(&a, PACAT_PIPE_BYTES);
+        #[cfg(target_os = "linux")]
+        assert!(res.is_err(), "non-pipe socketpair must return Err on Linux");
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(res.expect("non-linux no-op"), PACAT_PIPE_BYTES);
     }
 
     #[test]

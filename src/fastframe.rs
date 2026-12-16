@@ -92,7 +92,7 @@ const SHM_EXPLICIT_IDLE_MULTIPLIER: u32 = 4;
 const SHM_DEFAULT_IDLE_MIN: Duration = Duration::from_millis(4);
 const SHM_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum time a valid shared-memory sequence may remain frozen before D-Bus reclaims capture.
-pub const SHM_STALE_SEQ_DEADLINE: Duration = Duration::from_millis(3500);
+pub const SHM_STALE_SEQ_DEADLINE: Duration = Duration::from_millis(6000);
 /// Cadence while the shared-memory header is not (yet) valid.
 const SHM_NOT_READY_INTERVAL: Duration = Duration::from_millis(50);
 /// Interval between outgoing `Heartbeat` messages.
@@ -1760,6 +1760,13 @@ impl ShmPoller {
             }));
         }
 
+        if hdr.dirty_w == 0 && hdr.dirty_h == 0 {
+            // Same slot & geometry with an empty dirty rect is a guest idle
+            // keepalive (`last_seq_advance` was already refreshed above); skip
+            // `UpdateMap` so Selkies's lossless static paint-over is not reset.
+            return Ok(ShmPoll::Idle);
+        }
+
         let (x, y, w, h) = dirty_rect(&hdr, key.width, key.height);
         Ok(ShmPoll::Event(DisplayEvent::UpdateMap {
             console_idx: key.console_idx,
@@ -2973,18 +2980,10 @@ mod tests {
             })
         ));
 
-        // Full-frame damage when dirty is zero-sized.
+        // Same-slot zero-sized dirty rect is an idle keepalive -> ShmPoll::Idle
+        // (no spurious UpdateMap that would reset static paint-over).
         shm.write_header(&sqsh(3, 0, w, h));
-        assert!(matches!(
-            poller.poll().expect("poll"),
-            ShmPoll::Event(DisplayEvent::UpdateMap {
-                x: 0,
-                y: 0,
-                width: 16,
-                height: 8,
-                ..
-            })
-        ));
+        assert!(matches!(poller.poll().expect("poll"), ShmPoll::Idle));
 
         // Slot flip -> ScanoutMap at slot 1 offset.
         shm.write_header(&sqsh(4, 1, w, h));
@@ -3060,7 +3059,10 @@ mod tests {
         assert!(matches!(poller.poll().expect("poll"), ShmPoll::Idle));
         assert_eq!(poller.is_header_alive(), None);
 
-        shm.write_header(&sqsh(2, 0, w, h));
+        let mut resumed = sqsh(2, 0, w, h);
+        resumed.dirty_w = w;
+        resumed.dirty_h = h;
+        shm.write_header(&resumed);
         assert!(matches!(poller.poll().expect("poll"), ShmPoll::Event(_)));
         assert_eq!(poller.is_header_alive(), Some(0));
         shm.write_header(&sqsh(0, 0, w, h));
@@ -3122,7 +3124,10 @@ mod tests {
         assert!(release_rx.try_recv().is_err());
 
         let advanced_at = frozen_at + Duration::from_secs(2);
-        shm.write_header(&sqsh(2, 0, w, h));
+        let mut resumed = sqsh(2, 0, w, h);
+        resumed.dirty_w = w;
+        resumed.dirty_h = h;
+        shm.write_header(&resumed);
         assert!(matches!(poller.poll_at(advanced_at), Ok(ShmPoll::Event(_))));
         pin_shm_console(&hooks, &mut active, 0);
         last_keepalive = Some(advanced_at);
@@ -3146,6 +3151,31 @@ mod tests {
         assert_eq!(active, None);
         assert!(poller.last_seq_advance.is_none());
         assert!(release_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn sqsh_same_slot_zero_dirty_keepalive_refreshes_seq_without_update_map() {
+        assert_eq!(SHM_STALE_SEQ_DEADLINE, Duration::from_millis(6000));
+        let (w, h) = (16u32, 8u32);
+        let shm = TempShm::new(4096 + u64::from(w * h * 4) * 2);
+        let t0 = Instant::now();
+        let mut poller = ShmPoller::open(&shm.path).expect("open");
+
+        shm.write_header(&sqsh(1, 0, w, h));
+        assert!(matches!(
+            poller.poll_at(t0),
+            Ok(ShmPoll::Event(DisplayEvent::ScanoutMap { .. }))
+        ));
+        assert_eq!(poller.last_seq_advance, Some(t0));
+
+        // Same-slot keepalive (dirty_w == 0 && dirty_h == 0) advances seq timestamp
+        // without emitting DisplayEvent::UpdateMap.
+        let t1 = t0 + Duration::from_secs(1);
+        shm.write_header(&sqsh(2, 0, w, h));
+        assert!(matches!(poller.poll_at(t1), Ok(ShmPoll::Idle)));
+        assert_eq!(poller.last_seq_advance, Some(t1));
+        assert!(poller.is_seq_fresh_at(t1 + Duration::from_millis(4500), SHM_STALE_SEQ_DEADLINE));
+        assert!(!poller.is_seq_fresh_at(t1 + SHM_STALE_SEQ_DEADLINE, SHM_STALE_SEQ_DEADLINE));
     }
 
     #[test]
@@ -3262,7 +3292,10 @@ mod tests {
         ));
         assert_eq!(automation.dimensions(), Some((8, 4)));
         assert_eq!(automation.frame_seq(), 1);
-        shm.write_header(&sqsh(2, 0, w, h));
+        let mut next = sqsh(2, 0, w, h);
+        next.dirty_w = w;
+        next.dirty_h = h;
+        shm.write_header(&next);
         assert!(matches!(
             timeout(rx.recv()).await.expect("ev"),
             DisplayEvent::UpdateMap {

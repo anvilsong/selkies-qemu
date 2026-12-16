@@ -797,17 +797,25 @@ async fn supervise_ivshmem_poller(
 }
 
 /// Feeds guest `AudioOutPcm48k` chunks into a lazily started dedicated
-/// `pacat` stream (no process until the guest actually sends audio).
+/// Drains guest `AudioOutPcm48k` chunks into a pre-spawned `pacat` stream so
+/// cold-start FD counts stay flat and first-packet audio has zero spawn lag.
 async fn run_fastframe_audio_out(
     mut rx: mpsc::Receiver<Vec<u8>>,
     tuning: PulseAudioTuning,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut sink: Option<(
-        Arc<PcmDropOldestQueue>,
-        tokio::task::JoinHandle<()>,
-        tokio::task::JoinHandle<()>,
-    )> = None;
+    debug!("FastFrame audio out: pre-spawning pacat stream");
+    let queue = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
+    let task = tokio::spawn(run_pacat_sink_with_tuning(
+        Arc::clone(&queue),
+        tuning,
+        shutdown.clone(),
+    ));
+    let telemetry = tokio::spawn(run_audio_telemetry(
+        Some(Arc::clone(&queue)),
+        None,
+        shutdown.clone(),
+    ));
     let mut aligner = FrameAligner::default();
     loop {
         let chunk = tokio::select! {
@@ -818,28 +826,11 @@ async fn run_fastframe_audio_out(
         let Some(aligned) = aligner.push_owned(chunk) else {
             continue;
         };
-        let (queue, _, _) = sink.get_or_insert_with(|| {
-            debug!("FastFrame audio out: starting pacat stream");
-            let q = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
-            let task = tokio::spawn(run_pacat_sink_with_tuning(
-                Arc::clone(&q),
-                tuning,
-                shutdown.clone(),
-            ));
-            let telemetry = tokio::spawn(run_audio_telemetry(
-                Some(Arc::clone(&q)),
-                None,
-                shutdown.clone(),
-            ));
-            (q, task, telemetry)
-        });
         queue.push(aligned);
     }
-    if let Some((queue, task, telemetry)) = sink {
-        queue.close();
-        task.abort();
-        telemetry.abort();
-    }
+    queue.close();
+    task.abort();
+    telemetry.abort();
 }
 
 /// Drains 20 ms / 3840-byte chunks from the dedicated FastFrame mic ring into
