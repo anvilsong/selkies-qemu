@@ -1437,12 +1437,24 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 
 /// `SQSH` magic bytes.
 pub const SQSH_MAGIC: [u8; 4] = *b"SQSH";
-/// `SQSH` layout version.
+/// `SQSH` layout version 1 (2-slot lock-free seqlock).
 pub const SQSH_VERSION: u32 = 1;
+/// `SQSH` layout version 2 (3-slot atomic ownership + timestamp + generation).
+pub const SQSH_VERSION_V2: u32 = 2;
 /// Header page size; slot 0 conventionally starts at this offset.
 pub const SQSH_HEADER_LEN: usize = 4096;
-/// Size of the used portion of the `SQSH` header ([`SqshHeader`]).
+/// Size of the v1 portion of the `SQSH` header ([`SqshHeader`]).
 pub const SQSH_HEADER_FIELDS_LEN: usize = 64;
+/// Size of the v2 extended header inside the 4096-byte header page.
+pub const SQSH_V2_HEADER_FIELDS_LEN: usize = 128;
+
+/// SQSH v2 slot ownership states (`FREE -> WRITING -> READY -> IN_USE -> FREE`).
+pub const SQSH_SLOT_FREE: u32 = 0;
+pub const SQSH_SLOT_WRITING: u32 = 1;
+pub const SQSH_SLOT_READY: u32 = 2;
+pub const SQSH_SLOT_IN_USE: u32 = 3;
+/// Host capability bit advertising SQSH v2 slot-release support.
+pub const SQSH_HOST_CAP_V2: u32 = 1;
 
 const SQSH_OFF_MAGIC: usize = 0;
 const SQSH_OFF_VERSION: usize = 4;
@@ -1460,6 +1472,25 @@ const SQSH_OFF_DIRTY_X: usize = 48;
 const SQSH_OFF_DIRTY_Y: usize = 52;
 const SQSH_OFF_DIRTY_W: usize = 56;
 const SQSH_OFF_DIRTY_H: usize = 60;
+// SQSH v2 extension words (offset 64..128 within the 4096-byte header page).
+const SQSH_OFF_SLOT2: usize = 64;
+const SQSH_OFF_GENERATION: usize = 68;
+const SQSH_OFF_PUB_TS_LO: usize = 72;
+const SQSH_OFF_PUB_TS_HI: usize = 76;
+const SQSH_OFF_SLOT_STATE_0: usize = 80;
+const SQSH_OFF_SLOT_STATE_1: usize = 84;
+const SQSH_OFF_SLOT_STATE_2: usize = 88;
+const SQSH_OFF_RELEASE_COUNT: usize = 92;
+const SQSH_OFF_HOST_CAPS: usize = 96;
+
+const fn sqsh_slot_state_off(slot: u32) -> Option<usize> {
+    match slot {
+        0 => Some(SQSH_OFF_SLOT_STATE_0),
+        1 => Some(SQSH_OFF_SLOT_STATE_1),
+        2 => Some(SQSH_OFF_SLOT_STATE_2),
+        _ => None,
+    }
+}
 
 /// `SQSH` v1 header at offset 0 of the `ivshmem-plain` file (all fields LE).
 ///
@@ -1517,26 +1548,40 @@ impl SqshHeader {
     }
 }
 
-/// Read-only mapping of the `SQSH` header page.
+/// Shared mapping of the `SQSH` header page (read-write when available for
+/// SQSH v2 slot-state transitions, falling back to read-only for SQSH v1).
 struct ShmHeaderMap {
     ptr: NonNull<u8>,
+    writable: bool,
 }
 
 // SAFETY: the mapping is a plain shared-memory page owned exclusively by this
-// struct; all accesses go through atomic loads, so moving it across threads
-// is sound.
+// struct; all accesses go through atomic loads/stores, so moving it across
+// threads is sound.
 unsafe impl Send for ShmHeaderMap {}
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SqshV2Meta {
+    slot2_offset: u32,
+    generation: u32,
+    pub_ts: u64,
+}
+
 impl ShmHeaderMap {
-    fn map(file: &File) -> Result<Self, FastFrameError> {
+    fn map(file: &File, writable: bool) -> Result<Self, FastFrameError> {
+        let prot = if writable {
+            rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE
+        } else {
+            rustix::mm::ProtFlags::READ
+        };
         // SAFETY: `file` is an open regular/shared-memory file at least
         // `SQSH_HEADER_LEN` bytes long (checked by the caller); we request a
-        // fresh read-only shared mapping that is unmapped in `Drop`.
+        // fresh shared mapping that is unmapped in `Drop`.
         let raw = unsafe {
             rustix::mm::mmap(
                 std::ptr::null_mut(),
                 SQSH_HEADER_LEN,
-                rustix::mm::ProtFlags::READ,
+                prot,
                 rustix::mm::MapFlags::SHARED,
                 file.as_fd(),
                 0,
@@ -1545,11 +1590,15 @@ impl ShmHeaderMap {
         .map_err(|e| FastFrameError::Shm(format!("mmap header page: {e}")))?;
         let ptr = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| FastFrameError::Shm("mmap returned null".into()))?;
-        Ok(Self { ptr })
+        let map = Self { ptr, writable };
+        if map.writable {
+            map.store(SQSH_OFF_HOST_CAPS, SQSH_HOST_CAP_V2, Ordering::Release);
+        }
+        Ok(map)
     }
 
     fn load(&self, off: usize, order: Ordering) -> u32 {
-        debug_assert!(off.is_multiple_of(4) && off + 4 <= SQSH_HEADER_FIELDS_LEN);
+        debug_assert!(off.is_multiple_of(4) && off + 4 <= SQSH_V2_HEADER_FIELDS_LEN);
         // SAFETY: `off` is a 4-byte aligned constant inside the page-aligned
         // `SQSH_HEADER_LEN` mapping, which stays valid for `&self`. The page
         // is concurrently written by the guest, so only atomic access is used.
@@ -1557,9 +1606,62 @@ impl ShmHeaderMap {
         atomic.load(order)
     }
 
-    fn snapshot(&self) -> SqshHeader {
+    fn store(&self, off: usize, val: u32, order: Ordering) {
+        if !self.writable {
+            return;
+        }
+        debug_assert!(off.is_multiple_of(4) && off + 4 <= SQSH_V2_HEADER_FIELDS_LEN);
+        // SAFETY: same alignment & lifetime invariants as `load`, guarded by `self.writable`.
+        let atomic = unsafe { AtomicU32::from_ptr(self.ptr.as_ptr().add(off).cast::<u32>()) };
+        atomic.store(val, order);
+    }
+
+    fn compare_exchange(
+        &self,
+        off: usize,
+        current: u32,
+        new: u32,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<u32, u32> {
+        if !self.writable {
+            return Err(self.load(off, failure));
+        }
+        debug_assert!(off.is_multiple_of(4) && off + 4 <= SQSH_V2_HEADER_FIELDS_LEN);
+        // SAFETY: same alignment & lifetime invariants as `load`, guarded by `self.writable`.
+        let atomic = unsafe { AtomicU32::from_ptr(self.ptr.as_ptr().add(off).cast::<u32>()) };
+        atomic.compare_exchange(current, new, success, failure)
+    }
+
+    fn fetch_add(&self, off: usize, delta: u32, order: Ordering) -> u32 {
+        if !self.writable {
+            return self.load(off, Ordering::Relaxed);
+        }
+        debug_assert!(off.is_multiple_of(4) && off + 4 <= SQSH_V2_HEADER_FIELDS_LEN);
+        // SAFETY: same alignment & lifetime invariants as `load`, guarded by `self.writable`.
+        let atomic = unsafe { AtomicU32::from_ptr(self.ptr.as_ptr().add(off).cast::<u32>()) };
+        atomic.fetch_add(delta, order)
+    }
+
+    fn release_v2_slot(&self, slot: u32) {
+        if let Some(off) = sqsh_slot_state_off(slot)
+            && self
+                .compare_exchange(
+                    off,
+                    SQSH_SLOT_IN_USE,
+                    SQSH_SLOT_FREE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            self.fetch_add(SQSH_OFF_RELEASE_COUNT, 1, Ordering::Release);
+        }
+    }
+
+    fn snapshot_with_v2(&self) -> (SqshHeader, SqshV2Meta) {
         let ld = |off| self.load(off, Ordering::Relaxed);
-        SqshHeader {
+        let hdr = SqshHeader {
             magic: ld(SQSH_OFF_MAGIC).to_le_bytes(),
             version: ld(SQSH_OFF_VERSION),
             seq: ld(SQSH_OFF_SEQ),
@@ -1576,7 +1678,19 @@ impl ShmHeaderMap {
             dirty_y: ld(SQSH_OFF_DIRTY_Y),
             dirty_w: ld(SQSH_OFF_DIRTY_W),
             dirty_h: ld(SQSH_OFF_DIRTY_H),
-        }
+        };
+        let meta = if hdr.version == SQSH_VERSION_V2 {
+            let ts_lo = u64::from(ld(SQSH_OFF_PUB_TS_LO));
+            let ts_hi = u64::from(ld(SQSH_OFF_PUB_TS_HI));
+            SqshV2Meta {
+                slot2_offset: ld(SQSH_OFF_SLOT2),
+                generation: ld(SQSH_OFF_GENERATION),
+                pub_ts: (ts_hi << 32) | ts_lo,
+            }
+        } else {
+            SqshV2Meta::default()
+        };
+        (hdr, meta)
     }
 }
 
@@ -1623,7 +1737,7 @@ pub enum ShmPoll {
     NotReady,
 }
 
-/// Synchronous `SQSH` header poller (used by [`run_ivshmem_poller`]).
+/// Synchronous `SQSH` header poller (supports negotiated v1 and 3-slot v2).
 pub struct ShmPoller {
     file: File,
     file_len: u64,
@@ -1632,6 +1746,17 @@ pub struct ShmPoller {
     last_seq: Option<u32>,
     last_seq_advance: Option<Instant>,
     last_key: Option<ScanKey>,
+    held_v2_slot: Option<u32>,
+    last_generation: u32,
+    last_pub_ts: Option<u64>,
+}
+
+impl Drop for ShmPoller {
+    fn drop(&mut self) {
+        if let Some(slot) = self.held_v2_slot.take() {
+            self.map.release_v2_slot(slot);
+        }
+    }
 }
 
 impl fmt::Debug for ShmPoller {
@@ -1650,11 +1775,11 @@ impl ShmPoller {
     /// mappable by the compositor's `wl_shm`; falls back to read-only) and
     /// maps its header page read-only.
     pub fn open(path: &Path) -> Result<Self, FastFrameError> {
-        let file = match OpenOptions::new().read(true).write(true).open(path) {
-            Ok(f) => f,
+        let (file, writable) = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(f) => (f, true),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 warn!(target: "fastframe", path = %path.display(), "ivshmem file not writable; compositor wl_shm mapping may fail");
-                File::open(path)?
+                (File::open(path)?, false)
             }
             Err(e) => return Err(e.into()),
         };
@@ -1666,7 +1791,7 @@ impl ShmPoller {
                 "file is {file_len} bytes, smaller than the {SQSH_HEADER_LEN}-byte header page"
             )));
         }
-        let map = ShmHeaderMap::map(&file)?;
+        let map = ShmHeaderMap::map(&file, writable)?;
         Ok(Self {
             file,
             file_len,
@@ -1675,14 +1800,37 @@ impl ShmPoller {
             last_seq: None,
             last_seq_advance: None,
             last_key: None,
+            held_v2_slot: None,
+            last_generation: 0,
+            last_pub_ts: None,
         })
     }
 
-    /// Forces the next valid frame to emit `ScanoutMap`.
+    /// Forces the next valid frame to emit `ScanoutMap` and releases any held v2 slot.
     pub fn reset(&mut self) {
+        if let Some(slot) = self.held_v2_slot.take() {
+            self.map.release_v2_slot(slot);
+        }
         self.last_seq = None;
         self.last_seq_advance = None;
         self.last_key = None;
+        self.last_generation = 0;
+        self.last_pub_ts = None;
+    }
+
+    /// Last SQSH v2 publication timestamp (when negotiated).
+    pub fn last_pub_timestamp(&self) -> Option<u64> {
+        self.last_pub_ts
+    }
+
+    /// Last SQSH v2 generation counter (0 for SQSH v1).
+    pub fn last_generation(&self) -> u32 {
+        self.last_generation
+    }
+
+    /// Current SQSH v2 host slot release counter.
+    pub fn release_count(&self) -> u32 {
+        self.map.load(SQSH_OFF_RELEASE_COUNT, Ordering::Acquire)
     }
 
     /// Returns the live console only after a valid frame while the pinned header stays valid.
@@ -1694,12 +1842,14 @@ impl ShmPoller {
         if seq == 0 {
             return None;
         }
-        let hdr = self.map.snapshot();
+        let (hdr, meta) = self.map.snapshot_with_v2();
         fence(Ordering::Acquire);
         if hdr.seq != seq || self.map.load(SQSH_OFF_SEQ, Ordering::Relaxed) != seq {
             return None;
         }
-        self.validate(&hdr).ok().map(|key| key.console_idx)
+        self.validate(&hdr, meta.slot2_offset)
+            .ok()
+            .map(|key| key.console_idx)
     }
 
     fn is_seq_fresh_at(&self, now: Instant, deadline: Duration) -> bool {
@@ -1717,7 +1867,7 @@ impl ShmPoller {
         if self.last_seq == Some(seq) {
             return Ok(ShmPoll::Idle);
         }
-        let hdr = self.map.snapshot();
+        let (hdr, meta) = self.map.snapshot_with_v2();
         fence(Ordering::Acquire);
         if self.map.load(SQSH_OFF_SEQ, Ordering::Relaxed) != seq {
             return Ok(ShmPoll::Torn);
@@ -1725,20 +1875,48 @@ impl ShmPoller {
         let prev_seq = self.last_seq;
         self.last_seq = Some(seq);
 
-        let key = match self.validate(&hdr) {
+        let key = match self.validate(&hdr, meta.slot2_offset) {
             Ok(k) => k,
             Err(reason) => {
                 debug!(target: "fastframe", seq, reason, "SQSH header not ready");
                 return Ok(ShmPoll::NotReady);
             }
         };
+        if hdr.version == SQSH_VERSION_V2 {
+            // Negotiated SQSH v2: require strict READY -> IN_USE CAS on a new
+            // slot (never claim FREE, WRITING, foreign IN_USE, or unknown).
+            let Some(off) = sqsh_slot_state_off(hdr.active_slot) else {
+                return Ok(ShmPoll::NotReady);
+            };
+            if self.held_v2_slot != Some(hdr.active_slot) {
+                if self
+                    .map
+                    .compare_exchange(
+                        off,
+                        SQSH_SLOT_READY,
+                        SQSH_SLOT_IN_USE,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    self.last_seq = prev_seq;
+                    return Ok(ShmPoll::Torn);
+                }
+                if let Some(prev_slot) = self.held_v2_slot.replace(hdr.active_slot) {
+                    self.map.release_v2_slot(prev_slot);
+                }
+            }
+            self.last_generation = meta.generation;
+            self.last_pub_ts = Some(meta.pub_ts);
+        }
         self.last_seq_advance = Some(now);
         let seq_gap = prev_seq.is_some_and(|prev| seq != prev.wrapping_add(1));
 
         if self.last_key != Some(key) {
             // Re-check the file length in case the backing file was resized.
             self.file_len = self.file.metadata()?.len();
-            if self.validate(&hdr).is_err() {
+            if self.validate(&hdr, meta.slot2_offset).is_err() {
                 return Ok(ShmPoll::NotReady);
             }
             let fd = OwnedFd::from(self.file.try_clone()?);
@@ -1784,12 +1962,15 @@ impl ShmPoller {
         }))
     }
 
-    fn validate(&self, h: &SqshHeader) -> Result<ScanKey, &'static str> {
+    fn validate(&self, h: &SqshHeader, slot2_offset: u32) -> Result<ScanKey, &'static str> {
         if h.magic != SQSH_MAGIC {
             return Err("bad magic");
         }
-        if h.version != SQSH_VERSION {
+        if h.version != SQSH_VERSION && h.version != SQSH_VERSION_V2 {
             return Err("unsupported version");
+        }
+        if h.version == SQSH_VERSION_V2 && !self.map.writable {
+            return Err("SQSH v2 requires writable ivshmem mapping");
         }
         if h.seq == 0 {
             return Err("zero sequence");
@@ -1811,6 +1992,7 @@ impl ShmPoller {
         let offset = match h.active_slot {
             0 => h.slot0_offset,
             1 => h.slot1_offset,
+            2 if h.version == SQSH_VERSION_V2 => slot2_offset,
             _ => return Err("invalid active_slot"),
         };
         if (offset as usize) < SQSH_HEADER_LEN {
@@ -3453,5 +3635,90 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn sqsh_v2_negotiation_acquires_3_slots_and_releases_prior_in_use_slot() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let w = 64u32;
+        let h = 32u32;
+        let slot_size = w * h * 4;
+        let slot0 = SQSH_HEADER_LEN as u32;
+        let slot1 = slot0 + slot_size;
+        let slot2 = slot1 + slot_size;
+        let shm = TempShm::new((slot2 + slot_size) as u64);
+
+        let mut poller = ShmPoller::open(&shm.path).unwrap();
+        // Host advertises SQSH v2 capability on writable mapping.
+        assert_eq!(
+            poller.map.load(SQSH_OFF_HOST_CAPS, Ordering::Acquire),
+            SQSH_HOST_CAP_V2
+        );
+
+        let write_u32 = |path: &Path, off: usize, val: u32| {
+            let mut f = OpenOptions::new().write(true).open(path).unwrap();
+            f.seek(SeekFrom::Start(off as u64)).unwrap();
+            f.write_all(&val.to_le_bytes()).unwrap();
+        };
+
+        // Write SQSH v2 frame on slot 2 with READY state, generation=7, pub_ts=0x1234_5678_9ABC.
+        let mut hdr = sqsh(1, 2, w, h);
+        hdr.version = SQSH_VERSION_V2;
+        hdr.slot0_offset = slot0;
+        hdr.slot1_offset = slot1;
+        hdr.slot_size = slot_size;
+        shm.write_header(&hdr);
+        write_u32(&shm.path, SQSH_OFF_SLOT2, slot2);
+        write_u32(&shm.path, SQSH_OFF_GENERATION, 7);
+        let pub_ts: u64 = 0x0000_1234_5678_9ABC;
+        write_u32(&shm.path, SQSH_OFF_PUB_TS_LO, pub_ts as u32);
+        write_u32(&shm.path, SQSH_OFF_PUB_TS_HI, (pub_ts >> 32) as u32);
+        write_u32(&shm.path, SQSH_OFF_SLOT_STATE_2, SQSH_SLOT_WRITING);
+
+        // Slot in WRITING state returns Torn (never reads half-written slot).
+        assert!(matches!(poller.poll().unwrap(), ShmPoll::Torn));
+
+        // Transition slot 2 -> READY: poller acquires READY -> IN_USE.
+        write_u32(&shm.path, SQSH_OFF_SLOT_STATE_2, SQSH_SLOT_READY);
+        assert!(matches!(
+            poller.poll().unwrap(),
+            ShmPoll::Event(DisplayEvent::ScanoutMap { offset, .. }) if offset == slot2
+        ));
+        assert_eq!(
+            poller.map.load(SQSH_OFF_SLOT_STATE_2, Ordering::Acquire),
+            SQSH_SLOT_IN_USE
+        );
+        assert_eq!(poller.last_generation(), 7);
+        assert_eq!(poller.last_pub_timestamp(), Some(pub_ts));
+        assert_eq!(poller.release_count(), 0);
+
+        // Publish next frame on slot 0 -> slot 0 becomes IN_USE, slot 2 is released to FREE.
+        hdr.seq = 2;
+        hdr.active_slot = 0;
+        write_u32(&shm.path, SQSH_OFF_SLOT_STATE_0, SQSH_SLOT_READY);
+        shm.write_header(&hdr);
+        assert!(matches!(
+            poller.poll().unwrap(),
+            ShmPoll::Event(DisplayEvent::ScanoutMap { offset, .. }) if offset == slot0
+        ));
+        assert_eq!(
+            poller.map.load(SQSH_OFF_SLOT_STATE_0, Ordering::Acquire),
+            SQSH_SLOT_IN_USE
+        );
+        assert_eq!(
+            poller.map.load(SQSH_OFF_SLOT_STATE_2, Ordering::Acquire),
+            SQSH_SLOT_FREE
+        );
+        assert_eq!(poller.release_count(), 1);
+
+        // Dropping poller releases the final held slot cleanly.
+        drop(poller);
+        let check = ShmPoller::open(&shm.path).unwrap();
+        assert_eq!(
+            check.map.load(SQSH_OFF_SLOT_STATE_0, Ordering::Acquire),
+            SQSH_SLOT_FREE
+        );
+        assert_eq!(check.release_count(), 2);
     }
 }

@@ -18,8 +18,9 @@ use std::collections::VecDeque;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -221,16 +222,29 @@ fn take_write_pcm(msg: &mut DBusMessage) -> Option<Vec<u8>> {
 pub struct PcmDropOldestQueue {
     cap: usize,
     max_bytes: usize,
+    epoch: Instant,
     inner: Mutex<QueueState>,
     notify: Notify,
     format_tx: watch::Sender<PcmFormat>,
+    queued_bytes_atomic: AtomicUsize,
+    last_queue_age_us: AtomicU64,
+    max_queue_age_us: AtomicU64,
 }
 
 struct QueueState {
-    buf: VecDeque<Vec<u8>>,
+    buf: VecDeque<(Vec<u8>, u64)>,
     queued_bytes: usize,
     closed: bool,
     dropped: u64,
+}
+
+/// Lock-free snapshot of playback queue occupancy and dwell-time telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioQueueTelemetry {
+    pub queued_bytes: usize,
+    pub last_age_us: u64,
+    pub max_age_us: u64,
+    pub dropped: u64,
 }
 
 impl PcmDropOldestQueue {
@@ -243,6 +257,7 @@ impl PcmDropOldestQueue {
         Arc::new(Self {
             cap: cap.max(1),
             max_bytes: max_bytes.max(1),
+            epoch: Instant::now(),
             inner: Mutex::new(QueueState {
                 buf: VecDeque::with_capacity(cap.max(1)),
                 queued_bytes: 0,
@@ -251,7 +266,14 @@ impl PcmDropOldestQueue {
             }),
             notify: Notify::new(),
             format_tx,
+            queued_bytes_atomic: AtomicUsize::new(0),
+            last_queue_age_us: AtomicU64::new(0),
+            max_queue_age_us: AtomicU64::new(0),
         })
+    }
+
+    fn now_us(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
     /// Updates the negotiated playback PCM format (clearing any queued chunks
@@ -261,6 +283,7 @@ impl PcmDropOldestQueue {
             let mut g = self.inner.lock().unwrap();
             g.buf.clear();
             g.queued_bytes = 0;
+            self.queued_bytes_atomic.store(0, Ordering::Relaxed);
             drop(g);
             // `send_replace` updates the stored format even before `pacat`
             // subscribes, whereas `send` is a no-op with zero receivers.
@@ -299,6 +322,7 @@ impl PcmDropOldestQueue {
             chunk.drain(..start);
             trimmed_oversized = true;
         }
+        let enqueued_us = self.now_us();
         let mut g = self.inner.lock().unwrap();
         if g.closed {
             return;
@@ -312,13 +336,15 @@ impl PcmDropOldestQueue {
         while g.buf.len() >= self.cap
             || (!g.buf.is_empty() && g.queued_bytes.saturating_add(chunk.len()) > self.max_bytes)
         {
-            if let Some(evicted) = g.buf.pop_front() {
+            if let Some((evicted, _)) = g.buf.pop_front() {
                 g.queued_bytes = g.queued_bytes.saturating_sub(evicted.len());
                 g.dropped += 1;
             }
         }
         g.queued_bytes = g.queued_bytes.saturating_add(chunk.len());
-        g.buf.push_back(chunk);
+        self.queued_bytes_atomic
+            .store(g.queued_bytes, Ordering::Relaxed);
+        g.buf.push_back((chunk, enqueued_us));
         drop(g);
         self.notify.notify_one();
     }
@@ -329,8 +355,13 @@ impl PcmDropOldestQueue {
             let notified = self.notify.notified();
             {
                 let mut g = self.inner.lock().unwrap();
-                if let Some(chunk) = g.buf.pop_front() {
+                if let Some((chunk, enqueued_us)) = g.buf.pop_front() {
                     g.queued_bytes = g.queued_bytes.saturating_sub(chunk.len());
+                    self.queued_bytes_atomic
+                        .store(g.queued_bytes, Ordering::Relaxed);
+                    let age_us = self.now_us().saturating_sub(enqueued_us);
+                    self.last_queue_age_us.store(age_us, Ordering::Relaxed);
+                    self.max_queue_age_us.fetch_max(age_us, Ordering::Relaxed);
                     return Some(chunk);
                 }
                 if g.closed {
@@ -355,10 +386,21 @@ impl PcmDropOldestQueue {
         let mut g = self.inner.lock().unwrap();
         g.buf.clear();
         g.queued_bytes = 0;
+        self.queued_bytes_atomic.store(0, Ordering::Relaxed);
     }
 
     pub fn dropped_count(&self) -> u64 {
         self.inner.lock().unwrap().dropped
+    }
+
+    /// Returns lock-free occupancy and resets the interval peak queue-age watermark.
+    pub fn take_telemetry_snapshot(&self) -> AudioQueueTelemetry {
+        AudioQueueTelemetry {
+            queued_bytes: self.queued_bytes_atomic.load(Ordering::Relaxed),
+            last_age_us: self.last_queue_age_us.load(Ordering::Relaxed),
+            max_age_us: self.max_queue_age_us.swap(0, Ordering::Relaxed),
+            dropped: self.dropped_count(),
+        }
     }
 }
 
@@ -543,10 +585,13 @@ pub async fn run_audio_telemetry(
                     ring.as_deref(),
                     &mut previous,
                 ) {
+                    let snap = queue.as_deref().map(PcmDropOldestQueue::take_telemetry_snapshot);
                     warn!(
                         playback_dropped = delta.playback_dropped,
                         mic_overruns = delta.mic_overrun,
                         mic_underruns = delta.mic_underrun,
+                        queued_bytes = snap.map_or(0, |s| s.queued_bytes),
+                        max_queue_age_ms = snap.map_or(0.0, |s| s.max_age_us as f64 / 1000.0),
                         "audio drop/drift detected"
                     );
                 }
@@ -1873,5 +1918,21 @@ mod tests {
         let popped = q.pop().await.unwrap();
         assert_eq!(popped.len(), 16);
         assert_eq!(popped, (8u8..24).collect::<Vec<u8>>());
+
+        // Atomic queue-age / occupancy telemetry tracks dwell time and resets watermark on take.
+        q.push(vec![0xAB; 8]);
+        assert_eq!(q.take_telemetry_snapshot().queued_bytes, 8);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let _ = q.pop().await.unwrap();
+        let snap = q.take_telemetry_snapshot();
+        assert_eq!(snap.queued_bytes, 0);
+        assert!(
+            snap.max_age_us >= 4_000,
+            "expected >=4ms dwell, got {}",
+            snap.max_age_us
+        );
+        assert_eq!(snap.dropped, 1);
+        // Second snapshot sees reset peak watermark.
+        assert_eq!(q.take_telemetry_snapshot().max_age_us, 0);
     }
 }

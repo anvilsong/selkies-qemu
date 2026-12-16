@@ -357,12 +357,15 @@ fn create_shm_fd() -> Result<OwnedFd, String> {
     Ok(file.into())
 }
 
+pub(crate) const INLINE_SHM_SLOTS: usize = 3;
+
 pub(crate) struct InlineShmBuffer {
     mapping: ShmMapping,
     pool: WlShmPool,
     buffer: WlBuffer,
     width: u32,
     height: u32,
+    #[allow(dead_code)]
     stride: u32,
     format: wl_shm::Format,
 }
@@ -378,6 +381,162 @@ impl InlineShmBuffer {
     fn destroy(self) {
         self.buffer.destroy();
         self.pool.destroy();
+    }
+}
+
+pub(crate) struct InlineShmSlot {
+    mapping: ShmMapping,
+    pool: WlShmPool,
+    buffer: WlBuffer,
+    in_use: bool,
+}
+
+impl InlineShmSlot {
+    fn new(
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: wl_shm::Format,
+        shm: &WlShm,
+        qh: &QueueHandle<WaylandState>,
+    ) -> Result<Self, String> {
+        let total_bytes = (stride as usize)
+            .checked_mul(height as usize)
+            .filter(|&n| n > 0 && i32::try_from(n).is_ok())
+            .ok_or_else(|| "invalid inline SHM dimensions".to_string())?;
+        let mapping = ShmMapping::new(total_bytes)?;
+        let pool = shm.create_pool(mapping.as_fd(), total_bytes as i32, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            format,
+            qh,
+            (),
+        );
+        Ok(Self {
+            mapping,
+            pool,
+            buffer,
+            in_use: false,
+        })
+    }
+
+    fn destroy(self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
+/// 3-slot rotating inline SHM buffer ring with real `wl_buffer.release`
+/// ownership tracking so CPU writes never clobber a buffer still held by the
+/// compositor/encoder.
+pub(crate) struct InlineShmRing {
+    slots: Vec<InlineShmSlot>,
+    active: usize,
+    width: u32,
+    height: u32,
+    #[allow(dead_code)]
+    stride: u32,
+    format: wl_shm::Format,
+}
+
+impl InlineShmRing {
+    fn new(
+        initial: InlineShmSlot,
+        width: u32,
+        height: u32,
+        stride: u32,
+        format: wl_shm::Format,
+    ) -> Self {
+        Self {
+            slots: vec![initial],
+            active: 0,
+            width,
+            height,
+            stride,
+            format,
+        }
+    }
+
+    pub(crate) fn matches(&self, width: u32, height: u32, format: wl_shm::Format) -> bool {
+        self.width == width && self.height == height && self.format == format
+    }
+
+    fn active_slot(&self) -> &InlineShmSlot {
+        &self.slots[self.active]
+    }
+
+    fn mark_active_in_use(&mut self) {
+        self.slots[self.active].in_use = true;
+    }
+
+    fn release_buffer(&mut self, id: &ObjectId) -> bool {
+        for slot in &mut self.slots {
+            if slot.buffer.id() == *id {
+                slot.in_use = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Selects a free slot (reusing `active` if released, rotating to any other
+    /// released slot, or lazily allocating up to [`INLINE_SHM_SLOTS`] slots).
+    /// Returns `None` if all 3 slots are still held by the compositor so an
+    /// unreleased buffer is never overwritten in place.
+    fn acquire_write_slot(
+        &mut self,
+        shm: Option<&WlShm>,
+        qh: Option<&QueueHandle<WaylandState>>,
+        copy_from_active: bool,
+    ) -> Option<&mut InlineShmSlot> {
+        if !self.slots[self.active].in_use {
+            return Some(&mut self.slots[self.active]);
+        }
+        let prev = self.active;
+        if let Some(free_idx) = self.slots.iter().position(|s| !s.in_use) {
+            if copy_from_active && free_idx != prev {
+                self.copy_slot(prev, free_idx);
+            }
+            self.active = free_idx;
+            return Some(&mut self.slots[self.active]);
+        }
+        if self.slots.len() < INLINE_SHM_SLOTS
+            && let (Some(shm), Some(qh)) = (shm, qh)
+            && let Ok(mut slot) =
+                InlineShmSlot::new(self.width, self.height, self.stride, self.format, shm, qh)
+        {
+            if copy_from_active {
+                slot.mapping
+                    .as_mut_slice()
+                    .copy_from_slice(self.slots[prev].mapping.as_mut_slice());
+            }
+            self.slots.push(slot);
+            self.active = self.slots.len() - 1;
+            return Some(&mut self.slots[self.active]);
+        }
+        None
+    }
+
+    fn copy_slot(&mut self, src: usize, dst: usize) {
+        let len = self.slots[src].mapping.len;
+        if src < dst {
+            let (left, right) = self.slots.split_at_mut(dst);
+            right[0].mapping.as_mut_slice()[..len]
+                .copy_from_slice(&left[src].mapping.as_mut_slice()[..len]);
+        } else if dst < src {
+            let (left, right) = self.slots.split_at_mut(src);
+            left[dst].mapping.as_mut_slice()[..len]
+                .copy_from_slice(&right[0].mapping.as_mut_slice()[..len]);
+        }
+    }
+
+    fn destroy(self) {
+        for slot in self.slots {
+            slot.destroy();
+        }
     }
 }
 
@@ -419,7 +578,7 @@ impl ScanoutMapPool {
             self.pool.resize(pool_size);
             self.pool_size = pool_size;
         }
-        if self.buffers.len() == 2 {
+        if self.buffers.len() >= 3 {
             for cached in self.buffers.drain(..) {
                 cached.buffer.destroy();
             }
@@ -458,7 +617,7 @@ enum ActiveBuffer {
         width: u32,
         height: u32,
     },
-    Inline(InlineShmBuffer),
+    Inline(InlineShmRing),
     Dmabuf {
         _fds: Vec<OwnedFd>,
         buffer: WlBuffer,
@@ -473,7 +632,7 @@ impl ActiveBuffer {
     fn wl_buffer(&self) -> &WlBuffer {
         match self {
             Self::ScanoutMap { buffer, .. } => buffer,
-            Self::Inline(buf) => &buf.buffer,
+            Self::Inline(ring) => &ring.active_slot().buffer,
             Self::Dmabuf { buffer, .. } => buffer,
         }
     }
@@ -481,7 +640,7 @@ impl ActiveBuffer {
     fn dimensions(&self) -> (u32, u32) {
         match self {
             Self::ScanoutMap { width, height, .. } => (*width, *height),
-            Self::Inline(buf) => (buf.width, buf.height),
+            Self::Inline(ring) => (ring.width, ring.height),
             Self::Dmabuf { width, height, .. } => (*width, *height),
         }
     }
@@ -584,9 +743,12 @@ impl DisplaySurface {
             self.needs_commit_on_configure = true;
             return;
         }
-        let Some(ref active) = self.active_buffer else {
+        let Some(ref mut active) = self.active_buffer else {
             return;
         };
+        if let ActiveBuffer::Inline(ring) = active {
+            ring.mark_active_in_use();
+        }
         self.surface.attach(Some(active.wl_buffer()), 0, 0);
         for &(x, y, width, height) in rects {
             self.surface.damage_buffer(x, y, width, height);
@@ -1373,6 +1535,7 @@ impl WaylandState {
                 pixman_format,
                 &data,
                 defer_commit,
+                Some(qh),
             ),
             DisplayEvent::ScanoutDmabuf {
                 console_idx,
@@ -1794,19 +1957,29 @@ impl WaylandState {
         };
 
         let allow_resize = self.enable_resize || console_idx > 0;
-        // Fast path: repeated `Scanout` at the same resolution/format rewrites
-        // the existing SHM buffer in place (same semantics as `UpdateInline`),
-        // eliminating an ~8 MiB memfd+mmap+pool+buffer churn per call.
+        let shm_clone = self.shm.clone();
+        // Fast path: repeated `Scanout` at the same resolution/format acquires
+        // a released slot (or rotates up to 3 slots via `wl_buffer.release`),
+        // avoiding memfd/mmap churn while never clobbering an in-use buffer.
         if let Some(ds) = self.surface_mut(console_idx)
-            && let Some(ActiveBuffer::Inline(ref mut buf)) = ds.active_buffer
-            && buf.matches(width, height, wl_fmt)
+            && let Some(ActiveBuffer::Inline(ref mut ring)) = ds.active_buffer
+            && ring.matches(width, height, wl_fmt)
         {
+            let dst_stride_usize = ring.stride as usize;
+            let Some(slot) = ring.acquire_write_slot(shm_clone.as_ref(), Some(qh), false) else {
+                debug!(
+                    target: "wayland",
+                    console_idx,
+                    "all 3 inline SHM slots held by compositor; skipping overwrite until wl_buffer.release"
+                );
+                return;
+            };
             blit_rows_to_xrgb(
                 pixman_format,
                 data,
                 stride as usize,
-                buf.mapping.as_mut_slice(),
-                buf.stride as usize,
+                slot.mapping.as_mut_slice(),
+                dst_stride_usize,
                 0,
                 0,
                 width as usize,
@@ -1820,12 +1993,15 @@ impl WaylandState {
             if console_idx == 0 {
                 self.primary_disable_hold.cancel();
             }
-            debug!(target: "wayland", console_idx, width, height, "wayland inline scanout reused in place");
+            debug!(target: "wayland", console_idx, width, height, "wayland inline scanout reused via SHM ring");
             return;
         }
 
-        let mut mapping = match ShmMapping::new(total_bytes) {
-            Ok(m) => m,
+        let Some(ref shm) = self.shm else {
+            return;
+        };
+        let mut slot = match InlineShmSlot::new(width, height, dst_stride, wl_fmt, shm, qh) {
+            Ok(s) => s,
             Err(e) => {
                 warn!(target: "wayland", console_idx, err = %e, "failed to allocate inline SHM buffer");
                 return;
@@ -1836,7 +2012,7 @@ impl WaylandState {
             pixman_format,
             data,
             stride as usize,
-            mapping.as_mut_slice(),
+            slot.mapping.as_mut_slice(),
             dst_stride as usize,
             0,
             0,
@@ -1844,31 +2020,9 @@ impl WaylandState {
             height as usize,
         );
 
-        let Some(ref shm) = self.shm else {
-            return;
-        };
-        let pool = shm.create_pool(mapping.as_fd(), total_bytes as i32, qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            dst_stride as i32,
-            wl_fmt,
-            qh,
-            (),
-        );
-
         self.install_buffer(
             console_idx,
-            ActiveBuffer::Inline(InlineShmBuffer {
-                mapping,
-                pool,
-                buffer,
-                width,
-                height,
-                stride: dst_stride,
-                format: wl_fmt,
-            }),
+            ActiveBuffer::Inline(InlineShmRing::new(slot, width, height, dst_stride, wl_fmt)),
             width,
             height,
             None,
@@ -1889,14 +2043,17 @@ impl WaylandState {
         pixman_format: u32,
         data: &[u8],
         defer_commit: bool,
+        qh: Option<&QueueHandle<Self>>,
     ) {
+        let shm_clone = self.shm.clone();
         let Some(ds) = self.surface_mut(console_idx) else {
             return;
         };
-        let Some(ActiveBuffer::Inline(ref mut buf)) = ds.active_buffer else {
+        let Some(ActiveBuffer::Inline(ref mut ring)) = ds.active_buffer else {
             return;
         };
-        let Some((cx, cy, cw, ch)) = clamp_damage_rect(x, y, width, height, buf.width, buf.height)
+        let Some((cx, cy, cw, ch)) =
+            clamp_damage_rect(x, y, width, height, ring.width, ring.height)
         else {
             return;
         };
@@ -1909,12 +2066,21 @@ impl WaylandState {
         if start_src >= data.len() {
             return;
         }
+        let dst_stride = ring.stride as usize;
+        let Some(slot) = ring.acquire_write_slot(shm_clone.as_ref(), qh, true) else {
+            debug!(
+                target: "wayland",
+                console_idx,
+                "all 3 inline SHM slots held by compositor; skipping partial overwrite until wl_buffer.release"
+            );
+            return;
+        };
         blit_rows_to_xrgb(
             pixman_format,
             &data[start_src..],
             src_stride_usize,
-            buf.mapping.as_mut_slice(),
-            buf.stride as usize,
+            slot.mapping.as_mut_slice(),
+            dst_stride,
             cx as usize,
             cy as usize,
             cw as usize,
@@ -2769,17 +2935,38 @@ impl Dispatch<WlShm, ()> for WaylandState {
     }
 }
 
+impl WaylandState {
+    pub(crate) fn release_wl_buffer(&mut self, id: &ObjectId) -> bool {
+        for ds in [self.primary.as_mut(), self.secondary.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(ActiveBuffer::Inline(ring)) = ds.active_buffer.as_mut()
+                && ring.release_buffer(id)
+            {
+                return true;
+            }
+        }
+        if let Some(ActiveBuffer::Inline(ring)) = self.pending_secondary_buffer.as_mut()
+            && ring.release_buffer(id)
+        {
+            return true;
+        }
+        false
+    }
+}
+
 impl Dispatch<WlBuffer, ()> for WaylandState {
     fn event(
-        _state: &mut Self,
-        _buffer: &WlBuffer,
+        state: &mut Self,
+        buffer: &WlBuffer,
         event: wl_buffer::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            // Buffer ownership returned by compositor; active buffer remains reusable.
+            state.release_wl_buffer(&buffer.id());
         }
     }
 }
@@ -3200,7 +3387,10 @@ mod tests {
     fn inline_fd_and_ptr(st: &WaylandState) -> (i32, *const u8) {
         use std::os::fd::AsRawFd;
         match st.primary.as_ref().and_then(|p| p.active_buffer.as_ref()) {
-            Some(ActiveBuffer::Inline(b)) => (b.mapping.fd.as_raw_fd(), b.mapping.ptr.as_ptr()),
+            Some(ActiveBuffer::Inline(ring)) => {
+                let s = ring.active_slot();
+                (s.mapping.fd.as_raw_fd(), s.mapping.ptr.as_ptr())
+            }
             _ => panic!("expected inline active buffer"),
         }
     }
@@ -3269,8 +3459,21 @@ mod tests {
         let first = inline_fd_and_ptr(&st);
 
         let commits_before = st.primary.as_ref().unwrap().commit_count;
-        st.handle_update_inline(0, 0, 0, 1, 1, 4, PIXMAN_X8R8G8B8, &[1; 4], true);
-        st.handle_update_inline(0, 1, 0, 1, 1, 4, PIXMAN_X8R8G8B8, &[2; 4], true);
+        // Release slot 0 (simulating wl_buffer.release from compositor) before
+        // verifying in-place reuse.
+        let slot0_id = st
+            .primary
+            .as_ref()
+            .unwrap()
+            .active_buffer
+            .as_ref()
+            .unwrap()
+            .wl_buffer()
+            .id();
+        assert!(st.release_wl_buffer(&slot0_id));
+
+        st.handle_update_inline(0, 0, 0, 1, 1, 4, PIXMAN_X8R8G8B8, &[1; 4], true, Some(&qh));
+        st.handle_update_inline(0, 1, 0, 1, 1, 4, PIXMAN_X8R8G8B8, &[2; 4], true, Some(&qh));
         assert_eq!(st.primary.as_ref().unwrap().commit_count, commits_before);
         assert_eq!(st.deferred_damage[0].len(), 2);
         st.flush_deferred_commits();
@@ -3280,7 +3483,8 @@ mod tests {
         );
         assert!(st.deferred_damage[0].is_empty());
 
-        // Same resolution + format: pixels rewritten in place, same memfd/mmap.
+        // Release slot 0 again -> same resolution + format rewrites in place.
+        assert!(st.release_wl_buffer(&slot0_id));
         st.handle_scanout_inline(
             0,
             64,
@@ -3292,8 +3496,14 @@ mod tests {
         );
         assert_eq!(inline_fd_and_ptr(&st), first);
         match st.primary.as_mut().unwrap().active_buffer.as_mut() {
-            Some(ActiveBuffer::Inline(b)) => {
-                assert!(b.mapping.as_mut_slice().iter().all(|&px| px == 0x22));
+            Some(ActiveBuffer::Inline(ring)) => {
+                assert!(
+                    ring.slots[ring.active]
+                        .mapping
+                        .as_mut_slice()
+                        .iter()
+                        .all(|&px| px == 0x22)
+                );
             }
             _ => unreachable!(),
         }
@@ -3635,5 +3845,119 @@ mod tests {
         reader.read_to_end(&mut received).await.unwrap();
         write_task.await.unwrap();
         assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn inline_shm_ring_rotates_3_slots_and_never_overwrites_in_use_buffer() {
+        let (a, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let queue = conn.new_event_queue::<WaylandState>();
+        let qh = queue.handle();
+        let weak = conn.backend().downgrade();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut st = WaylandState::new(32, 16, tx, None, WaylandOptions::default());
+        st.shm = Some(WlShm::inert(weak.clone()));
+        st.primary = Some(DisplaySurface {
+            surface: WlSurface::inert(weak.clone()),
+            xdg_surface: XdgSurface::inert(weak.clone()),
+            xdg_toplevel: XdgToplevel::inert(weak.clone()),
+            fractional_scale: None,
+            viewport: None,
+            configured: true,
+            configured_request: None,
+            surface_width: 32,
+            surface_height: 16,
+            pending_width: 32,
+            pending_height: 16,
+            scale_120: 120,
+            last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
+            needs_commit_on_configure: false,
+            needs_remap: false,
+            active_buffer: None,
+            commit_count: 0,
+        });
+
+        let stride = 32 * 4;
+        // Frame 1 -> slot 0 (marked in_use by commit).
+        st.handle_scanout_inline(
+            0,
+            32,
+            16,
+            stride,
+            PIXMAN_X8R8G8B8,
+            &vec![0x11; 32 * 16 * 4],
+            &qh,
+        );
+        let p0 = inline_fd_and_ptr(&st);
+        // Frame 2 while slot 0 is still in_use -> allocates slot 1 without touching slot 0!
+        st.handle_scanout_inline(
+            0,
+            32,
+            16,
+            stride,
+            PIXMAN_X8R8G8B8,
+            &vec![0x22; 32 * 16 * 4],
+            &qh,
+        );
+        let p1 = inline_fd_and_ptr(&st);
+        assert_ne!(p0, p1);
+        // Frame 3 while slots 0 & 1 are still in_use -> allocates slot 2!
+        st.handle_scanout_inline(
+            0,
+            32,
+            16,
+            stride,
+            PIXMAN_X8R8G8B8,
+            &vec![0x33; 32 * 16 * 4],
+            &qh,
+        );
+        let p2 = inline_fd_and_ptr(&st);
+        assert_ne!(p2, p0);
+        assert_ne!(p2, p1);
+
+        // Verify slot 0 still holds 0x11 untouched, slot 1 holds 0x22, slot 2 holds 0x33.
+        let slot0_id = match st.primary.as_mut().unwrap().active_buffer.as_mut() {
+            Some(ActiveBuffer::Inline(ring)) => {
+                assert_eq!(ring.slots.len(), INLINE_SHM_SLOTS);
+                assert!(
+                    ring.slots[0]
+                        .mapping
+                        .as_mut_slice()
+                        .iter()
+                        .all(|&b| b == 0x11)
+                );
+                assert!(
+                    ring.slots[1]
+                        .mapping
+                        .as_mut_slice()
+                        .iter()
+                        .all(|&b| b == 0x22)
+                );
+                assert!(
+                    ring.slots[2]
+                        .mapping
+                        .as_mut_slice()
+                        .iter()
+                        .all(|&b| b == 0x33)
+                );
+                ring.slots[0].buffer.id()
+            }
+            _ => unreachable!(),
+        };
+
+        // Releasing slot 0 lets Frame 4 reuse slot 0 cleanly!
+        assert!(st.release_wl_buffer(&slot0_id));
+        st.handle_scanout_inline(
+            0,
+            32,
+            16,
+            stride,
+            PIXMAN_X8R8G8B8,
+            &vec![0x44; 32 * 16 * 4],
+            &qh,
+        );
+        assert_eq!(inline_fd_and_ptr(&st), p0);
     }
 }

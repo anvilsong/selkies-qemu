@@ -28,7 +28,9 @@ use selkies_qemu::fastframe::{
 };
 use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
-use selkies_qemu::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, InputEvent};
+use selkies_qemu::types::{
+    ClipboardEndpoints, ClipboardEvent, DisplayEvent, DisplayMailbox, InputEvent,
+};
 use selkies_qemu::usbredir::{
     UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime, spawn_from_config,
     spawn_webcam_feeder_from_config,
@@ -391,7 +393,9 @@ async fn run_dbus_backend(
         );
     }
 
-    let (display_tx, display_rx) = mpsc::channel::<DisplayEvent>(64);
+    let (display_tx, mut raw_display_rx) = mpsc::channel::<DisplayEvent>(64);
+    let (ctrl_display_tx, display_rx) = mpsc::channel::<DisplayEvent>(64);
+    let display_mailbox = DisplayMailbox::new();
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
     let dmabuf_available = Arc::new(AtomicBool::new(false));
     let automation_hub = cfg
@@ -411,6 +415,16 @@ async fn run_dbus_backend(
     };
 
     let mut handles = Vec::new();
+    let router_mailbox = Arc::clone(&display_mailbox);
+    handles.push(tokio::spawn(async move {
+        while let Some(ev) = raw_display_rx.recv().await {
+            if let Some(barrier) = router_mailbox.publish(ev)
+                && ctrl_display_tx.send(barrier).await.is_err()
+            {
+                break;
+            }
+        }
+    }));
 
     if let Some(hub) = automation_hub.as_ref() {
         let server_cfg = AutomationServerConfig::from_config(&cfg);
@@ -580,6 +594,7 @@ async fn run_dbus_backend(
         run_wayland_client(
             &cfg_wl,
             display_rx,
+            display_mailbox,
             input_tx,
             wl_clip,
             dmabuf_available,

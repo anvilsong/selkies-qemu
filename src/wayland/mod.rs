@@ -27,7 +27,7 @@ use wayland_client::backend::WaylandError;
 
 use crate::config::Config;
 use crate::selkies::{sleep_or_shutdown, wayland_socket_path};
-use crate::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, InputEvent};
+use crate::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, DisplayMailbox, InputEvent};
 use crate::wayland::surface::{WaylandOptions, WaylandState};
 
 /// Connects to Selkies' embedded Smithay Wayland socket and runs the
@@ -38,6 +38,7 @@ use crate::wayland::surface::{WaylandOptions, WaylandState};
 pub async fn run_wayland_client(
     cfg: &Config,
     mut display_rx: mpsc::Receiver<DisplayEvent>,
+    display_mailbox: Arc<DisplayMailbox>,
     input_tx: mpsc::Sender<InputEvent>,
     mut clipboard: Option<ClipboardEndpoints>,
     dmabuf_available: Arc<AtomicBool>,
@@ -80,6 +81,7 @@ pub async fn run_wayland_client(
             cfg,
             conn,
             &mut display_rx,
+            &display_mailbox,
             &input_tx,
             &mut clipboard,
             options.clone(),
@@ -240,6 +242,7 @@ async fn run_session(
     cfg: &Config,
     conn: Connection,
     display_rx: &mut mpsc::Receiver<DisplayEvent>,
+    display_mailbox: &DisplayMailbox,
     input_tx: &mpsc::Sender<InputEvent>,
     clipboard: &mut Option<ClipboardEndpoints>,
     options: WaylandOptions,
@@ -382,18 +385,21 @@ async fn run_session(
                     Some(ev) => {
                         display_batch.clear();
                         push_display_event_coalesced(&mut display_batch, ev);
-                        // Drain queued display updates in one flush batch, superseding
-                        // consecutive scanouts and coalescing damage into one commit.
+                        display_mailbox.note_barrier_applied();
+                        // Drain queued control barriers in one flush batch, then
+                        // append any eligible replaceable frames from the mailbox.
                         let mut batched = 0usize;
                         while batched < 32 {
                             match display_rx.try_recv() {
                                 Ok(more) => {
                                     push_display_event_coalesced(&mut display_batch, more);
+                                    display_mailbox.note_barrier_applied();
                                     batched += 1;
                                 }
                                 Err(_) => break,
                             }
                         }
+                        display_mailbox.take_ready(&mut display_batch);
                         walk_display_batch(&mut display_batch, |step| match step {
                             DisplayBatchStep::FlushDamage => state.flush_deferred_commits(),
                             DisplayBatchStep::Event(ev) => {
@@ -407,6 +413,35 @@ async fn run_session(
                     None => {
                         return Ok(SessionExit::ChannelClosed);
                     }
+                }
+            }
+            _ = display_mailbox.notified() => {
+                drop(read_guard);
+                display_batch.clear();
+                // Drain any pending control barriers before mailbox frames so
+                // Disable/mode-switch ordering is strictly preserved.
+                let mut batched = 0usize;
+                while batched < 32 {
+                    match display_rx.try_recv() {
+                        Ok(more) => {
+                            push_display_event_coalesced(&mut display_batch, more);
+                            display_mailbox.note_barrier_applied();
+                            batched += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                display_mailbox.take_ready(&mut display_batch);
+                if !display_batch.is_empty() {
+                    walk_display_batch(&mut display_batch, |step| match step {
+                        DisplayBatchStep::FlushDamage => state.flush_deferred_commits(),
+                        DisplayBatchStep::Event(ev) => {
+                            state.handle_display_event_batched(ev, &qh);
+                        }
+                    });
+                    state.sync_fastframe_cursor();
+                    conn.flush().map_err(|e| format!("wayland flush after mailbox frame: {e}"))?;
+                    state.notify_frames_flushed();
                 }
             }
             maybe_clip = recv_guest_clipboard(clipboard) => {

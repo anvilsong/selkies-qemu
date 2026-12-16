@@ -2,9 +2,10 @@
 //! Wayland Smithay frontend (`src/wayland/*`), and the supervisor layer.
 
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Pixman format codes emitted by QEMU `org.qemu.Display1.Listener` (`Scanout`
 /// and `ScanoutMap`). On little-endian hosts, `PIXMAN_X8R8G8B8` and
@@ -227,5 +228,352 @@ pub fn pixman_bpp(pixman_format: u32) -> Option<u32> {
         PIXMAN_X8R8G8B8 | PIXMAN_A8R8G8B8 | PIXMAN_B8G8R8X8 | PIXMAN_B8G8R8A8 | PIXMAN_R8G8B8X8
         | PIXMAN_R8G8B8A8 => Some(4),
         _ => None,
+    }
+}
+
+fn union_damage_rect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let x1 = a.0.min(b.0);
+    let y1 = a.1.min(b.1);
+    let r1 = a.0.saturating_add(a.2).max(b.0.saturating_add(b.2));
+    let b1 = a.1.saturating_add(a.3).max(b.1.saturating_add(b.3));
+    (x1, y1, r1.saturating_sub(x1), b1.saturating_sub(y1))
+}
+
+/// Per-console latest-frame mailbox for replaceable zero-copy SHM/Map frames
+/// (`ScanoutMap` / `UpdateMap`).
+///
+/// Overwrites stale unconsumed frames in O(1) while coalescing dirty rectangles
+/// so slow downstream CPU encoding (`x264`) never builds up a 64-frame queue
+/// or backpressures QEMU / `SQSH`. Ordered control barriers (`Disable`,
+/// `Cursor*`, `ScanoutInline`, `UpdateInline`, `ScanoutDmabuf`, `UpdateDmabuf`)
+/// bypass the mailbox onto the ordered `mpsc` control channel; mode-switch and
+/// `Disable` barriers clear any pending stale frame for that console first.
+pub struct DisplayMailbox {
+    slots: Mutex<[Option<(u64, DisplayEvent)>; 2]>,
+    notify: Notify,
+    superseded: AtomicU64,
+    barrier_gen: AtomicU64,
+    applied_barrier_gen: AtomicU64,
+}
+
+impl Default for DisplayMailbox {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new([None, None]),
+            notify: Notify::new(),
+            superseded: AtomicU64::new(0),
+            barrier_gen: AtomicU64::new(0),
+            applied_barrier_gen: AtomicU64::new(0),
+        }
+    }
+}
+
+impl DisplayMailbox {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Publishes `ev` into the per-console mailbox if it is a replaceable
+    /// `ScanoutMap`/`UpdateMap` event, returning `None`. Control barriers are
+    /// tagged with a monotonic `barrier_gen` and returned as `Some(ev)` for
+    /// the ordered `mpsc` channel (clearing any stale pending frame on
+    /// `Disable`/`ScanoutInline`/`ScanoutDmabuf`).
+    pub fn publish(&self, ev: DisplayEvent) -> Option<DisplayEvent> {
+        match ev {
+            DisplayEvent::ScanoutMap { console_idx, .. }
+            | DisplayEvent::UpdateMap { console_idx, .. }
+                if (console_idx as usize) < 2 =>
+            {
+                let slot_idx = console_idx as usize;
+                let mut guard = self.slots.lock().unwrap();
+                let bgen = self.barrier_gen.load(Ordering::Acquire);
+                let was_empty = guard[slot_idx].is_none();
+                match (guard[slot_idx].take(), ev) {
+                    (None, next) => {
+                        guard[slot_idx] = Some((bgen, next));
+                    }
+                    (
+                        Some(_prev),
+                        DisplayEvent::ScanoutMap {
+                            damage: _,
+                            console_idx,
+                            fd,
+                            backing_id,
+                            offset,
+                            width,
+                            height,
+                            stride,
+                            pixman_format,
+                        },
+                    ) => {
+                        // A superseded scanout or update was never committed; force full damage.
+                        guard[slot_idx] = Some((
+                            bgen,
+                            DisplayEvent::ScanoutMap {
+                                console_idx,
+                                fd,
+                                backing_id,
+                                offset,
+                                width,
+                                height,
+                                stride,
+                                pixman_format,
+                                damage: None,
+                            },
+                        ));
+                        self.superseded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (
+                        Some((
+                            _prev_gen,
+                            DisplayEvent::ScanoutMap {
+                                console_idx,
+                                fd,
+                                backing_id,
+                                offset,
+                                width,
+                                height,
+                                stride,
+                                pixman_format,
+                                damage: prev_damage,
+                            },
+                        )),
+                        DisplayEvent::UpdateMap {
+                            x,
+                            y,
+                            width: uw,
+                            height: uh,
+                            ..
+                        },
+                    ) => {
+                        let merged = prev_damage.map(|d| union_damage_rect(d, (x, y, uw, uh)));
+                        guard[slot_idx] = Some((
+                            bgen,
+                            DisplayEvent::ScanoutMap {
+                                console_idx,
+                                fd,
+                                backing_id,
+                                offset,
+                                width,
+                                height,
+                                stride,
+                                pixman_format,
+                                damage: merged,
+                            },
+                        ));
+                        self.superseded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (
+                        Some((
+                            _prev_gen,
+                            DisplayEvent::UpdateMap {
+                                console_idx,
+                                x: x1,
+                                y: y1,
+                                width: w1,
+                                height: h1,
+                            },
+                        )),
+                        DisplayEvent::UpdateMap {
+                            x: x2,
+                            y: y2,
+                            width: w2,
+                            height: h2,
+                            ..
+                        },
+                    ) => {
+                        let (x, y, width, height) =
+                            union_damage_rect((x1, y1, w1, h1), (x2, y2, w2, h2));
+                        guard[slot_idx] = Some((
+                            bgen,
+                            DisplayEvent::UpdateMap {
+                                console_idx,
+                                x,
+                                y,
+                                width,
+                                height,
+                            },
+                        ));
+                        self.superseded.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (_, next) => {
+                        guard[slot_idx] = Some((bgen, next));
+                    }
+                }
+                drop(guard);
+                if was_empty {
+                    self.notify.notify_one();
+                }
+                None
+            }
+            DisplayEvent::Disable { console_idx }
+            | DisplayEvent::ScanoutInline { console_idx, .. }
+            | DisplayEvent::ScanoutDmabuf { console_idx, .. } => {
+                let mut guard = self.slots.lock().unwrap();
+                if let Some(slot) = guard.get_mut(console_idx as usize)
+                    && slot.take().is_some()
+                {
+                    self.superseded.fetch_add(1, Ordering::Relaxed);
+                }
+                self.barrier_gen.fetch_add(1, Ordering::AcqRel);
+                drop(guard);
+                Some(ev)
+            }
+            other => {
+                self.barrier_gen.fetch_add(1, Ordering::AcqRel);
+                Some(other)
+            }
+        }
+    }
+
+    /// Marks one control barrier received from `display_rx` as applied and
+    /// wakes the Wayland loop if a mailbox entry is now eligible.
+    pub fn note_barrier_applied(&self) {
+        let applied = self.applied_barrier_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let has_ready = self
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|(bgen, _)| *bgen <= applied));
+        if has_ready {
+            self.notify.notify_one();
+        }
+    }
+
+    /// Drains all currently eligible per-console frames whose preceding
+    /// control barriers have already been applied.
+    pub fn take_ready(&self, out: &mut Vec<DisplayEvent>) {
+        let applied = self.applied_barrier_gen.load(Ordering::Acquire);
+        let mut guard = self.slots.lock().unwrap();
+        for slot in guard.iter_mut() {
+            if slot.as_ref().is_some_and(|(bgen, _)| *bgen <= applied)
+                && let Some((_, ev)) = slot.take()
+            {
+                out.push(ev);
+            }
+        }
+    }
+
+    /// Returns a future that resolves when a mailbox slot receives a frame.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    /// Total number of stale frames overwritten or coalesced in the mailbox.
+    pub fn superseded_count(&self) -> u64 {
+        self.superseded.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_mailbox_coalesces_updates_supersedes_scanouts_and_preserves_barriers() {
+        let mb = DisplayMailbox::new();
+
+        // Coalesce two UpdateMap rects on Console 0 into their bounding union.
+        assert!(
+            mb.publish(DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 40,
+            })
+            .is_none()
+        );
+        assert!(
+            mb.publish(DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 50,
+                y: 10,
+                width: 20,
+                height: 30,
+            })
+            .is_none()
+        );
+        assert_eq!(mb.superseded_count(), 1);
+
+        let mut drained = Vec::new();
+        mb.take_ready(&mut drained);
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(
+            drained[0],
+            DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 10,
+                y: 10,
+                width: 60,
+                height: 50,
+            }
+        ));
+
+        // Disable barrier clears stale pending mailbox frame for Console 0 and
+        // blocks any post-Disable frame until note_barrier_applied() is called!
+        assert!(
+            mb.publish(DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+            })
+            .is_none()
+        );
+        let barrier = mb.publish(DisplayEvent::Disable { console_idx: 0 });
+        assert!(matches!(
+            barrier,
+            Some(DisplayEvent::Disable { console_idx: 0 })
+        ));
+        assert!(
+            mb.publish(DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 1,
+                y: 1,
+                width: 5,
+                height: 5,
+            })
+            .is_none()
+        );
+        drained.clear();
+        // Before Disable barrier is applied, the post-Disable frame is held back!
+        mb.take_ready(&mut drained);
+        assert!(drained.is_empty());
+        // Once Disable barrier is applied, the post-Disable frame becomes eligible.
+        mb.note_barrier_applied();
+        mb.take_ready(&mut drained);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(mb.superseded_count(), 2);
+
+        // CursorPos passes through untouched without clearing Console 1's mailbox.
+        assert!(
+            mb.publish(DisplayEvent::UpdateMap {
+                console_idx: 1,
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+            })
+            .is_none()
+        );
+        assert!(matches!(
+            mb.publish(DisplayEvent::CursorPos {
+                x: 5,
+                y: 6,
+                on: true,
+            }),
+            Some(DisplayEvent::CursorPos {
+                x: 5,
+                y: 6,
+                on: true
+            })
+        ));
+        mb.note_barrier_applied();
+        drained.clear();
+        mb.take_ready(&mut drained);
+        assert_eq!(drained.len(), 1);
     }
 }
