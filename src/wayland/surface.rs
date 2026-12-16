@@ -3458,7 +3458,9 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for WaylandState {
     ) {
         match event {
             ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
-                if let Some(cap) = state.active_capture.as_mut() {
+                if let Some(cap) = state.active_capture.as_mut()
+                    && cap.frame.is_none()
+                {
                     cap.width = width;
                     cap.height = height;
                 }
@@ -3466,11 +3468,21 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for WaylandState {
             ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
                 if let (Some(cap), wayland_client::WEnum::Value(fmt)) =
                     (state.active_capture.as_mut(), format)
+                    && cap.frame.is_none()
                 {
                     cap.shm_formats.push(fmt);
                 }
             }
             ext_image_copy_capture_session_v1::Event::Done => {
+                // Ignore constraint-update `Done` batches while a one-shot
+                // frame is already in flight so we never tear down our own capture.
+                if state
+                    .active_capture
+                    .as_ref()
+                    .is_some_and(|cap| cap.frame.is_some())
+                {
+                    return;
+                }
                 let Some(shm) = state.shm.clone() else {
                     if let Some(cap) = state.active_capture.take() {
                         cap.teardown();
@@ -3478,7 +3490,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for WaylandState {
                     return;
                 };
                 let ready = state.active_capture.as_mut().and_then(|cap| {
-                    if cap.frame.is_some() || cap.width == 0 || cap.height == 0 {
+                    if cap.width == 0 || cap.height == 0 {
                         return None;
                     }
                     let fmt = pick_capture_shm_format(&cap.shm_formats)?;
