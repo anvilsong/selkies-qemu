@@ -321,6 +321,10 @@ impl FileTransferMode {
     pub fn is_enabled(self) -> bool {
         self != Self::None
     }
+
+    pub fn allows_upload(self) -> bool {
+        matches!(self, Self::Upload | Self::Both)
+    }
 }
 
 /// Virtual gamepad hardware profile exposed over QEMU `virtio-input-host-pci`
@@ -562,6 +566,7 @@ pub struct Config {
     // Opt-in feature toggles (all default to safe locked-down values).
     pub file_transfers: FileTransferMode,
     pub file_transfer_dir: String,
+    pub vdagent_file_xfer_dir: Option<String>,
     pub enable_microphone: bool,
     pub enable_webcam: bool,
     pub enable_printing: bool,
@@ -696,6 +701,7 @@ impl fmt::Debug for Config {
             .field("viewonly_password_file", &self.viewonly_password_file)
             .field("file_transfers", &self.file_transfers)
             .field("file_transfer_dir", &self.file_transfer_dir)
+            .field("vdagent_file_xfer_dir", &self.vdagent_file_xfer_dir)
             .field("enable_microphone", &self.enable_microphone)
             .field("enable_webcam", &self.enable_webcam)
             .field("enable_printing", &self.enable_printing)
@@ -1047,6 +1053,20 @@ impl Config {
             file_transfer_dir: env_or(&get, "FILE_TRANSFER_DIR", "/transfer")
                 .trim()
                 .to_string(),
+            vdagent_file_xfer_dir: if file_transfers.allows_upload() {
+                let explicit = get("VDAGENT_FILE_XFER_DIR").trim().to_string();
+                if !explicit.is_empty() {
+                    Some(explicit)
+                } else {
+                    Some(
+                        env_or(&get, "FILE_TRANSFER_DIR", "/transfer")
+                            .trim()
+                            .to_string(),
+                    )
+                }
+            } else {
+                None
+            },
             enable_microphone: parse_bool_env(
                 "ENABLE_MICROPHONE",
                 &get("ENABLE_MICROPHONE"),
@@ -1286,6 +1306,9 @@ impl Config {
         validate_rdp_drive_name(&self.rdp_drive_name)?;
         validate_rdp_client_hostname(&self.rdp_client_hostname)?;
         validate_file_transfer_dir(&self.file_transfer_dir)?;
+        if let Some(dir) = &self.vdagent_file_xfer_dir {
+            validate_file_transfer_dir(dir)?;
+        }
         if !self.usbredir_socket.is_empty() {
             crate::usbredir::parse_socket_specs(&self.usbredir_socket, self.usbredir_device)
                 .map_err(|e| format!("USBREDIR_SOCKET: {e}"))?;
@@ -2053,6 +2076,30 @@ mod tests {
         assert_eq!(enabled.file_transfers, FileTransferMode::Both);
         assert_eq!(enabled.file_transfers.as_str(), "upload,download");
         assert_eq!(enabled.file_transfer_dir, "/transfer/win");
+        assert_eq!(
+            enabled.vdagent_file_xfer_dir.as_deref(),
+            Some("/transfer/win")
+        );
+
+        // Explicit VDAGENT_FILE_XFER_DIR must stay disabled when uploads are off.
+        let dl_only = Config::load(map_env(&[
+            ("QMP_SOCKET", "/run/qmp.sock"),
+            ("ENABLE_FILE_TRANSFERS", "download"),
+            ("VDAGENT_FILE_XFER_DIR", "/transfer/custom"),
+        ]))
+        .unwrap();
+        assert_eq!(dl_only.vdagent_file_xfer_dir, None);
+
+        let ul_override = Config::load(map_env(&[
+            ("QMP_SOCKET", "/run/qmp.sock"),
+            ("ENABLE_FILE_TRANSFERS", "upload"),
+            ("VDAGENT_FILE_XFER_DIR", "/transfer/custom"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            ul_override.vdagent_file_xfer_dir.as_deref(),
+            Some("/transfer/custom")
+        );
         assert!(enabled.enable_microphone);
         assert!(enabled.enable_webcam);
         assert!(enabled.enable_printing);

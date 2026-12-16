@@ -71,10 +71,10 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
 
 ## Quick Start
 
-Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.1.0` release notes:
+Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.4.0` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.1.0   # or :latest
+docker pull ghcr.io/anvilsong/selkies-qemu:1.4.0   # or :latest
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
@@ -107,13 +107,14 @@ docker pull ghcr.io/anvilsong/selkies-qemu:1.1.0   # or :latest
 
 > **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. `QEMU_HW_CURSOR=auto` (default) hides the Wayland cursor until QEMU supplies a non-empty sprite; set `QEMU_HW_CURSOR=off` for macOS EFI GOP guests whose composited cursor is baked into scanout and must never be duplicated.
 
-> **Optional [`qemu-dbus`](https://github.com/anvilsong/qemu-dbus) Drop-In (Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus framerate, zero-copy EFI GOP `ScanoutMap`, and `0.0 ms/hr` audio drift, drop in the companion `qemu-dbus` binary and pass:
+> **Optional [`qemu-dbus`](https://github.com/anvilsong/qemu-dbus) Drop-In (`v11.1.1-dbus.3`, Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus framerate (`116.26 unique FPS` / `822.1 / 1000 PASS` tear-free Linux `virtio-vga-gl` → `ScanoutDMABUF2` → NVENC), zero-copy EFI GOP `ScanoutMap`, and `0.0 ms/hr` audio drift, drop in the companion `qemu-dbus` binary and pass:
 > ```bash
 > -display dbus,p2p=yes,refresh-rate=120 \
 > -global vmware-svga.force-shadow=on \
 > -device usb-kbd,poll-interval-ms=1 \
 > -audiodev dbus,id=snd0,timer-period=5000,nsamples=720
 > ```
+> For **macOS 12–15 (SIP ON) zero-HAL bidirectional audio**, attach `-device virtio-sound-pci,audiodev=snd0,streams=2` alongside `-audiodev dbus,id=snd0,timer-period=5000,nsamples=720` — macOS natively binds Apple's in-box `AppleVirtIOSound.driver` (`Apple Virtual Sound Device`, 2ch out + 2ch in @ `48 kHz`) with zero custom kext or HAL.
 
 ---
 
@@ -180,7 +181,8 @@ All configuration is environment-first for container deployments.
 | `QEMU_HEAL_XHCI_TABLET` | `0` | No | Set `1` to hot-add `usb-tablet` on `xhci.0` (`port=4`) via QMP if missing (detects existing named `/machine/peripheral/*` tablets like `mac-tab0`). |
 | `QEMU_HW_CURSOR` | `auto` | No | `auto` captures QEMU `CursorDefine`/`MouseSet` sprites once a non-empty sprite arrives and unlocks instant browser CSS cursors; `on` always enables the cursor plane; `off` keeps it hidden and locks CSS cursors off. `FastFrame`/`SQSH` activity suppresses the separate cursor plane to prevent doubles. |
 | `QEMU_DBUS_RESIZE` | `0` | No | Set `1` to unlock `SELKIES_ENABLE_RESIZE=true` on `BACKEND=dbus`. Browser drag-resizes live-scale immediately and trail by 175 ms before QEMU `Console.SetUIInfo`; fractional scale produces aligned physical-pixel modes and EDID dimensions. Keep `0` on stock macOS EFI GOP. |
-| `QEMU_DBUS_CLIPBOARD` | `0` | No | Set `1` to bridge Selkies Wayland clipboard (`ext_data_control`) to QEMU `org.qemu.Display1.Clipboard` (`qemu-vdagent` UTF-8 text and `image/png`, capped at 16 MiB; requires `qemu-vdagent` in guest). |
+| `QEMU_DBUS_CLIPBOARD` | `0` | No | Set `1` to bridge Selkies Wayland clipboard (`ext_data_control`) to QEMU `org.qemu.Display1.Clipboard` (`qemu-vdagent`) **or** directly to unified `com.redhat.spice.0` D-Bus chardev (`vdagent.rs`: bidirectional UTF-8 text and multi-chunk `image/png`, capped at 16 MiB, with echo-loop suppression). |
+| `VDAGENT_FILE_XFER_DIR` | _(auto: `FILE_TRANSFER_DIR`)_ | No | Optional directory watched by the pure-Rust SPICE `vdagent` bridge (`com.redhat.spice.0`) for atomic Browser → Guest file upload (`VD_AGENT_FILE_XFER_*`, `< 300 KiB` RAM, ignores `.selkies-upload-*.part`). Strictly gated on `ENABLE_FILE_TRANSFERS` allowing `upload`. |
 | `QEMU_REFRESH_PUMP` | `auto` | No | QMP `screendump /dev/null` fallback refresh pump mode: `auto` (suppresses redundant dumps when native QEMU updates arrive fast), `on`, or `off`. |
 | `QEMU_REFRESH_BREATHING_GAP_MS` | `60` | No | Minimum delay (`4`–`250` ms) after each fallback QMP `screendump` to protect QEMU BQL headroom for guest audio. |
 | `AUTOMATION_SOCKET` | _(empty)_ | No | Opt-in zero-guest-agent screenshot/input HTTP API on a Unix socket (mode `0600`). Supported on `BACKEND=dbus` and `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); disabled by default. See [`docs/automation-api.md`](docs/automation-api.md). |
@@ -303,15 +305,15 @@ All optional guest capabilities default to **fail-closed (`0` / `none`)** so exi
 | Feature | Windows (`BACKEND=rdp`, FreeRDP 3.15) | Linux / Windows QEMU D-Bus (`BACKEND=dbus`, `virtio-gpu` + `qemu-vdagent` + `hda-duplex`) | Stock `dockurr/macos` (`BACKEND=dbus`) |
 | --- | --- | --- | --- |
 | **Video (60 fps)** | **Supported** (`xfreerdp3` + XLibre `SELKIES-FRAMEBUFFER`, `rfx`/`avc444`/`progressive`/`avc420`) | **Supported** (Wayland Smithay 0-copy `ScanoutMap` / `ScanoutDMABUF2`, 0 `Xvfb`) | **Supported** (Wayland Smithay 0-copy, 0 `Xvfb`, audio-safe BQL pump) |
-| **Audio Output** | **Supported** (`rdpsnd latency:30` → `sq_audio.monitor`) | **Supported** (`org.qemu.Display1.Audio` `-audiodev dbus` or `/run/shm/audio.sock`) | **Supported** (`/run/shm/audio.sock` lossless 48 kHz s16le stereo) |
-| **Dynamic Resize** | **Supported** (`+dynamic-resolution` + `SELKIES_ENABLE_RESIZE=true`) | **Opt-in** (`QEMU_DBUS_RESIZE=1` → `Console.SetUIInfo`) | Fixed (`QEMU_DBUS_RESIZE=0`; EFI GOP / `vmware_vga` fixed at boot) |
-| **Clipboard (UTF-8 Text)** | **Supported** (bidirectional `CLIPRDR`, `/clipboard:direction-to:all,files-to:off`) | **Opt-in** (`QEMU_DBUS_CLIPBOARD=1` → `org.qemu.Display1.Clipboard` UTF-8 via `qemu-vdagent`) | Not built-in (macOS has no `qemu-vdagent`; requires an out-of-band guest helper) |
-| **Clipboard (Binary Images)** | **Locked Off** (`SELKIES_ENABLE_BINARY_CLIPBOARD=false\|locked`; the bundled FreeRDP X11 build has no PNG encoder) | **Opt-in** (`QEMU_DBUS_CLIPBOARD=1` → bidirectional `image/png`, 16 MiB cap) | **Locked Off** (no built-in `qemu-vdagent` transport) |
-| **Dual-Monitor (`Add Screen +`)** | **Locked Off** (`SELKIES_SECOND_SCREEN=false\|locked`; single-head RDP) | **Opt-in** (`ENABLE_SECOND_SCREEN=1` + `virtio-vga,max_outputs=2` → dynamic 2nd `wl_output` bridged to `/org/qemu/Display1/Console_1`) | **Locked Off** (single EFI GOP output) |
+| **Audio Output** | **Supported** (`rdpsnd latency:30` → `sq_audio.monitor`) | **Supported** (`org.qemu.Display1.Audio` `-audiodev dbus` or `/run/shm/audio.sock`) | **Supported** (`virtio-sound-pci,streams=2` + `-audiodev dbus` native `AppleVirtIOSound.driver` on macOS 12–15 SIP ON, or `/run/shm/audio.sock`) |
+| **Dynamic Resize** | **Supported** (`+dynamic-resolution` + `SELKIES_ENABLE_RESIZE=true`) | **Opt-in** (`QEMU_DBUS_RESIZE=1` → `Console.SetUIInfo` + `VD_AGENT_MONITORS_CONFIG`) | Fixed (`QEMU_DBUS_RESIZE=0`; EFI GOP / `vmware_vga` fixed at boot) |
+| **Clipboard (UTF-8 Text)** | **Supported** (bidirectional `CLIPRDR`, `/clipboard:direction-to:all,files-to:off`) | **Opt-in** (`QEMU_DBUS_CLIPBOARD=1` → unified `com.redhat.spice.0` `vdagent.rs` or `org.qemu.Display1.Clipboard`) | Not built-in (macOS has no stock `vdagent`; optional `utmapp/vd_agent`) |
+| **Clipboard (Binary Images)** | **Locked Off** (`SELKIES_ENABLE_BINARY_CLIPBOARD=false\|locked`; the bundled FreeRDP X11 build has no PNG encoder) | **Opt-in** (`QEMU_DBUS_CLIPBOARD=1` → bidirectional multi-chunk `image/png`, 16 MiB cap) | **Locked Off** (unless `utmapp/vd_agent` is installed) |
+| **Dual-Monitor (`Add Screen +`)** | **Locked Off** (`SELKIES_SECOND_SCREEN=false\|locked`; single-head RDP) | **Opt-in** (`ENABLE_SECOND_SCREEN=1` + `virtio-vga,max_outputs=2..8` → dynamic `wl_output` bridged to `Console_1..7` via `VM.ConsoleIDs`) | **Locked Off** (single EFI GOP output) |
 | **Raw Pointer Motion** | **Partial** (XTEST deltas on `Xvfb`; MS-RDP wire is absolute) | **Supported** (`zwp_relative_pointer_v1` → `Mouse.RelMotion` when relative-only, clamped abs fallback with tablet, or **Opt-in** `ENABLE_RAW_POINTER=1` per-VM `/dev/uinput` `EV_REL` `virtio-input-host-pci` for true 3D/FPS unbounded deltas) | **Supported** (`zwp_relative_pointer_v1` → smooth clamped `SetAbsPosition` fallback alongside `usb-tablet`; zero `"Mouse is not relative"` errors) |
-| **Files (`ENABLE_FILE_TRANSFERS`)** | **Opt-in** (`/transfer` ↔ `\\tsclient\Shared` via `/drive:<RDP_DRIVE_NAME>,/transfer`, strictly confined) | **Opt-in** (bind-mount `/transfer` to guest shared folder / `virtiofs` / Samba) | **Opt-in** (bind-mount `/transfer` to `/storage/shared` exposed via Samba `\\host.lan\Data`) |
-| **Microphone (`ENABLE_MICROPHONE`)** | **Opt-in** (`SelkiesVirtualMic` → `/microphone:sys:pulse`) | **Opt-in** (`SelkiesVirtualMic` → dynamic-rate `parec` → non-blocking `AudioInListener::Read` with `-device hda-duplex`) | **Locked Off** (QEMU `usb-audio` is playback-only; stock `dockurr/macos` lacks virtual `AppleHDA`/`AppleALC`) |
-| **Webcam (`ENABLE_WEBCAM`)** | **Opt-in** (`/dvc:rdpecam` + `LD_PRELOAD` `selkies_v4l2_interposer.so`; **no host `v4l2loopback` needed**) | **Locked Off** (QEMU 11.1 has no emulated USB UVC webcam device; use RDP for webcam) | **Locked Off** (no QEMU UVC device; macOS requires a signed in-guest `CMIOExtension`) |
+| **Files (`ENABLE_FILE_TRANSFERS`)** | **Opt-in** (`/transfer` ↔ `\\tsclient\Shared` via `/drive:<RDP_DRIVE_NAME>,/transfer`, strictly confined) | **Opt-in** (zero-agent Browser → Guest `VD_AGENT_FILE_XFER_*` over `-chardev dbus,name=com.redhat.spice.0`, or bind-mount `/transfer` to `virtiofs` / Samba) | **Opt-in** (bind-mount `/transfer` to `/storage/shared` exposed via Samba `\\host.lan\Data`) |
+| **Microphone (`ENABLE_MICROPHONE`)** | **Opt-in** (`SelkiesVirtualMic` → `/microphone:sys:pulse`) | **Opt-in** (`SelkiesVirtualMic` → dynamic-rate `parec` → non-blocking `AudioInListener::Read` with `-device hda-duplex`) | **Opt-in** (macOS 12–15 SIP ON: `-device virtio-sound-pci,audiodev=snd0,streams=2` + `-audiodev dbus` native `AppleVirtIOSound.driver` 2ch mic!) |
+| **Webcam (`ENABLE_WEBCAM`)** | **Opt-in** (`/dvc:rdpecam` + `LD_PRELOAD` `selkies_v4l2_interposer.so`; **no host `v4l2loopback` needed**) | **Opt-in** (pure-Rust UVC 1.10 `usbredir` `04F2:B604` + safe-Rust `SKWC` `selkies_webcam0.sock` feeder) | **Locked Off** (macOS requires a signed in-guest `CMIOExtension`) |
 | **Printing (`ENABLE_PRINTING`)** | **Opt-in** (bundled Selkies CUPS PDF spool + `/printer:<RDP_PRINTER_NAME>` → opens PDF in browser) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) | **Opt-in** (bundled CUPS PDF spool if guest prints to CUPS/spool) |
 | **Multi-Touch (`ENABLE_MULTITOUCH`)** | **Opt-in** (`+multitouch` / MS-RDPEI) | **Opt-in** (`wl_touch` → `org.qemu.Display1.MultiTouch` with `-device virtio-multitouch-pci`) | N/A (macOS has no touchscreen HID stack) |
 | **WebRTC & Dual-Mode** | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) | **Opt-in** (`SELKIES_MODE=webrtc` / `SELKIES_ENABLE_DUAL_MODE=1`) |

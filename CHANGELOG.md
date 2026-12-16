@@ -4,6 +4,28 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-16
+
+Introduces the **unified pure-Rust SPICE `vdagent` bridge** (`com.redhat.spice.0` over QEMU native `org.qemu.Display1.Chardev`, `#![forbid(unsafe_code)]`, zero new crates) delivering simultaneous **bidirectional UTF-8 text & multi-chunk PNG clipboard (up to `16 MiB`)**, **atomic-safe streaming file upload (`VD_AGENT_FILE_XFER_*`, `< 300 KiB` RAM)**, and **`VD_AGENT_MONITORS_CONFIG` dynamic layout** with zero custom guest agents — plus **`wp_presentation v2`** cadence telemetry, **`116.26 unique FPS` / `822.1 / 1000 PASS`** tear-free Linux GPU streaming paired with `qemu-dbus v11.1.1-dbus.3`, and **native macOS 12–15 (SIP ON) zero-HAL audio** via `virtio-sound-pci,streams=2` (`AppleVirtIOSound.driver`). (`269/269` tests passing on macOS & Linux `rustc`, `0` clippy warnings.)
+
+### Added
+
+- **Unified Pure-Rust SPICE `vdagent` Bridge (`src/dbus/vdagent.rs`, `src/dbus/chardev.rs`, `src/dbus/display.rs`, `src/config.rs`)**:
+  - Automatically discovers unowned `com.redhat.spice.0` D-Bus chardevs (`-chardev dbus,id=spice0,name=com.redhat.spice.0`) via `ObjectManager.GetManagedObjects` + `Chardev.Register(h)` while coexisting seamlessly with legacy `-chardev qemu-vdagent` (`org.qemu.Display1.Clipboard`).
+  - **Bidirectional Clipboard (`VD_AGENT_CLIPBOARD_*`)**: UTF-8 text (`1`) and PNG images (`2`, up to `16 MiB`) supporting both `VD_AGENT_CAP_CLIPBOARD_SELECTION` (`CLIPBOARD`/`PRIMARY`/`SECONDARY`) and legacy non-selection guests, FNV-1a echo/loop suppression, non-blocking Wayland forwarding (`try_send`), `VD_AGENT_MAX_CLIPBOARD` negotiation, and anti-OOM oversize skip (`discard_remaining`) without losing stream sync.
+  - **Zero-Allocation Streaming `VdiChunkStreamDecoder`**: Handles both `<= 2048 B` segmented chunks and single multi-kilobyte guest→host `VDIChunkHeader` frames (such as Linux `spice-vdagentd`'s single-chunk PNG replies) with 8 bytes of decoder state.
+  - **Streaming File Transfer (`VD_AGENT_FILE_XFER_*`)**: Watches `VDAGENT_FILE_XFER_DIR` (fail-closed on `ENABLE_FILE_TRANSFERS` upload permission, defaulting to `FILE_TRANSFER_DIR`), opens files with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, ignores dotfiles / symlinks / Selkies `.selkies-upload-*.part` staging files, sanitizes basenames, and streams `64 KiB` chunks (`MAX_CONCURRENT_XFERS = 4`, `< 300 KiB` total RAM, `30 s` stall cleanup).
+  - **`VD_AGENT_MONITORS_CONFIG`**: Debounced (`100 ms`), deduplicated monitor layout updates (`height` before `width` per `<spice/vd_agent.h>`) wired from `DBusInputState` resize/disable events, respecting `MONITORS_CONFIG_POSITION` and `SPARSE_MONITORS_CONFIG`.
+- **`wp_presentation v2` Cadence Telemetry (`src/wayland/surface.rs`)**:
+  - Binds `wp_presentation v2` when `DBUS_DMABUF=1`, attaching at most 1 in-flight `WpPresentationFeedback` right before validated DMA-BUF commits to log `presented` / `discarded` / `refresh_ns` cadence while keeping `UpdateDMABUF` acknowledgments strictly non-blocking.
+
+### Verified Live Results (`v1.4.0` + `qemu-dbus v11.1.1-dbus.3`)
+
+- **Linux `virtio-vga-gl` (`0015`) → `ScanoutDMABUF2` → RTX 3060 Ti NVENC**: **`116.26 unique FPS`** (+92.1% over `60.51 FPS`, **96.9% of 120 Hz**), **`1,181 / 1,181 (100.0%)` valid tear-free frames**, **`0.0%` hitches**, **`822.1 / 1000 PASS`** (`7/7` S1/S6 gates); full 6-suite regression **`637.1 / 1000 PASS`** (`13.32 ms` audio gap, `0` drops).
+- **Simultaneous 4-Way Unified `com.redhat.spice.0` Proof (NO `-chardev qemu-vdagent`)**:
+  - Bidirectional UTF-8 text clipboard (`PASS`, echo-loop `0` extra messages), bidirectional `49,363 B` multi-chunk PNG clipboard (`PASS`, SHA-256 bit-exact both ways), concurrent `256 KiB` streaming `FILE_XFER` (`PASS`, SHA-256 bit-exact on guest Desktop, `.selkies-upload-*.part` ignored), and `VD_AGENT_MONITORS_CONFIG` (`0` errors/disconnects across resizes).
+- **macOS 14.8.9 Sonoma (SIP ON) Zero-HAL Audio**: `-audiodev dbus,id=snd0,timer-period=5000,nsamples=720 -device virtio-sound-pci,audiodev=snd0,streams=2` natively binds Apple's in-box `/System/Library/Audio/Plug-Ins/HAL/AppleVirtIOSound.driver` (`Apple Virtual Sound Device`, `Apple Inc.`, Built-in 2ch output + 2ch input @ `48 kHz`) with zero custom kext or HAL driver.
+
 ## [1.3.0] - 2026-12-16
 
 Unlocks **zero-copy GPU `ScanoutDMABUF2` → `NVENC` streaming** (up to **93.5 unique FPS**, **66.25 FPS 1% low**, **14.41–15.09 ms** mouse latency beating Stock Linux X11, **70.30 dB** static PSNR, and **4.7–8.3× lower sidecar CPU**), **bit-exact end-to-end D-Bus Microphone & `SKWC` UVC 1.10 Webcam**, **`ScanoutDMABUF2` + `:9090` Automation coexistence** via `ext_image_copy_capture_v1`, **native QEMU D-Bus `org.qemu.usbredir` chardevs**, **dynamic N-console `DisplayMailbox`**, **3-slot `wl_buffer.release` SHM ownership**, and **negotiated SQSH v2** (`262/262` tests passing on Rust 1.100, zero `unsafe` in new modules, zero new crates).

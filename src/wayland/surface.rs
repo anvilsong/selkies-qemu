@@ -63,6 +63,10 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
     self, ZwpLinuxDmabufV1,
 };
+use wayland_protocols::wp::presentation_time::client::wp_presentation::WpPresentation;
+use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::{
+    self, WpPresentationFeedback,
+};
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
@@ -1030,6 +1034,11 @@ pub(crate) struct WaylandState {
 
     // Optional Wayland globals.
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub(crate) presentation: Option<WpPresentation>,
+    presentation_feedback_inflight: bool,
+    presentation_presented: u64,
+    presentation_discarded: u64,
+    presentation_refresh_ns: u32,
     pub(crate) viewporter: Option<WpViewporter>,
     pub(crate) fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     pub(crate) data_control_mgr: Option<ExtDataControlManagerV1>,
@@ -1122,6 +1131,11 @@ impl WaylandState {
             seat: None,
             outputs: Vec::new(),
             dmabuf: None,
+            presentation: None,
+            presentation_feedback_inflight: false,
+            presentation_presented: 0,
+            presentation_discarded: 0,
+            presentation_refresh_ns: 0,
             viewporter: None,
             fractional_scale_mgr: None,
             data_control_mgr: None,
@@ -1804,6 +1818,7 @@ impl WaylandState {
                     height,
                     "scanout_map",
                     defer_commit,
+                    None,
                 );
             }
             DisplayEvent::ScanoutInline {
@@ -1895,6 +1910,7 @@ impl WaylandState {
                     height,
                     "dmabuf",
                     defer_commit,
+                    Some(qh),
                 );
                 if let Some(ack) = ack {
                     if accepted {
@@ -2220,6 +2236,7 @@ impl WaylandState {
         height: i32,
         kind: &str,
         defer_commit: bool,
+        presentation_qh: Option<&QueueHandle<Self>>,
     ) -> bool {
         let Some(ds) = self.surface_mut(console_idx) else {
             debug!(target: "wayland", console_idx, kind, "ignoring update for inactive surface");
@@ -2237,7 +2254,18 @@ impl WaylandState {
         if defer_commit {
             self.push_deferred_damage(console_idx, rect);
         } else {
-            ds.commit_active_buffer(rect.0, rect.1, rect.2, rect.3);
+            if kind == "dmabuf"
+                && console_idx == 0
+                && !self.presentation_feedback_inflight
+                && let (Some(pres), Some(qh)) = (self.presentation.as_ref(), presentation_qh)
+                && let Some(primary) = self.primary.as_ref()
+            {
+                let _ = pres.feedback(&primary.surface, qh, ());
+                self.presentation_feedback_inflight = true;
+            }
+            if let Some(ds) = self.surface_mut(console_idx) {
+                ds.commit_active_buffer(rect.0, rect.1, rect.2, rect.3);
+            }
         }
         true
     }
@@ -2996,6 +3024,10 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     state.dmabuf_protocol_ok = version >= 2;
                     state.sync_dmabuf_available();
                 }
+                "wp_presentation" if state.dmabuf_enabled && state.presentation.is_none() => {
+                    state.presentation =
+                        Some(registry.bind::<WpPresentation, _, _>(name, version.min(2), qh, ()));
+                }
                 "ext_image_copy_capture_manager_v1"
                     if state.automation_hub.is_some() && state.image_copy_capture_mgr.is_none() =>
                 {
@@ -3626,6 +3658,40 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for WaylandState {
 delegate_noop!(WaylandState: ignore ExtImageCopyCaptureManagerV1);
 delegate_noop!(WaylandState: ignore ExtOutputImageCaptureSourceManagerV1);
 delegate_noop!(WaylandState: ignore ExtImageCaptureSourceV1);
+delegate_noop!(WaylandState: ignore WpPresentation);
+
+impl Dispatch<WpPresentationFeedback, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::Presented { refresh, .. } => {
+                state.presentation_feedback_inflight = false;
+                state.presentation_presented = state.presentation_presented.saturating_add(1);
+                state.presentation_refresh_ns = refresh;
+                if state.presentation_presented.is_multiple_of(120) {
+                    debug!(
+                        target: "wayland",
+                        presented = state.presentation_presented,
+                        discarded = state.presentation_discarded,
+                        refresh_ns = state.presentation_refresh_ns,
+                        "wp_presentation cadence telemetry"
+                    );
+                }
+            }
+            wp_presentation_feedback::Event::Discarded => {
+                state.presentation_feedback_inflight = false;
+                state.presentation_discarded = state.presentation_discarded.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+}
 
 delegate_noop!(WaylandState: ignore WlCompositor);
 delegate_noop!(WaylandState: ignore WlRegion);
@@ -4263,8 +4329,8 @@ mod tests {
         assert_eq!(cached.pool_size, (HEADER + 2 * FRAME) as i32);
 
         let commits_before = st.primary.as_ref().unwrap().commit_count;
-        st.handle_update_active(0, 0, 0, 8, 8, "scanout_map", true);
-        st.handle_update_active(0, 8, 0, 8, 8, "scanout_map", true);
+        st.handle_update_active(0, 0, 0, 8, 8, "scanout_map", true, None);
+        st.handle_update_active(0, 8, 0, 8, 8, "scanout_map", true, None);
         assert_eq!(st.primary.as_ref().unwrap().commit_count, commits_before);
         assert_eq!(st.deferred_damage[0].len(), 2);
         st.flush_deferred_commits();

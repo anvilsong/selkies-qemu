@@ -26,9 +26,14 @@ use crate::dbus::audio::{
     MicRingBuffer, PcmDropOldestQueue, try_register_dbus_audio, try_register_dbus_audio_in,
 };
 use crate::dbus::chardev::{
-    attach_usbredir_chardevs_into, discover_usbredir_chardevs, infer_usbredir_device,
+    attach_usbredir_chardevs_into, discover_managed_chardevs, infer_usbredir_device,
+    is_usbredir_chardev, register_chardev_stream,
 };
 use crate::dbus::clipboard::DBusClipboard;
+use crate::dbus::vdagent::{
+    DBUS_SPICE_VDAGENT_NAME, VdAgentClipboardChannels, VdAgentMonitorConfig, VdAgentSessionConfig,
+    run_vdagent_session,
+};
 use crate::dbus::wire::{
     DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_ERROR, DBUS_TYPE_METHOD_CALL, DBUS_TYPE_METHOD_RETURN,
     DBusConn, DBusMessage, DBusVal, DBusWriter, align, encode_get_all_interfaces_reply,
@@ -232,6 +237,7 @@ pub struct DBusInputState {
     using_usb_tablet: bool,
     using_usb_mouse: bool,
     fastframe_resize: Option<mpsc::Sender<(u32, u32, u32)>>,
+    vdagent_monitors: Option<watch::Sender<Vec<VdAgentMonitorConfig>>>,
     key_pacer: HidKeyPacer,
 }
 
@@ -314,6 +320,7 @@ impl DBusInputState {
             using_usb_tablet: false,
             using_usb_mouse: false,
             fastframe_resize: None,
+            vdagent_monitors: None,
             key_pacer: HidKeyPacer::new(HID_KEY_GAP, HID_KEY_BURST),
         }
     }
@@ -440,6 +447,54 @@ impl DBusInputState {
     /// (`ResizeCmd`) in addition to QEMU `SetUIInfo`.
     pub fn set_fastframe_resize(&mut self, tx: Option<mpsc::Sender<(u32, u32, u32)>>) {
         self.fastframe_resize = tx;
+    }
+
+    /// Publishes dynamic console layouts to the unified SPICE `vdagent`
+    /// (`VD_AGENT_MONITORS_CONFIG`) whenever consoles resize or disable.
+    pub fn set_vdagent_monitors(&mut self, tx: Option<watch::Sender<Vec<VdAgentMonitorConfig>>>) {
+        self.vdagent_monitors = tx;
+    }
+
+    fn publish_vdagent_monitors(&self) {
+        let Some(ref tx) = self.vdagent_monitors else {
+            return;
+        };
+        let Some(&max_id) = self.consoles.keys().next_back() else {
+            return;
+        };
+        let mut out = Vec::with_capacity((max_id as usize).saturating_add(1));
+        for id in 0..=max_id {
+            if let Some(st) = self.consoles.get(&id)
+                && !st.disabled
+            {
+                let (w, h) = match st.requested_ui {
+                    Some((_, _, rw, rh)) if rw > 0 && rh > 0 => (rw, rh),
+                    _ => (
+                        st.guest_w.load(Ordering::Relaxed),
+                        st.guest_h.load(Ordering::Relaxed),
+                    ),
+                };
+                if w > 0 && h > 0 {
+                    out.push(VdAgentMonitorConfig {
+                        width: w,
+                        height: h,
+                        depth: 32,
+                        x: self.xoff_for(id),
+                        y: 0,
+                    });
+                    continue;
+                }
+            }
+            out.push(VdAgentMonitorConfig::DISABLED);
+        }
+        tx.send_if_modified(|cur| {
+            if *cur == out {
+                false
+            } else {
+                *cur = out;
+                true
+            }
+        });
     }
 
     pub async fn handle_event(&mut self, ev: InputEvent) -> Result<bool, String> {
@@ -812,6 +867,8 @@ impl DBusInputState {
                 if prev_eff_w != phys_w {
                     self.cascade_xoff_after(&mut c, console_idx).await;
                 }
+                drop(c);
+                self.publish_vdagent_monitors();
                 Ok(true)
             }
             InputEvent::OutputDisable { console_idx } => {
@@ -850,6 +907,8 @@ impl DBusInputState {
                 if prev_eff_w != 0 {
                     self.cascade_xoff_after(&mut c, console_idx).await;
                 }
+                drop(c);
+                self.publish_vdagent_monitors();
                 Ok(false)
             }
             InputEvent::ReleaseAll => {
@@ -2078,17 +2137,21 @@ async fn run_dbus_session(
         ..UsbRedirRuntime::default()
     };
     let mut dbus_usb_attached = 0usize;
-    match discover_usbredir_chardevs(&mut client, Duration::from_millis(500)).await {
+    let mut vdagent_clip_tx: Option<mpsc::Sender<ClipboardEvent>> = None;
+    let mut vdagent_mon_tx: Option<watch::Sender<Vec<VdAgentMonitorConfig>>> = None;
+    match discover_managed_chardevs(&mut client, Duration::from_millis(500)).await {
         Ok(chardevs) if !chardevs.is_empty() => {
             let static_has_gamepad = static_specs.iter().any(|s| s.device.has_gamepad());
             let static_has_webcam = static_specs.iter().any(|s| s.device.has_webcam());
             let eligible: Vec<_> = chardevs
-                .into_iter()
+                .iter()
+                .filter(|info| is_usbredir_chardev(&info.name))
                 .filter(|info| {
                     let dev = infer_usbredir_device(info, cfg.usbredir_device);
                     !(dev.has_gamepad() && static_has_gamepad
                         || dev.has_webcam() && static_has_webcam)
                 })
+                .cloned()
                 .collect();
             dbus_usb_attached = attach_usbredir_chardevs_into(
                 &eligible,
@@ -2108,6 +2171,65 @@ async fn run_dbus_session(
                     &mut dbus_usb_rt,
                     session_stop_rx.clone(),
                 );
+            }
+            let want_vdagent = cfg.vdagent_file_xfer_dir.is_some()
+                || (cfg.qemu_dbus_clipboard && clipboard.is_some())
+                || cfg.qemu_dbus_resize;
+            if want_vdagent
+                && let Some(spice_info) = chardevs
+                    .iter()
+                    .find(|info| info.name == DBUS_SPICE_VDAGENT_NAME && info.owner.is_empty())
+            {
+                match register_chardev_stream(
+                    &mut client,
+                    &spice_info.object_path,
+                    Duration::from_secs(1),
+                )
+                .await
+                {
+                    Ok(stream) => {
+                        let vd_clip = if cfg.qemu_dbus_clipboard
+                            && let Some(ch) = clipboard.as_ref()
+                        {
+                            let (tx, rx) = mpsc::channel(16);
+                            vdagent_clip_tx = Some(tx);
+                            Some(VdAgentClipboardChannels {
+                                from_wayland: rx,
+                                to_wayland: ch.to_wayland.clone(),
+                            })
+                        } else {
+                            None
+                        };
+                        let vd_mon_rx = if cfg.qemu_dbus_resize {
+                            let (tx, rx) = watch::channel(Vec::new());
+                            vdagent_mon_tx = Some(tx);
+                            Some(rx)
+                        } else {
+                            None
+                        };
+                        let vd_cfg = VdAgentSessionConfig {
+                            upload_dir: cfg
+                                .vdagent_file_xfer_dir
+                                .as_ref()
+                                .map(std::path::PathBuf::from),
+                            clipboard: vd_clip,
+                            monitors_rx: vd_mon_rx,
+                        };
+                        let sd = session_stop_rx.clone();
+                        dbus_usb_rt.tasks.push(tokio::spawn(async move {
+                            if let Err(err) = run_vdagent_session(stream, vd_cfg, sd).await {
+                                debug!(err = %err, "unified vdagent session ended");
+                            }
+                        }));
+                    }
+                    Err(err) => {
+                        warn!(
+                            object_path = %spice_info.object_path,
+                            err = %err,
+                            "failed to register com.redhat.spice.0 D-Bus chardev"
+                        );
+                    }
+                }
             }
         }
         Ok(_) => {}
@@ -2265,8 +2387,10 @@ async fn run_dbus_session(
         }));
     }
 
-    // Optional QEMU D-Bus clipboard state machine (zero overhead when disabled).
+    // Optional QEMU D-Bus clipboard state machine (skipped when unified
+    // `vdagent.rs` owns `com.redhat.spice.0` directly).
     let mut clip_state = if cfg.qemu_dbus_clipboard
+        && vdagent_clip_tx.is_none()
         && let Some(ch) = clipboard.as_ref()
     {
         let mut st = DBusClipboard::new(Arc::clone(&client), ch.to_wayland.clone());
@@ -2292,6 +2416,7 @@ async fn run_dbus_session(
     input_state.set_usb_mouse(effective_usb_mouse);
     input_state.set_usb_input(effective_usb_input);
     input_state.set_fastframe_resize(fastframe.and_then(|l| l.resize_tx.clone()));
+    input_state.set_vdagent_monitors(vdagent_mon_tx);
     input_state.release_meta().await;
 
     // Register any extra discovered consoles (`Console_2..Console_7`) in
@@ -2487,12 +2612,23 @@ async fn run_dbus_session(
                     Some(ch) => ch.from_wayland.recv().await,
                     None => std::future::pending().await,
                 }
-            }, if clip_state.is_some() => {
-                if let Some(ev) = wl_clip
-                    && let Some(ref mut st) = clip_state
-                    && let Err(err) = st.handle_wayland_event(ev).await
-                {
-                    debug!(err = %err, "dbus clipboard wayland->qemu failed");
+            }, if clip_state.is_some() || vdagent_clip_tx.is_some() => {
+                if let Some(ev) = wl_clip {
+                    if let Some(ref mut st) = clip_state {
+                        if let Err(err) = st.handle_wayland_event(ev).await {
+                            debug!(err = %err, "dbus clipboard wayland->qemu failed");
+                        }
+                    } else if let Some(ref tx) = vdagent_clip_tx {
+                        match tx.try_send(ev) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                debug!("vdagent clipboard queue full; dropping stale event");
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                vdagent_clip_tx = None;
+                            }
+                        }
+                    }
                 }
             }
             _ = async {

@@ -230,8 +230,8 @@ pub fn parse_managed_chardevs(body: &[u8]) -> Result<Vec<DBusChardevInfo>, Strin
 }
 
 /// Queries `/org/qemu/Display1` via `ObjectManager.GetManagedObjects` and
-/// returns all discovered `org.qemu.usbredir` chardevs.
-pub async fn discover_usbredir_chardevs(
+/// returns all discovered `org.qemu.Display1.Chardev` objects.
+pub async fn discover_managed_chardevs(
     client: &mut DBusConn,
     call_timeout: Duration,
 ) -> Result<Vec<DBusChardevInfo>, String> {
@@ -270,7 +270,16 @@ pub async fn discover_usbredir_chardevs(
         ));
     }
 
-    let all = parse_managed_chardevs(&msg.body)?;
+    parse_managed_chardevs(&msg.body)
+}
+
+/// Queries `/org/qemu/Display1` via `ObjectManager.GetManagedObjects` and
+/// returns all discovered `org.qemu.usbredir` chardevs.
+pub async fn discover_usbredir_chardevs(
+    client: &mut DBusConn,
+    call_timeout: Duration,
+) -> Result<Vec<DBusChardevInfo>, String> {
+    let all = discover_managed_chardevs(client, call_timeout).await?;
     Ok(all
         .into_iter()
         .filter(|c| is_usbredir_chardev(&c.name))
