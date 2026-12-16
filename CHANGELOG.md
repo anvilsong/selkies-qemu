@@ -4,6 +4,38 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-15
+
+Closes the remaining **D-Bus vs. RDP UX and smoothness gap** (HiDPI EDID auto-scaling, debounced zero-flash drag-resize, auto CSS cursor, DWM multi-rect coalescing, PNG clipboard, byte-bounded audio, and `ScanoutDMABUF2` hardening), switches all guest-visible **USB-HID & FreeRDP defaults to realistic generic hardware identities** (zero `"Selkies"`, `"SQ-HID"`, or `1D6B:0109` leaks) with full env + JSON profile overrides, and extends the pure-Rust **`:9090` Host Automation API to `BACKEND=rdp`** (`238/238` tests passing on Rust 1.100).
+
+### Added
+
+- **Generic Hardware Defaults + Configurable USB-HID Profiles (`src/usbredir.rs`, `src/config.rs`)**:
+  - Replaced all hardcoded `0x1D6B`, `"Selkies"`, `"SQ-*"`, and `"selkies-ds4-0001"` defaults with `hid-generic`/UVC-safe defaults across Windows, macOS, and Linux (`0x413c:0x2113` Dell `HidComposite`/`Keyboard`, `0x413c:0x301a` Dell `Mouse`, `0x413c:0x2114` Dell `Tablet`, `0x04f2:0xb604` Chicony `Integrated Camera` + random 12-hex serial, `0x04f2:0xb605` Chicony `Composite`, `0x054c:0x09cc` Sony `Gamepad` + random 12-hex serial; `iSerialNumber=0` when serial is empty).
+  - Added `USBREDIR_VENDOR_ID`, `USBREDIR_PRODUCT_ID`, `USBREDIR_MANUFACTURER`, `USBREDIR_PRODUCT`, `USBREDIR_SERIAL` (`""`/`"none"`, `"random"`, or explicit), and strict `USBREDIR_PROFILE_FILE` JSON overrides (top-level + per-device sections; precedence: env > per-device JSON > top-level JSON > default).
+- **FreeRDP Stealth Hygiene + Pure-Rust IPP 1.1 CUPS Alias (`src/rdp.rs`, `src/config.rs`)**:
+  - Defaulted `/printer:` to `HP_LaserJet_Pro_M404n` (`RDP_PRINTER_NAME`), `/drive:` to `Shared` (`RDP_DRIVE_NAME`), and always pass `/client-hostname:WORKSTATION` (`RDP_CLIENT_HOSTNAME`, max 15 chars per NetBIOS/MS-RDPBCGR) so neither `"Selkies"` nor container hostnames leak into guest PnP, Explorer, or `%CLIENTNAME%`.
+  - Added a pure-Rust, zero-`unsafe` IPP 1.1 `CUPS-Add-Modify-Printer` (`0x4003`) client over `cups.sock` so custom `RDP_PRINTER_NAME` queues register live inside bundled `cupsd` and PDF printing keeps working out of the box.
+- **`AUTOMATION_LISTEN` / `AUTOMATION_SOCKET` under `BACKEND=rdp` (`src/x11_resize.rs`, `src/automation.rs`, `src/main.rs`, `#![forbid(unsafe_code)]`)**:
+  - Enabled all 12 automation endpoints under `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`; fail-closed on `wayland`) using on-demand banded X11 `GetImage` (`<= 256` rows/band, clamped for 5K+ widths, 0% idle CPU) and dual-path input injection (`USBREDIR_INPUT_SOCKET` when ready, pure-Rust X11 `XTEST` `FakeInput` fallback).
+- **D-Bus RDP-Parity UX & Performance (`src/dbus/`, `src/wayland/`, `src/selkies.rs`, `src/fastframe.rs`)**:
+  - HiDPI `scale_120` → physical `width_mm`/`height_mm` EDID propagation + `wp_viewport` Retina scaling.
+  - 175 ms debounced drag-resize + 300 ms `Console_0` `Disable` hold (zero black flashes during mode switches), plus automatic `Console_1` `xoff` updates on primary-only resize.
+  - `QEMU_HW_CURSOR=auto` (per-console `FastFrameActivity` bitmask; never suppresses explicit `QEMU_HW_CURSOR=on`), DWM multi-rect damage coalescing, `image/png` D-Bus clipboard with per-selection serial/generation guards and nonblocking `AsyncFd` Wayland writes.
+  - Pre-spawned `pacat` (`12/4 ms`), byte-bounded `PcmDropOldestQueue` (`7_680 B` / `16` chunks, hard-trimming oversized singletons), `PACAT_PIPE_BYTES = 8_192`, and phase-aligned absolute 1 ms USB HID polling deadlines (`src/usbredir.rs`).
+  - Documented optional companion [`anvilsong/qemu-dbus`](https://github.com/anvilsong/qemu-dbus) drop-in binary & flags in `README.md`.
+
+### Fixed
+
+- **Zero-Copy Scanout Preservation (`src/selkies.rs`)**: Fixed `CAPTURE_CURSOR=1` inversion that forced Pixman software cursor readback and triggered mid-session display reconfigurations; restored `CAPTURE_CURSOR=0` with `SELKIES_USE_BROWSER_CURSORS=true`.
+- **`ScanoutDMABUF2`, `SQSH`, & `Disable`-Hold Hardening**: Awaited initial Wayland globals roundtrip (bounded 500 ms) before D-Bus registration, translated offset DMA-BUF crop damage by `(crop_x, crop_y)`, fixed `UpdateDMABUF` ack/timeout ordering, forced full-frame damage on `SQSH` sequence gaps, skipped zero-dirty keepalive damage only on consecutive sequences, and reset `xdg-shell` configure state on unmap after hold expiry.
+
+### Verified Live Results
+
+- **macOS 14.8.9 Sonoma (SIP ON, with companion `qemu-dbus` `0009` zero-copy `ScanoutMap` + `memcpy`)**: **All-time record `535.1 / 1000` (`16/16` PASS, `+86.4` vs. baseline)** — `track@250Hz lag = 24.53 ms`, `drag max freeze = 103.53 ms`, `av_off = 10.61 ms`, `interactive p50 = 79.17 ms` (`-60.0 ms`), `PSNR = 63.31 dB` (`SSIM = 1.0`).
+- **Windows 11 (`BACKEND=dbus` + `SQSH` + `1000 Hz` HID + `qemu-dbus` `0007`/`0010`)**: **`519.9 / 1000` (`16/16` PASS)**, `0` S5 audio drops, `0.0 ms/hr` audio clock drift, `av_off = 124.2 ms` (`-737 ms`), `S6 PSNR = 63.69–64.02 dB` (`SSIM = 1.0`).
+- **Windows 11 Stealth & RDP Automation**: Default `USB\VID_413C&PID_2113` and overridden `USB\VID_046D&PID_C52B\A1B2C3D4E5F6` enumerated with zero `"Selkies"`/`"SQ-HID"`/`1D6B` in `Win32_PnPEntity`; live IPP CUPS alias persisted `<Printer HP_LaserJet_Pro_M404n>` with zero `"Selkies"` in `Win32_Printer`; `BACKEND=rdp` `:9090` verified `/api/v1/info`, `1920x1080` PNG `/api/v1/screenshot`, and `XTEST` input.
+
 ## [1.1.0] - 2026-12-15
 
 Adds **1000 Hz zero-QEMU-patch `usbredir` Composite HID input** (`USBREDIR_INPUT_SOCKET`) and a **100% pure-Rust, zero-guest-agent Host UI Control & Screenshot API** (`src/automation.rs`) with zero `unsafe` code and zero new crate dependencies (`203/203` Rust tests passing on Rust 1.100).
