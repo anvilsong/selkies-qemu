@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -416,6 +416,7 @@ pub struct MicRingBuffer {
     cap: usize,
     inner: Mutex<MicRingState>,
     format_tx: watch::Sender<PcmFormat>,
+    capture_active: AtomicBool,
 }
 
 struct MicRingState {
@@ -438,7 +439,18 @@ impl MicRingBuffer {
                 underrun: 0,
             }),
             format_tx,
+            capture_active: AtomicBool::new(true),
         })
+    }
+
+    /// Marks whether the guest audio frontend is actively capturing microphone
+    /// audio. While `false`, incoming `parec` chunks are discarded silently
+    /// without incrementing `overrun`.
+    pub fn set_capture_active(&self, active: bool) {
+        self.capture_active.store(active, Ordering::Release);
+        if !active {
+            self.clear();
+        }
     }
 
     /// Updates the negotiated capture PCM format, clearing any queued bytes
@@ -466,7 +478,7 @@ impl MicRingBuffer {
     /// Appends aligned PCM bytes, dropping the oldest bytes on overflow while
     /// preserving the active `frame_bytes` alignment.
     pub fn push(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
+        if bytes.is_empty() || !self.capture_active.load(Ordering::Acquire) {
             return;
         }
         let mut g = self.inner.lock().unwrap();
@@ -822,9 +834,7 @@ pub async fn try_register_dbus_audio_in(
                                         enabled = u32::from_le_bytes(
                                             msg.body[8..12].try_into().unwrap(),
                                         ) != 0;
-                                        if !enabled {
-                                            ring.clear();
-                                        }
+                                        ring.set_capture_active(enabled);
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
@@ -834,6 +844,7 @@ pub async fn try_register_dbus_audio_in(
                                     // Reset enabled state on a fresh guest voice Init so a
                                     // pre-reboot SetEnabled(false) can never mute post-reboot capture.
                                     enabled = true;
+                                    ring.set_capture_active(true);
                                     if let Some(fmt) = parse_audio_init_format(&msg.body) {
                                         info!(
                                             rate = fmt.rate,
@@ -855,7 +866,8 @@ pub async fn try_register_dbus_audio_in(
                                 }
                                 "Fini" | "SetVolume" => {
                                     if msg.member == "Fini" {
-                                        ring.clear();
+                                        enabled = false;
+                                        ring.set_capture_active(false);
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
@@ -1934,5 +1946,21 @@ mod tests {
         assert_eq!(snap.dropped, 1);
         // Second snapshot sees reset peak watermark.
         assert_eq!(q.take_telemetry_snapshot().max_age_us, 0);
+    }
+
+    #[test]
+    fn mic_ring_buffer_discards_idle_pushes_without_overrun_when_inactive() {
+        let ring = MicRingBuffer::new(16);
+        ring.set_capture_active(false);
+        for _ in 0..10 {
+            ring.push(&[0x11; 32]);
+        }
+        assert_eq!(ring.overrun_count(), 0);
+        assert!(ring.drain_up_to(16).is_empty());
+
+        ring.set_capture_active(true);
+        ring.push(&[0x22; 12]);
+        assert_eq!(ring.overrun_count(), 0);
+        assert_eq!(ring.drain_up_to(16), vec![0x22; 12]);
     }
 }

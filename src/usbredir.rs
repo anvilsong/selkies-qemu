@@ -1008,8 +1008,8 @@ fn push_uvc_descriptors(cfg: &mut Vec<u8>, vc: u8, vs: u8, ep: u8) {
     cfg.extend_from_slice(&[8, DT_IAD, vc, 2, 0x0E, 0x03, 0x00, 2]);
     // Standard VideoControl interface.
     cfg.extend_from_slice(&[9, DT_INTERFACE, vc, 0, 0, 0x0E, 0x01, 0x00, 2]);
-    // Class-specific VC header (UVC 1.10) covering CT + PU + OT.
-    let vc_total = (13u16 + 18 + 11 + 9).to_le_bytes();
+    // Class-specific VC header (UVC 1.10) covering CT (18) + PU (12) + OT (9).
+    let vc_total = (13u16 + 18 + 12 + 9).to_le_bytes();
     cfg.extend_from_slice(&[13, CS_INTERFACE, 0x01, 0x10, 0x01, vc_total[0], vc_total[1]]);
     cfg.extend_from_slice(&UVC_CLOCK_HZ.to_le_bytes());
     cfg.extend_from_slice(&[1, vs]);
@@ -1034,8 +1034,10 @@ fn push_uvc_descriptors(cfg: &mut Vec<u8>, vc: u8, vs: u8, ep: u8) {
         0,
         0,
     ]);
-    // Processing Unit 2 (source 1), no controls.
-    cfg.extend_from_slice(&[11, CS_INTERFACE, 0x05, 2, 1, 0, 0, 2, 0, 0, 0]);
+    // Processing Unit 2 (source 1), no controls; UVC 1.10 requires trailing
+    // `bmVideoStandards` byte (12 bytes total for `bControlSize = 2`), which
+    // Windows `usbvideo.sys` strictly validates (`0xC01F0000` if omitted).
+    cfg.extend_from_slice(&[12, CS_INTERFACE, 0x05, 2, 1, 0, 0, 2, 0, 0, 0, 0]);
     // Output Terminal 3: USB streaming (TT_STREAMING 0x0101), source 2.
     cfg.extend_from_slice(&[9, CS_INTERFACE, 0x03, 3, 0x01, 0x01, 0, 2, 0]);
     // Standard VideoStreaming interface (alt 0, one bulk endpoint).
@@ -3413,8 +3415,10 @@ impl<'a> Session<'a> {
     }
 
     fn uvc_vc_request(&mut self, s: &Setup) -> Ctrl {
+        const SET_CUR: u8 = 0x01;
         const GET_CUR: u8 = 0x81;
         const GET_INFO: u8 = 0x86;
+        const VC_VIDEO_POWER_MODE_CONTROL: u8 = 0x01;
         const VC_REQUEST_ERROR_CODE_CONTROL: u8 = 0x02;
 
         let selector = (s.value >> 8) as u8;
@@ -3422,6 +3426,12 @@ impl<'a> Session<'a> {
             return Ctrl::Stall;
         };
         match (selector, s.request) {
+            (VC_VIDEO_POWER_MODE_CONTROL, GET_CUR) => Ctrl::In(vec![0x00]),
+            (VC_VIDEO_POWER_MODE_CONTROL, GET_INFO) => Ctrl::In(vec![0x03]),
+            (VC_VIDEO_POWER_MODE_CONTROL, SET_CUR) => {
+                u.vc_error = UVC_REQUEST_ERROR_NONE;
+                Ctrl::Out
+            }
             (VC_REQUEST_ERROR_CODE_CONTROL, GET_CUR) => Ctrl::In(vec![u.vc_error]),
             (VC_REQUEST_ERROR_CODE_CONTROL, GET_INFO) => Ctrl::In(vec![0x01]),
             _ => {
@@ -7365,5 +7375,36 @@ mod tests {
         let _ = sd_tx.send(true);
         feeder.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uvc_1_1_processing_unit_includes_bm_video_standards() {
+        let model = DeviceModel::for_device(UsbRedirDevice::Webcam);
+        let cfg = &model.config_descriptor;
+        // Walk descriptors and verify VC header wTotalLength + 12-byte UVC 1.10 PU.
+        let mut off = 0usize;
+        let mut vc_header_total = None;
+        let mut pu_desc: Option<&[u8]> = None;
+        while off < cfg.len() {
+            let len = usize::from(cfg[off]);
+            assert!(len >= 2 && off + len <= cfg.len());
+            let d = &cfg[off..off + len];
+            if d[1] == CS_INTERFACE && d[2] == 0x01 && len == 13 {
+                assert_eq!([d[3], d[4]], [0x10, 0x01], "expected bcdUVC 1.10");
+                vc_header_total = Some(u16::from_le_bytes([d[5], d[6]]));
+            } else if d[1] == CS_INTERFACE && d[2] == 0x05 {
+                pu_desc = Some(d);
+            }
+            off += len;
+        }
+        assert_eq!(vc_header_total, Some(52));
+        let pu = pu_desc.expect("missing VC_PROCESSING_UNIT descriptor");
+        assert_eq!(
+            pu.len(),
+            12,
+            "UVC 1.10 PU with bControlSize=2 must be 12 bytes"
+        );
+        assert_eq!(pu[7], 2, "bControlSize");
+        assert_eq!(pu[11], 0, "bmVideoStandards");
     }
 }
