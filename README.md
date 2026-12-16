@@ -107,7 +107,7 @@ docker pull ghcr.io/anvilsong/selkies-qemu:1.1.0   # or :latest
 
 > **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. `QEMU_HW_CURSOR=auto` (default) hides the Wayland cursor until QEMU supplies a non-empty sprite; set `QEMU_HW_CURSOR=off` for macOS EFI GOP guests whose composited cursor is baked into scanout and must never be duplicated.
 
-> **Optional [`qemu-selkies`](https://github.com/anvilsong/qemu-selkies) Drop-In (Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus framerate, zero-copy EFI GOP `ScanoutMap`, and `0.0 ms/hr` audio drift, drop in the companion `qemu-selkies` binary and pass:
+> **Optional [`qemu-dbus`](https://github.com/anvilsong/qemu-dbus) Drop-In (Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus framerate, zero-copy EFI GOP `ScanoutMap`, and `0.0 ms/hr` audio drift, drop in the companion `qemu-dbus` binary and pass:
 > ```bash
 > -display dbus,p2p=yes,refresh-rate=120 \
 > -global vmware-svga.force-shadow=on \
