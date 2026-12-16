@@ -1863,16 +1863,29 @@ struct InputShared {
     keyboard: Mutex<KeyboardState>,
     tablet: Mutex<TabletState>,
     relative: Mutex<RelativeInputState>,
-    notify: Notify,
-    ready: AtomicBool,
+    keyboard_notify: Notify,
+    tablet_notify: Notify,
+    relative_notify: Notify,
+    keyboard_ready: AtomicBool,
+    tablet_ready: AtomicBool,
+    mouse_ready: AtomicBool,
 }
 
 impl InputShared {
-    fn clear(&self) {
-        self.ready.store(false, Ordering::Release);
-        *self.keyboard.lock().unwrap_or_else(|e| e.into_inner()) = KeyboardState::default();
-        *self.tablet.lock().unwrap_or_else(|e| e.into_inner()) = TabletState::default();
-        *self.relative.lock().unwrap_or_else(|e| e.into_inner()) = RelativeInputState::default();
+    fn clear_for(&self, kind: UsbRedirDevice) {
+        if kind.has_keyboard() {
+            self.keyboard_ready.store(false, Ordering::Release);
+            *self.keyboard.lock().unwrap_or_else(|e| e.into_inner()) = KeyboardState::default();
+        }
+        if kind.has_tablet() {
+            self.tablet_ready.store(false, Ordering::Release);
+            *self.tablet.lock().unwrap_or_else(|e| e.into_inner()) = TabletState::default();
+        }
+        if kind.has_hid_input() && kind.has_mouse() {
+            self.mouse_ready.store(false, Ordering::Release);
+            *self.relative.lock().unwrap_or_else(|e| e.into_inner()) =
+                RelativeInputState::default();
+        }
     }
 }
 
@@ -1883,13 +1896,28 @@ pub struct UsbRedirInput {
 }
 
 impl UsbRedirInput {
-    /// True only after configuration 1 and a guest interrupt IN poll on a HID interface.
+    /// True when the USB HID keyboard interface is configured and polled by the guest.
+    pub fn is_keyboard_ready(&self) -> bool {
+        self.shared.keyboard_ready.load(Ordering::Acquire)
+    }
+
+    /// True when the USB HID absolute tablet interface is configured and polled by the guest.
+    pub fn is_tablet_ready(&self) -> bool {
+        self.shared.tablet_ready.load(Ordering::Acquire)
+    }
+
+    /// True when the USB HID relative mouse interface is configured and polled by the guest.
+    pub fn is_mouse_ready(&self) -> bool {
+        self.shared.mouse_ready.load(Ordering::Acquire)
+    }
+
+    /// True when at least one HID function (keyboard, tablet, or mouse) is ready.
     pub fn is_ready(&self) -> bool {
-        self.shared.ready.load(Ordering::Acquire)
+        self.is_keyboard_ready() || self.is_tablet_ready() || self.is_mouse_ready()
     }
 
     pub fn key_event(&self, evdev_code: u32, down: bool) {
-        if !self.is_ready() {
+        if !self.is_keyboard_ready() {
             return;
         }
         let Some(usage) = evdev_to_hid_usage(evdev_code) else {
@@ -1902,12 +1930,12 @@ impl UsbRedirInput {
             .unwrap_or_else(|e| e.into_inner())
             .key_usage(usage, down);
         if changed {
-            self.shared.notify.notify_one();
+            self.shared.keyboard_notify.notify_one();
         }
     }
 
     pub fn tablet_abs(&self, x_norm: u16, y_norm: u16) {
-        if !self.is_ready() {
+        if !self.is_tablet_ready() {
             return;
         }
         self.shared
@@ -1915,11 +1943,11 @@ impl UsbRedirInput {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .abs(x_norm, y_norm);
-        self.shared.notify.notify_one();
+        self.shared.tablet_notify.notify_one();
     }
 
     pub fn tablet_button(&self, btn: u8, down: bool) {
-        if !self.is_ready() {
+        if !self.is_tablet_ready() {
             return;
         }
         let changed = self
@@ -1929,12 +1957,12 @@ impl UsbRedirInput {
             .unwrap_or_else(|e| e.into_inner())
             .button(btn, down);
         if changed {
-            self.shared.notify.notify_one();
+            self.shared.tablet_notify.notify_one();
         }
     }
 
     pub fn tablet_wheel(&self, v: i8, h: i8) {
-        if !self.is_ready() || (v == 0 && h == 0) {
+        if !self.is_tablet_ready() || (v == 0 && h == 0) {
             return;
         }
         self.shared
@@ -1942,11 +1970,11 @@ impl UsbRedirInput {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .wheel(v, h);
-        self.shared.notify.notify_one();
+        self.shared.tablet_notify.notify_one();
     }
 
     pub fn rel_motion(&self, dx: i32, dy: i32) {
-        if !self.is_ready() || (dx == 0 && dy == 0) {
+        if !self.is_mouse_ready() || (dx == 0 && dy == 0) {
             return;
         }
         let mut state = self
@@ -1957,11 +1985,11 @@ impl UsbRedirInput {
         state.accum.dx = state.accum.dx.saturating_add(i64::from(dx));
         state.accum.dy = state.accum.dy.saturating_add(i64::from(dy));
         drop(state);
-        self.shared.notify.notify_one();
+        self.shared.relative_notify.notify_one();
     }
 
     pub fn rel_button(&self, btn: u8, down: bool) {
-        if !self.is_ready() {
+        if !self.is_mouse_ready() {
             return;
         }
         let changed = self
@@ -1971,12 +1999,12 @@ impl UsbRedirInput {
             .unwrap_or_else(|e| e.into_inner())
             .button(btn, down);
         if changed {
-            self.shared.notify.notify_one();
+            self.shared.relative_notify.notify_one();
         }
     }
 
     pub fn rel_wheel(&self, v: i8, h: i8) {
-        if !self.is_ready() || (v == 0 && h == 0) {
+        if !self.is_mouse_ready() || (v == 0 && h == 0) {
             return;
         }
         let mut state = self
@@ -1987,39 +2015,71 @@ impl UsbRedirInput {
         state.accum.wheel = state.accum.wheel.saturating_add(i64::from(v));
         state.accum.pan = state.accum.pan.saturating_add(i64::from(h));
         drop(state);
-        self.shared.notify.notify_one();
+        self.shared.relative_notify.notify_one();
     }
 
-    /// Releases all held input on every interface and discards pending motion.
-    pub fn release_all(&self) {
-        let keyboard = self
+    /// Releases all held keys on the USB keyboard interface.
+    pub fn release_keyboard(&self) {
+        let changed = self
             .shared
             .keyboard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .release_all();
-        let tablet = self
+        if changed {
+            self.shared.keyboard_notify.notify_one();
+        }
+    }
+
+    /// Releases all held buttons on the USB absolute tablet interface.
+    pub fn release_tablet(&self) {
+        let changed = self
             .shared
             .tablet
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .release_all();
-        let relative = self
+        if changed {
+            self.shared.tablet_notify.notify_one();
+        }
+    }
+
+    /// Releases all held buttons and pending motion on the USB relative mouse interface.
+    pub fn release_relative(&self) {
+        let changed = self
             .shared
             .relative
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .release_all();
-        if keyboard || tablet || relative {
-            self.shared.notify.notify_one();
+        if changed {
+            self.shared.relative_notify.notify_one();
         }
+    }
+
+    /// Releases all held input on every interface and discards pending motion.
+    pub fn release_all(&self) {
+        self.release_keyboard();
+        self.release_tablet();
+        self.release_relative();
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test(ready: bool) -> Arc<Self> {
+        Self::new_with_readiness_for_test(ready, ready, ready)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_readiness_for_test(
+        keyboard: bool,
+        tablet: bool,
+        mouse: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             shared: Arc::new(InputShared {
-                ready: AtomicBool::new(ready),
+                keyboard_ready: AtomicBool::new(keyboard),
+                tablet_ready: AtomicBool::new(tablet),
+                mouse_ready: AtomicBool::new(mouse),
                 ..InputShared::default()
             }),
         })
@@ -2027,7 +2087,9 @@ impl UsbRedirInput {
 
     #[cfg(test)]
     pub(crate) fn set_ready_for_test(&self, ready: bool) {
-        self.shared.ready.store(ready, Ordering::Release);
+        self.shared.keyboard_ready.store(ready, Ordering::Release);
+        self.shared.tablet_ready.store(ready, Ordering::Release);
+        self.shared.mouse_ready.store(ready, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -2734,7 +2796,7 @@ impl DeviceRuntime {
             m.ready.store(false, Ordering::Release);
         }
         if let Some(input) = &self.input {
-            input.shared.clear();
+            input.shared.clear_for(self.model.kind);
         }
         if let Some(w) = &self.webcam {
             w.streaming.store(false, Ordering::Release);
@@ -2918,19 +2980,45 @@ impl<'a> Session<'a> {
         let Some(input) = &self.rt.input else {
             return;
         };
-        let polled = self.model().funcs.iter().any(|f| {
-            let ep = match *f {
-                Func::Keyboard { ep_in, .. }
-                | Func::Tablet { ep_in, .. }
-                | Func::Mouse { ep_in, .. } => ep_in,
-                _ => return false,
-            };
-            self.irq_is_active(ep)
-        });
-        let ready = self.configuration == 1 && polled;
-        let previous = input.shared.ready.swap(ready, Ordering::AcqRel);
-        if previous != ready {
-            info!(ready, "usbredir composite HID input readiness changed");
+        let configured = self.configuration == 1;
+        let kind = self.model().kind;
+        let mut changed = false;
+
+        if kind.has_keyboard() {
+            let kb_polled =
+                self.model().funcs.iter().any(
+                    |f| matches!(*f, Func::Keyboard { ep_in, .. } if self.irq_is_active(ep_in)),
+                );
+            let kb_ready = configured && kb_polled;
+            changed |= input.shared.keyboard_ready.swap(kb_ready, Ordering::AcqRel) != kb_ready;
+        }
+        if kind.has_tablet() {
+            let tab_polled = self
+                .model()
+                .funcs
+                .iter()
+                .any(|f| matches!(*f, Func::Tablet { ep_in, .. } if self.irq_is_active(ep_in)));
+            let tab_ready = configured && tab_polled;
+            changed |= input.shared.tablet_ready.swap(tab_ready, Ordering::AcqRel) != tab_ready;
+        }
+        if kind.has_hid_input() && kind.has_mouse() {
+            let mouse_polled = self
+                .model()
+                .funcs
+                .iter()
+                .any(|f| matches!(*f, Func::Mouse { ep_in, .. } if self.irq_is_active(ep_in)));
+            let mouse_ready = configured && mouse_polled;
+            changed |= input.shared.mouse_ready.swap(mouse_ready, Ordering::AcqRel) != mouse_ready;
+        }
+
+        if changed {
+            info!(
+                device = %kind,
+                keyboard = input.is_keyboard_ready(),
+                tablet = input.is_tablet_ready(),
+                mouse = input.is_mouse_ready(),
+                "usbredir HID input readiness changed"
+            );
         }
     }
 
@@ -3038,7 +3126,7 @@ impl<'a> Session<'a> {
                 self.cancel_pending_bulk();
                 self.configuration = 0;
                 if let Some(input) = &self.rt.input {
-                    input.shared.clear();
+                    input.shared.clear_for(self.model().kind);
                 }
                 self.alt = [0; 8];
                 self.hid_protocol = [1; 8];
@@ -3061,7 +3149,7 @@ impl<'a> Session<'a> {
                     self.stop_all_streams(now);
                     self.configuration = cfg;
                     if let Some(input) = &self.rt.input {
-                        input.shared.clear();
+                        input.shared.clear_for(self.model().kind);
                     }
                     self.alt = [0; 8];
                     STATUS_SUCCESS
@@ -3252,7 +3340,7 @@ impl<'a> Session<'a> {
                 self.stop_all_streams(now);
                 self.configuration = s.value as u8;
                 if let Some(input) = &self.rt.input {
-                    input.shared.clear();
+                    input.shared.clear_for(self.model().kind);
                 }
                 Ctrl::Out
             }
@@ -3865,10 +3953,35 @@ async fn notified_opt(shared: &Option<Arc<MouseShared>>) {
     }
 }
 
-async fn input_notified(input: &Option<Arc<UsbRedirInput>>) {
-    match input {
-        Some(input) => input.shared.notify.notified().await,
-        None => std::future::pending().await,
+async fn input_notified(input: &Option<Arc<UsbRedirInput>>, kind: UsbRedirDevice) {
+    let Some(input) = input else {
+        return std::future::pending().await;
+    };
+    let wait_kb = async {
+        if kind.has_keyboard() {
+            input.shared.keyboard_notify.notified().await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let wait_tab = async {
+        if kind.has_tablet() {
+            input.shared.tablet_notify.notified().await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let wait_rel = async {
+        if kind.has_hid_input() && kind.has_mouse() {
+            input.shared.relative_notify.notified().await
+        } else {
+            std::future::pending().await
+        }
+    };
+    tokio::select! {
+        () = wait_kb => {}
+        () = wait_tab => {}
+        () = wait_rel => {}
     }
 }
 
@@ -3916,7 +4029,7 @@ where
                 }
             }
             () = notified_opt(&mouse) => {}
-            () = input_notified(&input) => {}
+            () = input_notified(&input, rt.model.kind) => {}
             () = sleep_until_opt(deadline) => {}
             r = shutdown.changed() => {
                 if r.is_err() || *shutdown.borrow() {
@@ -4016,7 +4129,6 @@ pub fn parse_socket_specs(
             (UsbRedirDevice::has_webcam, "webcam"),
             (UsbRedirDevice::has_keyboard, "keyboard"),
             (UsbRedirDevice::has_tablet, "tablet"),
-            (UsbRedirDevice::has_hid_input, "composite input"),
         ] {
             if has(device) && specs.iter().any(|s| has(s.device)) {
                 return Err(format!(
@@ -4037,6 +4149,9 @@ pub struct UsbRedirRuntime {
     pub input: Option<Arc<UsbRedirInput>>,
     pub webcam: Option<UsbRedirWebcamHandle>,
     pub rumble: Option<UsbRedirRumbleHandle>,
+    pub(crate) hid_keyboard: bool,
+    pub(crate) hid_tablet: bool,
+    pub(crate) hid_mouse: bool,
     pub tasks: Vec<JoinHandle<()>>,
 }
 
@@ -4044,9 +4159,17 @@ impl UsbRedirRuntime {
     /// Returns `true` if any USB function provided by `device` is already
     /// registered in this runtime (e.g. via an explicit `USBREDIR_SOCKET`).
     pub fn has_function_conflict(&self, device: UsbRedirDevice) -> bool {
+        let hid_any_tracked = self.hid_keyboard || self.hid_tablet || self.hid_mouse;
+        let hid_conflict = if hid_any_tracked {
+            (device.has_keyboard() && self.hid_keyboard)
+                || (device.has_tablet() && self.hid_tablet)
+                || (device.has_hid_input() && device.has_mouse() && self.hid_mouse)
+        } else {
+            device.has_hid_input() && self.input.is_some()
+        };
         (device.has_gamepad() && self.gamepad.is_some())
             || (device.has_legacy_mouse() && self.mouse.is_some())
-            || (device.has_hid_input() && self.input.is_some())
+            || hid_conflict
             || (device.has_webcam() && self.webcam.is_some())
     }
 
@@ -4097,8 +4220,10 @@ pub(crate) fn build_device_runtime(
         .has_legacy_mouse()
         .then(|| Arc::new(MouseShared::default()));
     let input = device.has_hid_input().then(|| {
-        Arc::new(UsbRedirInput {
-            shared: Arc::new(InputShared::default()),
+        out.input.clone().unwrap_or_else(|| {
+            Arc::new(UsbRedirInput {
+                shared: Arc::new(InputShared::default()),
+            })
         })
     });
     let webcam = device.has_webcam().then(|| {
@@ -4125,6 +4250,9 @@ pub(crate) fn build_device_runtime(
     }
     if let Some(input) = &input {
         out.input = Some(Arc::clone(input));
+        out.hid_keyboard |= device.has_keyboard();
+        out.hid_tablet |= device.has_tablet();
+        out.hid_mouse |= device.has_mouse();
     }
     if let Some(w) = &webcam {
         out.webcam = Some(UsbRedirWebcamHandle {
@@ -7406,5 +7534,39 @@ mod tests {
         );
         assert_eq!(pu[7], 2, "bControlSize");
         assert_eq!(pu[11], 0, "bmVideoStandards");
+    }
+
+    #[tokio::test]
+    async fn split_hid_per_function_notify_wakes_only_target_function() {
+        let input = UsbRedirInput::new_with_readiness_for_test(true, true, false);
+        let opt = Some(Arc::clone(&input));
+
+        // Register a tablet waiter BEFORE triggering a keyboard event: the
+        // keyboard event must wake ONLY the keyboard waiter, never the tablet.
+        let tab_fut = input_notified(&opt, UsbRedirDevice::Tablet);
+        tokio::pin!(tab_fut);
+        assert!(
+            timeout(Duration::from_millis(10), &mut tab_fut)
+                .await
+                .is_err(),
+            "tablet waiter should be pending before any tablet event"
+        );
+
+        input.key_event(30, true);
+        assert!(
+            timeout(Duration::from_millis(10), &mut tab_fut)
+                .await
+                .is_err(),
+            "keyboard event must not wake split tablet waiter"
+        );
+        assert!(
+            timeout(
+                Duration::from_millis(50),
+                input_notified(&opt, UsbRedirDevice::Keyboard)
+            )
+            .await
+            .is_ok(),
+            "keyboard event must wake keyboard waiter"
+        );
     }
 }

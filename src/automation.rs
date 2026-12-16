@@ -23,7 +23,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,7 @@ pub struct FrameSnapshotHub {
     frame: RwLock<Option<StoredFrame>>,
     change_tx: watch::Sender<u64>,
     refresh_notify: Option<Arc<Notify>>,
+    on_demand_active: AtomicBool,
     active_waiters: AtomicUsize,
 }
 
@@ -112,12 +113,14 @@ impl FrameSnapshotHub {
             frame: RwLock::new(None),
             change_tx,
             refresh_notify: None,
+            on_demand_active: AtomicBool::new(false),
             active_waiters: AtomicUsize::new(0),
         }
     }
 
     /// Creates a hub paired with an on-demand capture producer (used by
-    /// `BACKEND=rdp` X11 capture so idle CPU stays at 0% until a screenshot
+    /// `BACKEND=rdp` X11 capture and `BACKEND=dbus` DMA-BUF
+    /// `ext_image_copy_capture_v1` so idle CPU stays at 0% until a screenshot
     /// or `wait-change` request arrives).
     pub fn with_on_demand_refresh(refresh_notify: Arc<Notify>) -> Self {
         let (change_tx, _) = watch::channel(0);
@@ -125,8 +128,21 @@ impl FrameSnapshotHub {
             frame: RwLock::new(None),
             change_tx,
             refresh_notify: Some(refresh_notify),
+            on_demand_active: AtomicBool::new(true),
             active_waiters: AtomicUsize::new(0),
         }
+    }
+
+    /// Enables or disables on-demand refresh waiting (e.g. `true` while
+    /// DMA-BUF zero-copy scanouts are active, `false` when CPU-readable
+    /// `ScanoutMap` frames are already pushed directly into this hub).
+    pub fn set_on_demand_active(&self, active: bool) {
+        self.on_demand_active.store(active, Ordering::Release);
+    }
+
+    /// Returns `true` when on-demand capture is currently active.
+    pub fn is_on_demand_active(&self) -> bool {
+        self.on_demand_active.load(Ordering::Acquire)
     }
 
     /// Number of in-flight `wait_change` requests currently observing this hub.
@@ -134,13 +150,17 @@ impl FrameSnapshotHub {
         self.active_waiters.load(Ordering::Acquire)
     }
 
-    /// Signals an on-demand capture producer (when configured) and waits up to
-    /// `timeout` for `frame_seq` to advance. No-op when `refresh_notify` is
-    /// `None` (push-based `BACKEND=dbus`).
+    /// Signals an on-demand capture producer (when configured and active) and
+    /// waits up to `timeout` for `frame_seq` to advance. No-op when
+    /// `refresh_notify` is `None` or push-based CPU capture already populated
+    /// the hub.
     pub async fn request_refresh(&self, timeout: Duration) {
         let Some(notify) = self.refresh_notify.as_ref() else {
             return;
         };
+        if !self.on_demand_active.load(Ordering::Acquire) && self.frame_seq() > 0 {
+            return;
+        }
         let mut changes = self.change_tx.subscribe();
         let start_seq = *changes.borrow_and_update();
         notify.notify_one();
@@ -3170,5 +3190,21 @@ mod tests {
         assert!(shot_resp.body.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(hub.frame_seq(), 1);
         producer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn on_demand_inactive_skips_refresh_wait_for_cpu_scanout() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let hub = FrameSnapshotHub::with_on_demand_refresh(Arc::clone(&notify));
+        hub.update_full_bgra(2, 2, 8, &[0x20u8; 16]).unwrap();
+        hub.set_on_demand_active(false);
+        assert!(!hub.is_on_demand_active());
+
+        // With CPU ScanoutMap active (`on_demand_active == false`) and a frame
+        // already present, `request_refresh` must return immediately instead of
+        // waiting for the full 500 ms timeout.
+        let started = Instant::now();
+        hub.request_refresh(Duration::from_millis(500)).await;
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 }

@@ -43,7 +43,8 @@ use crate::qmp::{
     DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP, QmpClient, RefreshPumpGate, run_audio_safe_pump,
 };
 use crate::types::{
-    ClipboardEvent, DisplayEvent, InputEvent, TouchKind, ViewerCountFn, is_native_xrgb_pixman,
+    ClipboardEvent, DisplayEvent, InputEvent, MAX_CONSOLES, TouchKind, ViewerCountFn,
+    is_native_xrgb_pixman,
 };
 use crate::usbredir::{
     UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime, parse_socket_specs,
@@ -227,7 +228,9 @@ pub struct DBusInputState {
     rel_mouse: Option<RelativeMouseHandle>,
     usb_mouse: Option<UsbRedirMouseHandle>,
     usb_input: Option<Arc<UsbRedirInput>>,
-    using_usbredir: bool,
+    using_usb_keyboard: bool,
+    using_usb_tablet: bool,
+    using_usb_mouse: bool,
     fastframe_resize: Option<mpsc::Sender<(u32, u32, u32)>>,
     key_pacer: HidKeyPacer,
 }
@@ -307,7 +310,9 @@ impl DBusInputState {
             rel_mouse,
             usb_mouse: None,
             usb_input: None,
-            using_usbredir: false,
+            using_usb_keyboard: false,
+            using_usb_tablet: false,
+            using_usb_mouse: false,
             fastframe_resize: None,
             key_pacer: HidKeyPacer::new(HID_KEY_GAP, HID_KEY_BURST),
         }
@@ -392,21 +397,43 @@ impl DBusInputState {
 
     /// Routes keyboard and pointer input through the single-chardev composite HID
     /// whenever its guest driver is configured and polling.
-    pub fn set_usb_input(&mut self, usb_input: Option<Arc<UsbRedirInput>>) {
-        self.usb_input = usb_input;
-        self.using_usbredir = false;
+    #[cfg(test)]
+    fn using_any_usb(&self) -> bool {
+        self.using_usb_keyboard || self.using_usb_tablet || self.using_usb_mouse
     }
 
-    async fn update_input_path(&mut self, use_usbredir: bool) {
-        if self.using_usbredir == use_usbredir {
-            return;
+    pub fn set_usb_input(&mut self, usb_input: Option<Arc<UsbRedirInput>>) {
+        self.usb_input = usb_input;
+        self.using_usb_keyboard = false;
+        self.using_usb_tablet = false;
+        self.using_usb_mouse = false;
+    }
+
+    async fn update_input_paths(&mut self, kb_usb: bool, tab_usb: bool, mouse_usb: bool) {
+        if self.using_usb_keyboard != kb_usb {
+            if kb_usb {
+                self.release_dbus_keys().await;
+            } else if let Some(input) = &self.usb_input {
+                input.release_keyboard();
+            }
+            self.using_usb_keyboard = kb_usb;
         }
-        if use_usbredir {
-            self.release_dbus_all().await;
-        } else if let Some(input) = &self.usb_input {
-            input.release_all();
+        if self.using_usb_tablet != tab_usb {
+            if tab_usb {
+                self.release_dbus_buttons().await;
+            } else if let Some(input) = &self.usb_input {
+                input.release_tablet();
+            }
+            self.using_usb_tablet = tab_usb;
         }
-        self.using_usbredir = use_usbredir;
+        if self.using_usb_mouse != mouse_usb {
+            if mouse_usb {
+                self.release_dbus_buttons().await;
+            } else if let Some(input) = &self.usb_input {
+                input.release_relative();
+            }
+            self.using_usb_mouse = mouse_usb;
+        }
     }
 
     /// Mirrors validated `InputEvent::Resize` to the `FastFrame` guest
@@ -416,17 +443,21 @@ impl DBusInputState {
     }
 
     pub async fn handle_event(&mut self, ev: InputEvent) -> Result<bool, String> {
-        let use_usbredir = self
-            .usb_input
-            .as_ref()
-            .is_some_and(|input| input.is_ready());
-        self.update_input_path(use_usbredir).await;
+        let (kb_usb, tab_usb, mouse_usb) = match &self.usb_input {
+            Some(input) => (
+                input.is_keyboard_ready(),
+                input.is_tablet_ready(),
+                input.is_mouse_ready(),
+            ),
+            None => (false, false, false),
+        };
+        self.update_input_paths(kb_usb, tab_usb, mouse_usb).await;
         match ev {
             InputEvent::Key {
                 evdev_code,
                 pressed,
             } => {
-                if use_usbredir {
+                if kb_usb {
                     if let Some(input) = &self.usb_input {
                         input.key_event(evdev_code, pressed);
                     }
@@ -476,7 +507,7 @@ impl DBusInputState {
                         st.guest_h.load(Ordering::Relaxed),
                     )
                 };
-                if use_usbredir {
+                if tab_usb {
                     let width = if gw == 0 { surface_w } else { gw };
                     let height = if gh == 0 { surface_h } else { gh };
                     if let Some(input) = &self.usb_input {
@@ -519,7 +550,7 @@ impl DBusInputState {
                     return Ok(false);
                 }
 
-                if use_usbredir {
+                if mouse_usb {
                     if let Some(input) = &self.usb_input {
                         input.rel_motion(ix, iy);
                     }
@@ -596,11 +627,12 @@ impl DBusInputState {
                 linux_button,
                 pressed,
             } => {
-                if use_usbredir {
-                    let is_relative = self
-                        .consoles
-                        .get(&console_idx)
-                        .is_some_and(|st| st.usb_relative);
+                let is_relative = self
+                    .consoles
+                    .get(&console_idx)
+                    .is_some_and(|st| st.usb_relative);
+                let use_ptr_usb = if is_relative { mouse_usb } else { tab_usb };
+                if use_ptr_usb {
                     if let (Some(input), Some(btn)) =
                         (&self.usb_input, linux_button_to_hid(linux_button))
                     {
@@ -643,11 +675,12 @@ impl DBusInputState {
                 vertical_steps,
                 horizontal_steps,
             } => {
-                if use_usbredir {
-                    let is_relative = self
-                        .consoles
-                        .get(&console_idx)
-                        .is_some_and(|st| st.usb_relative);
+                let is_relative = self
+                    .consoles
+                    .get(&console_idx)
+                    .is_some_and(|st| st.usb_relative);
+                let use_ptr_usb = if is_relative { mouse_usb } else { tab_usb };
+                if use_ptr_usb {
                     let vertical = vertical_steps.clamp(-127, 127) as i8;
                     let horizontal = horizontal_steps.clamp(-127, 127) as i8;
                     if let Some(input) = &self.usb_input {
@@ -820,14 +853,13 @@ impl DBusInputState {
                 Ok(false)
             }
             InputEvent::ReleaseAll => {
-                if use_usbredir {
-                    if let Some(input) = &self.usb_input {
-                        input.release_all();
-                    }
-                } else {
-                    self.release_dbus_all().await;
+                if let Some(input) = &self.usb_input {
+                    input.release_all();
                 }
-                self.using_usbredir = false;
+                self.release_dbus_all().await;
+                self.using_usb_keyboard = false;
+                self.using_usb_tablet = false;
+                self.using_usb_mouse = false;
                 Ok(false)
             }
         }
@@ -878,10 +910,12 @@ impl DBusInputState {
         (sx.round() as u32, sy.round() as u32)
     }
 
-    /// Releases every key and button held on the legacy D-Bus path.
-    async fn release_dbus_all(&mut self) {
+    /// Releases every key held on the legacy D-Bus keyboard path.
+    async fn release_dbus_keys(&mut self) {
         let keys: Vec<u32> = self.pressed_keys.drain().collect();
-        let btns: Vec<(u32, u32)> = self.pressed_buttons.drain().collect();
+        if keys.is_empty() {
+            return;
+        }
         let mut c = self.client.lock().await;
         for k in keys {
             let _ = c
@@ -894,6 +928,15 @@ impl DBusInputState {
                 )
                 .await;
         }
+    }
+
+    /// Releases every pointer button held on the legacy D-Bus mouse path.
+    async fn release_dbus_buttons(&mut self) {
+        let btns: Vec<(u32, u32)> = self.pressed_buttons.drain().collect();
+        if btns.is_empty() {
+            return;
+        }
+        let mut c = self.client.lock().await;
         for (console_idx, b) in btns {
             let obj = dbus_console_path(console_idx);
             let _ = c
@@ -908,13 +951,21 @@ impl DBusInputState {
         }
     }
 
+    /// Releases every key and button held on the legacy D-Bus path.
+    async fn release_dbus_all(&mut self) {
+        self.release_dbus_keys().await;
+        self.release_dbus_buttons().await;
+    }
+
     /// Releases every tracked input on disconnect or focus loss, on both paths.
     pub async fn release_all(&mut self) {
         self.release_dbus_all().await;
         if let Some(input) = &self.usb_input {
             input.release_all();
         }
-        self.using_usbredir = false;
+        self.using_usb_keyboard = false;
+        self.using_usb_tablet = false;
+        self.using_usb_mouse = false;
         for st in self.consoles.values_mut() {
             st.usb_relative = false;
         }
@@ -1992,29 +2043,43 @@ async fn run_dbus_session(
         qmp.ensure_xhci_tablet().await;
     }
     let mouse_is_absolute = probe_mouse_is_absolute(&mut client).await;
-    let has_console_1 = if cfg.enable_second_screen {
-        let present = probe_console_exists(&mut client, DBUS_CONSOLE_1_OBJ).await;
-        if !present {
+    let extra_console_ids = if cfg.enable_second_screen {
+        let vm_ids = probe_vm_console_ids(&mut client).await;
+        let fallback_c1 = if vm_ids.is_none() {
+            probe_console_exists(&mut client, DBUS_CONSOLE_1_OBJ).await
+        } else {
+            false
+        };
+        let ids = resolve_extra_console_ids(true, vm_ids, fallback_c1);
+        if ids.is_empty() {
             warn!(
-                "ENABLE_SECOND_SCREEN=1 but QEMU did not export /org/qemu/Display1/Console_1 (start QEMU with max_outputs=2)"
+                "ENABLE_SECOND_SCREEN=1 but QEMU did not export any secondary consoles (start QEMU with max_outputs>=2)"
             );
         }
-        present
+        ids
     } else {
-        false
+        Vec::new()
     };
+    let has_console_1 = extra_console_ids.contains(&1);
 
+    let static_specs =
+        parse_socket_specs(&cfg.usbredir_socket, cfg.usbredir_device).unwrap_or_default();
+    let static_has_composite = cfg.usbredir_input_socket.is_some();
     let (session_stop_tx, session_stop_rx) = watch::channel(false);
     let mut dbus_usb_rt = UsbRedirRuntime {
         mouse: usb_mouse.clone(),
         input: usb_input.clone(),
+        hid_keyboard: static_has_composite || static_specs.iter().any(|s| s.device.has_keyboard()),
+        hid_tablet: static_has_composite || static_specs.iter().any(|s| s.device.has_tablet()),
+        hid_mouse: static_has_composite
+            || static_specs
+                .iter()
+                .any(|s| s.device.has_hid_input() && s.device.has_mouse()),
         ..UsbRedirRuntime::default()
     };
     let mut dbus_usb_attached = 0usize;
     match discover_usbredir_chardevs(&mut client, Duration::from_millis(500)).await {
         Ok(chardevs) if !chardevs.is_empty() => {
-            let static_specs =
-                parse_socket_specs(&cfg.usbredir_socket, cfg.usbredir_device).unwrap_or_default();
             let static_has_gamepad = static_specs.iter().any(|s| s.device.has_gamepad());
             let static_has_webcam = static_specs.iter().any(|s| s.device.has_webcam());
             let eligible: Vec<_> = chardevs
@@ -2229,6 +2294,20 @@ async fn run_dbus_session(
     input_state.set_fastframe_resize(fastframe.and_then(|l| l.resize_tx.clone()));
     input_state.release_meta().await;
 
+    // Register any extra discovered consoles (`Console_2..Console_7`) in
+    // `DBusInputState` so input/resize routing works immediately.
+    let extra_console_dims: Vec<(u32, Arc<AtomicU32>, Arc<AtomicU32>)> = extra_console_ids
+        .iter()
+        .copied()
+        .filter(|&id| id >= 2)
+        .map(|console_idx| {
+            let gw = Arc::new(AtomicU32::new(0));
+            let gh = Arc::new(AtomicU32::new(0));
+            input_state.register_console(console_idx, Arc::clone(&gw), Arc::clone(&gh));
+            (console_idx, gw, gh)
+        })
+        .collect();
+
     let mut automation_tap = automation_hub.map(|hub| DisplayAutomationTap::new(hub, 0));
 
     // Opt-in FastFrame arbitration (`None` = unchanged D-Bus frame path).
@@ -2254,6 +2333,20 @@ async fn run_dbus_session(
     );
     // Arm initial window on connect so initial frame flushes promptly.
     gate.notify_dirty();
+    for (console_idx, gw, gh) in extra_console_dims {
+        spawn_extra_console_listener(
+            console_idx,
+            cfg.clone(),
+            Arc::clone(&client),
+            display_tx.clone(),
+            gw,
+            gh,
+            Arc::clone(&gate),
+            Arc::clone(dmabuf_available),
+            session_stop_rx.clone(),
+            &mut bg_tasks,
+        );
+    }
     let pump_task = (cfg.refresh_pump_mode != RefreshPumpMode::Off).then(|| {
         tokio::spawn(run_audio_safe_pump(
             Arc::clone(&qmp),
@@ -2560,14 +2653,42 @@ pub async fn probe_vm_console_ids(client: &mut DBusConn) -> Option<Vec<u32>> {
     }
 }
 
-async fn register_secondary_console_async(
+/// Resolves the sorted, deduplicated list of secondary/extra console IDs
+/// (`1..MAX_CONSOLES`) to register when multi-console mode is enabled.
+pub fn resolve_extra_console_ids(
+    enable_multi_console: bool,
+    probed_ids: Option<Vec<u32>>,
+    fallback_console_1: bool,
+) -> Vec<u32> {
+    if !enable_multi_console {
+        return Vec::new();
+    }
+    if let Some(ids) = probed_ids {
+        let mut extra: Vec<u32> = ids
+            .into_iter()
+            .filter(|&id| id > 0 && (id as usize) < MAX_CONSOLES)
+            .collect();
+        extra.sort_unstable();
+        extra.dedup();
+        return extra;
+    }
+    if fallback_console_1 {
+        vec![1]
+    } else {
+        Vec::new()
+    }
+}
+
+async fn register_console_listener_async(
+    console_idx: u32,
     client: Arc<Mutex<DBusWriter>>,
     keyring_dir: String,
 ) -> Option<DBusConn> {
-    let (our_l1, qemu_l1) = match unix_socketpair_handover() {
+    let obj_path = dbus_console_path(console_idx);
+    let (our_conn, qemu_fd) = match unix_socketpair_handover() {
         Ok(pair) => pair,
         Err(err) => {
-            warn!(err = %err, "failed to create Console_1 listener socketpair");
+            warn!(console_idx, err = %err, "failed to create console listener socketpair");
             return None;
         }
     };
@@ -2575,16 +2696,16 @@ async fn register_secondary_console_async(
         let mut c = client.lock().await;
         if let Err(err) = c
             .call(
-                DBUS_CONSOLE_1_OBJ,
+                &obj_path,
                 DBUS_CONSOLE_IFACE,
                 "RegisterListener",
                 "h",
                 &[DBusVal::UnixFd(0)],
-                Some(qemu_l1.as_fd()),
+                Some(qemu_fd.as_fd()),
             )
             .await
         {
-            warn!(err = %err, "failed to call Console_1.RegisterListener");
+            warn!(console_idx, err = %err, "failed to call RegisterListener");
             return None;
         }
     }
@@ -2592,17 +2713,98 @@ async fn register_secondary_console_async(
     // Run SASL/DBus handshake immediately while `run_dbus_session` is actively
     // servicing `Console_0` (so QEMU's main loop is never blocked on Console_0's
     // initial `Properties.GetAll`).
-    match DBusConn::connect(our_l1, true, &keyring_dir).await {
+    match DBusConn::connect(our_conn, true, &keyring_dir).await {
         Ok(conn) => {
-            drop(qemu_l1);
-            info!("dbus secondary console listener connected (Console_1)");
+            drop(qemu_fd);
+            info!(console_idx, path = %obj_path, "dbus console listener connected");
             Some(conn)
         }
         Err(err) => {
-            warn!(err = %err, "Console_1 listener D-Bus auth failed");
+            warn!(console_idx, err = %err, "console listener D-Bus auth failed");
             None
         }
     }
+}
+
+async fn register_secondary_console_async(
+    client: Arc<Mutex<DBusWriter>>,
+    keyring_dir: String,
+) -> Option<DBusConn> {
+    register_console_listener_async(1, client, keyring_dir).await
+}
+
+/// Spawns a supervised background D-Bus listener task for an extra console
+/// (`console_idx >= 2`) discovered via `VM.ConsoleIDs`.
+#[allow(clippy::too_many_arguments)]
+fn spawn_extra_console_listener(
+    console_idx: u32,
+    cfg: Config,
+    client: Arc<Mutex<DBusWriter>>,
+    display_tx: mpsc::Sender<DisplayEvent>,
+    guest_w: Arc<AtomicU32>,
+    guest_h: Arc<AtomicU32>,
+    gate: Arc<RefreshPumpGate>,
+    dmabuf_available: Arc<AtomicBool>,
+    mut shutdown: watch::Receiver<bool>,
+    bg_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    bg_tasks.push(tokio::spawn(async move {
+        let mut recovery = SecondaryConsoleRecovery::default();
+        while !*shutdown.borrow() {
+            let conn = tokio::select! {
+                res = register_console_listener_async(
+                    console_idx,
+                    Arc::clone(&client),
+                    cfg.dbus_keyring_dir.clone(),
+                ) => res,
+                _ = shutdown.changed() => return,
+            };
+            let Some(mut conn) = conn else {
+                let delay = recovery.disconnected();
+                warn!(console_idx, retry_in_ms = delay.as_millis(), "extra console registration failed; retrying");
+                tokio::select! {
+                    () = sleep(delay) => continue,
+                    _ = shutdown.changed() => return,
+                }
+            };
+            recovery.connected();
+            loop {
+                let msg_res = tokio::select! {
+                    res = conn.read_message() => res,
+                    _ = shutdown.changed() => return,
+                };
+                let outcome = match msg_res {
+                    Ok(msg) => {
+                        dispatch_listener_msg_arbitrated(
+                            &cfg,
+                            console_idx,
+                            &mut conn,
+                            msg,
+                            &display_tx,
+                            &guest_w,
+                            &guest_h,
+                            &gate,
+                            &dmabuf_available,
+                            None,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = outcome {
+                    let _ = display_tx
+                        .send(DisplayEvent::Disable { console_idx })
+                        .await;
+                    let delay = recovery.disconnected();
+                    warn!(console_idx, err = %err, retry_in_ms = delay.as_millis(), "extra console listener disconnected; retrying");
+                    tokio::select! {
+                        () = sleep(delay) => break,
+                        _ = shutdown.changed() => return,
+                    }
+                }
+            }
+        }
+    }));
 }
 
 async fn probe_mouse_is_absolute(client: &mut DBusConn) -> bool {
@@ -2644,7 +2846,7 @@ pub fn advertised_listener_interfaces(cfg: &Config, dmabuf_available: bool) -> V
     if cfg.dbus_shared_map {
         out.push(DBUS_LISTENER_UNIX_MAP_IFACE);
     }
-    if cfg.dbus_dmabuf && dmabuf_available && !cfg.automation_enabled() {
+    if cfg.dbus_dmabuf && dmabuf_available {
         out.push(DBUS_LISTENER_DMABUF2_IFACE);
     }
     out
@@ -3508,9 +3710,13 @@ mod tests {
     fn automation_uses_cpu_readable_dbus_capture() {
         let mut cfg = test_config();
         cfg.automation_socket = Some(std::path::PathBuf::from("/run/automation.sock"));
-        let interfaces = advertised_listener_interfaces(&cfg, true);
-        assert!(interfaces.contains(&DBUS_LISTENER_UNIX_MAP_IFACE));
-        assert!(!interfaces.contains(&DBUS_LISTENER_DMABUF2_IFACE));
+        // Compositor without ext-image-copy-capture sets dmabuf_available=false -> ScanoutMap.
+        let without_screencopy = advertised_listener_interfaces(&cfg, false);
+        assert!(without_screencopy.contains(&DBUS_LISTENER_UNIX_MAP_IFACE));
+        assert!(!without_screencopy.contains(&DBUS_LISTENER_DMABUF2_IFACE));
+        // Compositor with ext-image-copy-capture sets dmabuf_available=true -> ScanoutDMABUF2.
+        let with_screencopy = advertised_listener_interfaces(&cfg, true);
+        assert!(with_screencopy.contains(&DBUS_LISTENER_DMABUF2_IFACE));
     }
 
     #[test]
@@ -3801,7 +4007,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(state.using_usbredir);
+        assert!(state.using_any_usb());
         for (iface, member) in [
             (DBUS_KEYBOARD_IFACE, "Release"),
             (DBUS_MOUSE_IFACE, "Release"),
@@ -3928,7 +4134,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!state.using_usbredir);
+        assert!(!state.using_any_usb());
         assert_eq!(input.take_keyboard_reports_for_test(), vec![[0; 8]]);
         let message = qemu.read_message().await.unwrap();
         assert_eq!(
@@ -3978,7 +4184,7 @@ mod tests {
         input.take_tablet_reports_for_test();
 
         state.handle_event(InputEvent::ReleaseAll).await.unwrap();
-        assert!(!state.using_usbredir);
+        assert!(!state.using_any_usb());
         assert_eq!(input.take_keyboard_reports_for_test(), vec![[0; 8]]);
         assert_eq!(input.take_tablet_reports_for_test()[0][0], 0);
         assert!(
@@ -5138,5 +5344,99 @@ mod tests {
 
         // Malformed variant signature is rejected cleanly.
         assert!(parse_vm_console_ids_variant(&[1, b'b', 0, 0, 1, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn resolve_extra_console_ids_discovers_n_consoles_and_respects_bounds() {
+        assert!(resolve_extra_console_ids(false, Some(vec![0, 1, 2]), true).is_empty());
+        assert_eq!(
+            resolve_extra_console_ids(true, Some(vec![2, 0, 1, 2, 3, MAX_CONSOLES as u32]), false),
+            vec![1, 2, 3]
+        );
+        assert_eq!(resolve_extra_console_ids(true, None, true), vec![1]);
+        assert!(resolve_extra_console_ids(true, None, false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_hid_per_function_readiness_routes_only_active_functions_to_usbredir() {
+        let (a, b) = unix_socketpair().unwrap();
+        let client = DBusConn::from_authenticated_stream(a);
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let (_rd, wr) = client.into_split();
+
+        let gw = Arc::new(AtomicU32::new(1920));
+        let gh = Arc::new(AtomicU32::new(1080));
+        let mut state = DBusInputState::new(Arc::new(Mutex::new(wr)), gw, gh);
+
+        // 1. Keyboard-only USB ready: Key routes to usbredir, PointerMotionAbs falls back to D-Bus.
+        let kb_only = UsbRedirInput::new_with_readiness_for_test(true, false, false);
+        state.set_usb_input(Some(Arc::clone(&kb_only)));
+        state
+            .handle_event(InputEvent::Key {
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(kb_only.take_keyboard_reports_for_test().len(), 1);
+
+        state
+            .handle_event(InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 100.0,
+                y: 200.0,
+                surface_w: 1920,
+                surface_h: 1080,
+            })
+            .await
+            .unwrap();
+        let msg = timeout(Duration::from_secs(1), qemu.read_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.iface, DBUS_MOUSE_IFACE);
+        assert_eq!(msg.member, "SetAbsPosition");
+
+        // 2. Tablet-only USB ready: PointerMotionAbs routes to usbredir, Key falls back to D-Bus.
+        let tab_only = UsbRedirInput::new_with_readiness_for_test(false, true, false);
+        state.set_usb_input(Some(Arc::clone(&tab_only)));
+        state
+            .handle_event(InputEvent::Key {
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        let msg = timeout(Duration::from_secs(1), qemu.read_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.iface, DBUS_KEYBOARD_IFACE);
+        assert_eq!(msg.member, "Press");
+
+        // 3. Per-function transition: while tablet is already ready, pressing a key over D-Bus
+        // and then bringing keyboard online must flush the held D-Bus key (no stuck key).
+        tab_only.set_ready_for_test(true);
+        state
+            .handle_event(InputEvent::Key {
+                evdev_code: 30,
+                pressed: false,
+            })
+            .await
+            .unwrap();
+        let release_msg = timeout(Duration::from_secs(1), qemu.read_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(release_msg.iface, DBUS_KEYBOARD_IFACE);
+        assert_eq!(release_msg.member, "Release");
+
+        // 4. Explicit split-HID sockets (`keyboard` + `tablet`) parse cleanly.
+        let split = parse_socket_specs(
+            "keyboard=/tmp/kbd.sock,tablet=/tmp/tab.sock",
+            crate::config::UsbRedirDevice::Gamepad,
+        )
+        .expect("split keyboard+tablet specs should be allowed");
+        assert_eq!(split.len(), 2);
     }
 }

@@ -398,9 +398,15 @@ async fn run_dbus_backend(
     let display_mailbox = DisplayMailbox::new();
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
     let dmabuf_available = Arc::new(AtomicBool::new(false));
-    let automation_hub = cfg
-        .automation_enabled()
-        .then(|| Arc::new(FrameSnapshotHub::new()));
+    let (automation_hub, automation_refresh) = if cfg.automation_enabled() {
+        let refresh = Arc::new(tokio::sync::Notify::new());
+        let hub = Arc::new(FrameSnapshotHub::with_on_demand_refresh(Arc::clone(
+            &refresh,
+        )));
+        (Some(hub), Some(refresh))
+    } else {
+        (None, None)
+    };
 
     let viewers = active_viewers_fn(cfg.selkies_port);
 
@@ -559,8 +565,10 @@ async fn run_dbus_backend(
     let dbus_task = tokio::spawn(async move {
         // Give the Wayland client a bounded window to complete its initial
         // globals roundtrip before registering the QEMU D-Bus listener so
-        // `dmabuf_available` reflects `zwp_linux_dmabuf_v1` on first `GetAll`.
-        if cfg_dbus.dbus_dmabuf && !cfg_dbus.automation_enabled() && !*wl_ready_rx.borrow() {
+        // `dmabuf_available` reflects `zwp_linux_dmabuf_v1` (and
+        // `ext_image_copy_capture_manager_v1` when automation is enabled) on
+        // first `GetAll`.
+        if cfg_dbus.dbus_dmabuf && !*wl_ready_rx.borrow() {
             let mut sd_wait = sd_dbus.clone();
             let _ = tokio::time::timeout(Duration::from_millis(500), async {
                 tokio::select! {
@@ -590,6 +598,7 @@ async fn run_dbus_backend(
 
     let cfg_wl = cfg.clone();
     let sd_wl = shutdown_rx.clone();
+    let wl_automation_hub = automation_hub.clone();
     let wl_task = tokio::spawn(async move {
         run_wayland_client(
             &cfg_wl,
@@ -599,6 +608,8 @@ async fn run_dbus_backend(
             wl_clip,
             dmabuf_available,
             fastframe_active_mask,
+            wl_automation_hub,
+            automation_refresh,
             wl_ready_tx,
             sd_wl,
         )

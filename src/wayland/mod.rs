@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, info, warn};
 use wayland_client::Connection;
 use wayland_client::backend::WaylandError;
 
+use crate::automation::FrameSnapshotHub;
 use crate::config::Config;
 use crate::selkies::{sleep_or_shutdown, wayland_socket_path};
 use crate::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, DisplayMailbox, InputEvent};
@@ -43,6 +44,8 @@ pub async fn run_wayland_client(
     mut clipboard: Option<ClipboardEndpoints>,
     dmabuf_available: Arc<AtomicBool>,
     fastframe_active_mask: Arc<AtomicU32>,
+    automation_hub: Option<Arc<FrameSnapshotHub>>,
+    automation_refresh: Option<Arc<Notify>>,
     wl_ready: watch::Sender<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
@@ -54,6 +57,7 @@ pub async fn run_wayland_client(
         enable_dmabuf: cfg.dbus_dmabuf,
         dmabuf_available,
         fastframe_active_mask,
+        automation_hub: automation_hub.clone(),
     };
 
     while !*shutdown.borrow() {
@@ -85,6 +89,8 @@ pub async fn run_wayland_client(
             &input_tx,
             &mut clipboard,
             options.clone(),
+            automation_hub.as_deref(),
+            automation_refresh.as_deref(),
             &wl_ready,
             &mut shutdown,
         )
@@ -237,6 +243,13 @@ async fn wait_for_timer(deadline: Option<Instant>) {
     }
 }
 
+async fn wait_for_automation_notify(notify: Option<&Notify>) {
+    match notify {
+        Some(notify) => notify.notified().await,
+        None => std::future::pending().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     cfg: &Config,
@@ -246,6 +259,8 @@ async fn run_session(
     input_tx: &mpsc::Sender<InputEvent>,
     clipboard: &mut Option<ClipboardEndpoints>,
     options: WaylandOptions,
+    automation_hub: Option<&FrameSnapshotHub>,
+    automation_refresh: Option<&Notify>,
     wl_ready: &watch::Sender<bool>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<SessionExit, String> {
@@ -293,6 +308,7 @@ async fn run_session(
         height = primary_h,
         configured = state.is_primary_configured(),
         dmabuf = state.has_dmabuf(),
+        image_copy_capture = state.has_image_copy_capture(),
         viewporter = state.has_viewporter(),
         fractional_scale = state.has_fractional_scale(),
         data_control = state.has_data_control(),
@@ -311,6 +327,7 @@ async fn run_session(
     let async_fd = unsafe { AsyncFd::register_with_interest(dup_fd, Interest::READABLE) }
         .map_err(|e| format!("register wayland AsyncFd: {e}"))?;
     let mut display_batch = Vec::with_capacity(33);
+    let mut automation_poll_deadline: Option<Instant> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -335,6 +352,14 @@ async fn run_session(
             continue;
         };
         let timer_deadline = state.next_timer_deadline();
+        if automation_refresh.is_some()
+            && automation_hub.is_some_and(|h| h.active_waiters() > 0 && h.is_on_demand_active())
+        {
+            automation_poll_deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+        } else {
+            automation_poll_deadline = None;
+        }
 
         tokio::select! {
             _ = wait_for_timer(timer_deadline) => {
@@ -456,6 +481,18 @@ async fn run_session(
                         *clipboard = None;
                     }
                 }
+            }
+            _ = wait_for_automation_notify(automation_refresh) => {
+                drop(read_guard);
+                automation_poll_deadline = None;
+                state.request_automation_capture(&qh);
+                conn.flush().map_err(|e| format!("wayland flush after automation capture: {e}"))?;
+            }
+            _ = wait_for_timer(automation_poll_deadline) => {
+                drop(read_guard);
+                automation_poll_deadline = None;
+                state.request_automation_capture(&qh);
+                conn.flush().map_err(|e| format!("wayland flush after automation poll: {e}"))?;
             }
         }
     }

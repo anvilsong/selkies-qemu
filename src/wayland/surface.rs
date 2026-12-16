@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -41,6 +42,17 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1:
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{
     self, ExtDataControlSourceV1,
 };
+use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{
+    self, ExtImageCopyCaptureFrameV1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::{
+    self, ExtImageCopyCaptureManagerV1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_session_v1::{
+    self, ExtImageCopyCaptureSessionV1,
+};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
@@ -59,6 +71,7 @@ use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
+use crate::automation::FrameSnapshotHub;
 use crate::config::HwCursorMode;
 use crate::dbus::display::compute_ui_info_geometry;
 use crate::dbus::wire::unix_socketpair_handover;
@@ -880,6 +893,130 @@ pub(crate) struct WaylandOptions {
     pub(crate) enable_dmabuf: bool,
     pub(crate) dmabuf_available: Arc<AtomicBool>,
     pub(crate) fastframe_active_mask: Arc<AtomicU32>,
+    pub(crate) automation_hub: Option<Arc<FrameSnapshotHub>>,
+}
+
+/// Active short-lived `ext_image_copy_capture_v1` one-shot screenshot session
+/// used for on-demand `:9090` automation captures while zero-copy
+/// `ScanoutDMABUF2` is active (zero overhead when idle).
+struct ImageCopyCaptureState {
+    source: ExtImageCaptureSourceV1,
+    session: ExtImageCopyCaptureSessionV1,
+    width: u32,
+    height: u32,
+    shm_formats: Vec<wl_shm::Format>,
+    frame: Option<ExtImageCopyCaptureFrameV1>,
+    buffer: Option<WlBuffer>,
+    pool: Option<WlShmPool>,
+    file: Option<std::fs::File>,
+    chosen_format: Option<wl_shm::Format>,
+    stride: u32,
+    transform: wl_output::Transform,
+}
+
+impl ImageCopyCaptureState {
+    fn teardown(self) {
+        if let Some(frame) = self.frame {
+            frame.destroy();
+        }
+        if let Some(buffer) = self.buffer {
+            buffer.destroy();
+        }
+        if let Some(pool) = self.pool {
+            pool.destroy();
+        }
+        self.session.destroy();
+        self.source.destroy();
+    }
+}
+
+/// Picks the preferred 32-bit `wl_shm::Format` advertised by an
+/// `ext_image_copy_capture_session_v1`.
+pub(crate) fn pick_capture_shm_format(formats: &[wl_shm::Format]) -> Option<wl_shm::Format> {
+    [
+        wl_shm::Format::Xrgb8888,
+        wl_shm::Format::Argb8888,
+        wl_shm::Format::Xbgr8888,
+        wl_shm::Format::Abgr8888,
+    ]
+    .into_iter()
+    .find(|preferred| formats.contains(preferred))
+}
+
+/// Converts a captured `wl_shm` buffer into tightly packed `BGRA` (`B, G, R, 0xFF`)
+/// rows for [`FrameSnapshotHub::update_full_bgra`], handling channel order and
+/// vertical flips without `unsafe`.
+pub(crate) fn normalize_capture_bgra(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: wl_shm::Format,
+    transform: wl_output::Transform,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("image copy capture reported empty dimensions".to_string());
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "image copy capture row overflow".to_string())?;
+    let stride_usize = stride as usize;
+    if stride_usize < row_bytes {
+        return Err(format!(
+            "image copy capture stride {stride} < row_bytes {row_bytes}"
+        ));
+    }
+    let needed = stride_usize
+        .checked_mul(height as usize)
+        .ok_or_else(|| "image copy capture size overflow".to_string())?;
+    if src.len() < needed {
+        return Err(format!(
+            "image copy capture buffer too short: {} < {needed}",
+            src.len()
+        ));
+    }
+    let swap_rb = matches!(format, wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888);
+    let flip_y = matches!(
+        transform,
+        wl_output::Transform::Flipped180 | wl_output::Transform::_180
+    );
+    let flip_x = matches!(
+        transform,
+        wl_output::Transform::Flipped | wl_output::Transform::_180
+    );
+    let out_len = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| "image copy capture output overflow".to_string())?;
+    let mut out = vec![0u8; out_len];
+    let h = height as usize;
+    let w = width as usize;
+    for y in 0..h {
+        let src_y = if flip_y { h - 1 - y } else { y };
+        let src_row = &src[src_y * stride_usize..src_y * stride_usize + row_bytes];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        if !swap_rb && !flip_x {
+            dst_row.copy_from_slice(src_row);
+            for x in 0..w {
+                dst_row[x * 4 + 3] = 0xFF;
+            }
+        } else {
+            for x in 0..w {
+                let src_off = (if flip_x { w - 1 - x } else { x }) * 4;
+                let dst_off = x * 4;
+                if swap_rb {
+                    dst_row[dst_off] = src_row[src_off + 2];
+                    dst_row[dst_off + 1] = src_row[src_off + 1];
+                    dst_row[dst_off + 2] = src_row[src_off];
+                } else {
+                    dst_row[dst_off] = src_row[src_off];
+                    dst_row[dst_off + 1] = src_row[src_off + 1];
+                    dst_row[dst_off + 2] = src_row[src_off + 2];
+                }
+                dst_row[dst_off + 3] = 0xFF;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Complete client state for a single Wayland connection to Selkies Smithay.
@@ -897,6 +1034,13 @@ pub(crate) struct WaylandState {
     pub(crate) fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     pub(crate) data_control_mgr: Option<ExtDataControlManagerV1>,
     pub(crate) relative_pointer_mgr: Option<ZwpRelativePointerManagerV1>,
+    pub(crate) image_copy_capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
+    pub(crate) output_capture_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
+    image_copy_capture_global: Option<u32>,
+    output_capture_source_global: Option<u32>,
+    automation_hub: Option<Arc<FrameSnapshotHub>>,
+    active_capture: Option<ImageCopyCaptureState>,
+    last_scanout_was_dmabuf: bool,
 
     // Primary (`Console_0`) and optional dynamic secondary (`Console_1`) toplevels.
     pub(crate) primary: Option<DisplaySurface>,
@@ -918,6 +1062,7 @@ pub(crate) struct WaylandState {
     pub(crate) enable_second_screen: bool,
     dmabuf_warned: bool,
     dmabuf_enabled: bool,
+    dmabuf_protocol_ok: bool,
     dmabuf_available: Arc<AtomicBool>,
     dmabuf_global: Option<u32>,
     dmabuf_formats: HashSet<u32>,
@@ -968,6 +1113,7 @@ impl WaylandState {
             enable_dmabuf,
             dmabuf_available,
             fastframe_active_mask,
+            automation_hub,
         } = options;
         Self {
             compositor: None,
@@ -980,6 +1126,13 @@ impl WaylandState {
             fractional_scale_mgr: None,
             data_control_mgr: None,
             relative_pointer_mgr: None,
+            image_copy_capture_mgr: None,
+            output_capture_source_mgr: None,
+            image_copy_capture_global: None,
+            output_capture_source_global: None,
+            automation_hub,
+            active_capture: None,
+            last_scanout_was_dmabuf: false,
             primary: None,
             secondary: None,
             secondary_output_name: None,
@@ -997,6 +1150,7 @@ impl WaylandState {
             enable_second_screen,
             dmabuf_warned: false,
             dmabuf_enabled: enable_dmabuf,
+            dmabuf_protocol_ok: false,
             dmabuf_available,
             dmabuf_global: None,
             dmabuf_formats: HashSet::new(),
@@ -1028,6 +1182,59 @@ impl WaylandState {
 
     pub(crate) fn has_dmabuf(&self) -> bool {
         self.dmabuf_available.load(Ordering::Acquire) && self.dmabuf.is_some()
+    }
+
+    pub(crate) fn has_image_copy_capture(&self) -> bool {
+        self.image_copy_capture_mgr.is_some() && self.output_capture_source_mgr.is_some()
+    }
+
+    fn sync_dmabuf_available(&self) {
+        let ready = self.dmabuf_protocol_ok
+            && (self.automation_hub.is_none() || self.has_image_copy_capture());
+        self.dmabuf_available.store(ready, Ordering::Release);
+    }
+
+    /// Triggers a single on-demand `ext_image_copy_capture_v1` frame capture
+    /// into `automation_hub` when DMA-BUF zero-copy scanout is active (or no
+    /// frame has been captured yet). No-op when idle or already in flight.
+    pub(crate) fn request_automation_capture(&mut self, qh: &QueueHandle<Self>) {
+        let Some(ref hub) = self.automation_hub else {
+            return;
+        };
+        if self.active_capture.is_some() {
+            return;
+        }
+        if !self.last_scanout_was_dmabuf && hub.frame_seq() > 0 {
+            return;
+        }
+        let (Some(mgr), Some(src_mgr), Some((_, primary_output))) = (
+            self.image_copy_capture_mgr.as_ref(),
+            self.output_capture_source_mgr.as_ref(),
+            self.outputs.first(),
+        ) else {
+            return;
+        };
+        let source = src_mgr.create_source(primary_output, qh, ());
+        let session = mgr.create_session(
+            &source,
+            ext_image_copy_capture_manager_v1::Options::empty(),
+            qh,
+            (),
+        );
+        self.active_capture = Some(ImageCopyCaptureState {
+            source,
+            session,
+            width: 0,
+            height: 0,
+            shm_formats: Vec::new(),
+            frame: None,
+            buffer: None,
+            pool: None,
+            file: None,
+            chosen_format: None,
+            stride: 0,
+            transform: wl_output::Transform::Normal,
+        });
     }
 
     pub(crate) fn has_viewporter(&self) -> bool {
@@ -1875,6 +2082,12 @@ impl WaylandState {
         damage: Option<(i32, i32, i32, i32)>,
         qh: &QueueHandle<Self>,
     ) {
+        if console_idx == 0 {
+            self.last_scanout_was_dmabuf = false;
+            if let Some(hub) = self.automation_hub.as_ref() {
+                hub.set_on_demand_active(false);
+            }
+        }
         let Some(wl_fmt) = pixman_to_native_wl_shm_format(pixman_format) else {
             warn!(
                 target: "wayland",
@@ -2040,6 +2253,12 @@ impl WaylandState {
         data: &[u8],
         qh: &QueueHandle<Self>,
     ) {
+        if console_idx == 0 {
+            self.last_scanout_was_dmabuf = false;
+            if let Some(hub) = self.automation_hub.as_ref() {
+                hub.set_on_demand_active(false);
+            }
+        }
         let Some(dst_stride) = width.checked_mul(4) else {
             return;
         };
@@ -2211,6 +2430,12 @@ impl WaylandState {
         y0_top: bool,
         qh: &QueueHandle<Self>,
     ) {
+        if console_idx == 0 {
+            self.last_scanout_was_dmabuf = true;
+            if let Some(hub) = self.automation_hub.as_ref() {
+                hub.set_on_demand_active(true);
+            }
+        }
         let Some(ref dmabuf) = self.dmabuf else {
             if !self.dmabuf_warned {
                 self.dmabuf_warned = true;
@@ -2768,9 +2993,35 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     state.dmabuf =
                         Some(registry.bind::<ZwpLinuxDmabufV1, _, _>(name, version.min(4), qh, ()));
                     state.dmabuf_global = Some(name);
-                    state
-                        .dmabuf_available
-                        .store(version >= 2, Ordering::Release);
+                    state.dmabuf_protocol_ok = version >= 2;
+                    state.sync_dmabuf_available();
+                }
+                "ext_image_copy_capture_manager_v1"
+                    if state.automation_hub.is_some() && state.image_copy_capture_mgr.is_none() =>
+                {
+                    state.image_copy_capture_mgr =
+                        Some(registry.bind::<ExtImageCopyCaptureManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    state.image_copy_capture_global = Some(name);
+                    state.sync_dmabuf_available();
+                }
+                "ext_output_image_capture_source_manager_v1"
+                    if state.automation_hub.is_some()
+                        && state.output_capture_source_mgr.is_none() =>
+                {
+                    state.output_capture_source_mgr =
+                        Some(registry.bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(
+                            name,
+                            version.min(1),
+                            qh,
+                            (),
+                        ));
+                    state.output_capture_source_global = Some(name);
+                    state.sync_dmabuf_available();
                 }
                 "wp_viewporter" => {
                     state.viewporter =
@@ -2811,7 +3062,24 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 if state.dmabuf_global == Some(name) {
                     state.dmabuf = None;
                     state.dmabuf_global = None;
-                    state.dmabuf_available.store(false, Ordering::Release);
+                    state.dmabuf_protocol_ok = false;
+                    state.sync_dmabuf_available();
+                }
+                if state.image_copy_capture_global == Some(name) {
+                    state.image_copy_capture_mgr = None;
+                    state.image_copy_capture_global = None;
+                    if let Some(cap) = state.active_capture.take() {
+                        cap.teardown();
+                    }
+                    state.sync_dmabuf_available();
+                }
+                if state.output_capture_source_global == Some(name) {
+                    state.output_capture_source_mgr = None;
+                    state.output_capture_source_global = None;
+                    if let Some(cap) = state.active_capture.take() {
+                        cap.teardown();
+                    }
+                    state.sync_dmabuf_available();
                 }
                 if let Some(pos) = state.outputs.iter().position(|(n, _)| *n == name) {
                     let (_, removed_output) = state.outputs.remove(pos);
@@ -3173,10 +3441,179 @@ impl Dispatch<ZwpLinuxBufferParamsV1, ()> for WaylandState {
                 target: "wayland",
                 "zwp_linux_buffer_params_v1 import failed; disabling dmabuf_available for fallback"
             );
-            state.dmabuf_available.store(false, Ordering::Release);
+            state.dmabuf_protocol_ok = false;
+            state.sync_dmabuf_available();
         }
     }
 }
+
+impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                if let Some(cap) = state.active_capture.as_mut() {
+                    cap.width = width;
+                    cap.height = height;
+                }
+            }
+            ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
+                if let (Some(cap), wayland_client::WEnum::Value(fmt)) =
+                    (state.active_capture.as_mut(), format)
+                {
+                    cap.shm_formats.push(fmt);
+                }
+            }
+            ext_image_copy_capture_session_v1::Event::Done => {
+                let Some(shm) = state.shm.clone() else {
+                    if let Some(cap) = state.active_capture.take() {
+                        cap.teardown();
+                    }
+                    return;
+                };
+                let ready = state.active_capture.as_mut().and_then(|cap| {
+                    if cap.frame.is_some() || cap.width == 0 || cap.height == 0 {
+                        return None;
+                    }
+                    let fmt = pick_capture_shm_format(&cap.shm_formats)?;
+                    let stride = cap.width.checked_mul(4)?;
+                    let byte_len = stride.checked_mul(cap.height)?;
+                    let size_i32 = i32::try_from(byte_len).ok()?;
+                    let fd = create_shm_fd().ok()?;
+                    let file = std::fs::File::from(fd);
+                    file.set_len(u64::from(byte_len)).ok()?;
+                    let pool = shm.create_pool(file.as_fd(), size_i32, qh, ());
+                    let buffer = pool.create_buffer(
+                        0,
+                        cap.width as i32,
+                        cap.height as i32,
+                        stride as i32,
+                        fmt,
+                        qh,
+                        (),
+                    );
+                    let frame = cap.session.create_frame(qh, ());
+                    frame.attach_buffer(&buffer);
+                    frame.damage_buffer(0, 0, cap.width as i32, cap.height as i32);
+                    frame.capture();
+                    cap.frame = Some(frame);
+                    cap.buffer = Some(buffer);
+                    cap.pool = Some(pool);
+                    cap.file = Some(file);
+                    cap.chosen_format = Some(fmt);
+                    cap.stride = stride;
+                    Some(())
+                });
+                if ready.is_none()
+                    && let Some(cap) = state.active_capture.take()
+                {
+                    let no_shm_fmt = pick_capture_shm_format(&cap.shm_formats).is_none();
+                    debug!(
+                        target: "wayland",
+                        no_shm_fmt,
+                        "ext_image_copy_capture_v1 session missing compatible SHM format or size"
+                    );
+                    cap.teardown();
+                    if no_shm_fmt {
+                        state.image_copy_capture_mgr = None;
+                        state.sync_dmabuf_available();
+                    }
+                }
+            }
+            ext_image_copy_capture_session_v1::Event::Stopped => {
+                if let Some(cap) = state.active_capture.take() {
+                    let no_shm_fmt = pick_capture_shm_format(&cap.shm_formats).is_none();
+                    cap.teardown();
+                    if no_shm_fmt {
+                        state.image_copy_capture_mgr = None;
+                        state.sync_dmabuf_available();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_image_copy_capture_frame_v1::Event::Transform { transform } => {
+                if let (Some(cap), wayland_client::WEnum::Value(t)) =
+                    (state.active_capture.as_mut(), transform)
+                {
+                    cap.transform = t;
+                }
+            }
+            ext_image_copy_capture_frame_v1::Event::Ready => {
+                let Some(cap) = state.active_capture.take() else {
+                    return;
+                };
+                if let (Some(hub), Some(file), Some(fmt)) = (
+                    state.automation_hub.as_ref(),
+                    cap.file.as_ref(),
+                    cap.chosen_format,
+                ) && let Some(byte_len) = (cap.stride as usize).checked_mul(cap.height as usize)
+                {
+                    let mut raw = vec![0u8; byte_len];
+                    match file.read_exact_at(&mut raw, 0) {
+                        Ok(()) => match normalize_capture_bgra(
+                            &raw,
+                            cap.width,
+                            cap.height,
+                            cap.stride,
+                            fmt,
+                            cap.transform,
+                        ) {
+                            Ok(bgra) => {
+                                let packed_stride = cap.width.saturating_mul(4);
+                                if let Err(err) = hub.update_full_bgra(
+                                    cap.width,
+                                    cap.height,
+                                    packed_stride,
+                                    &bgra,
+                                ) {
+                                    debug!(target: "wayland", err = %err, "automation capture hub update failed");
+                                }
+                            }
+                            Err(err) => {
+                                debug!(target: "wayland", err = %err, "automation capture normalize failed");
+                            }
+                        },
+                        Err(err) => {
+                            debug!(target: "wayland", err = %err, "automation capture read_exact_at failed");
+                        }
+                    }
+                }
+                cap.teardown();
+            }
+            ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                debug!(target: "wayland", ?reason, "ext_image_copy_capture_v1 frame failed");
+                if let Some(cap) = state.active_capture.take() {
+                    cap.teardown();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(WaylandState: ignore ExtImageCopyCaptureManagerV1);
+delegate_noop!(WaylandState: ignore ExtOutputImageCaptureSourceManagerV1);
+delegate_noop!(WaylandState: ignore ExtImageCaptureSourceV1);
 
 delegate_noop!(WaylandState: ignore WlCompositor);
 delegate_noop!(WaylandState: ignore WlRegion);
@@ -4269,5 +4706,109 @@ mod tests {
         ds.surface_height = 1440;
         ds.sync_opaque_region(Some(&compositor), &qh);
         assert_eq!(ds.last_opaque_size, Some((2560, 1440)));
+    }
+
+    #[test]
+    fn image_copy_capture_format_selection_and_bgra_normalization() {
+        assert_eq!(
+            pick_capture_shm_format(&[wl_shm::Format::Rgb565, wl_shm::Format::Xbgr8888]),
+            Some(wl_shm::Format::Xbgr8888)
+        );
+        assert_eq!(
+            pick_capture_shm_format(&[wl_shm::Format::Abgr8888, wl_shm::Format::Xrgb8888]),
+            Some(wl_shm::Format::Xrgb8888)
+        );
+        assert_eq!(pick_capture_shm_format(&[wl_shm::Format::Rgb565]), None);
+
+        // 2x2 Xbgr8888 (R,G,B,X) with padded stride=12 and Flipped180 vertical flip.
+        #[rustfmt::skip]
+        let src = [
+            // Row 0 (bottom after flip): px(0,0)=R:10,G:20,B:30; px(1,0)=R:40,G:50,B:60 + 4B pad
+            10, 20, 30, 0x00,  40, 50, 60, 0x00,  0, 0, 0, 0,
+            // Row 1 (top after flip):    px(0,1)=R:70,G:80,B:90; px(1,1)=R:100,G:110,B:120 + 4B pad
+            70, 80, 90, 0x00, 100, 110, 120, 0x00, 0, 0, 0, 0,
+        ];
+        let bgra = normalize_capture_bgra(
+            &src,
+            2,
+            2,
+            12,
+            wl_shm::Format::Xbgr8888,
+            wl_output::Transform::Flipped180,
+        )
+        .unwrap();
+        assert_eq!(
+            bgra,
+            vec![
+                90, 80, 70, 0xFF, 120, 110, 100, 0xFF, // top row (B,G,R,0xFF)
+                30, 20, 10, 0xFF, 60, 50, 40, 0xFF, // bottom row
+            ]
+        );
+
+        // Horizontal flip (`Transform::Flipped`) reverses columns, not rows.
+        let flipped_x = normalize_capture_bgra(
+            &src,
+            2,
+            2,
+            12,
+            wl_shm::Format::Xbgr8888,
+            wl_output::Transform::Flipped,
+        )
+        .unwrap();
+        assert_eq!(
+            flipped_x,
+            vec![
+                60, 50, 40, 0xFF, 30, 20, 10, 0xFF, // row 0 reversed horizontally
+                120, 110, 100, 0xFF, 90, 80, 70, 0xFF, // row 1 reversed horizontally
+            ]
+        );
+
+        // Rejects invalid stride / short buffer.
+        assert!(
+            normalize_capture_bgra(
+                &src,
+                2,
+                2,
+                4,
+                wl_shm::Format::Xrgb8888,
+                wl_output::Transform::Normal
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dmabuf_available_with_automation_requires_image_copy_capture_globals() {
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let weak = conn.backend().downgrade();
+        let (tx, _rx) = mpsc::channel(4);
+        let dmabuf_available = Arc::new(AtomicBool::new(false));
+        let mut state = WaylandState::new(
+            1280,
+            720,
+            tx,
+            None,
+            WaylandOptions {
+                enable_dmabuf: true,
+                dmabuf_available: Arc::clone(&dmabuf_available),
+                automation_hub: Some(Arc::new(FrameSnapshotHub::new())),
+                ..WaylandOptions::default()
+            },
+        );
+        state.dmabuf_protocol_ok = true;
+        state.sync_dmabuf_available();
+        // Without ext_image_copy_capture globals, dmabuf stays disabled so
+        // automation falls back cleanly to CPU ScanoutMap.
+        assert!(!dmabuf_available.load(Ordering::Acquire));
+
+        state.image_copy_capture_mgr = Some(ExtImageCopyCaptureManagerV1::inert(weak.clone()));
+        state.sync_dmabuf_available();
+        assert!(!dmabuf_available.load(Ordering::Acquire));
+
+        state.output_capture_source_mgr = Some(ExtOutputImageCaptureSourceManagerV1::inert(weak));
+        state.sync_dmabuf_available();
+        // Both globals present -> full zero-copy ScanoutDMABUF2 unlocked!
+        assert!(dmabuf_available.load(Ordering::Acquire));
     }
 }
