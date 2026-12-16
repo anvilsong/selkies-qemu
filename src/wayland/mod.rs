@@ -5,7 +5,7 @@
 //! DMA-BUF, hardware cursor) to `wl_surface` / `xdg_toplevel`, relays
 //! `wl_seat` keyboard (raw Linux evdev keycodes, no X11 `+8` offset), pointer,
 //! scroll, multi-touch (`wl_touch`), and resize events back as `InputEvent`,
-//! and optionally bridges UTF-8 text clipboard via `ext_data_control_manager_v1`.
+//! and optionally bridges UTF-8 text and PNG clipboard via `ext_data_control_manager_v1`.
 
 pub mod seat;
 pub mod surface;
@@ -14,6 +14,8 @@ use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use tokio::io::Interest;
@@ -26,7 +28,7 @@ use wayland_client::backend::WaylandError;
 use crate::config::Config;
 use crate::selkies::{sleep_or_shutdown, wayland_socket_path};
 use crate::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, InputEvent};
-use crate::wayland::surface::WaylandState;
+use crate::wayland::surface::{WaylandOptions, WaylandState};
 
 /// Connects to Selkies' embedded Smithay Wayland socket and runs the
 /// bidirectional display, input, and optional clipboard loop until `shutdown`
@@ -37,9 +39,19 @@ pub async fn run_wayland_client(
     mut display_rx: mpsc::Receiver<DisplayEvent>,
     input_tx: mpsc::Sender<InputEvent>,
     mut clipboard: Option<ClipboardEndpoints>,
+    dmabuf_available: Arc<AtomicBool>,
+    fastframe_active: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let sock_path = wayland_socket_path(cfg);
+    let options = WaylandOptions {
+        hw_cursor: cfg.hw_cursor,
+        enable_resize: cfg.qemu_dbus_resize,
+        enable_second_screen: cfg.enable_second_screen,
+        enable_dmabuf: cfg.dbus_dmabuf,
+        dmabuf_available,
+        fastframe_active,
+    };
 
     while !*shutdown.borrow() {
         let stream = match wait_and_connect(&sock_path, &mut shutdown).await {
@@ -68,6 +80,7 @@ pub async fn run_wayland_client(
             &mut display_rx,
             &input_tx,
             &mut clipboard,
+            options.clone(),
             &mut shutdown,
         )
         .await
@@ -170,12 +183,62 @@ fn push_display_event_coalesced(batch: &mut Vec<DisplayEvent>, mut ev: DisplayEv
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DamageBatchKind {
+    Map,
+    Inline,
+    Dmabuf,
+}
+
+fn damage_batch_key(ev: &DisplayEvent) -> Option<(u32, DamageBatchKind)> {
+    match ev {
+        DisplayEvent::UpdateMap { console_idx, .. } => Some((*console_idx, DamageBatchKind::Map)),
+        DisplayEvent::UpdateInline { console_idx, .. } => {
+            Some((*console_idx, DamageBatchKind::Inline))
+        }
+        DisplayEvent::UpdateDmabuf { console_idx, .. } => {
+            Some((*console_idx, DamageBatchKind::Dmabuf))
+        }
+        _ => None,
+    }
+}
+
+enum DisplayBatchStep {
+    FlushDamage,
+    Event(DisplayEvent),
+}
+
+fn walk_display_batch(batch: &mut Vec<DisplayEvent>, mut step: impl FnMut(DisplayBatchStep)) {
+    let mut active_damage = None;
+    for ev in batch.drain(..) {
+        let next_damage = damage_batch_key(&ev);
+        if next_damage != active_damage {
+            if active_damage.is_some() {
+                step(DisplayBatchStep::FlushDamage);
+            }
+            active_damage = next_damage;
+        }
+        step(DisplayBatchStep::Event(ev));
+    }
+    if active_damage.is_some() {
+        step(DisplayBatchStep::FlushDamage);
+    }
+}
+
+async fn wait_for_timer(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_session(
     cfg: &Config,
     conn: Connection,
     display_rx: &mut mpsc::Receiver<DisplayEvent>,
     input_tx: &mpsc::Sender<InputEvent>,
     clipboard: &mut Option<ClipboardEndpoints>,
+    options: WaylandOptions,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<SessionExit, String> {
     let mut event_queue = conn.new_event_queue::<WaylandState>();
@@ -185,11 +248,9 @@ async fn run_session(
     let mut state = WaylandState::new(
         cfg.display_width,
         cfg.display_height,
-        cfg.enable_hw_cursor,
-        cfg.qemu_dbus_resize,
-        cfg.enable_second_screen,
         input_tx.clone(),
         clip_tx,
+        options,
     );
 
     let display = conn.display();
@@ -223,11 +284,12 @@ async fn run_session(
         height = primary_h,
         configured = state.is_primary_configured(),
         dmabuf = state.has_dmabuf(),
+        viewporter = state.has_viewporter(),
         fractional_scale = state.has_fractional_scale(),
         data_control = state.has_data_control(),
         relative_pointer = state.has_relative_pointer(),
         second_screen = cfg.enable_second_screen,
-        hw_cursor = cfg.enable_hw_cursor,
+        hw_cursor = %cfg.hw_cursor,
         "wayland smithay connected"
     );
 
@@ -255,14 +317,26 @@ async fn run_session(
             return Err("xdg_toplevel closed by compositor".to_string());
         }
 
+        state.sync_fastframe_cursor();
         conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
+        state.notify_frames_flushed();
         state.flush_input();
 
         let Some(read_guard) = conn.prepare_read() else {
             continue;
         };
+        let timer_deadline = state.next_timer_deadline();
 
         tokio::select! {
+            _ = wait_for_timer(timer_deadline) => {
+                drop(read_guard);
+                let now = Instant::now();
+                state.flush_due_resizes(now);
+                state.flush_expired_disable(now);
+                state.flush_input();
+                conn.flush().map_err(|e| format!("wayland flush after timer: {e}"))?;
+                state.notify_frames_flushed();
+            }
             res = shutdown.changed() => {
                 drop(read_guard);
                 if res.is_err() || *shutdown.borrow() {
@@ -314,11 +388,15 @@ async fn run_session(
                                 Err(_) => break,
                             }
                         }
-                        for ev in display_batch.drain(..) {
-                            state.handle_display_event_batched(ev, &qh);
-                        }
-                        state.flush_deferred_commits();
+                        walk_display_batch(&mut display_batch, |step| match step {
+                            DisplayBatchStep::FlushDamage => state.flush_deferred_commits(),
+                            DisplayBatchStep::Event(ev) => {
+                                state.handle_display_event_batched(ev, &qh);
+                            }
+                        });
+                        state.sync_fastframe_cursor();
                         conn.flush().map_err(|e| format!("wayland flush after display event: {e}"))?;
+                        state.notify_frames_flushed();
                     }
                     None => {
                         return Ok(SessionExit::ChannelClosed);
@@ -383,6 +461,86 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn damage_batches_coalesce_rects_and_flush_before_every_boundary() {
+        let map = |console_idx, x| DisplayEvent::UpdateMap {
+            console_idx,
+            x,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        let inline = |console_idx, x| DisplayEvent::UpdateInline {
+            console_idx,
+            x,
+            y: 0,
+            width: 1,
+            height: 1,
+            stride: 4,
+            pixman_format: crate::types::PIXMAN_X8R8G8B8,
+            data: vec![0; 4],
+        };
+        let mut batch = vec![
+            map(0, 1),
+            map(0, 2),
+            inline(0, 3),
+            inline(0, 4),
+            map(1, 5),
+            DisplayEvent::CursorPos {
+                x: 0,
+                y: 0,
+                on: true,
+            },
+            DisplayEvent::ScanoutInline {
+                console_idx: 0,
+                width: 64,
+                height: 64,
+                stride: 256,
+                pixman_format: crate::types::PIXMAN_X8R8G8B8,
+                data: vec![0; 64 * 64 * 4],
+            },
+            DisplayEvent::Disable { console_idx: 1 },
+            map(0, 6),
+        ];
+        let mut steps = Vec::new();
+        walk_display_batch(&mut batch, |step| {
+            steps.push(match step {
+                DisplayBatchStep::FlushDamage => "flush".to_string(),
+                DisplayBatchStep::Event(DisplayEvent::UpdateMap { console_idx, x, .. }) => {
+                    format!("map:{console_idx}:{x}")
+                }
+                DisplayBatchStep::Event(DisplayEvent::UpdateInline { console_idx, x, .. }) => {
+                    format!("inline:{console_idx}:{x}")
+                }
+                DisplayBatchStep::Event(DisplayEvent::CursorPos { .. }) => "cursor".to_string(),
+                DisplayBatchStep::Event(DisplayEvent::ScanoutInline { .. }) => {
+                    "scanout".to_string()
+                }
+                DisplayBatchStep::Event(DisplayEvent::Disable { .. }) => "disable".to_string(),
+                DisplayBatchStep::Event(_) => unreachable!(),
+            });
+        });
+        assert_eq!(
+            steps,
+            [
+                "map:0:1",
+                "map:0:2",
+                "flush",
+                "inline:0:3",
+                "inline:0:4",
+                "flush",
+                "map:1:5",
+                "flush",
+                "cursor",
+                "scanout",
+                "disable",
+                "map:0:6",
+                "flush",
+            ]
+        );
+        assert_eq!(steps.iter().filter(|step| *step == "flush").count(), 4);
     }
 
     #[test]

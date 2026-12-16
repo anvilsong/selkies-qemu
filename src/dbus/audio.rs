@@ -786,13 +786,26 @@ pub async fn try_register_dbus_audio_in(
 
 /// Target PulseAudio stream latency in milliseconds (`--latency-msec`).
 ///
-/// Paired with `PULSE_PROCESS_TIME_MSEC = 8`, this pins `module-null-sink`
-/// (`sq_audio`) to `configured 4,000 usec` (`4 ms`) with ~0% idle PulseAudio
-/// CPU and `< 20 ms` continuous-PCM onset latency, eliminating PulseAudio
-/// `module-null-sink`'s 2-second `IDLE` lookahead trap.
-pub const PULSE_LATENCY_MSEC: u32 = 24;
+/// Paired with `PULSE_PROCESS_TIME_MSEC = 4`, this keeps the D-Bus audio path
+/// below 15 ms of buffering jitter while avoiding idle PulseAudio CPU.
+pub const PULSE_LATENCY_MSEC: u32 = 12;
 /// PulseAudio request/fragment period in milliseconds (`--process-time-msec`).
-pub const PULSE_PROCESS_TIME_MSEC: u32 = 8;
+pub const PULSE_PROCESS_TIME_MSEC: u32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PulseAudioTuning {
+    pub latency_msec: u32,
+    pub process_time_msec: u32,
+}
+
+impl Default for PulseAudioTuning {
+    fn default() -> Self {
+        Self {
+            latency_msec: PULSE_LATENCY_MSEC,
+            process_time_msec: PULSE_PROCESS_TIME_MSEC,
+        }
+    }
+}
 /// One 10 ms stereo `s16le` 48 kHz silence prime (480 frames * 4 bytes = 1,920 bytes)
 /// written once after spawning `pacat` so `sq_audio` transitions `IDLE -> RUNNING`
 /// immediately at startup and drains `module-null-sink`'s initial 2 s virtual clock
@@ -801,18 +814,25 @@ pub const PULSE_PRIME_SILENCE_BYTES: usize = (PCM_SAMPLE_RATE as usize / 100) * 
 
 /// Builds the `parec` argv capturing raw PCM in `fmt` from
 /// `SelkiesVirtualMic` for `org.qemu.Display1.AudioInListener`.
-pub fn parec_mic_args_for_format(fmt: PcmFormat) -> Vec<String> {
+pub fn parec_mic_args_for_format_with_tuning(
+    fmt: PcmFormat,
+    tuning: PulseAudioTuning,
+) -> Vec<String> {
     vec![
         "--raw".to_string(),
         format!("--format={}", fmt.pacat_format),
         format!("--rate={}", fmt.rate),
         format!("--channels={}", fmt.channels),
         format!("--device={VIRTUAL_MIC_SOURCE}"),
-        format!("--latency-msec={PULSE_LATENCY_MSEC}"),
-        format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}"),
+        format!("--latency-msec={}", tuning.latency_msec),
+        format!("--process-time-msec={}", tuning.process_time_msec),
         "--client-name=sq-mic".to_string(),
         "--stream-name=browser-mic".to_string(),
     ]
+}
+
+pub fn parec_mic_args_for_format(fmt: PcmFormat) -> Vec<String> {
+    parec_mic_args_for_format_with_tuning(fmt, PulseAudioTuning::default())
 }
 
 /// Builds the `parec` argv capturing default 48 kHz `s16le` stereo PCM from
@@ -824,7 +844,15 @@ pub fn parec_mic_args() -> Vec<String> {
 /// Captures microphone PCM from PulseAudio's `SelkiesVirtualMic` into `ring`
 /// for QEMU `AudioInListener.Read`, automatically respawning `parec` whenever
 /// `AudioInListener.Init` negotiates a new sample rate, channel count, or sample format.
-pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, mut shutdown: watch::Receiver<bool>) {
+pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, shutdown: watch::Receiver<bool>) {
+    run_parec_mic_source_with_tuning(ring, PulseAudioTuning::default(), shutdown).await;
+}
+
+pub async fn run_parec_mic_source_with_tuning(
+    ring: Arc<MicRingBuffer>,
+    tuning: PulseAudioTuning,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut buf = vec![0u8; 4096];
     let mut format_rx = ring.subscribe_format();
 
@@ -839,7 +867,7 @@ pub async fn run_parec_mic_source(ring: Arc<MicRingBuffer>, mut shutdown: watch:
 
         let fmt = *format_rx.borrow_and_update();
         let mut child = match Command::new("parec")
-            .args(parec_mic_args_for_format(fmt))
+            .args(parec_mic_args_for_format_with_tuning(fmt, tuning))
             .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
             .env("MALLOC_ARENA_MAX", "2")
             .env("MALLOC_TRIM_THRESHOLD_", "131072")
@@ -991,7 +1019,7 @@ pub async fn run_socket_audio_feeder(
 }
 
 /// Builds the exact `pacat` argv for raw playback into `sq_audio` using `fmt`.
-pub fn pacat_args_for_format(fmt: PcmFormat) -> Vec<String> {
+pub fn pacat_args_for_format_with_tuning(fmt: PcmFormat, tuning: PulseAudioTuning) -> Vec<String> {
     vec![
         "--playback".to_string(),
         "--raw".to_string(),
@@ -999,11 +1027,15 @@ pub fn pacat_args_for_format(fmt: PcmFormat) -> Vec<String> {
         format!("--rate={}", fmt.rate),
         format!("--channels={}", fmt.channels),
         format!("--device={PULSE_SINK_NAME}"),
-        format!("--latency-msec={PULSE_LATENCY_MSEC}"),
-        format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}"),
+        format!("--latency-msec={}", tuning.latency_msec),
+        format!("--process-time-msec={}", tuning.process_time_msec),
         "--client-name=sq-audio".to_string(),
         "--stream-name=guest".to_string(),
     ]
+}
+
+pub fn pacat_args_for_format(fmt: PcmFormat) -> Vec<String> {
+    pacat_args_for_format_with_tuning(fmt, PulseAudioTuning::default())
 }
 
 /// Builds the exact `pacat` argv for default 48 kHz `s16le` stereo playback into `sq_audio`.
@@ -1020,7 +1052,15 @@ pub fn pacat_args() -> Vec<String> {
 /// immediately at startup, draining its 2-second idle virtual-clock lookahead and
 /// keeping `sq_audio` pinned to `configured 4 ms` (`0%` idle `pacat` CPU, silence
 /// gate closed on zeros).
-pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch::Receiver<bool>) {
+pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, shutdown: watch::Receiver<bool>) {
+    run_pacat_sink_with_tuning(queue, PulseAudioTuning::default(), shutdown).await;
+}
+
+pub async fn run_pacat_sink_with_tuning(
+    queue: Arc<PcmDropOldestQueue>,
+    tuning: PulseAudioTuning,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut format_rx = queue.subscribe_format();
 
     while !*shutdown.borrow() {
@@ -1037,7 +1077,7 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, mut shutdown: watch:
         let prime_silence = vec![0u8; fmt.prime_silence_bytes()];
 
         let mut child = match Command::new("pacat")
-            .args(pacat_args_for_format(fmt))
+            .args(pacat_args_for_format_with_tuning(fmt, tuning))
             .env("PULSE_SERVER", format!("unix:{PULSE_SOCK}"))
             .env("MALLOC_ARENA_MAX", "2")
             .env("MALLOC_TRIM_THRESHOLD_", "131072")
@@ -1230,6 +1270,8 @@ mod tests {
         assert_eq!(PULSE_SOCK, "/tmp/pulse-native");
         assert_eq!(PULSE_SINK_NAME, crate::selkies::PULSE_SINK_NAME);
         assert_eq!(PULSE_PRIME_SILENCE_BYTES, 1920);
+        assert_eq!(PULSE_LATENCY_MSEC, 12);
+        assert_eq!(PULSE_PROCESS_TIME_MSEC, 4);
         let args = pacat_args();
         assert!(args.contains(&"--raw".to_string()));
         assert!(args.contains(&"--format=s16le".to_string()));
@@ -1241,6 +1283,27 @@ mod tests {
         let mic_args = parec_mic_args();
         assert!(mic_args.contains(&format!("--latency-msec={PULSE_LATENCY_MSEC}")));
         assert!(mic_args.contains(&format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}")));
+        assert!(args.contains(&"--latency-msec=12".to_string()));
+        assert!(args.contains(&"--process-time-msec=4".to_string()));
+
+        let tuned = pacat_args_for_format_with_tuning(
+            PcmFormat::default(),
+            PulseAudioTuning {
+                latency_msec: 20,
+                process_time_msec: 5,
+            },
+        );
+        assert!(tuned.contains(&"--latency-msec=20".to_string()));
+        assert!(tuned.contains(&"--process-time-msec=5".to_string()));
+        let tuned_mic = parec_mic_args_for_format_with_tuning(
+            PcmFormat::default(),
+            PulseAudioTuning {
+                latency_msec: 16,
+                process_time_msec: 2,
+            },
+        );
+        assert!(tuned_mic.contains(&"--latency-msec=16".to_string()));
+        assert!(tuned_mic.contains(&"--process-time-msec=2".to_string()));
     }
 
     #[test]

@@ -377,7 +377,7 @@ the pump when native QEMU updates arrive faster than its detection threshold.
 | PNG clipboard | Type 4 is defined at the transport layer, but its optional channels remain disconnected in `src/main.rs`. Do not use PNG transfer as a verification criterion for this build. |
 | Guest audio output | Type 5 PCM is aligned into stereo frames and sent through a dedicated `pacat` stream to `sq_audio`. PulseAudio can mix it with QEMU audio. |
 | Browser microphone | With `ENABLE_MICROPHONE=true`, a dedicated `parec` ring sends 20 ms, 3840-byte chunks as type 6 messages. |
-| Dynamic resize | With `QEMU_DBUS_RESIZE=true`, a validated resize is sent as type 7 with no payload. QEMU `SetUIInfo` and `UIInfo.Apply` still run for the fallback display. |
+| Dynamic resize | With `QEMU_DBUS_RESIZE=true`, a validated resize is sent as type 7 with no payload. QEMU `Console.SetUIInfo` still runs for the fallback display. |
 
 ## 5. Windows 10/11: 120 Hz Setup
 

@@ -1376,6 +1376,11 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 {
                     payload_message(SqffMsgType::ClipboardText, text.into_bytes(), MAX_CLIPBOARD_BYTES)
                 }
+                Some(ClipboardEvent::GrabPng { selection, png })
+                    if selection == CLIPBOARD_SELECTION_CLIPBOARD =>
+                {
+                    payload_message(SqffMsgType::ClipboardPng, png, MAX_CLIPBOARD_BYTES)
+                }
                 Some(ClipboardEvent::Release { selection })
                     if selection == CLIPBOARD_SELECTION_CLIPBOARD =>
                 {

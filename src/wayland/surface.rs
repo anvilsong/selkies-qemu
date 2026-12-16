@@ -1,16 +1,18 @@
 //! Wayland surface, SHM/DMA-BUF buffer management, `xdg_toplevel` lifecycle,
 //! fractional scale negotiation, hardware cursor rendering, and optional
-//! `ext_data_control_manager_v1` UTF-8 clipboard bridge.
+//! `ext_data_control_manager_v1` UTF-8 text and PNG clipboard bridge.
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rustix::fs::ftruncate;
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
@@ -49,27 +51,137 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
 };
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
+use crate::config::HwCursorMode;
+use crate::dbus::display::compute_ui_info_geometry;
 use crate::dbus::wire::unix_socketpair_handover;
 use crate::types::{
-    CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD, CLIPBOARD_SELECTION_PRIMARY,
-    ClipboardEvent, DisplayEvent, InputEvent, PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8,
-    PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8, PIXMAN_X8R8G8B8, is_native_xrgb_pixman,
+    CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD,
+    CLIPBOARD_SELECTION_PRIMARY, ClipboardEvent, DisplayEvent, InputEvent, MAX_CLIPBOARD_PNG_BYTES,
+    PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
+    PIXMAN_X8R8G8B8, is_native_xrgb_pixman,
 };
 use crate::wayland::seat::{InputOutbox, SeatInputState};
 
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
-/// Minimum cooldown between `UIInfo.Apply` resize replays on guest scanout
-/// transitions (e.g. UEFI `640x480` -> `viogpudo` boot `1280x800`), preventing
-/// redundant replays during normal interactive resizes or guest width rounding.
+pub(crate) const RESIZE_DEBOUNCE: Duration = Duration::from_millis(175);
+pub(crate) const DISABLE_HOLD: Duration = Duration::from_millis(300);
+/// Minimum cooldown between resize replays on guest scanout transitions (e.g.
+/// UEFI `640x480` -> `viogpudo` boot `1280x800`), preventing redundant replays
+/// during normal interactive resizes or guest width rounding.
 pub(crate) const RESIZE_REPLAY_COOLDOWN: Duration = Duration::from_secs(1);
 
+pub(crate) type ResizeRequest = (u32, u32, u32);
+
+#[derive(Debug, Default)]
+pub(crate) struct ResizeDebounce {
+    pending: Option<(ResizeRequest, Instant)>,
+}
+
+impl ResizeDebounce {
+    pub(crate) fn schedule(
+        &mut self,
+        request: ResizeRequest,
+        first_configure: bool,
+        now: Instant,
+    ) -> Option<ResizeRequest> {
+        if first_configure {
+            self.pending = None;
+            return Some(request);
+        }
+        self.pending = Some((request, now + RESIZE_DEBOUNCE));
+        None
+    }
+
+    pub(crate) fn flush(&mut self, now: Instant) -> Option<ResizeRequest> {
+        let (request, deadline) = self.pending?;
+        (now >= deadline).then(|| {
+            self.pending = None;
+            request
+        })
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.pending.map(|(_, deadline)| deadline)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DisableHold {
+    deadline: Option<Instant>,
+}
+
+impl DisableHold {
+    pub(crate) fn schedule(&mut self, now: Instant) {
+        self.deadline = Some(now + DISABLE_HOLD);
+    }
+
+    pub(crate) fn cancel(&mut self) {
+        self.deadline = None;
+    }
+
+    pub(crate) fn expire(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.deadline = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+}
+
+pub(crate) fn viewport_source_rect(source: Option<(u32, u32, u32, u32)>) -> (f64, f64, f64, f64) {
+    match source {
+        Some((x, y, width, height)) => (
+            f64::from(x),
+            f64::from(y),
+            f64::from(width),
+            f64::from(height),
+        ),
+        // Per wp_viewport spec, (-1, -1, -1, -1) unsets the source crop so the
+        // full attached buffer is used (never cropping 2x Retina or failing
+        // with out_of_buffer on upward drag-resize).
+        None => (-1.0, -1.0, -1.0, -1.0),
+    }
+}
+
+fn integer_buffer_scale(scale_120: u32) -> Option<i32> {
+    let scale = if scale_120 == 0 { 120 } else { scale_120 };
+    (scale % 120 == 0 && (120..=480).contains(&scale)).then_some((scale / 120) as i32)
+}
+
+pub(crate) fn should_attach_cursor(
+    mode: HwCursorMode,
+    cursor_visible: bool,
+    has_buffer: bool,
+    fastframe_active: bool,
+) -> bool {
+    mode != HwCursorMode::Off && cursor_visible && has_buffer && !fastframe_active
+}
+
+pub(crate) fn dmabuf_source_crop(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    backing_width: u32,
+    backing_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    (x > 0 || y > 0 || width < backing_width || height < backing_height)
+        .then_some((x, y, width, height))
+}
+
 /// Tracks the compositor's desired viewport separately from QEMU's current
-/// scanout resolution so `UIInfo.Apply` / `SetUIInfo` automatically replays
+/// scanout resolution so `Console.SetUIInfo` automatically replays
 /// after UEFI -> OS GPU driver boot transitions or in-guest reboots without
 /// ever resize-looping.
 #[derive(Debug, Default)]
@@ -114,7 +226,8 @@ impl ResizeReplayTracker {
         let Some((dw, dh, scale_120)) = self.desired_viewport else {
             return (changed, None);
         };
-        if (scanout_w, scanout_h) == (dw, dh) {
+        let (phys_w, phys_h, _, _) = compute_ui_info_geometry(dw, dh, scale_120);
+        if (scanout_w, scanout_h) == (phys_w, phys_h) {
             self.replayed_for_scanout = None;
             return (changed, None);
         }
@@ -138,7 +251,8 @@ impl ResizeReplayTracker {
     /// after UEFI boot) and `Console_1` has not yet matched its desired size.
     pub(crate) fn on_primary_transition(&mut self, now: Instant) -> Option<(u32, u32, u32)> {
         let (dw, dh, scale_120) = self.desired_viewport?;
-        if self.last_scanout_size == Some((dw, dh)) {
+        let (phys_w, phys_h, _, _) = compute_ui_info_geometry(dw, dh, scale_120);
+        if self.last_scanout_size == Some((phys_w, phys_h)) {
             return None;
         }
         if self
@@ -379,7 +493,9 @@ pub(crate) struct DisplaySurface {
     pub(crate) xdg_surface: XdgSurface,
     pub(crate) xdg_toplevel: XdgToplevel,
     pub(crate) fractional_scale: Option<WpFractionalScaleV1>,
+    pub(crate) viewport: Option<WpViewport>,
     pub(crate) configured: bool,
+    pub(crate) configured_request: Option<ResizeRequest>,
     pub(crate) surface_width: u32,
     pub(crate) surface_height: u32,
     pub(crate) pending_width: u32,
@@ -387,16 +503,56 @@ pub(crate) struct DisplaySurface {
     pub(crate) scale_120: u32,
     pub(crate) last_requested_resize: Option<(u32, u32, u32)>,
     pub(crate) resize_replay: ResizeReplayTracker,
+    pub(crate) resize_debounce: ResizeDebounce,
     pub(crate) needs_commit_on_configure: bool,
     active_buffer: Option<ActiveBuffer>,
+    #[cfg(test)]
+    commit_count: usize,
 }
 
 impl DisplaySurface {
+    fn apply_viewport(&self, logical_w: u32, logical_h: u32, scale_120: u32) {
+        if let Some(viewport) = &self.viewport {
+            if logical_w > 0 && logical_h > 0 {
+                viewport.set_destination(logical_w as i32, logical_h as i32);
+            } else {
+                viewport.set_destination(-1, -1);
+            }
+            self.surface.set_buffer_scale(1);
+        } else if let Some(scale) = integer_buffer_scale(scale_120) {
+            self.surface.set_buffer_scale(scale);
+        } else {
+            self.surface.set_buffer_scale(1);
+        }
+    }
+
+    fn set_source(&self, source: Option<(u32, u32, u32, u32)>) {
+        if let Some(viewport) = &self.viewport {
+            let (x, y, width, height) = viewport_source_rect(source);
+            viewport.set_source(x, y, width, height);
+        }
+    }
+
     fn dimensions(&self) -> (u32, u32) {
-        self.active_buffer
-            .as_ref()
-            .map(ActiveBuffer::dimensions)
-            .unwrap_or((self.surface_width, self.surface_height))
+        if self.viewport.is_some() {
+            let (lw, lh) = self
+                .configured_request
+                .map(|(w, h, _)| (w, h))
+                .unwrap_or((self.pending_width, self.pending_height));
+            if lw > 0 && lh > 0 {
+                return (lw, lh);
+            }
+        }
+        if let Some((bw, bh)) = self.active_buffer.as_ref().map(ActiveBuffer::dimensions) {
+            if let Some(scale) = integer_buffer_scale(self.scale_120)
+                && scale > 1
+            {
+                let s = scale as u32;
+                return ((bw / s).max(1), (bh / s).max(1));
+            }
+            return (bw, bh);
+        }
+        (self.surface_width, self.surface_height)
     }
 
     fn commit_active_buffer(&mut self, x: i32, y: i32, width: i32, height: i32) {
@@ -419,6 +575,10 @@ impl DisplaySurface {
             self.surface.damage_buffer(x, y, width, height);
         }
         self.surface.commit();
+        #[cfg(test)]
+        {
+            self.commit_count += 1;
+        }
     }
 
     fn destroy(mut self) {
@@ -428,10 +588,23 @@ impl DisplaySurface {
         if let Some(fs) = self.fractional_scale.take() {
             fs.destroy();
         }
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
         self.xdg_toplevel.destroy();
         self.xdg_surface.destroy();
         self.surface.destroy();
     }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct WaylandOptions {
+    pub(crate) hw_cursor: HwCursorMode,
+    pub(crate) enable_resize: bool,
+    pub(crate) enable_second_screen: bool,
+    pub(crate) enable_dmabuf: bool,
+    pub(crate) dmabuf_available: Arc<AtomicBool>,
+    pub(crate) fastframe_active: Arc<AtomicBool>,
 }
 
 /// Complete client state for a single Wayland connection to Selkies Smithay.
@@ -445,6 +618,7 @@ pub(crate) struct WaylandState {
 
     // Optional Wayland globals.
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
+    pub(crate) viewporter: Option<WpViewporter>,
     pub(crate) fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     pub(crate) data_control_mgr: Option<ExtDataControlManagerV1>,
     pub(crate) relative_pointer_mgr: Option<ZwpRelativePointerManagerV1>,
@@ -458,6 +632,8 @@ pub(crate) struct WaylandState {
     #[cfg(test)]
     scanout_pools_created: usize,
     deferred_damage: [Vec<(i32, i32, i32, i32)>; 2],
+    frame_flush_acks: Vec<oneshot::Sender<()>>,
+    primary_disable_hold: DisableHold,
 
     // Initial dimensions, resize & multi-monitor toggles.
     initial_width: u32,
@@ -466,9 +642,14 @@ pub(crate) struct WaylandState {
     pub(crate) enable_resize: bool,
     pub(crate) enable_second_screen: bool,
     dmabuf_warned: bool,
+    dmabuf_enabled: bool,
+    dmabuf_available: Arc<AtomicBool>,
+    dmabuf_global: Option<u32>,
+    fastframe_active: Arc<AtomicBool>,
+    last_fastframe_active: bool,
 
     // Hardware cursor state.
-    pub(crate) enable_hw_cursor: bool,
+    pub(crate) hw_cursor: HwCursorMode,
     cursor_surface: Option<WlSurface>,
     cursor_buffer: Option<InlineShmBuffer>,
     cursor_hotspot: (i32, i32),
@@ -491,18 +672,26 @@ pub(crate) struct WaylandState {
     data_offers: HashMap<ObjectId, Vec<String>>,
     owned_sources: HashMap<u32, ExtDataControlSourceV1>,
     owned_texts: HashMap<u32, String>,
+    owned_pngs: HashMap<u32, Vec<u8>>,
 }
 
 impl WaylandState {
     pub(crate) fn new(
         initial_width: u32,
         initial_height: u32,
-        enable_hw_cursor: bool,
-        enable_resize: bool,
-        enable_second_screen: bool,
         input_tx: mpsc::Sender<InputEvent>,
         clipboard_tx: Option<mpsc::Sender<ClipboardEvent>>,
+        options: WaylandOptions,
     ) -> Self {
+        options.dmabuf_available.store(false, Ordering::Release);
+        let WaylandOptions {
+            hw_cursor,
+            enable_resize,
+            enable_second_screen,
+            enable_dmabuf,
+            dmabuf_available,
+            fastframe_active,
+        } = options;
         Self {
             compositor: None,
             shm: None,
@@ -510,6 +699,7 @@ impl WaylandState {
             seat: None,
             outputs: Vec::new(),
             dmabuf: None,
+            viewporter: None,
             fractional_scale_mgr: None,
             data_control_mgr: None,
             relative_pointer_mgr: None,
@@ -521,13 +711,20 @@ impl WaylandState {
             #[cfg(test)]
             scanout_pools_created: 0,
             deferred_damage: [Vec::new(), Vec::new()],
+            frame_flush_acks: Vec::new(),
+            primary_disable_hold: DisableHold::default(),
             initial_width,
             initial_height,
             closed: false,
             enable_resize,
             enable_second_screen,
             dmabuf_warned: false,
-            enable_hw_cursor,
+            dmabuf_enabled: enable_dmabuf,
+            dmabuf_available,
+            dmabuf_global: None,
+            fastframe_active,
+            last_fastframe_active: false,
+            hw_cursor,
             cursor_surface: None,
             cursor_buffer: None,
             cursor_hotspot: (0, 0),
@@ -546,11 +743,16 @@ impl WaylandState {
             data_offers: HashMap::new(),
             owned_sources: HashMap::new(),
             owned_texts: HashMap::new(),
+            owned_pngs: HashMap::new(),
         }
     }
 
     pub(crate) fn has_dmabuf(&self) -> bool {
-        self.dmabuf.is_some()
+        self.dmabuf_available.load(Ordering::Acquire) && self.dmabuf.is_some()
+    }
+
+    pub(crate) fn has_viewporter(&self) -> bool {
+        self.viewporter.is_some()
     }
 
     pub(crate) fn has_fractional_scale(&self) -> bool {
@@ -638,6 +840,10 @@ impl WaylandState {
             .fractional_scale_mgr
             .as_ref()
             .map(|mgr| mgr.get_fractional_scale(&surface, qh, 0u32));
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|mgr| mgr.get_viewport(&surface, qh, ()));
 
         if self.clipboard_tx.is_some()
             && let (Some(mgr), Some(seat)) = (self.data_control_mgr.as_ref(), self.seat.as_ref())
@@ -653,7 +859,9 @@ impl WaylandState {
             xdg_surface,
             xdg_toplevel,
             fractional_scale,
+            viewport,
             configured: false,
+            configured_request: None,
             surface_width: self.initial_width,
             surface_height: self.initial_height,
             pending_width: self.initial_width,
@@ -661,8 +869,11 @@ impl WaylandState {
             scale_120: 120,
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: false,
             active_buffer: None,
+            #[cfg(test)]
+            commit_count: 0,
         });
 
         // If a 2nd wl_output was already advertised on connect and multi-monitor
@@ -698,6 +909,10 @@ impl WaylandState {
             .fractional_scale_mgr
             .as_ref()
             .map(|mgr| mgr.get_fractional_scale(&surface, qh, 1u32));
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|mgr| mgr.get_viewport(&surface, qh, ()));
 
         surface.commit();
 
@@ -713,7 +928,9 @@ impl WaylandState {
             xdg_surface,
             xdg_toplevel,
             fractional_scale,
+            viewport,
             configured: false,
+            configured_request: None,
             surface_width: init_w,
             surface_height: init_h,
             pending_width: init_w,
@@ -721,8 +938,11 @@ impl WaylandState {
             scale_120: 120,
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: needs_commit,
             active_buffer: pending_buf,
+            #[cfg(test)]
+            commit_count: 0,
         });
         self.secondary_output_name = Some(output_name);
         info!(
@@ -764,6 +984,84 @@ impl WaylandState {
         self.input_outbox.flush(&self.input_tx);
     }
 
+    fn schedule_resize(
+        &mut self,
+        console_idx: u32,
+        request: ResizeRequest,
+        first_configure: bool,
+        now: Instant,
+    ) {
+        let immediate = self
+            .surface_mut(console_idx)
+            .map(|ds| ds.resize_debounce.schedule(request, first_configure, now));
+        if let Some(Some(request)) = immediate {
+            self.emit_resize_request(console_idx, request);
+        }
+    }
+
+    fn emit_resize_request(&mut self, console_idx: u32, request: ResizeRequest) {
+        let should_emit = self.surface_mut(console_idx).is_some_and(|ds| {
+            if ds.last_requested_resize == Some(request) {
+                false
+            } else {
+                ds.last_requested_resize = Some(request);
+                true
+            }
+        });
+        if should_emit {
+            let (width, height, scale_120) = request;
+            self.emit_input(InputEvent::Resize {
+                console_idx,
+                width,
+                height,
+                scale_120,
+            });
+        }
+    }
+
+    pub(crate) fn flush_due_resizes(&mut self, now: Instant) {
+        let due: Vec<(u32, ResizeRequest)> = [0u32, 1]
+            .into_iter()
+            .filter_map(|console_idx| {
+                self.surface_mut(console_idx)
+                    .and_then(|ds| ds.resize_debounce.flush(now))
+                    .map(|request| (console_idx, request))
+            })
+            .collect();
+        for (console_idx, request) in due {
+            self.emit_resize_request(console_idx, request);
+        }
+    }
+
+    pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
+        [self.primary.as_ref(), self.secondary.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|ds| ds.resize_debounce.deadline())
+            .chain(self.primary_disable_hold.deadline())
+            .min()
+    }
+
+    pub(crate) fn flush_expired_disable(&mut self, now: Instant) {
+        if self.primary_disable_hold.expire(now) {
+            self.disable_surface_now(0);
+        }
+    }
+
+    pub(crate) fn sync_fastframe_cursor(&mut self) {
+        let active = self.fastframe_active.load(Ordering::Acquire);
+        if self.last_fastframe_active != active {
+            self.last_fastframe_active = active;
+            self.apply_cursor();
+        }
+    }
+
+    pub(crate) fn notify_frames_flushed(&mut self) {
+        for ack in self.frame_flush_acks.drain(..) {
+            let _ = ack.send(());
+        }
+    }
+
     pub(crate) fn handle_guest_clipboard_event(
         &mut self,
         ev: ClipboardEvent,
@@ -783,6 +1081,7 @@ impl WaylandState {
                 {
                     return;
                 }
+                self.owned_pngs.remove(&selection);
                 self.owned_texts.insert(selection, text);
                 let source = mgr.create_data_source(qh, selection);
                 source.offer(CLIPBOARD_MIME_UTF8.to_string());
@@ -797,8 +1096,29 @@ impl WaylandState {
                     old.destroy();
                 }
             }
+            ClipboardEvent::GrabPng { selection, png } => {
+                if png.len() > MAX_CLIPBOARD_PNG_BYTES
+                    || (selection != CLIPBOARD_SELECTION_CLIPBOARD
+                        && selection != CLIPBOARD_SELECTION_PRIMARY)
+                {
+                    return;
+                }
+                self.owned_texts.remove(&selection);
+                self.owned_pngs.insert(selection, png);
+                let source = mgr.create_data_source(qh, selection);
+                source.offer(CLIPBOARD_MIME_PNG.to_string());
+                if selection == CLIPBOARD_SELECTION_CLIPBOARD {
+                    dev.set_selection(Some(&source));
+                } else {
+                    dev.set_primary_selection(Some(&source));
+                }
+                if let Some(old) = self.owned_sources.insert(selection, source) {
+                    old.destroy();
+                }
+            }
             ClipboardEvent::Release { selection } => {
                 self.owned_texts.remove(&selection);
+                self.owned_pngs.remove(&selection);
                 if let Some(old) = self.owned_sources.remove(&selection) {
                     old.destroy();
                 }
@@ -827,7 +1147,7 @@ impl WaylandState {
         };
 
         let mimes = self.data_offers.remove(&offer.id()).unwrap_or_default();
-        let Some(mime) = pick_utf8_mime(&mimes) else {
+        let Some(mime) = pick_clipboard_mime(&mimes) else {
             offer.destroy();
             return;
         };
@@ -836,33 +1156,51 @@ impl WaylandState {
             offer.destroy();
             return;
         };
+        let (mime, is_png) = match mime {
+            ClipboardOfferMime::Text(mime) => (mime, false),
+            ClipboardOfferMime::Png(mime) => (mime, true),
+        };
         offer.receive(mime.to_string(), write_fd.as_fd());
         drop(write_fd);
         offer.destroy();
 
         let tx = clip_tx.clone();
-        let suppress_echo = self.owned_texts.get(&selection).cloned();
+        let suppress_text = if is_png {
+            None
+        } else {
+            self.owned_texts.get(&selection).cloned()
+        };
+        let suppress_png = if is_png {
+            self.owned_pngs.get(&selection).cloned()
+        } else {
+            None
+        };
         tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let read_fut = async {
-                while buf.len() < MAX_CLIPBOARD_BYTES {
-                    match read_stream.read(&mut tmp).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let take = n.min(MAX_CLIPBOARD_BYTES - buf.len());
-                            buf.extend_from_slice(&tmp[..take]);
-                        }
-                        Err(_) => break,
-                    }
-                }
+            let cap = if is_png {
+                MAX_CLIPBOARD_PNG_BYTES
+            } else {
+                MAX_CLIPBOARD_BYTES
             };
-            let _ = tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, read_fut).await;
-            let text = String::from_utf8_lossy(&buf).into_owned();
-            if suppress_echo.as_deref() == Some(text.as_str()) {
+            let Some(buf) = read_clipboard_payload(&mut read_stream, cap).await else {
                 return;
+            };
+            if is_png {
+                if suppress_png.as_ref() == Some(&buf) {
+                    return;
+                }
+                let _ = tx
+                    .send(ClipboardEvent::GrabPng {
+                        selection,
+                        png: buf,
+                    })
+                    .await;
+            } else {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if suppress_text.as_deref() == Some(text.as_str()) {
+                    return;
+                }
+                let _ = tx.send(ClipboardEvent::Grab { selection, text }).await;
             }
-            let _ = tx.send(ClipboardEvent::Grab { selection, text }).await;
         });
     }
 
@@ -871,7 +1209,12 @@ impl WaylandState {
         else {
             return;
         };
-        if !self.enable_hw_cursor || !self.cursor_visible || self.cursor_buffer.is_none() {
+        if !should_attach_cursor(
+            self.hw_cursor,
+            self.cursor_visible,
+            self.cursor_buffer.is_some(),
+            self.fastframe_active.load(Ordering::Acquire),
+        ) {
             pointer.set_cursor(serial, None, 0, 0);
             return;
         }
@@ -926,6 +1269,9 @@ impl WaylandState {
                 pixman_format,
                 damage,
             } => {
+                if console_idx == 0 {
+                    self.primary_disable_hold.cancel();
+                }
                 // Pending updates were never committed; full damage preserves them
                 // when their shared backing slot is no longer the one being attached.
                 let damage = if self
@@ -974,6 +1320,9 @@ impl WaylandState {
                 pixman_format,
                 data,
             } => {
+                if console_idx == 0 {
+                    self.primary_disable_hold.cancel();
+                }
                 self.clear_deferred_damage(console_idx);
                 self.handle_scanout_inline(
                     console_idx,
@@ -1010,20 +1359,31 @@ impl WaylandState {
                 fds,
                 offsets,
                 strides,
+                x,
+                y,
                 width,
                 height,
+                backing_width,
+                backing_height,
                 fourcc,
                 modifier,
                 y0_top,
             } => {
+                if console_idx == 0 {
+                    self.primary_disable_hold.cancel();
+                }
                 self.clear_deferred_damage(console_idx);
                 self.handle_scanout_dmabuf(
                     console_idx,
                     fds,
                     offsets,
                     strides,
+                    x,
+                    y,
                     width,
                     height,
+                    backing_width,
+                    backing_height,
                     fourcc,
                     modifier,
                     y0_top,
@@ -1036,8 +1396,12 @@ impl WaylandState {
                 y,
                 width,
                 height,
+                ack,
             } => {
-                self.handle_update_active(console_idx, x, y, width, height, "dmabuf", defer_commit)
+                self.handle_update_active(console_idx, x, y, width, height, "dmabuf", defer_commit);
+                if let Some(ack) = ack {
+                    self.frame_flush_acks.push(ack);
+                }
             }
             DisplayEvent::CursorDefine {
                 width,
@@ -1048,28 +1412,34 @@ impl WaylandState {
             } => self.handle_cursor_define(width, height, hot_x, hot_y, &data, qh),
             DisplayEvent::CursorPos { on, .. } => {
                 self.cursor_visible = on;
-                if self.enable_hw_cursor {
-                    self.apply_cursor();
-                }
+                self.apply_cursor();
             }
             DisplayEvent::Disable { console_idx } => {
-                self.clear_deferred_damage(console_idx);
-                if console_idx == 1 && self.secondary.is_none() {
-                    if let Some(old) = self.pending_secondary_buffer.take() {
-                        old.destroy();
-                    }
-                } else if let Some(ds) = self.surface_mut(console_idx) {
-                    if let Some(old) = ds.active_buffer.take() {
-                        old.destroy();
-                    }
-                    if ds.configured {
-                        ds.surface.attach(None, 0, 0);
-                        ds.surface.commit();
-                    }
+                if console_idx == 0 {
+                    self.primary_disable_hold.schedule(Instant::now());
+                } else {
+                    self.disable_surface_now(console_idx);
                 }
-                self.destroy_scanout_pool(console_idx);
             }
         }
+    }
+
+    fn disable_surface_now(&mut self, console_idx: u32) {
+        self.clear_deferred_damage(console_idx);
+        if console_idx == 1 && self.secondary.is_none() {
+            if let Some(old) = self.pending_secondary_buffer.take() {
+                old.destroy();
+            }
+        } else if let Some(ds) = self.surface_mut(console_idx) {
+            if let Some(old) = ds.active_buffer.take() {
+                old.destroy();
+            }
+            if ds.configured {
+                ds.surface.attach(None, 0, 0);
+                ds.surface.commit();
+            }
+        }
+        self.destroy_scanout_pool(console_idx);
     }
 
     fn clear_deferred_damage(&mut self, console_idx: u32) {
@@ -1101,6 +1471,7 @@ impl WaylandState {
         width: u32,
         height: u32,
         damage: Option<(i32, i32, i32, i32)>,
+        source: Option<(u32, u32, u32, u32)>,
     ) {
         let now = Instant::now();
         let allow_resize = self.enable_resize || console_idx > 0;
@@ -1120,6 +1491,8 @@ impl WaylandState {
             }
             ds.surface_width = width;
             ds.surface_height = height;
+            ds.set_source(source);
+            ds.apply_viewport(ds.pending_width, ds.pending_height, ds.scale_120);
             ds.commit_active_buffer(damage.0, damage.1, damage.2, damage.3);
             let (changed, maybe_replay) =
                 ds.resize_replay
@@ -1141,7 +1514,7 @@ impl WaylandState {
 
         // If `Console_0` transitioned scanout resolution (e.g. UEFI 640x480 ->
         // Windows `viogpudo` desktop) while `display2` was already opened,
-        // replay `Console_1`'s desired `SetUIInfo`/`UIInfo.Apply` so Monitor 2
+        // replay `Console_1`'s desired `Console.SetUIInfo` so Monitor 2
         // auto-activates post-boot with zero manual close/reopen.
         if primary_transitioned
             && let Some(sec) = self.secondary.as_mut()
@@ -1185,6 +1558,9 @@ impl WaylandState {
         damage: Option<(i32, i32, i32, i32)>,
         qh: &QueueHandle<Self>,
     ) {
+        if console_idx == 0 {
+            self.primary_disable_hold.cancel();
+        }
         let Some(wl_fmt) = pixman_to_native_wl_shm_format(pixman_format) else {
             warn!(
                 target: "wayland",
@@ -1248,6 +1624,7 @@ impl WaylandState {
                 width,
                 height,
                 damage,
+                None,
             );
             debug!(
                 target: "wayland",
@@ -1286,6 +1663,7 @@ impl WaylandState {
             width,
             height,
             damage,
+            None,
         );
         if let Some(old) = self.scanout_pools[slot].replace(cached) {
             old.destroy();
@@ -1344,6 +1722,9 @@ impl WaylandState {
         data: &[u8],
         qh: &QueueHandle<Self>,
     ) {
+        if console_idx == 0 {
+            self.primary_disable_hold.cancel();
+        }
         let Some(dst_stride) = width.checked_mul(4) else {
             return;
         };
@@ -1435,6 +1816,7 @@ impl WaylandState {
             width,
             height,
             None,
+            None,
         );
         info!(target: "wayland", console_idx, width, height, "wayland inline scanout attached");
     }
@@ -1496,13 +1878,20 @@ impl WaylandState {
         fds: Vec<OwnedFd>,
         offsets: Vec<u32>,
         strides: Vec<u32>,
+        x: u32,
+        y: u32,
         width: u32,
         height: u32,
+        backing_width: u32,
+        backing_height: u32,
         fourcc: u32,
         modifier: u64,
         y0_top: bool,
         qh: &QueueHandle<Self>,
     ) {
+        if console_idx == 0 {
+            self.primary_disable_hold.cancel();
+        }
         let Some(ref dmabuf) = self.dmabuf else {
             if !self.dmabuf_warned {
                 self.dmabuf_warned = true;
@@ -1524,10 +1913,19 @@ impl WaylandState {
             }
             return;
         }
-        let (Ok(width_i32), Ok(height_i32)) = (i32::try_from(width), i32::try_from(height)) else {
+        let (Ok(backing_width_i32), Ok(backing_height_i32)) =
+            (i32::try_from(backing_width), i32::try_from(backing_height))
+        else {
             return;
         };
-        if fds.is_empty() {
+        if fds.is_empty()
+            || width == 0
+            || height == 0
+            || x.checked_add(width)
+                .is_none_or(|right| right > backing_width)
+            || y.checked_add(height)
+                .is_none_or(|bottom| bottom > backing_height)
+        {
             return;
         }
 
@@ -1544,7 +1942,8 @@ impl WaylandState {
         } else {
             zwp_linux_buffer_params_v1::Flags::YInvert
         };
-        let buffer = params.create_immed(width_i32, height_i32, fourcc, flags, qh, ());
+        let buffer =
+            params.create_immed(backing_width_i32, backing_height_i32, fourcc, flags, qh, ());
         params.destroy();
 
         self.install_buffer(
@@ -1558,6 +1957,7 @@ impl WaylandState {
             width,
             height,
             None,
+            dmabuf_source_crop(x, y, width, height, backing_width, backing_height),
         );
 
         info!(
@@ -1580,7 +1980,9 @@ impl WaylandState {
         data: &[u8],
         qh: &QueueHandle<Self>,
     ) {
-        if !self.enable_hw_cursor {
+        if self.hw_cursor == HwCursorMode::Off {
+            self.cursor_visible = false;
+            self.apply_cursor();
             return;
         }
         if width <= 0 || height <= 0 {
@@ -1600,6 +2002,14 @@ impl WaylandState {
             return;
         };
         if data.len() < total || i32::try_from(total).is_err() {
+            return;
+        }
+        if !data.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
+            if let Some(old) = self.cursor_buffer.take() {
+                old.destroy();
+            }
+            self.cursor_visible = false;
+            self.apply_cursor();
             return;
         }
         // Animated cursors (spinners, I-beams) redefine the same-sized image
@@ -1692,6 +2102,7 @@ impl Drop for WaylandState {
         }
         self.data_offers.clear();
         self.owned_texts.clear();
+        self.owned_pngs.clear();
     }
 }
 
@@ -1729,6 +2140,48 @@ pub(crate) fn pick_utf8_mime(mimes: &[String]) -> Option<&str> {
         }
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardOfferMime<'a> {
+    Text(&'a str),
+    Png(&'a str),
+}
+
+fn pick_clipboard_mime(mimes: &[String]) -> Option<ClipboardOfferMime<'_>> {
+    if let Some(mime) = pick_utf8_mime(mimes) {
+        return Some(ClipboardOfferMime::Text(mime));
+    }
+    mimes
+        .iter()
+        .find(|mime| mime.eq_ignore_ascii_case(CLIPBOARD_MIME_PNG))
+        .map(|mime| ClipboardOfferMime::Png(mime.as_str()))
+}
+
+async fn read_clipboard_payload<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    cap: usize,
+) -> Option<Vec<u8>> {
+    let read_fut = async {
+        let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+        let mut tmp = [0u8; 4096];
+        loop {
+            match reader.read(&mut tmp).await {
+                Ok(0) => return Some(buf),
+                Ok(n) => {
+                    if n > cap.saturating_sub(buf.len()) {
+                        return None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(_) => return None,
+            }
+        }
+    };
+    tokio::time::timeout(CLIPBOARD_IO_TIMEOUT, read_fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Maps QEMU pixman formats that match Wayland `wl_shm` byte-for-byte with
@@ -1905,9 +2358,17 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     state.outputs.push((name, output));
                     state.maybe_init_secondary(qh);
                 }
-                "zwp_linux_dmabuf_v1" => {
+                "zwp_linux_dmabuf_v1" if state.dmabuf_enabled => {
                     state.dmabuf =
                         Some(registry.bind::<ZwpLinuxDmabufV1, _, _>(name, version.min(4), qh, ()));
+                    state.dmabuf_global = Some(name);
+                    state
+                        .dmabuf_available
+                        .store(version >= 2, Ordering::Release);
+                }
+                "wp_viewporter" => {
+                    state.viewporter =
+                        Some(registry.bind::<WpViewporter, _, _>(name, version.min(1), qh, ()));
                 }
                 "wp_fractional_scale_manager_v1" => {
                     state.fractional_scale_mgr =
@@ -1941,6 +2402,11 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if state.dmabuf_global == Some(name) {
+                    state.dmabuf = None;
+                    state.dmabuf_global = None;
+                    state.dmabuf_available.store(false, Ordering::Release);
+                }
                 if let Some(pos) = state.outputs.iter().position(|(n, _)| *n == name) {
                     let (_, removed_output) = state.outputs.remove(pos);
                     if removed_output.version() >= 3 {
@@ -2022,12 +2488,21 @@ impl Dispatch<ExtDataControlSourceV1, u32> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            ext_data_control_source_v1::Event::Send { fd, .. } => {
-                let bytes = state
-                    .owned_texts
-                    .get(selection)
-                    .map(|s| s.as_bytes().to_vec())
-                    .unwrap_or_default();
+            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
+                let bytes = if mime_type.eq_ignore_ascii_case(CLIPBOARD_MIME_PNG) {
+                    state
+                        .owned_pngs
+                        .get(selection)
+                        .filter(|png| png.len() <= MAX_CLIPBOARD_PNG_BYTES)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    state
+                        .owned_texts
+                        .get(selection)
+                        .map(|s| s.as_bytes().to_vec())
+                        .unwrap_or_default()
+                };
                 tokio::spawn(async move {
                     let mut file = tokio::fs::File::from_std(std::fs::File::from(fd));
                     let _ =
@@ -2077,42 +2552,22 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surface.ack_configure(serial);
             let allow_resize = state.enable_resize || console_idx > 0;
-            let mut resize_to_emit = None;
+            let now = Instant::now();
+            let mut scheduled = None;
 
             if let Some(ds) = state.surface_mut(console_idx) {
                 let was_configured = ds.configured;
+                let request = (ds.pending_width, ds.pending_height, ds.scale_120);
+                let geometry_changed = ds.configured_request != Some(request);
                 ds.configured = true;
+                ds.configured_request = Some(request);
+                ds.apply_viewport(request.0, request.1, request.2);
 
-                let resized =
-                    ds.pending_width != ds.surface_width || ds.pending_height != ds.surface_height;
-                if resized {
-                    ds.surface_width = ds.pending_width;
-                    ds.surface_height = ds.pending_height;
-                }
-
-                // Always remember the compositor's latest configured viewport
-                // separately from QEMU's scanout dimensions so post-boot scanout
-                // transitions can replay `UIInfo.Apply` cleanly.
-                let now = Instant::now();
                 if allow_resize {
-                    ds.resize_replay.record_desired(
-                        ds.pending_width,
-                        ds.pending_height,
-                        ds.scale_120,
-                        now,
-                    );
-                }
-
-                // Secondary consoles (`Console_1`) MUST always send initial
-                // `SetUIInfo` on first configure so QEMU `virtio-gpu` enables
-                // `pmodes[1]` and hotplugs Display 2 inside the guest.
-                let should_notify =
-                    allow_resize && (resized || (console_idx > 0 && !was_configured));
-                if should_notify {
-                    let req = (ds.pending_width, ds.pending_height, ds.scale_120);
-                    if ds.last_requested_resize != Some(req) {
-                        ds.last_requested_resize = Some(req);
-                        resize_to_emit = Some(req);
+                    ds.resize_replay
+                        .record_desired(request.0, request.1, request.2, now);
+                    if !was_configured || geometry_changed {
+                        scheduled = Some((request, !was_configured));
                     }
                 }
 
@@ -2121,16 +2576,14 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
                 {
                     ds.needs_commit_on_configure = false;
                     ds.commit_active_buffer(0, 0, w as i32, h as i32);
+                } else if was_configured && geometry_changed && ds.active_buffer.is_some() {
+                    // Live-scale the existing guest buffer while the trailing resize timer runs.
+                    ds.surface.commit();
                 }
             }
 
-            if let Some((width, height, scale_120)) = resize_to_emit {
-                state.emit_input(InputEvent::Resize {
-                    console_idx,
-                    width,
-                    height,
-                    scale_120,
-                });
+            if let Some((request, first_configure)) = scheduled {
+                state.schedule_resize(console_idx, request, first_configure, now);
             }
         }
     }
@@ -2182,29 +2635,30 @@ impl Dispatch<WpFractionalScaleV1, u32> for WaylandState {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
             && scale > 0
         {
+            let scale = scale.clamp(120, 480);
             let allow_resize = state.enable_resize || console_idx > 0;
-            let mut resize_to_emit = None;
+            let now = Instant::now();
+            let mut scheduled = None;
             if let Some(ds) = state.surface_mut(console_idx)
                 && scale != ds.scale_120
             {
                 ds.scale_120 = scale;
-                if ds.configured && allow_resize {
-                    let req = (ds.pending_width, ds.pending_height, ds.scale_120);
-                    ds.resize_replay
-                        .record_desired(req.0, req.1, req.2, Instant::now());
-                    if ds.last_requested_resize != Some(req) {
-                        ds.last_requested_resize = Some(req);
-                        resize_to_emit = Some(req);
+                let request = (ds.pending_width, ds.pending_height, ds.scale_120);
+                if ds.configured {
+                    ds.configured_request = Some(request);
+                    ds.apply_viewport(request.0, request.1, request.2);
+                    if ds.active_buffer.is_some() {
+                        ds.surface.commit();
+                    }
+                    if allow_resize {
+                        ds.resize_replay
+                            .record_desired(request.0, request.1, request.2, now);
+                        scheduled = Some(request);
                     }
                 }
             }
-            if let Some((width, height, scale_120)) = resize_to_emit {
-                state.emit_input(InputEvent::Resize {
-                    console_idx,
-                    width,
-                    height,
-                    scale_120,
-                });
+            if let Some(request) = scheduled {
+                state.schedule_resize(console_idx, request, false, now);
             }
         }
     }
@@ -2269,12 +2723,185 @@ delegate_noop!(WaylandState: ignore WlSurface);
 delegate_noop!(WaylandState: ignore WlShmPool);
 delegate_noop!(WaylandState: ignore WlOutput);
 delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
+delegate_noop!(WaylandState: ignore WpViewporter);
+delegate_noop!(WaylandState: ignore WpViewport);
 delegate_noop!(WaylandState: ignore ExtDataControlManagerV1);
 delegate_noop!(WaylandState: ignore ZwpRelativePointerManagerV1);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_debounce_is_immediate_first_and_trailing_afterward() {
+        let t0 = Instant::now();
+        let mut debounce = ResizeDebounce::default();
+        let first = (1920, 1080, 120);
+        assert_eq!(debounce.schedule(first, true, t0), Some(first));
+        assert_eq!(debounce.deadline(), None);
+
+        let drag = (1600, 900, 120);
+        assert_eq!(debounce.schedule(drag, false, t0), None);
+        assert_eq!(debounce.deadline(), Some(t0 + RESIZE_DEBOUNCE));
+        assert_eq!(debounce.flush(t0 + Duration::from_millis(174)), None);
+
+        let latest = (1280, 720, 240);
+        let later = t0 + Duration::from_millis(100);
+        assert_eq!(debounce.schedule(latest, false, later), None);
+        assert_eq!(debounce.flush(t0 + RESIZE_DEBOUNCE), None);
+        assert_eq!(debounce.flush(later + RESIZE_DEBOUNCE), Some(latest));
+        assert_eq!(debounce.flush(later + RESIZE_DEBOUNCE), None);
+    }
+
+    #[test]
+    fn primary_disable_hold_expires_or_cancels_on_scanout() {
+        let t0 = Instant::now();
+        let mut hold = DisableHold::default();
+        hold.schedule(t0);
+        assert_eq!(hold.deadline(), Some(t0 + DISABLE_HOLD));
+        assert!(!hold.expire(t0 + Duration::from_millis(299)));
+        hold.cancel();
+        assert!(!hold.expire(t0 + DISABLE_HOLD));
+
+        hold.schedule(t0);
+        assert!(hold.expire(t0 + DISABLE_HOLD));
+        assert!(!hold.expire(t0 + DISABLE_HOLD));
+    }
+
+    #[test]
+    fn viewport_scale_and_dmabuf_crop_helpers_cover_retina_and_subrects() {
+        assert_eq!(integer_buffer_scale(0), Some(1));
+        assert_eq!(integer_buffer_scale(120), Some(1));
+        assert_eq!(integer_buffer_scale(240), Some(2));
+        assert_eq!(integer_buffer_scale(360), Some(3));
+        assert_eq!(integer_buffer_scale(480), Some(4));
+        assert_eq!(integer_buffer_scale(180), None);
+        assert_eq!(integer_buffer_scale(600), None);
+        assert_eq!(dmabuf_source_crop(0, 0, 1920, 1080, 1920, 1080), None);
+        assert_eq!(
+            dmabuf_source_crop(16, 32, 1024, 768, 1920, 1080),
+            Some((16, 32, 1024, 768))
+        );
+        assert_eq!(
+            dmabuf_source_crop(0, 0, 1024, 768, 1920, 1080),
+            Some((0, 0, 1024, 768))
+        );
+    }
+
+    #[test]
+    fn cursor_attachment_requires_sprite_and_yields_to_fastframe() {
+        for mode in [HwCursorMode::Auto, HwCursorMode::On] {
+            assert!(!should_attach_cursor(mode, false, false, false));
+            assert!(!should_attach_cursor(mode, true, false, false));
+            assert!(should_attach_cursor(mode, true, true, false));
+            assert!(!should_attach_cursor(mode, true, true, true));
+        }
+        assert!(!should_attach_cursor(HwCursorMode::Off, true, true, false));
+    }
+
+    #[test]
+    fn auto_cursor_waits_for_nontransparent_define_and_fastframe_hides_it() {
+        let (a, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let queue = conn.new_event_queue::<WaylandState>();
+        let qh = queue.handle();
+        let weak = conn.backend().downgrade();
+        let (tx, _rx) = mpsc::channel(8);
+        let fastframe_active = Arc::new(AtomicBool::new(false));
+        let mut state = WaylandState::new(
+            64,
+            32,
+            tx,
+            None,
+            WaylandOptions {
+                hw_cursor: HwCursorMode::Auto,
+                fastframe_active: Arc::clone(&fastframe_active),
+                ..WaylandOptions::default()
+            },
+        );
+        state.shm = Some(WlShm::inert(weak.clone()));
+        state.compositor = Some(WlCompositor::inert(weak));
+
+        state.handle_display_event_inner(
+            DisplayEvent::CursorPos {
+                x: 0,
+                y: 0,
+                on: true,
+            },
+            &qh,
+            false,
+        );
+        assert!(state.cursor_visible);
+        assert!(state.cursor_buffer.is_none());
+        state.handle_cursor_define(2, 2, 0, 0, &[0; 16], &qh);
+        assert!(state.cursor_buffer.is_none());
+        assert!(!state.cursor_visible);
+
+        let mut sprite = [0u8; 16];
+        sprite[3] = 0xff;
+        state.handle_cursor_define(2, 2, 0, 0, &sprite, &qh);
+        assert!(state.cursor_buffer.is_some());
+        assert!(state.cursor_visible);
+        assert!(should_attach_cursor(
+            state.hw_cursor,
+            state.cursor_visible,
+            state.cursor_buffer.is_some(),
+            fastframe_active.load(Ordering::Acquire),
+        ));
+
+        fastframe_active.store(true, Ordering::Release);
+        state.sync_fastframe_cursor();
+        assert!(state.last_fastframe_active);
+        assert!(!should_attach_cursor(
+            state.hw_cursor,
+            state.cursor_visible,
+            state.cursor_buffer.is_some(),
+            fastframe_active.load(Ordering::Acquire),
+        ));
+    }
+
+    #[test]
+    fn hidpi_resize_replay_compares_physical_scanout_pixels() {
+        let t0 = Instant::now();
+        let mut tracker = ResizeReplayTracker::default();
+        tracker.record_desired(1920, 1080, 240, t0);
+        assert_eq!(
+            tracker.on_scanout(1920, 1080, t0 + Duration::from_secs(2), true),
+            (true, Some((1920, 1080, 240)))
+        );
+        assert_eq!(
+            tracker.on_scanout(3840, 2160, t0 + Duration::from_secs(4), true),
+            (true, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_pipe_reader_rejects_overflow_without_truncating() {
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(b"12345").await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(
+            read_clipboard_payload(&mut reader, 5).await,
+            Some(b"12345".to_vec())
+        );
+
+        let (mut writer, mut reader) = tokio::io::duplex(64);
+        writer.write_all(b"123456").await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(read_clipboard_payload(&mut reader, 5).await, None);
+    }
+
+    #[tokio::test]
+    async fn frame_flush_ack_fires_only_when_explicitly_notified() {
+        let (input_tx, _input_rx) = mpsc::channel(4);
+        let mut state = WaylandState::new(64, 64, input_tx, None, WaylandOptions::default());
+        let (ack, mut rx) = oneshot::channel();
+        state.frame_flush_acks.push(ack);
+        assert!(rx.try_recv().is_err());
+        state.notify_frames_flushed();
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(state.frame_flush_acks.is_empty());
+    }
 
     #[test]
     fn maps_native_pixman_formats_zero_copy() {
@@ -2305,6 +2932,14 @@ mod tests {
             Some("UTF8_STRING")
         );
         assert_eq!(pick_utf8_mime(&["image/png".into()]), None);
+        assert_eq!(
+            pick_clipboard_mime(&["image/png".into()]),
+            Some(ClipboardOfferMime::Png("image/png"))
+        );
+        assert_eq!(
+            pick_clipboard_mime(&["image/png".into(), "text/plain".into()]),
+            Some(ClipboardOfferMime::Text("text/plain"))
+        );
     }
 
     #[test]
@@ -2480,7 +3115,16 @@ mod tests {
         let qh = queue.handle();
         let weak = conn.backend().downgrade();
         let (tx, _rx) = mpsc::channel(8);
-        let mut st = WaylandState::new(64, 32, true, false, false, tx, None);
+        let mut st = WaylandState::new(
+            64,
+            32,
+            tx,
+            None,
+            WaylandOptions {
+                hw_cursor: HwCursorMode::On,
+                ..WaylandOptions::default()
+            },
+        );
         st.shm = Some(WlShm::inert(weak.clone()));
         st.compositor = Some(WlCompositor::inert(weak.clone()));
         st.primary = Some(DisplaySurface {
@@ -2488,7 +3132,9 @@ mod tests {
             xdg_surface: XdgSurface::inert(weak.clone()),
             xdg_toplevel: XdgToplevel::inert(weak.clone()),
             fractional_scale: None,
+            viewport: None,
             configured: true,
+            configured_request: None,
             surface_width: 64,
             surface_height: 32,
             pending_width: 64,
@@ -2496,8 +3142,11 @@ mod tests {
             scale_120: 120,
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: false,
             active_buffer: None,
+            #[cfg(test)]
+            commit_count: 0,
         });
 
         let stride = 64 * 4;
@@ -2511,6 +3160,18 @@ mod tests {
             &qh,
         );
         let first = inline_fd_and_ptr(&st);
+
+        let commits_before = st.primary.as_ref().unwrap().commit_count;
+        st.handle_update_inline(0, 0, 0, 1, 1, 4, PIXMAN_X8R8G8B8, &[1; 4], true);
+        st.handle_update_inline(0, 1, 0, 1, 1, 4, PIXMAN_X8R8G8B8, &[2; 4], true);
+        assert_eq!(st.primary.as_ref().unwrap().commit_count, commits_before);
+        assert_eq!(st.deferred_damage[0].len(), 2);
+        st.flush_deferred_commits();
+        assert_eq!(
+            st.primary.as_ref().unwrap().commit_count,
+            commits_before + 1
+        );
+        assert!(st.deferred_damage[0].is_empty());
 
         // Same resolution + format: pixels rewritten in place, same memfd/mmap.
         st.handle_scanout_inline(
@@ -2557,7 +3218,11 @@ mod tests {
         st.handle_cursor_define(16, 16, 3, 4, &vec![0xFF; 16 * 16 * 4], &qh);
         let cur = cursor_fd_and_ptr(&st);
         for frame in 0..10u8 {
-            st.handle_cursor_define(16, 16, 1, 1, &vec![frame; 16 * 16 * 4], &qh);
+            let mut pixels = vec![frame; 16 * 16 * 4];
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel[3] = 0xff;
+            }
+            st.handle_cursor_define(16, 16, 1, 1, &pixels, &qh);
             assert_eq!(cursor_fd_and_ptr(&st), cur);
         }
         assert_eq!(st.cursor_hotspot, (1, 1));
@@ -2576,14 +3241,25 @@ mod tests {
         let qh = queue.handle();
         let weak = conn.backend().downgrade();
         let (tx, _rx) = mpsc::channel(8);
-        let mut st = WaylandState::new(64, 32, false, false, false, tx, None);
+        let mut st = WaylandState::new(
+            64,
+            32,
+            tx,
+            None,
+            WaylandOptions {
+                hw_cursor: HwCursorMode::Off,
+                ..WaylandOptions::default()
+            },
+        );
         st.shm = Some(WlShm::inert(weak.clone()));
         st.primary = Some(DisplaySurface {
             surface: WlSurface::inert(weak.clone()),
             xdg_surface: XdgSurface::inert(weak.clone()),
             xdg_toplevel: XdgToplevel::inert(weak.clone()),
             fractional_scale: None,
+            viewport: None,
             configured: true,
+            configured_request: None,
             surface_width: 64,
             surface_height: 32,
             pending_width: 64,
@@ -2591,8 +3267,11 @@ mod tests {
             scale_120: 120,
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: false,
             active_buffer: None,
+            #[cfg(test)]
+            commit_count: 0,
         });
 
         const HEADER: u32 = 4096;
@@ -2629,6 +3308,17 @@ mod tests {
         }
         let cached = st.scanout_pools[0].as_ref().unwrap();
         assert_eq!(cached.pool_size, (HEADER + 2 * FRAME) as i32);
+
+        let commits_before = st.primary.as_ref().unwrap().commit_count;
+        st.handle_update_active(0, 0, 0, 8, 8, "scanout_map", true);
+        st.handle_update_active(0, 8, 0, 8, 8, "scanout_map", true);
+        assert_eq!(st.primary.as_ref().unwrap().commit_count, commits_before);
+        assert_eq!(st.deferred_damage[0].len(), 2);
+        st.flush_deferred_commits();
+        assert_eq!(
+            st.primary.as_ref().unwrap().commit_count,
+            commits_before + 1
+        );
 
         st.handle_scanout_map(
             0,
@@ -2668,6 +3358,81 @@ mod tests {
         assert_eq!(cached.buffers.len(), 1);
 
         st.handle_display_event_inner(DisplayEvent::Disable { console_idx: 0 }, &qh, false);
+        assert!(st.primary_disable_hold.deadline().is_some());
+        assert!(st.scanout_pools[0].is_some());
+
+        st.handle_scanout_map(
+            0,
+            mapping.fd.try_clone().unwrap(),
+            backing_id,
+            HEADER,
+            64,
+            32,
+            256,
+            PIXMAN_X8R8G8B8,
+            None,
+            &qh,
+        );
+        assert!(st.primary_disable_hold.deadline().is_none());
+        assert!(st.scanout_pools[0].is_some());
+
+        st.handle_display_event_inner(DisplayEvent::Disable { console_idx: 0 }, &qh, false);
+        st.flush_expired_disable(Instant::now() + DISABLE_HOLD);
         assert!(st.scanout_pools[0].is_none());
+    }
+
+    #[test]
+    fn viewport_source_unset_and_retina_logical_dimensions() {
+        assert_eq!(viewport_source_rect(None), (-1.0, -1.0, -1.0, -1.0));
+        assert_eq!(
+            viewport_source_rect(Some((16, 8, 1280, 720))),
+            (16.0, 8.0, 1280.0, 720.0)
+        );
+
+        let (_server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let queue = conn.new_event_queue::<WaylandState>();
+        let qh = queue.handle();
+        let weak = conn.backend().downgrade();
+        let (input_tx, _input_rx) = mpsc::channel(16);
+
+        let mut st = WaylandState::new(1280, 720, input_tx, None, WaylandOptions::default());
+        st.shm = Some(WlShm::inert(weak.clone()));
+        st.primary = Some(DisplaySurface {
+            surface: WlSurface::inert(weak.clone()),
+            viewport: Some(WpViewport::inert(weak.clone())),
+            xdg_surface: XdgSurface::inert(weak.clone()),
+            xdg_toplevel: XdgToplevel::inert(weak.clone()),
+            fractional_scale: None,
+            configured: true,
+            configured_request: Some((1280, 720, 240)),
+            surface_width: 2560,
+            surface_height: 1440,
+            pending_width: 1280,
+            pending_height: 720,
+            scale_120: 240,
+            last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
+            needs_commit_on_configure: false,
+            active_buffer: None,
+            commit_count: 0,
+        });
+
+        // With wp_viewport active, logical pointer space is 1280x720 even when
+        // physical scanout is 2560x1440 (2x Retina).
+        assert_eq!(st.active_surface_dimensions_for(0), (1280, 720));
+
+        // During an upward drag-resize preview to 1600x900 before the guest
+        // sends a new scanout, pointer space tracks the live destination.
+        st.primary.as_mut().unwrap().configured_request = Some((1600, 900, 240));
+        assert_eq!(st.active_surface_dimensions_for(0), (1600, 900));
+
+        // Without wp_viewport, 2x integer buffer scale divides physical buffer
+        // dimensions by 2 into logical pointer space.
+        st.primary.as_mut().unwrap().viewport = None;
+        let data = vec![0u8; 128 * 64 * 4];
+        st.handle_scanout_inline(0, 128, 64, 128 * 4, PIXMAN_X8R8G8B8, &data, &qh);
+        assert_eq!(st.active_surface_dimensions_for(0), (64, 32));
     }
 }

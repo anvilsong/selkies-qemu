@@ -4,7 +4,7 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Pixman format codes emitted by QEMU `org.qemu.Display1.Listener` (`Scanout`
 /// and `ScanoutMap`). On little-endian hosts, `PIXMAN_X8R8G8B8` and
@@ -22,8 +22,12 @@ pub const CLIPBOARD_SELECTION_CLIPBOARD: u32 = 0;
 pub const CLIPBOARD_SELECTION_PRIMARY: u32 = 1;
 pub const CLIPBOARD_SELECTION_SECONDARY: u32 = 2;
 
-/// Only MIME type supported by QEMU `ui/dbus-clipboard.c`.
+/// UTF-8 text MIME type used by QEMU `org.qemu.Display1.Clipboard`.
 pub const CLIPBOARD_MIME_UTF8: &str = "text/plain;charset=utf-8";
+/// PNG image MIME type used by QEMU `org.qemu.Display1.Clipboard`.
+pub const CLIPBOARD_MIME_PNG: &str = "image/png";
+/// Maximum PNG payload accepted in either clipboard direction.
+pub const MAX_CLIPBOARD_PNG_BYTES: usize = 16 * 1024 * 1024;
 
 /// Callback returning the number of active Selkies viewers (e.g. established
 /// TCP connections on `SELKIES_PORT`), used to gate the QMP refresh pump.
@@ -45,12 +49,14 @@ impl TouchKind {
     }
 }
 
-/// UTF-8 clipboard event exchanged between Wayland (`ext_data_control_manager_v1`
+/// Clipboard event exchanged between Wayland (`ext_data_control_manager_v1`
 /// / `zwlr_data_control_manager_v1`) and QEMU (`org.qemu.Display1.Clipboard`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardEvent {
     /// Peer claims clipboard ownership with UTF-8 text payload.
     Grab { selection: u32, text: String },
+    /// Peer claims clipboard ownership with a bounded PNG payload.
+    GrabPng { selection: u32, png: Vec<u8> },
     /// Peer releases clipboard ownership.
     Release { selection: u32 },
 }
@@ -118,8 +124,12 @@ pub enum DisplayEvent {
         fds: Vec<OwnedFd>,
         offsets: Vec<u32>,
         strides: Vec<u32>,
+        x: u32,
+        y: u32,
         width: u32,
         height: u32,
+        backing_width: u32,
+        backing_height: u32,
         fourcc: u32,
         modifier: u64,
         y0_top: bool,
@@ -131,6 +141,8 @@ pub enum DisplayEvent {
         y: i32,
         width: i32,
         height: i32,
+        /// Completed only after the Wayland connection has flushed this update.
+        ack: Option<oneshot::Sender<()>>,
     },
     /// Hardware cursor sprite (`org.qemu.Display1.Listener.CursorDefine`).
     /// `data` is 32-bit ARGB pixels (`width * height * 4` bytes).
@@ -186,8 +198,8 @@ pub enum InputEvent {
         surface_w: u32,
         surface_h: u32,
     },
-    /// Wayland surface resize (`xdg_toplevel::configure`) forwarded to QEMU `UIInfo.Apply`
-    /// and `Console.SetUIInfo` on `console_idx`.
+    /// Wayland surface resize (`xdg_toplevel::configure`) forwarded to QEMU
+    /// `Console.SetUIInfo` on `console_idx`.
     /// `scale_120` is fractional scale in 1/120th units (`120` = 1.0x).
     Resize {
         console_idx: u32,

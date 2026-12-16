@@ -8,13 +8,15 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use selkies_qemu::automation::{AutomationServerConfig, FrameSnapshotHub};
 use selkies_qemu::config::{Backend, Config, DbusDisplayServer, QemuAudioMode};
 use selkies_qemu::dbus::audio::{
     FrameAligner, MIC_RING_CAPACITY, MicRingBuffer, PCM_QUEUE_CAPACITY, PcmDropOldestQueue,
-    run_audio_telemetry, run_pacat_sink, run_parec_mic_source, run_socket_audio_feeder,
+    PulseAudioTuning, run_audio_telemetry, run_pacat_sink_with_tuning,
+    run_parec_mic_source_with_tuning, run_socket_audio_feeder,
 };
 use selkies_qemu::dbus::display::{
     DbusClipboardChannels, FastFrameActivity, FastFrameLink, run_dbus_display_loop,
@@ -390,6 +392,7 @@ async fn run_dbus_backend(
 
     let (display_tx, display_rx) = mpsc::channel::<DisplayEvent>(64);
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
+    let dmabuf_available = Arc::new(AtomicBool::new(false));
     let automation_hub = cfg
         .automation_enabled()
         .then(|| Arc::new(FrameSnapshotHub::new()));
@@ -398,6 +401,7 @@ async fn run_dbus_backend(
 
     // Optional audio pipeline (shared drop-oldest PCM queue fed by D-Bus Audio
     // and/or AUDIO_SOCKET, drained by pacat into PulseAudio sq_audio).
+    let audio_tuning = cfg.pulse_audio_tuning();
     let need_audio = cfg.qemu_audio_mode != QemuAudioMode::Socket || !cfg.audio_socket.is_empty();
     let audio_queue = if need_audio {
         Some(PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY))
@@ -432,7 +436,7 @@ async fn run_dbus_backend(
         let pacat_q = Arc::clone(q);
         let pacat_sd = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
-            run_pacat_sink(pacat_q, pacat_sd).await;
+            run_pacat_sink_with_tuning(pacat_q, audio_tuning, pacat_sd).await;
         }));
 
         if !cfg.audio_socket.is_empty()
@@ -455,7 +459,7 @@ async fn run_dbus_backend(
         let mic_r = Arc::clone(&ring);
         let mic_sd = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
-            run_parec_mic_source(mic_r, mic_sd).await;
+            run_parec_mic_source_with_tuning(mic_r, audio_tuning, mic_sd).await;
         }));
         Some(ring)
     } else {
@@ -520,6 +524,10 @@ async fn run_dbus_backend(
     };
 
     let fastframe_link = fastframe.map(|ff| ff.spawn(&cfg, shutdown_rx.clone(), &mut handles));
+    let fastframe_active = fastframe_link
+        .as_ref()
+        .map(|link| link.activity.active_flag())
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
     let mut cfg_dbus = cfg.clone();
     if usb_gamepad {
@@ -531,6 +539,7 @@ async fn run_dbus_backend(
     let sd_dbus = shutdown_rx.clone();
     let audio_q_dbus = audio_queue.clone();
     let automation_dbus = automation_hub.clone();
+    let dmabuf_dbus = Arc::clone(&dmabuf_available);
     let dbus_task = tokio::spawn(async move {
         run_dbus_display_loop(
             cfg_dbus,
@@ -544,6 +553,7 @@ async fn run_dbus_backend(
             usb_input,
             fastframe_link,
             automation_dbus,
+            dmabuf_dbus,
             sd_dbus,
         )
         .await;
@@ -552,7 +562,16 @@ async fn run_dbus_backend(
     let cfg_wl = cfg.clone();
     let sd_wl = shutdown_rx.clone();
     let wl_task = tokio::spawn(async move {
-        run_wayland_client(&cfg_wl, display_rx, input_tx, wl_clip, sd_wl).await
+        run_wayland_client(
+            &cfg_wl,
+            display_rx,
+            input_tx,
+            wl_clip,
+            dmabuf_available,
+            fastframe_active,
+            sd_wl,
+        )
+        .await
     });
 
     let cfg_selkies = cfg.clone();
@@ -651,6 +670,7 @@ impl FastFrameSetup {
         handles: &mut Vec<tokio::task::JoinHandle<()>>,
     ) -> FastFrameLink {
         let ff_cfg = cfg.fastframe_config();
+        let audio_tuning = cfg.pulse_audio_tuning();
         if ff_cfg.listen_addr.is_some() {
             // Guest `AudioOutPcm48k` -> dedicated `pacat` stream into `sq_audio`
             // (PulseAudio mixes it with QEMU's own stream).
@@ -658,6 +678,7 @@ impl FastFrameSetup {
             self.channels.audio_out_tx = Some(out_tx);
             handles.push(tokio::spawn(run_fastframe_audio_out(
                 out_rx,
+                audio_tuning,
                 shutdown.clone(),
             )));
             if cfg.enable_microphone {
@@ -668,7 +689,7 @@ impl FastFrameSetup {
                 let parec_ring = Arc::clone(&ring);
                 let parec_sd = shutdown.clone();
                 handles.push(tokio::spawn(async move {
-                    run_parec_mic_source(parec_ring, parec_sd).await;
+                    run_parec_mic_source_with_tuning(parec_ring, audio_tuning, parec_sd).await;
                 }));
                 handles.push(tokio::spawn(run_audio_telemetry(
                     None,
@@ -779,6 +800,7 @@ async fn supervise_ivshmem_poller(
 /// `pacat` stream (no process until the guest actually sends audio).
 async fn run_fastframe_audio_out(
     mut rx: mpsc::Receiver<Vec<u8>>,
+    tuning: PulseAudioTuning,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut sink: Option<(
@@ -799,7 +821,11 @@ async fn run_fastframe_audio_out(
         let (queue, _, _) = sink.get_or_insert_with(|| {
             debug!("FastFrame audio out: starting pacat stream");
             let q = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
-            let task = tokio::spawn(run_pacat_sink(Arc::clone(&q), shutdown.clone()));
+            let task = tokio::spawn(run_pacat_sink_with_tuning(
+                Arc::clone(&q),
+                tuning,
+                shutdown.clone(),
+            ));
             let telemetry = tokio::spawn(run_audio_telemetry(
                 Some(Arc::clone(&q)),
                 None,

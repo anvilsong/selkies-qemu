@@ -250,7 +250,7 @@ impl DBusConn {
     }
 
     /// Sends a D-Bus `METHOD_CALL` with a pre-encoded body and `NO_REPLY_EXPECTED`
-    /// flag set (used for high-rate keyboard/pointer input and `UIInfo.Apply`).
+    /// flag set (used for high-rate keyboard/pointer input and display resize).
     pub async fn call_no_reply_raw(
         &mut self,
         path: &str,
@@ -1007,28 +1007,6 @@ pub fn encode_get_all_interfaces_reply(ifaces: &[&str]) -> Vec<u8> {
     let mut out = vec![0u8; 8 + entry.len()];
     out[0..4].copy_from_slice(&(entry.len() as u32).to_le_bytes());
     out[8..].copy_from_slice(&entry);
-    out
-}
-
-/// Encodes a D-Bus `a{sv}` body for `org.qemu.Display1.UIInfo.Apply` carrying
-/// `width` (`u32`) and `height` (`u32`).
-pub fn encode_ui_info_dict(width: u32, height: u32) -> Vec<u8> {
-    let mut entries = Vec::new();
-    for (k, v) in [("width", width), ("height", height)] {
-        let pad = align(entries.len(), 8) - entries.len();
-        entries.resize(entries.len() + pad, 0);
-        let entry_start = entries.len();
-        enc_basic(&mut entries, &DBusVal::Str(k), 0);
-        entries.push(1);
-        entries.push(b'u');
-        entries.push(0);
-        let vpad = align(entries.len() - entry_start, 4) - (entries.len() - entry_start);
-        entries.resize(entries.len() + vpad, 0);
-        entries.extend_from_slice(&v.to_le_bytes());
-    }
-    let mut out = vec![0u8; 8 + entries.len()];
-    out[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-    out[8..].copy_from_slice(&entries);
     out
 }
 

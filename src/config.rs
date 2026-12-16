@@ -82,6 +82,43 @@ impl fmt::Display for Backend {
     }
 }
 
+/// QEMU hardware-cursor policy (`QEMU_HW_CURSOR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HwCursorMode {
+    /// Capture guest cursors once QEMU supplies a non-empty sprite.
+    #[default]
+    Auto,
+    /// Always enable the guest hardware-cursor plane.
+    On,
+    /// Keep the Wayland cursor hidden and lock browser CSS cursors off.
+    Off,
+}
+
+impl HwCursorMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "1" | "true" | "yes" | "on" => Ok(Self::On),
+            "0" | "false" | "no" | "off" => Ok(Self::Off),
+            other => Err(format!("QEMU_HW_CURSOR {other:?} must be auto, on, or off")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl fmt::Display for HwCursorMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// FreeRDP 3.x graphics pipeline mode (`RDP_GFX_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RdpGfxMode {
@@ -422,8 +459,10 @@ pub struct Config {
     /// (`QEMU_REFRESH_BREATHING_GAP_MS`, `4..=250`, default `60`).
     pub refresh_breathing_gap_ms: u64,
     pub qemu_audio_mode: QemuAudioMode,
+    pub qemu_audio_latency_msec: u32,
+    pub qemu_audio_process_time_msec: u32,
     pub dbus_display_server: DbusDisplayServer,
-    pub enable_hw_cursor: bool,
+    pub hw_cursor: HwCursorMode,
     pub qemu_dbus_resize: bool,
     pub qemu_dbus_clipboard: bool,
 
@@ -531,8 +570,13 @@ impl fmt::Debug for Config {
             .field("refresh_pump_mode", &self.refresh_pump_mode)
             .field("refresh_breathing_gap_ms", &self.refresh_breathing_gap_ms)
             .field("qemu_audio_mode", &self.qemu_audio_mode)
+            .field("qemu_audio_latency_msec", &self.qemu_audio_latency_msec)
+            .field(
+                "qemu_audio_process_time_msec",
+                &self.qemu_audio_process_time_msec,
+            )
             .field("dbus_display_server", &self.dbus_display_server)
-            .field("enable_hw_cursor", &self.enable_hw_cursor)
+            .field("hw_cursor", &self.hw_cursor)
             .field("qemu_dbus_resize", &self.qemu_dbus_resize)
             .field("qemu_dbus_clipboard", &self.qemu_dbus_clipboard)
             .field("rdp_host", &self.rdp_host)
@@ -620,6 +664,18 @@ impl Config {
     /// Returns the display geometry formatted as `"<width>x<height>"`.
     pub fn size(&self) -> String {
         format!("{}x{}", self.display_width, self.display_height)
+    }
+
+    /// True when QEMU cursor sprites may be attached to the Wayland cursor plane.
+    pub fn enable_hw_cursor(&self) -> bool {
+        self.hw_cursor != HwCursorMode::Off
+    }
+
+    pub fn pulse_audio_tuning(&self) -> crate::dbus::audio::PulseAudioTuning {
+        crate::dbus::audio::PulseAudioTuning {
+            latency_msec: self.qemu_audio_latency_msec,
+            process_time_msec: self.qemu_audio_process_time_msec,
+        }
     }
 
     /// Reports whether Basic authentication is configured for Selkies.
@@ -824,8 +880,22 @@ impl Config {
             refresh_pump_mode,
             refresh_breathing_gap_ms,
             qemu_audio_mode,
+            qemu_audio_latency_msec: parse_clamped_u64_env(
+                "QEMU_AUDIO_LATENCY_MSEC",
+                &get("QEMU_AUDIO_LATENCY_MSEC"),
+                u64::from(crate::dbus::audio::PULSE_LATENCY_MSEC),
+                4,
+                200,
+            )? as u32,
+            qemu_audio_process_time_msec: parse_clamped_u64_env(
+                "QEMU_AUDIO_PROCESS_TIME_MSEC",
+                &get("QEMU_AUDIO_PROCESS_TIME_MSEC"),
+                u64::from(crate::dbus::audio::PULSE_PROCESS_TIME_MSEC),
+                2,
+                50,
+            )? as u32,
             dbus_display_server,
-            enable_hw_cursor: parse_bool_env("QEMU_HW_CURSOR", &get("QEMU_HW_CURSOR"), false)?,
+            hw_cursor: HwCursorMode::parse(&get("QEMU_HW_CURSOR"))?,
             qemu_dbus_resize: parse_bool_env("QEMU_DBUS_RESIZE", &get("QEMU_DBUS_RESIZE"), false)?,
             qemu_dbus_clipboard: parse_bool_env(
                 "QEMU_DBUS_CLIPBOARD",
@@ -1379,7 +1449,8 @@ mod tests {
         assert!(cfg.dbus_shared_map);
         assert!(cfg.dbus_dmabuf);
         assert!(!cfg.heal_xhci_tablet);
-        assert!(!cfg.enable_hw_cursor);
+        assert_eq!(cfg.hw_cursor, HwCursorMode::Auto);
+        assert!(cfg.enable_hw_cursor());
         assert_eq!(cfg.dbus_display_server, DbusDisplayServer::Wayland);
         assert_eq!(cfg.qemu_audio_mode, QemuAudioMode::Auto);
         assert!(cfg.uses_wayland());
@@ -1397,6 +1468,66 @@ mod tests {
         )
         .expect("valid legacy encoder config");
         assert_eq!(legacy.selkies_encoder, "h264enc");
+    }
+
+    #[test]
+    fn parses_hw_cursor_modes_and_audio_latency_clamps() {
+        let load =
+            |pairs: &[(&str, &str)]| Config::load_with_reader(map_env(pairs), |_| Ok(Vec::new()));
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+        let defaults = load(&[qmp]).unwrap();
+        assert_eq!(defaults.hw_cursor, HwCursorMode::Auto);
+        assert_eq!(defaults.qemu_audio_latency_msec, 12);
+        assert_eq!(defaults.qemu_audio_process_time_msec, 4);
+        assert_eq!(defaults.pulse_audio_tuning().latency_msec, 12);
+        assert_eq!(defaults.pulse_audio_tuning().process_time_msec, 4);
+
+        for raw in ["auto", "", " AUTO "] {
+            assert_eq!(
+                load(&[qmp, ("QEMU_HW_CURSOR", raw)]).unwrap().hw_cursor,
+                HwCursorMode::Auto
+            );
+        }
+        for raw in ["1", "true", "yes", "on"] {
+            assert_eq!(
+                load(&[qmp, ("QEMU_HW_CURSOR", raw)]).unwrap().hw_cursor,
+                HwCursorMode::On
+            );
+        }
+        for raw in ["0", "false", "no", "off"] {
+            assert_eq!(
+                load(&[qmp, ("QEMU_HW_CURSOR", raw)]).unwrap().hw_cursor,
+                HwCursorMode::Off
+            );
+        }
+        assert!(load(&[qmp, ("QEMU_HW_CURSOR", "sometimes")]).is_err());
+
+        let clamped = load(&[
+            qmp,
+            ("QEMU_AUDIO_LATENCY_MSEC", "1"),
+            ("QEMU_AUDIO_PROCESS_TIME_MSEC", "999"),
+        ])
+        .unwrap();
+        assert_eq!(clamped.qemu_audio_latency_msec, 4);
+        assert_eq!(clamped.qemu_audio_process_time_msec, 50);
+        let opposite = load(&[
+            qmp,
+            ("QEMU_AUDIO_LATENCY_MSEC", "999"),
+            ("QEMU_AUDIO_PROCESS_TIME_MSEC", "1"),
+        ])
+        .unwrap();
+        assert_eq!(opposite.qemu_audio_latency_msec, 200);
+        assert_eq!(opposite.qemu_audio_process_time_msec, 2);
+        let custom = load(&[
+            qmp,
+            ("QEMU_AUDIO_LATENCY_MSEC", "18"),
+            ("QEMU_AUDIO_PROCESS_TIME_MSEC", "3"),
+        ])
+        .unwrap();
+        assert_eq!(custom.qemu_audio_latency_msec, 18);
+        assert_eq!(custom.qemu_audio_process_time_msec, 3);
+        assert!(load(&[qmp, ("QEMU_AUDIO_LATENCY_MSEC", "fast")]).is_err());
+        assert!(load(&[qmp, ("QEMU_AUDIO_PROCESS_TIME_MSEC", "-1")]).is_err());
     }
 
     #[test]

@@ -389,14 +389,11 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
         ));
     }
 
-    // Lock binary/image clipboard off on BOTH backends:
-    // - BACKEND=dbus: QEMU `ui/dbus-clipboard.c` strictly supports `QEMU_CLIPBOARD_TYPE_TEXT` only.
-    // - BACKEND=rdp: Debian `freerdp3-x11` (3.15.0) is built with `WITH_LODEPNG=OFF` /
-    //   `WITH_CAIRO=OFF` and skips X11 `image/png` as `[NOT SUPPORTED]` over CLIPRDR.
-    // Bidirectional UTF-8 text clipboard remains fully enabled where supported.
+    // PNG is enabled only for the native D-Bus clipboard transport. FreeRDP's
+    // bundled X11 build has no PNG encoder, so its binary clipboard stays locked.
     set.push((
         "SELKIES_ENABLE_BINARY_CLIPBOARD".into(),
-        "false|locked".into(),
+        opt_in_bool_env(cfg.backend == Backend::DBus && cfg.qemu_dbus_clipboard),
     ));
 
     // Lock `Add Screen +` (`second_screen`) off unless native QEMU dual-console
@@ -489,16 +486,14 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
                 "false|locked".into(),
             ));
         }
-        if !has_non_empty_env(base, "CAPTURE_CURSOR") {
-            // When QEMU_HW_CURSOR=1 (e.g. Windows virtio-gpu), QEMU omits the
-            // pointer from the scanout and provides CursorDefine/MouseSet via
-            // wl_pointer::set_cursor, so Selkies must capture the Wayland cursor.
-            // When QEMU_HW_CURSOR=0 (e.g. macOS vmware_vga), QEMU bakes the
-            // cursor into the scanout, so suppress cursor capture to avoid doubles.
-            let capture = if cfg.enable_hw_cursor { "1" } else { "0" };
-            set.push(("CAPTURE_CURSOR".into(), capture.into()));
+        if !cfg.enable_hw_cursor() {
+            set.push(("CAPTURE_CURSOR".into(), "0".into()));
+        } else if !has_non_empty_env(base, "CAPTURE_CURSOR") {
+            // Auto/on captures CursorDefine sprites through the Wayland cursor
+            // plane, enabling zero-delay browser CSS cursor updates.
+            set.push(("CAPTURE_CURSOR".into(), "1".into()));
         }
-        if !cfg.enable_hw_cursor {
+        if !cfg.enable_hw_cursor() {
             // Cursor is baked into the guest scanout; CSS browser cursors are inert.
             set.push(("SELKIES_USE_BROWSER_CURSORS".into(), "false|locked".into()));
         }
@@ -1200,7 +1195,8 @@ mod tests {
             env.get("SELKIES_MANUAL_HEIGHT").map(String::as_str),
             Some("1080")
         );
-        assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("0"));
+        assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
+        assert!(!env.contains_key("SELKIES_USE_BROWSER_CURSORS"));
         assert_eq!(
             env.get("SELKIES_MAC_CMD_AS_CTRL").map(String::as_str),
             Some("false|locked")
@@ -1362,6 +1358,11 @@ mod tests {
                 .map(String::as_str),
             Some("true")
         );
+        assert_eq!(
+            env.get("SELKIES_ENABLE_BINARY_CLIPBOARD")
+                .map(String::as_str),
+            Some("true")
+        );
     }
 
     #[test]
@@ -1415,6 +1416,26 @@ mod tests {
         assert_eq!(hw_env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
         // Windows (QEMU_HEAL_XHCI_TABLET=0) must NOT lock SELKIES_MAC_CMD_AS_CTRL.
         assert!(!hw_env.contains_key("SELKIES_MAC_CMD_AS_CTRL"));
+    }
+
+    #[test]
+    fn explicit_cursor_off_locks_css_and_overrides_inherited_capture() {
+        let cfg = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("QEMU_HW_CURSOR", "off"),
+        ]);
+        let env = env_map(&selkies_env(
+            &cfg,
+            &[
+                ("CAPTURE_CURSOR".into(), "1".into()),
+                ("SELKIES_USE_BROWSER_CURSORS".into(), "true".into()),
+            ],
+        ));
+        assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("SELKIES_USE_BROWSER_CURSORS").map(String::as_str),
+            Some("false|locked")
+        );
     }
 
     #[test]
@@ -1585,12 +1606,8 @@ mod tests {
                 .map(String::as_str),
             Some("false|locked")
         );
-        assert_eq!(
-            mac_env
-                .get("SELKIES_USE_BROWSER_CURSORS")
-                .map(String::as_str),
-            Some("false|locked")
-        );
+        assert!(!mac_env.contains_key("SELKIES_USE_BROWSER_CURSORS"));
+        assert_eq!(mac_env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
         for key in [
             "SELKIES_ENABLE_PLAYER2",
             "SELKIES_ENABLE_PLAYER3",
@@ -1599,8 +1616,7 @@ mod tests {
             assert_eq!(mac_env.get(key).map(String::as_str), Some("false|locked"));
         }
 
-        // D-Bus with QEMU_HW_CURSOR=1 + ENABLE_SECOND_SCREEN=1 unlocks both cleanly,
-        // while keeping binary clipboard locked off (QEMU dbus-clipboard is text-only).
+        // Hardware cursor + second screen unlock independently of the opt-in clipboard.
         let dual_cfg = load_cfg(&[
             ("QMP_SOCKET", "/run/shm/qmp.sock"),
             ("QEMU_HW_CURSOR", "1"),

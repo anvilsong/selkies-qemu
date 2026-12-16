@@ -9,7 +9,7 @@
 //!   discards stale serials, client wins equal-serial ties)
 //! - `Release(selection: u)`
 //! - `Request(selection: u, mimes: as) -> (reply_mime: s, data: ay)` for
-//!   UTF-8 text (`text/plain;charset=utf-8`).
+//!   UTF-8 text (`text/plain;charset=utf-8`) and capped PNG (`image/png`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,7 +23,9 @@ use crate::dbus::wire::{
     encode_get_all_interfaces_reply, parse_dbus_byte_array, parse_dbus_string,
     parse_dbus_string_array,
 };
-use crate::types::{CLIPBOARD_MIME_UTF8, ClipboardEvent};
+use crate::types::{
+    CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_UTF8, ClipboardEvent, MAX_CLIPBOARD_PNG_BYTES,
+};
 
 pub const DBUS_CLIPBOARD_OBJ: &str = "/org/qemu/Display1/Clipboard";
 pub const DBUS_CLIPBOARD_IFACE: &str = "org.qemu.Display1.Clipboard";
@@ -47,6 +49,7 @@ pub struct DBusClipboard {
     serial: u32,
     owners: HashMap<u32, ClipboardOwner>,
     local_text: HashMap<u32, String>,
+    local_pngs: HashMap<u32, Vec<u8>>,
     /// Maps outgoing `Request` D-Bus call serial -> selection ID.
     pending_requests: HashMap<u32, u32>,
 }
@@ -59,6 +62,7 @@ impl DBusClipboard {
             serial: 0,
             owners: HashMap::new(),
             local_text: HashMap::new(),
+            local_pngs: HashMap::new(),
             pending_requests: HashMap::new(),
         }
     }
@@ -107,11 +111,39 @@ impl DBusClipboard {
                 let serial = self.serial;
                 self.owners.insert(selection, ClipboardOwner::Client);
                 self.local_text.insert(selection, text);
+                self.local_pngs.remove(&selection);
 
                 let mut body = Vec::new();
                 enc_basic(&mut body, &DBusVal::Uint32(selection), 0);
                 enc_basic(&mut body, &DBusVal::Uint32(serial), 0);
                 enc_string_array(&mut body, &[CLIPBOARD_MIME_UTF8], 0);
+
+                let mut w = self.writer.lock().await;
+                w.call_no_reply_raw(
+                    DBUS_CLIPBOARD_OBJ,
+                    DBUS_CLIPBOARD_IFACE,
+                    "Grab",
+                    "uuas",
+                    &body,
+                )
+                .await
+            }
+            ClipboardEvent::GrabPng { selection, png } => {
+                if png.len() > MAX_CLIPBOARD_PNG_BYTES {
+                    return Err(format!(
+                        "PNG clipboard payload exceeds {MAX_CLIPBOARD_PNG_BYTES} bytes"
+                    ));
+                }
+                self.serial = self.serial.saturating_add(1);
+                let serial = self.serial;
+                self.owners.insert(selection, ClipboardOwner::Client);
+                self.local_text.remove(&selection);
+                self.local_pngs.insert(selection, png);
+
+                let mut body = Vec::new();
+                enc_basic(&mut body, &DBusVal::Uint32(selection), 0);
+                enc_basic(&mut body, &DBusVal::Uint32(serial), 0);
+                enc_string_array(&mut body, &[CLIPBOARD_MIME_PNG], 0);
 
                 let mut w = self.writer.lock().await;
                 w.call_no_reply_raw(
@@ -129,6 +161,7 @@ impl DBusClipboard {
                 }
                 self.owners.insert(selection, ClipboardOwner::None);
                 self.local_text.remove(&selection);
+                self.local_pngs.remove(&selection);
                 let mut w = self.writer.lock().await;
                 w.call_no_reply(
                     DBUS_CLIPBOARD_OBJ,
@@ -148,15 +181,31 @@ impl DBusClipboard {
             DBUS_TYPE_METHOD_RETURN => {
                 if let Some(selection) = self.pending_requests.remove(&msg.reply_serial)
                     && let Some((mime, data)) = parse_request_reply(&msg.body)
-                    && is_utf8_text_mime(&mime)
                 {
-                    // Windows spice-vdagent / qemu-vdagent may include a trailing NUL byte.
-                    let trimmed = data.strip_suffix(b"\0").unwrap_or(data);
-                    if let Ok(text) = String::from_utf8(trimmed.to_vec()) {
-                        let _ = self
-                            .to_wayland
-                            .send(ClipboardEvent::Grab { selection, text })
-                            .await;
+                    if is_utf8_text_mime(&mime) {
+                        // Windows spice-vdagent / qemu-vdagent may include a trailing NUL byte.
+                        let trimmed = data.strip_suffix(b"\0").unwrap_or(data);
+                        if let Ok(text) = String::from_utf8(trimmed.to_vec()) {
+                            let _ = self
+                                .to_wayland
+                                .send(ClipboardEvent::Grab { selection, text })
+                                .await;
+                        }
+                    } else if mime.eq_ignore_ascii_case(CLIPBOARD_MIME_PNG) {
+                        if data.len() > MAX_CLIPBOARD_PNG_BYTES {
+                            warn!(
+                                bytes = data.len(),
+                                "discarding oversized QEMU PNG clipboard reply"
+                            );
+                        } else {
+                            let _ = self
+                                .to_wayland
+                                .send(ClipboardEvent::GrabPng {
+                                    selection,
+                                    png: data.to_vec(),
+                                })
+                                .await;
+                        }
                     }
                 }
             }
@@ -206,12 +255,24 @@ impl DBusClipboard {
                         // after an in-guest reboot (`ui/dbus-clipboard.c:104-126`).
                         // Snapshot any client-owned selections before resetting so text copied
                         // during UEFI boot auto-syncs to the guest the moment vdagent connects.
-                        let reannounce: Vec<(u32, String)> = self
+                        let reannounce: Vec<ClipboardEvent> = self
                             .owners
                             .iter()
                             .filter(|&(_, &owner)| owner == ClipboardOwner::Client)
-                            .filter_map(|(&sel, _)| {
-                                self.local_text.get(&sel).map(|txt| (sel, txt.clone()))
+                            .filter_map(|(&selection, _)| {
+                                if let Some(text) = self.local_text.get(&selection) {
+                                    Some(ClipboardEvent::Grab {
+                                        selection,
+                                        text: text.clone(),
+                                    })
+                                } else {
+                                    self.local_pngs.get(&selection).map(|png| {
+                                        ClipboardEvent::GrabPng {
+                                            selection,
+                                            png: png.clone(),
+                                        }
+                                    })
+                                }
                             })
                             .collect();
                         self.serial = 0;
@@ -221,14 +282,14 @@ impl DBusClipboard {
                             let mut w = self.writer.lock().await;
                             w.reply_method_return(msg.serial, "", &[]).await?;
                         }
-                        for (selection, text) in reannounce {
-                            self.handle_wayland_event(ClipboardEvent::Grab { selection, text })
-                                .await?;
+                        for ev in reannounce {
+                            self.handle_wayland_event(ev).await?;
                         }
                     }
                     "Unregister" => {
                         self.owners.clear();
                         self.local_text.clear();
+                        self.local_pngs.clear();
                         self.pending_requests.clear();
                         if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                             let mut w = self.writer.lock().await;
@@ -252,7 +313,13 @@ impl DBusClipboard {
                                 self.serial = serial;
                                 self.owners.insert(selection, ClipboardOwner::Guest);
                                 self.local_text.remove(&selection);
-                                if let Some(mime) = pick_utf8_text_mime(&mimes) {
+                                self.local_pngs.remove(&selection);
+                                if let Some(mime) = pick_utf8_text_mime(&mimes).or_else(|| {
+                                    mimes
+                                        .iter()
+                                        .find(|mime| mime.eq_ignore_ascii_case(CLIPBOARD_MIME_PNG))
+                                        .map(String::as_str)
+                                }) {
                                     request_sel_mime = Some((selection, mime.to_string()));
                                 }
                             } else {
@@ -314,13 +381,20 @@ impl DBusClipboard {
                             {
                                 return None;
                             }
-                            let mime = pick_utf8_text_mime(&mimes)?.to_string();
-                            let text = self.local_text.get(&selection)?.clone();
-                            Some((mime, text))
+                            if let Some(text) = self.local_text.get(&selection) {
+                                let mime = pick_utf8_text_mime(&mimes)?.to_string();
+                                return Some((mime, text.clone().into_bytes()));
+                            }
+                            let png = self.local_pngs.get(&selection)?;
+                            let mime = mimes
+                                .iter()
+                                .find(|mime| mime.eq_ignore_ascii_case(CLIPBOARD_MIME_PNG))?
+                                .clone();
+                            Some((mime, png.clone()))
                         });
                         let mut w = self.writer.lock().await;
-                        if let Some((mime, text)) = reply {
-                            let body = encode_request_reply(&mime, text.as_bytes());
+                        if let Some((mime, data)) = reply {
+                            let body = encode_request_reply(&mime, &data);
                             w.reply_method_return(msg.serial, "say", &body).await?;
                         } else {
                             w.reply_error(
@@ -615,6 +689,158 @@ mod tests {
         assert_eq!(sel, CLIPBOARD_SELECTION_CLIPBOARD);
         assert_eq!(ser, 1);
         assert_eq!(mimes, vec![CLIPBOARD_MIME_UTF8]);
+    }
+
+    #[tokio::test]
+    async fn png_clipboard_roundtrips_bidirectionally_and_enforces_cap() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let (to_wl_tx, mut to_wl_rx) = mpsc::channel(8);
+        let mut clip = DBusClipboard::new(Arc::new(Mutex::new(writer)), to_wl_tx);
+        let png = b"\x89PNG\r\n\x1a\nvalid-test-payload".to_vec();
+
+        clip.handle_wayland_event(ClipboardEvent::GrabPng {
+            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+            png: png.clone(),
+        })
+        .await
+        .unwrap();
+        let grab = qemu.read_message().await.unwrap();
+        let (_, serial, mimes) = parse_grab_body(&grab.body).unwrap();
+        assert_eq!(serial, 1);
+        assert_eq!(mimes, vec![CLIPBOARD_MIME_PNG]);
+
+        let mut request_body = Vec::new();
+        enc_basic(
+            &mut request_body,
+            &DBusVal::Uint32(CLIPBOARD_SELECTION_CLIPBOARD),
+            0,
+        );
+        enc_string_array(&mut request_body, &[CLIPBOARD_MIME_PNG], 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: 0,
+            serial: 100,
+            reply_serial: 0,
+            unix_fds: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Request".to_string(),
+            error_name: String::new(),
+            signature: "uas".to_string(),
+            body: request_body,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let reply = qemu.read_message().await.unwrap();
+        let (mime, data) = parse_request_reply(&reply.body).unwrap();
+        assert_eq!(mime, CLIPBOARD_MIME_PNG);
+        assert_eq!(data, png);
+
+        let mut guest_grab = Vec::new();
+        enc_basic(
+            &mut guest_grab,
+            &DBusVal::Uint32(CLIPBOARD_SELECTION_CLIPBOARD),
+            0,
+        );
+        enc_basic(&mut guest_grab, &DBusVal::Uint32(2), 0);
+        enc_string_array(&mut guest_grab, &[CLIPBOARD_MIME_PNG], 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 101,
+            reply_serial: 0,
+            unix_fds: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Grab".to_string(),
+            error_name: String::new(),
+            signature: "uuas".to_string(),
+            body: guest_grab,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let request = qemu.read_message().await.unwrap();
+        assert_eq!(request.member, "Request");
+        let guest_png = b"guest-png-payload".to_vec();
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_RETURN,
+            flags: 0,
+            serial: 102,
+            reply_serial: request.serial,
+            unix_fds: 0,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: String::new(),
+            signature: "say".to_string(),
+            body: encode_request_reply(CLIPBOARD_MIME_PNG, &guest_png),
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            to_wl_rx.recv().await.unwrap(),
+            ClipboardEvent::GrabPng {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                png: guest_png,
+            }
+        );
+
+        let mut oversized_grab = Vec::new();
+        enc_basic(
+            &mut oversized_grab,
+            &DBusVal::Uint32(CLIPBOARD_SELECTION_CLIPBOARD),
+            0,
+        );
+        enc_basic(&mut oversized_grab, &DBusVal::Uint32(3), 0);
+        enc_string_array(&mut oversized_grab, &[CLIPBOARD_MIME_PNG], 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 103,
+            reply_serial: 0,
+            unix_fds: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Grab".to_string(),
+            error_name: String::new(),
+            signature: "uuas".to_string(),
+            body: oversized_grab,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let oversized_request = qemu.read_message().await.unwrap();
+        let oversized = vec![0x5a; MAX_CLIPBOARD_PNG_BYTES + 1];
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_RETURN,
+            flags: 0,
+            serial: 104,
+            reply_serial: oversized_request.serial,
+            unix_fds: 0,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: String::new(),
+            signature: "say".to_string(),
+            body: encode_request_reply(CLIPBOARD_MIME_PNG, &oversized),
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(to_wl_rx.try_recv().is_err());
+        assert!(
+            clip.handle_wayland_event(ClipboardEvent::GrabPng {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                png: oversized,
+            })
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]
