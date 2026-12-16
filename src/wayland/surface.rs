@@ -2,7 +2,7 @@
 //! fractional scale negotiation, hardware cursor rendering, and optional
 //! `ext_data_control_manager_v1` UTF-8 text and PNG clipboard bridge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -19,8 +19,9 @@ use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
-use wayland_client::protocol::wl_output::WlOutput;
+use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::WlPointer;
+use wayland_client::protocol::wl_region::WlRegion;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_shm::{self, WlShm};
@@ -175,6 +176,31 @@ pub(crate) fn should_attach_cursor(
     }
 }
 
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+pub(crate) fn dmabuf_format_supported(
+    formats: &HashSet<u32>,
+    modifiers: &HashSet<(u32, u64)>,
+    fourcc: u32,
+    modifier: u64,
+) -> bool {
+    if formats.is_empty() && modifiers.is_empty() {
+        return true;
+    }
+    if !modifiers.is_empty() {
+        if modifiers.contains(&(fourcc, modifier)) {
+            return true;
+        }
+        return modifier == DRM_FORMAT_MOD_INVALID
+            && modifiers.iter().any(|&(f, m)| {
+                f == fourcc && (m == DRM_FORMAT_MOD_INVALID || m == DRM_FORMAT_MOD_LINEAR)
+            });
+    }
+    formats.contains(&fourcc)
+        && (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID)
+}
+
 pub(crate) fn dmabuf_source_crop(
     x: u32,
     y: u32,
@@ -185,6 +211,42 @@ pub(crate) fn dmabuf_source_crop(
 ) -> Option<(u32, u32, u32, u32)> {
     (x > 0 || y > 0 || width < backing_width || height < backing_height)
         .then_some((x, y, width, height))
+}
+
+/// Maps QEMU's DMA-BUF `y0_top` flag to the Wayland `wl_surface` buffer
+/// transform.
+///
+/// QEMU's `virtio-vga-gl` / `virglrenderer` exports OpenGL-origin buffers with
+/// `y0_top=false`, which import upright into the compositor's GLES renderer
+/// when neither `Flags::YInvert` nor `Flipped180` is applied (0 flips).
+/// Top-down buffers (`y0_top=true`) have opposite polarity and require a single
+/// vertical flip (`Transform::Flipped180`).
+pub(crate) fn dmabuf_buffer_transform(y0_top: bool) -> wl_output::Transform {
+    if y0_top {
+        wl_output::Transform::Flipped180
+    } else {
+        wl_output::Transform::Normal
+    }
+}
+
+/// Maps a surface-local damage rectangle into pre-transform backing-buffer
+/// coordinates for `wl_surface.damage_buffer`, matching
+/// [`dmabuf_buffer_transform`].
+pub(crate) fn dmabuf_map_damage_rect(
+    rect: (i32, i32, i32, i32),
+    crop_x: u32,
+    crop_y: u32,
+    backing_height: u32,
+    y0_top: bool,
+) -> (i32, i32, i32, i32) {
+    let bx = rect.0.saturating_add(crop_x as i32);
+    if y0_top {
+        let bottom = rect.1.saturating_add(crop_y as i32).saturating_add(rect.3);
+        let by = (backing_height as i32).saturating_sub(bottom).max(0);
+        (bx, by, rect.2, rect.3)
+    } else {
+        (bx, rect.1.saturating_add(crop_y as i32), rect.2, rect.3)
+    }
 }
 
 /// Tracks the compositor's desired viewport separately from QEMU's current
@@ -625,6 +687,8 @@ enum ActiveBuffer {
         crop_y: u32,
         width: u32,
         height: u32,
+        backing_height: u32,
+        y0_top: bool,
     },
 }
 
@@ -645,10 +709,23 @@ impl ActiveBuffer {
         }
     }
 
-    fn damage_offset(&self) -> (i32, i32) {
+    fn buffer_transform(&self) -> wl_output::Transform {
         match self {
-            Self::Dmabuf { crop_x, crop_y, .. } => (*crop_x as i32, *crop_y as i32),
-            Self::ScanoutMap { .. } | Self::Inline(_) => (0, 0),
+            Self::Dmabuf { y0_top, .. } => dmabuf_buffer_transform(*y0_top),
+            _ => wl_output::Transform::Normal,
+        }
+    }
+
+    fn map_damage_rect(&self, rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        match *self {
+            Self::Dmabuf {
+                crop_x,
+                crop_y,
+                backing_height,
+                y0_top,
+                ..
+            } => dmabuf_map_damage_rect(rect, crop_x, crop_y, backing_height, y0_top),
+            Self::ScanoutMap { .. } | Self::Inline(_) => rect,
         }
     }
 
@@ -681,6 +758,7 @@ pub(crate) struct DisplaySurface {
     pub(crate) resize_debounce: ResizeDebounce,
     pub(crate) needs_commit_on_configure: bool,
     pub(crate) needs_remap: bool,
+    pub(crate) last_opaque_size: Option<(i32, i32)>,
     active_buffer: Option<ActiveBuffer>,
     #[cfg(test)]
     commit_count: usize,
@@ -707,6 +785,24 @@ impl DisplaySurface {
             let (x, y, width, height) = viewport_source_rect(source);
             viewport.set_source(x, y, width, height);
         }
+    }
+
+    fn sync_opaque_region(
+        &mut self,
+        compositor: Option<&WlCompositor>,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        let Some(compositor) = compositor else {
+            return;
+        };
+        let (w, h) = self.dimensions();
+        let Ok(w) = i32::try_from(w) else { return };
+        let Ok(h) = i32::try_from(h) else { return };
+        if w <= 0 || h <= 0 || self.last_opaque_size == Some((w, h)) {
+            return;
+        }
+        update_opaque_region(compositor, &self.surface, w, h, qh);
+        self.last_opaque_size = Some((w, h));
     }
 
     fn dimensions(&self) -> (u32, u32) {
@@ -824,6 +920,8 @@ pub(crate) struct WaylandState {
     dmabuf_enabled: bool,
     dmabuf_available: Arc<AtomicBool>,
     dmabuf_global: Option<u32>,
+    dmabuf_formats: HashSet<u32>,
+    dmabuf_modifiers: HashSet<(u32, u64)>,
     fastframe_active_mask: Arc<AtomicU32>,
     last_fastframe_active_mask: u32,
 
@@ -901,6 +999,8 @@ impl WaylandState {
             dmabuf_enabled: enable_dmabuf,
             dmabuf_available,
             dmabuf_global: None,
+            dmabuf_formats: HashSet::new(),
+            dmabuf_modifiers: HashSet::new(),
             fastframe_active_mask,
             last_fastframe_active_mask: 0,
             hw_cursor,
@@ -1051,6 +1151,7 @@ impl WaylandState {
             resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
+            last_opaque_size: None,
             active_buffer: None,
             #[cfg(test)]
             commit_count: 0,
@@ -1121,6 +1222,7 @@ impl WaylandState {
             resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: needs_commit,
             needs_remap: false,
+            last_opaque_size: None,
             active_buffer: pending_buf,
             #[cfg(test)]
             commit_count: 0,
@@ -1661,6 +1763,7 @@ impl WaylandState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_buffer(
         &mut self,
         console_idx: u32,
@@ -1669,17 +1772,19 @@ impl WaylandState {
         height: u32,
         damage: Option<(i32, i32, i32, i32)>,
         source: Option<(u32, u32, u32, u32)>,
+        qh: &QueueHandle<Self>,
     ) {
         if console_idx == 0 {
             self.primary_disable_hold.cancel();
         }
         let now = Instant::now();
         let allow_resize = self.enable_resize || console_idx > 0;
+        let compositor = self.compositor.clone();
         let mut replays: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut primary_transitioned = false;
 
         if let Some(ds) = self.surface_mut(console_idx) {
-            let (ox, oy) = buf.damage_offset();
+            let transform = buf.buffer_transform();
             let damage = install_buffer_damage(
                 width,
                 height,
@@ -1687,13 +1792,16 @@ impl WaylandState {
                 ds.active_buffer.is_some(),
                 damage,
             );
+            let mapped = buf.map_damage_rect(damage);
             if let Some(old) = ds.active_buffer.replace(buf) {
                 old.destroy();
             }
             ds.surface_width = width;
             ds.surface_height = height;
+            ds.surface.set_buffer_transform(transform);
             ds.set_source(source);
             ds.apply_viewport(ds.pending_width, ds.pending_height, ds.scale_120);
+            ds.sync_opaque_region(compositor.as_ref(), qh);
             if !ds.configured && ds.needs_remap {
                 // Trigger a new xdg_surface::configure before attaching the
                 // replacement buffer to an unmapped xdg_toplevel.
@@ -1701,12 +1809,7 @@ impl WaylandState {
                 ds.needs_commit_on_configure = true;
                 ds.surface.commit();
             } else {
-                ds.commit_active_buffer(
-                    damage.0.saturating_add(ox),
-                    damage.1.saturating_add(oy),
-                    damage.2,
-                    damage.3,
-                );
+                ds.commit_active_buffer(mapped.0, mapped.1, mapped.2, mapped.3);
             }
             let (changed, maybe_replay) =
                 ds.resize_replay
@@ -1836,6 +1939,7 @@ impl WaylandState {
                 height,
                 damage,
                 None,
+                qh,
             );
             debug!(
                 target: "wayland",
@@ -1875,6 +1979,7 @@ impl WaylandState {
             height,
             damage,
             None,
+            qh,
         );
         if let Some(old) = self.scanout_pools[slot].replace(cached) {
             old.destroy();
@@ -1915,13 +2020,7 @@ impl WaylandState {
         let Some(rect) = clamp_damage_rect(x, y, width, height, buf_w, buf_h) else {
             return false;
         };
-        let (ox, oy) = active.damage_offset();
-        let rect = (
-            rect.0.saturating_add(ox),
-            rect.1.saturating_add(oy),
-            rect.2,
-            rect.3,
-        );
+        let rect = active.map_damage_rect(rect);
         if defer_commit {
             self.push_deferred_damage(console_idx, rect);
         } else {
@@ -2027,6 +2126,7 @@ impl WaylandState {
             height,
             None,
             None,
+            qh,
         );
         info!(target: "wayland", console_idx, width, height, "wayland inline scanout attached");
     }
@@ -2137,7 +2237,11 @@ impl WaylandState {
         else {
             return;
         };
-        if fds.is_empty()
+        let num_planes = fds.len();
+        if !(1..=4).contains(&num_planes)
+            || offsets.len() != num_planes
+            || strides.len() != num_planes
+            || strides.contains(&0)
             || width == 0
             || height == 0
             || x.checked_add(width)
@@ -2145,24 +2249,59 @@ impl WaylandState {
             || y.checked_add(height)
                 .is_none_or(|bottom| bottom > backing_height)
         {
+            warn!(
+                target: "wayland",
+                console_idx,
+                planes = num_planes,
+                offsets = offsets.len(),
+                strides = strides.len(),
+                width,
+                height,
+                backing_width,
+                backing_height,
+                "rejecting malformed DMA-BUF scanout plane/geometry parameters"
+            );
+            return;
+        }
+        if !dmabuf_format_supported(
+            &self.dmabuf_formats,
+            &self.dmabuf_modifiers,
+            fourcc,
+            modifier,
+        ) {
+            warn!(
+                target: "wayland",
+                console_idx,
+                fourcc = format_args!("{fourcc:#x}"),
+                modifier = format_args!("{modifier:#x}"),
+                "compositor does not advertise DMA-BUF format/modifier; declining import"
+            );
             return;
         }
 
         let params = dmabuf.create_params(qh, ());
         let mod_hi = (modifier >> 32) as u32;
         let mod_lo = modifier as u32;
-        for (i, fd) in fds.iter().enumerate() {
-            let offset = offsets.get(i).copied().unwrap_or(0);
-            let stride = strides.get(i).copied().unwrap_or(0);
+        for (i, ((fd, &offset), &stride)) in fds
+            .iter()
+            .zip(offsets.iter())
+            .zip(strides.iter())
+            .enumerate()
+        {
             params.add(fd.as_fd(), i as u32, offset, stride, mod_hi, mod_lo);
         }
-        let flags = if y0_top {
-            zwp_linux_buffer_params_v1::Flags::empty()
-        } else {
-            zwp_linux_buffer_params_v1::Flags::YInvert
-        };
-        let buffer =
-            params.create_immed(backing_width_i32, backing_height_i32, fourcc, flags, qh, ());
+        // Keep `Flags::empty()` and control vertical polarity exclusively via
+        // `wl_surface.set_buffer_transform` (`dmabuf_buffer_transform` in
+        // `install_buffer`) so `y0_top=false` (`virtio-vga-gl`) incurs 0 flips
+        // and `y0_top=true` incurs 1 vertical flip (`Flipped180`).
+        let buffer = params.create_immed(
+            backing_width_i32,
+            backing_height_i32,
+            fourcc,
+            zwp_linux_buffer_params_v1::Flags::empty(),
+            qh,
+            (),
+        );
         params.destroy();
 
         self.install_buffer(
@@ -2174,11 +2313,14 @@ impl WaylandState {
                 crop_y: y,
                 width,
                 height,
+                backing_height,
+                y0_top,
             },
             width,
             height,
             None,
             dmabuf_source_crop(x, y, width, height, backing_width, backing_height),
+            qh,
         );
 
         info!(
@@ -2186,6 +2328,7 @@ impl WaylandState {
             console_idx,
             width,
             height,
+            y0_top,
             fourcc = format_args!("{fourcc:#x}"),
             modifier = format_args!("{modifier:#x}"),
             "wayland dmabuf zero-copy attached"
@@ -2484,6 +2627,22 @@ pub(crate) fn clamp_damage_rect(
         return None;
     }
     Some((x0, y0, cw, ch))
+}
+
+/// Marks the entire logical surface `(0, 0, w, h)` as opaque so compositors
+/// (e.g. Smithay / `pixelflux`) treat `AB24`/`AR24` guest buffers as opaque and
+/// can use direct zero-copy scanout without alpha-blending against the desktop.
+fn update_opaque_region(
+    compositor: &WlCompositor,
+    surface: &WlSurface,
+    w: i32,
+    h: i32,
+    qh: &QueueHandle<WaylandState>,
+) {
+    let region = compositor.create_region(qh, ());
+    region.add(0, 0, w, h);
+    surface.set_opaque_region(Some(&region));
+    region.destroy();
 }
 
 fn install_buffer_damage(
@@ -2797,13 +2956,14 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
         event: xdg_surface::Event,
         console_idx: &u32,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         let console_idx = *console_idx;
         if let xdg_surface::Event::Configure { serial } = event {
             xdg_surface.ack_configure(serial);
             let allow_resize = state.enable_resize || console_idx > 0;
             let now = Instant::now();
+            let compositor = state.compositor.clone();
             let mut scheduled = None;
 
             if let Some(ds) = state.surface_mut(console_idx) {
@@ -2813,6 +2973,7 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
                 ds.configured = true;
                 ds.configured_request = Some(request);
                 ds.apply_viewport(request.0, request.1, request.2);
+                ds.sync_opaque_region(compositor.as_ref(), qh);
 
                 if allow_resize {
                     ds.resize_replay
@@ -2823,15 +2984,13 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
                 }
 
                 if (!was_configured || ds.needs_commit_on_configure)
-                    && let Some((w, h)) = ds.active_buffer.as_ref().map(ActiveBuffer::dimensions)
+                    && let Some(rect) = ds.active_buffer.as_ref().map(|buf| {
+                        let (w, h) = buf.dimensions();
+                        buf.map_damage_rect((0, 0, w as i32, h as i32))
+                    })
                 {
-                    let (ox, oy) = ds
-                        .active_buffer
-                        .as_ref()
-                        .map(ActiveBuffer::damage_offset)
-                        .unwrap_or((0, 0));
                     ds.needs_commit_on_configure = false;
-                    ds.commit_active_buffer(ox, oy, w as i32, h as i32);
+                    ds.commit_active_buffer(rect.0, rect.1, rect.2, rect.3);
                 } else if was_configured && geometry_changed && ds.active_buffer.is_some() {
                     // Live-scale the existing guest buffer while the trailing resize timer runs.
                     ds.surface.commit();
@@ -2885,7 +3044,7 @@ impl Dispatch<WpFractionalScaleV1, u32> for WaylandState {
         event: wp_fractional_scale_v1::Event,
         console_idx: &u32,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         let console_idx = *console_idx;
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
@@ -2894,6 +3053,7 @@ impl Dispatch<WpFractionalScaleV1, u32> for WaylandState {
             let scale = scale.clamp(120, 480);
             let allow_resize = state.enable_resize || console_idx > 0;
             let now = Instant::now();
+            let compositor = state.compositor.clone();
             let mut scheduled = None;
             if let Some(ds) = state.surface_mut(console_idx)
                 && scale != ds.scale_120
@@ -2903,6 +3063,7 @@ impl Dispatch<WpFractionalScaleV1, u32> for WaylandState {
                 if ds.configured {
                     ds.configured_request = Some(request);
                     ds.apply_viewport(request.0, request.1, request.2);
+                    ds.sync_opaque_region(compositor.as_ref(), qh);
                     if ds.active_buffer.is_some() {
                         ds.surface.commit();
                     }
@@ -2973,29 +3134,52 @@ impl Dispatch<WlBuffer, ()> for WaylandState {
 
 impl Dispatch<ZwpLinuxDmabufV1, ()> for WaylandState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &ZwpLinuxDmabufV1,
-        _event: zwp_linux_dmabuf_v1::Event,
+        event: zwp_linux_dmabuf_v1::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        match event {
+            zwp_linux_dmabuf_v1::Event::Format { format } => {
+                state.dmabuf_formats.insert(format);
+            }
+            zwp_linux_dmabuf_v1::Event::Modifier {
+                format,
+                modifier_hi,
+                modifier_lo,
+            } => {
+                let modifier = (u64::from(modifier_hi) << 32) | u64::from(modifier_lo);
+                state.dmabuf_formats.insert(format);
+                state.dmabuf_modifiers.insert((format, modifier));
+            }
+            _ => {}
+        }
     }
 }
 
 impl Dispatch<ZwpLinuxBufferParamsV1, ()> for WaylandState {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         _proxy: &ZwpLinuxBufferParamsV1,
-        _event: zwp_linux_buffer_params_v1::Event,
+        event: zwp_linux_buffer_params_v1::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if let zwp_linux_buffer_params_v1::Event::Failed = event {
+            warn!(
+                target: "wayland",
+                "zwp_linux_buffer_params_v1 import failed; disabling dmabuf_available for fallback"
+            );
+            state.dmabuf_available.store(false, Ordering::Release);
+        }
     }
 }
 
 delegate_noop!(WaylandState: ignore WlCompositor);
+delegate_noop!(WaylandState: ignore WlRegion);
 delegate_noop!(WaylandState: ignore WlSurface);
 delegate_noop!(WaylandState: ignore WlShmPool);
 delegate_noop!(WaylandState: ignore WlOutput);
@@ -3441,6 +3625,7 @@ mod tests {
             resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
+            last_opaque_size: None,
             active_buffer: None,
             #[cfg(test)]
             commit_count: 0,
@@ -3587,6 +3772,7 @@ mod tests {
             resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
+            last_opaque_size: None,
             active_buffer: None,
             #[cfg(test)]
             commit_count: 0,
@@ -3734,6 +3920,7 @@ mod tests {
             resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
+            last_opaque_size: None,
             active_buffer: None,
             commit_count: 0,
         });
@@ -3795,6 +3982,7 @@ mod tests {
             resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
+            last_opaque_size: None,
             active_buffer: None,
             commit_count: 0,
         });
@@ -3875,6 +4063,7 @@ mod tests {
             resize_debounce: ResizeDebounce::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
+            last_opaque_size: None,
             active_buffer: None,
             commit_count: 0,
         });
@@ -3959,5 +4148,126 @@ mod tests {
             &qh,
         );
         assert_eq!(inline_fd_and_ptr(&st), p0);
+    }
+
+    #[test]
+    fn dmabuf_format_and_modifier_tracking_validates_supported_pairs() {
+        let xr24 = 0x3432_5258u32;
+        let ar24 = 0x3432_5241u32;
+        let nv_mod = 0x0300_0000_0060_6014u64;
+
+        // Empty advertisements (before events arrive) permit import.
+        let mut formats = HashSet::new();
+        let mut modifiers = HashSet::new();
+        assert!(dmabuf_format_supported(&formats, &modifiers, xr24, nv_mod));
+
+        // Format-only (v1/v2) compositor accepts linear/invalid modifiers for advertised fourccs.
+        formats.insert(xr24);
+        assert!(dmabuf_format_supported(
+            &formats,
+            &modifiers,
+            xr24,
+            DRM_FORMAT_MOD_LINEAR
+        ));
+        assert!(dmabuf_format_supported(
+            &formats,
+            &modifiers,
+            xr24,
+            DRM_FORMAT_MOD_INVALID
+        ));
+        assert!(!dmabuf_format_supported(&formats, &modifiers, xr24, nv_mod));
+        assert!(!dmabuf_format_supported(
+            &formats,
+            &modifiers,
+            ar24,
+            DRM_FORMAT_MOD_LINEAR
+        ));
+
+        // Modifier-advertising (v3+) compositor requires exact (fourcc, modifier) match.
+        modifiers.insert((xr24, DRM_FORMAT_MOD_LINEAR));
+        modifiers.insert((xr24, nv_mod));
+        assert!(dmabuf_format_supported(&formats, &modifiers, xr24, nv_mod));
+        assert!(dmabuf_format_supported(
+            &formats,
+            &modifiers,
+            xr24,
+            DRM_FORMAT_MOD_INVALID
+        ));
+        assert!(!dmabuf_format_supported(
+            &formats,
+            &modifiers,
+            xr24,
+            0x0100_0000_0000_0001
+        ));
+        assert!(!dmabuf_format_supported(&formats, &modifiers, ar24, nv_mod));
+    }
+
+    #[test]
+    fn dmabuf_y0_top_transform_and_damage_rect_mapping() {
+        // virtio-vga-gl (`y0_top=false`): 0 flips, non-inverted damage coords.
+        assert_eq!(dmabuf_buffer_transform(false), wl_output::Transform::Normal);
+        assert_eq!(
+            dmabuf_map_damage_rect((10, 20, 100, 50), 16, 32, 1080, false),
+            (26, 52, 100, 50)
+        );
+
+        // Top-down DMA-BUF (`y0_top=true`): 1 vertical flip (`Flipped180`) + inverted Y damage.
+        assert_eq!(
+            dmabuf_buffer_transform(true),
+            wl_output::Transform::Flipped180
+        );
+        assert_eq!(
+            dmabuf_map_damage_rect((10, 20, 100, 50), 16, 32, 1080, true),
+            (26, 1080 - (20 + 32 + 50), 100, 50)
+        );
+    }
+
+    #[test]
+    fn opaque_region_caches_logical_size_and_updates_on_resize() {
+        let (a, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let queue = conn.new_event_queue::<WaylandState>();
+        let qh = queue.handle();
+        let weak = conn.backend().downgrade();
+        let compositor = WlCompositor::inert(weak.clone());
+
+        let mut ds = DisplaySurface {
+            surface: WlSurface::inert(weak.clone()),
+            xdg_surface: XdgSurface::inert(weak.clone()),
+            xdg_toplevel: XdgToplevel::inert(weak.clone()),
+            fractional_scale: None,
+            viewport: None,
+            configured: true,
+            configured_request: None,
+            surface_width: 1920,
+            surface_height: 1080,
+            pending_width: 1920,
+            pending_height: 1080,
+            scale_120: 120,
+            last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
+            needs_commit_on_configure: false,
+            needs_remap: false,
+            last_opaque_size: None,
+            active_buffer: None,
+            commit_count: 0,
+        };
+
+        // Without compositor, cache remains unset.
+        ds.sync_opaque_region(None, &qh);
+        assert_eq!(ds.last_opaque_size, None);
+
+        // First call caches logical (1920, 1080); repeated call is a no-op.
+        ds.sync_opaque_region(Some(&compositor), &qh);
+        assert_eq!(ds.last_opaque_size, Some((1920, 1080)));
+        ds.sync_opaque_region(Some(&compositor), &qh);
+        assert_eq!(ds.last_opaque_size, Some((1920, 1080)));
+
+        // Dimension change updates cached opaque size.
+        ds.surface_width = 2560;
+        ds.surface_height = 1440;
+        ds.sync_opaque_region(Some(&compositor), &qh);
+        assert_eq!(ds.last_opaque_size, Some((2560, 1440)));
     }
 }

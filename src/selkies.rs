@@ -1847,4 +1847,44 @@ mod tests {
         );
         assert!(too_fast.is_err());
     }
+
+    #[test]
+    fn selkies_env_passes_through_nvenc_drinode_and_gpu_flags() {
+        let cfg = Config::load_with_reader(
+            |k| match k {
+                "QMP_SOCKET" => Some("/run/shm/qmp.sock".to_string()),
+                "SELKIES_ENCODER" => Some("nvh264enc,nvhevcenc,h264enc".to_string()),
+                _ => None,
+            },
+            |_| Ok(Vec::new()),
+        )
+        .unwrap();
+        let base = vec![
+            ("DRINODE".into(), "/dev/dri/renderD128".into()),
+            ("SELKIES_USE_CPU".into(), "false".into()),
+            ("NVIDIA_DRIVER_CAPABILITIES".into(), "all".into()),
+            ("NVIDIA_VISIBLE_DEVICES".into(), "all".into()),
+        ];
+        let env = env_map(&selkies_env(&cfg, &base));
+        assert_eq!(
+            env.get("SELKIES_ENCODER").map(String::as_str),
+            Some("nvh264enc,nvhevcenc,h264enc")
+        );
+        assert_eq!(
+            env.get("DRINODE").map(String::as_str),
+            Some("/dev/dri/renderD128")
+        );
+        assert_eq!(
+            env.get("SELKIES_USE_CPU").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            env.get("NVIDIA_DRIVER_CAPABILITIES").map(String::as_str),
+            Some("all")
+        );
+        assert_eq!(
+            env.get("NVIDIA_VISIBLE_DEVICES").map(String::as_str),
+            Some("all")
+        );
+    }
 }

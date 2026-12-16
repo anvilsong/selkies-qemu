@@ -2874,8 +2874,10 @@ pub fn parse_scanout_dmabuf_v1(
     let modifier = u64::from_le_bytes(msg.body[24..32].try_into().unwrap());
     let y0_top = u32::from_le_bytes(msg.body[32..36].try_into().unwrap()) != 0;
 
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
-        return Err(format!("invalid DMABUF dimensions {width}x{height}"));
+    if width == 0 || height == 0 || width > 16384 || height > 16384 || stride == 0 {
+        return Err(format!(
+            "invalid DMABUF dimensions {width}x{height} stride={stride}"
+        ));
     }
     if handle_idx >= msg.fds.len() {
         return Err(format!(
@@ -2964,10 +2966,18 @@ pub fn parse_scanout_dmabuf2(
             "DMABUF2 source {x},{y} {width}x{height} exceeds backing {backing_width}x{backing_height}"
         ));
     }
-    if num_planes == 0 || num_planes > 4 || handle_indices.len() < num_planes {
+    if num_planes == 0
+        || num_planes > 4
+        || handle_indices.len() != num_planes
+        || offsets.len() != num_planes
+        || strides.len() != num_planes
+        || strides.contains(&0)
+    {
         return Err(format!(
-            "invalid DMABUF2 planes={num_planes} handles={}",
-            handle_indices.len()
+            "invalid DMABUF2 planes={num_planes} handles={} offsets={} strides={}",
+            handle_indices.len(),
+            offsets.len(),
+            strides.len()
         ));
     }
 
@@ -4571,5 +4581,71 @@ mod tests {
         assert_eq!(m3.path, dbus_console_path(1));
         assert_eq!(m3.member, "SetUIInfo");
         assert_eq!(i32::from_le_bytes(m3.body[4..8].try_into().unwrap()), 2560);
+    }
+
+    #[test]
+    fn parse_scanout_dmabuf2_rejects_mismatched_planes_and_zero_stride() {
+        let make_msg = |handles: &[u32], offsets: &[u32], strides: &[u32], num_planes: u32| {
+            let mut db = Vec::new();
+            let push_u32_arr = |buf: &mut Vec<u8>, vals: &[u32]| {
+                enc_basic(buf, &DBusVal::Uint32((vals.len() * 4) as u32), 0);
+                for &v in vals {
+                    enc_basic(buf, &DBusVal::Uint32(v), 0);
+                }
+            };
+            push_u32_arr(&mut db, handles);
+            for v in [0u32, 0, 1280, 720] {
+                enc_basic(&mut db, &DBusVal::Uint32(v), 0);
+            }
+            push_u32_arr(&mut db, offsets);
+            push_u32_arr(&mut db, strides);
+            for v in [num_planes, 0x3432_5258, 1280, 720] {
+                enc_basic(&mut db, &DBusVal::Uint32(v), 0);
+            }
+            enc_basic(&mut db, &DBusVal::Uint64(0), 0);
+            enc_basic(&mut db, &DBusVal::Bool(true), 0);
+
+            let mut fds = Vec::new();
+            for _ in 0..handles.len() {
+                let (a, _b) = rustix::net::socketpair(
+                    rustix::net::AddressFamily::UNIX,
+                    rustix::net::SocketType::STREAM,
+                    rustix::net::SocketFlags::empty(),
+                    None,
+                )
+                .unwrap();
+                fds.push(a);
+            }
+            DBusMessage {
+                msg_type: DBUS_TYPE_METHOD_CALL,
+                flags: 0,
+                serial: 9,
+                reply_serial: 0,
+                unix_fds: fds.len() as u32,
+                path: "/org/qemu/Display1/Listener".to_string(),
+                iface: DBUS_LISTENER_DMABUF2_IFACE.to_string(),
+                member: "ScanoutDMABUF2".to_string(),
+                error_name: String::new(),
+                signature: String::new(),
+                body: db,
+                fds,
+            }
+        };
+
+        // Zero stride rejected.
+        let mut zero_stride = make_msg(&[0], &[0], &[0], 1);
+        assert!(parse_scanout_dmabuf2(&mut zero_stride, 0).is_err());
+
+        // Mismatched offsets length rejected.
+        let mut short_offsets = make_msg(&[0, 1], &[0], &[5120, 5120], 2);
+        assert!(parse_scanout_dmabuf2(&mut short_offsets, 0).is_err());
+
+        // Mismatched strides length rejected.
+        let mut short_strides = make_msg(&[0, 1], &[0, 4096], &[5120], 2);
+        assert!(parse_scanout_dmabuf2(&mut short_strides, 0).is_err());
+
+        // Valid 2-plane DMABUF2 accepted cleanly.
+        let mut ok_2plane = make_msg(&[0, 1], &[0, 4096], &[5120, 2560], 2);
+        assert!(parse_scanout_dmabuf2(&mut ok_2plane, 0).is_ok());
     }
 }
