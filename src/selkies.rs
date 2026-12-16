@@ -486,12 +486,13 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
                 "false|locked".into(),
             ));
         }
-        if !cfg.enable_hw_cursor() {
+        if !has_non_empty_env(base, "CAPTURE_CURSOR") || !cfg.enable_hw_cursor() {
+            // Keep CAPTURE_CURSOR=0 by default in D-Bus mode: in pixelflux,
+            // CAPTURE_CURSOR=1 enables software framebuffer cursor compositing,
+            // which disables zero-copy scanout_shm() direct encode and triggers
+            // x264 reconfigurations. Browser CSS cursors work via
+            // SELKIES_USE_BROWSER_CURSORS + wl_pointer::set_cursor with CAPTURE_CURSOR=0.
             set.push(("CAPTURE_CURSOR".into(), "0".into()));
-        } else if !has_non_empty_env(base, "CAPTURE_CURSOR") {
-            // Auto/on captures CursorDefine sprites through the Wayland cursor
-            // plane, enabling zero-delay browser CSS cursor updates.
-            set.push(("CAPTURE_CURSOR".into(), "1".into()));
         }
         if !cfg.enable_hw_cursor() {
             // Cursor is baked into the guest scanout; CSS browser cursors are inert.
@@ -1195,7 +1196,7 @@ mod tests {
             env.get("SELKIES_MANUAL_HEIGHT").map(String::as_str),
             Some("1080")
         );
-        assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
+        assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("0"));
         assert!(!env.contains_key("SELKIES_USE_BROWSER_CURSORS"));
         assert_eq!(
             env.get("SELKIES_MAC_CMD_AS_CTRL").map(String::as_str),
@@ -1410,10 +1411,12 @@ mod tests {
         let env = env_map(&selkies_env(&cfg, &base));
         assert_eq!(env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
 
-        // QEMU_HW_CURSOR=1 enables Selkies cursor capture by default (virtio-gpu hw cursor).
+        // QEMU_HW_CURSOR=1 keeps CAPTURE_CURSOR=0 by default so pixelflux stays on
+        // zero-copy scanout_shm() direct encode while browser CSS cursors remain unlocked.
         let hw_cfg = load_cfg(&[("QMP_SOCKET", "/run/shm/qmp.sock"), ("QEMU_HW_CURSOR", "1")]);
         let hw_env = env_map(&selkies_env(&hw_cfg, &[]));
-        assert_eq!(hw_env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
+        assert_eq!(hw_env.get("CAPTURE_CURSOR").map(String::as_str), Some("0"));
+        assert!(!hw_env.contains_key("SELKIES_USE_BROWSER_CURSORS"));
         // Windows (QEMU_HEAL_XHCI_TABLET=0) must NOT lock SELKIES_MAC_CMD_AS_CTRL.
         assert!(!hw_env.contains_key("SELKIES_MAC_CMD_AS_CTRL"));
     }
@@ -1607,7 +1610,7 @@ mod tests {
             Some("false|locked")
         );
         assert!(!mac_env.contains_key("SELKIES_USE_BROWSER_CURSORS"));
-        assert_eq!(mac_env.get("CAPTURE_CURSOR").map(String::as_str), Some("1"));
+        assert_eq!(mac_env.get("CAPTURE_CURSOR").map(String::as_str), Some("0"));
         for key in [
             "SELKIES_ENABLE_PLAYER2",
             "SELKIES_ENABLE_PLAYER3",

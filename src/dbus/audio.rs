@@ -8,10 +8,11 @@
 //!    `/run/shm/audio.sock`).
 //!
 //! Both paths enforce strict 4-byte stereo `s16le` frame alignment
-//! (`PCM_FRAME_BYTES = 4`) and feed a bounded 2-slot drop-oldest queue
-//! (`PCM_QUEUE_CAPACITY = 2`) into `pacat` (`sq_audio` PulseAudio null-sink)
-//! with a 4 KiB Linux pipe buffer so slow downstream playback never
-//! backpressures QEMU or accumulates standing latency.
+//! (`PCM_FRAME_BYTES = 4`) and feed a byte- and chunk-bounded drop-oldest queue
+//! (`PCM_QUEUE_CAPACITY = 16`, `PCM_QUEUE_MAX_BYTES = 7680` = 40 ms) into
+//! `pacat` (`sq_audio` PulseAudio null-sink) with an 8 KiB Linux pipe buffer
+//! so slow downstream playback never backpressures QEMU or accumulates
+//! standing latency.
 
 use std::collections::VecDeque;
 use std::os::fd::AsFd;
@@ -42,12 +43,15 @@ pub const PCM_SAMPLE_RATE: u32 = 48_000;
 pub const PCM_CHANNELS: u32 = 2;
 /// One 16-bit little-endian stereo PCM frame (2 bytes * 2 channels).
 pub const PCM_FRAME_BYTES: usize = 4;
-/// Bounded queue depth between audio producer and `pacat`; drops oldest on overflow.
-/// Kept at 2 (~20 ms) to avoid standing A/V sync lag under bursty QEMU writes.
-pub const PCM_QUEUE_CAPACITY: usize = 2;
-/// Target Linux pipe buffer size for `pacat` stdin (one 4 KiB page = 21.3 ms
-/// of 48 kHz stereo `s16le` PCM, vs the 64 KiB / 341.3 ms kernel default).
-pub const PACAT_PIPE_BYTES: usize = 4096;
+/// Bounded chunk-count depth between audio producer and `pacat`; drops oldest on overflow.
+pub const PCM_QUEUE_CAPACITY: usize = 16;
+/// Maximum total queued playback bytes (`40 ms` @ 48 kHz stereo `s16le` = 7,680 B).
+/// Bounding by bytes absorbs bursty small chunks with 0 drops while strictly
+/// capping standing audio latency.
+pub const PCM_QUEUE_MAX_BYTES: usize = 7_680;
+/// Target Linux pipe buffer size for `pacat` stdin (`8 KiB` = 42.7 ms of
+/// 48 kHz stereo `s16le` PCM, 8x smaller than the 64 KiB / 341.3 ms default).
+pub const PACAT_PIPE_BYTES: usize = 8_192;
 /// Maximum buffered microphone bytes (~500 ms @ 48 kHz s16le stereo) in the
 /// non-blocking `AudioInListener` ring buffer.
 pub const MIC_RING_CAPACITY: usize = 48_000 * PCM_FRAME_BYTES / 2;
@@ -216,6 +220,7 @@ fn take_write_pcm(msg: &mut DBusMessage) -> Option<Vec<u8>> {
 /// sample-rate/format changes (e.g. `hda-duplex` 44.1 kHz vs 48 kHz).
 pub struct PcmDropOldestQueue {
     cap: usize,
+    max_bytes: usize,
     inner: Mutex<QueueState>,
     notify: Notify,
     format_tx: watch::Sender<PcmFormat>,
@@ -223,17 +228,24 @@ pub struct PcmDropOldestQueue {
 
 struct QueueState {
     buf: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
     closed: bool,
     dropped: u64,
 }
 
 impl PcmDropOldestQueue {
     pub fn new(cap: usize) -> Arc<Self> {
+        Self::new_bounded(cap, PCM_QUEUE_MAX_BYTES)
+    }
+
+    pub fn new_bounded(cap: usize, max_bytes: usize) -> Arc<Self> {
         let (format_tx, _) = watch::channel(PcmFormat::default());
         Arc::new(Self {
             cap: cap.max(1),
+            max_bytes: max_bytes.max(1),
             inner: Mutex::new(QueueState {
                 buf: VecDeque::with_capacity(cap.max(1)),
+                queued_bytes: 0,
                 closed: false,
                 dropped: 0,
             }),
@@ -246,7 +258,10 @@ impl PcmDropOldestQueue {
     /// from the prior format so `pacat` never receives mismatched frames).
     pub fn set_format(&self, fmt: PcmFormat) {
         if *self.format_tx.borrow() != fmt {
-            self.inner.lock().unwrap().buf.clear();
+            let mut g = self.inner.lock().unwrap();
+            g.buf.clear();
+            g.queued_bytes = 0;
+            drop(g);
             let _ = self.format_tx.send(fmt);
         }
     }
@@ -256,7 +271,8 @@ impl PcmDropOldestQueue {
         self.format_tx.subscribe()
     }
 
-    /// Enqueues `chunk`, dropping the oldest queued chunk if already at capacity.
+    /// Enqueues `chunk`, dropping the oldest queued chunks if chunk-count or
+    /// total queued-byte bounds would be exceeded.
     pub fn push(&self, chunk: Vec<u8>) {
         if chunk.is_empty() {
             return;
@@ -265,10 +281,15 @@ impl PcmDropOldestQueue {
         if g.closed {
             return;
         }
-        while g.buf.len() >= self.cap {
-            g.buf.pop_front();
-            g.dropped += 1;
+        while g.buf.len() >= self.cap
+            || (!g.buf.is_empty() && g.queued_bytes.saturating_add(chunk.len()) > self.max_bytes)
+        {
+            if let Some(evicted) = g.buf.pop_front() {
+                g.queued_bytes = g.queued_bytes.saturating_sub(evicted.len());
+                g.dropped += 1;
+            }
         }
+        g.queued_bytes = g.queued_bytes.saturating_add(chunk.len());
         g.buf.push_back(chunk);
         drop(g);
         self.notify.notify_one();
@@ -281,6 +302,7 @@ impl PcmDropOldestQueue {
             {
                 let mut g = self.inner.lock().unwrap();
                 if let Some(chunk) = g.buf.pop_front() {
+                    g.queued_bytes = g.queued_bytes.saturating_sub(chunk.len());
                     return Some(chunk);
                 }
                 if g.closed {
@@ -302,7 +324,9 @@ impl PcmDropOldestQueue {
     /// guest reboot) without closing the queue or disturbing `pacat`'s active
     /// PulseAudio sink prime.
     pub fn clear(&self) {
-        self.inner.lock().unwrap().buf.clear();
+        let mut g = self.inner.lock().unwrap();
+        g.buf.clear();
+        g.queued_bytes = 0;
     }
 
     pub fn dropped_count(&self) -> u64 {
@@ -1297,15 +1321,45 @@ mod tests {
 
     #[tokio::test]
     async fn drop_oldest_queue_preserves_newest_chunks() {
-        assert_eq!(PCM_QUEUE_CAPACITY, 2);
+        assert_eq!(PCM_QUEUE_CAPACITY, 16);
+        assert_eq!(PCM_QUEUE_MAX_BYTES, 7_680);
+        assert_eq!(PACAT_PIPE_BYTES, 8_192);
         let q = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
-        for i in 0..6u8 {
+        for i in 0..20u8 {
             q.push(vec![i, i, i, i]);
         }
         assert_eq!(q.dropped_count(), 4);
-        for expected in 4..6u8 {
+        for expected in 4..20u8 {
             let got = q.pop().await.unwrap();
             assert_eq!(got, vec![expected; 4]);
+        }
+    }
+
+    #[tokio::test]
+    async fn byte_bounded_queue_absorbs_small_burst_without_drops_and_caps_bytes() {
+        let q = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
+        // 8 x 240 B = 1,920 B (10 ms) fits well under 7,680 B with zero drops.
+        for i in 0..8u8 {
+            q.push(vec![i; 240]);
+        }
+        assert_eq!(q.dropped_count(), 0);
+
+        // Drain all 8 chunks cleanly.
+        for expected in 0..8u8 {
+            let got = q.pop().await.unwrap();
+            assert_eq!(got.len(), 240);
+            assert_eq!(got[0], expected);
+        }
+
+        // Pushing 5 x 1,920 B = 9,600 B (> 7,680 B) drops oldest chunk (0) and retains 1..=4 (7,680 B).
+        for i in 0..5u8 {
+            q.push(vec![i; 1_920]);
+        }
+        assert_eq!(q.dropped_count(), 1);
+        for expected in 1..5u8 {
+            let got = q.pop().await.unwrap();
+            assert_eq!(got.len(), 1_920);
+            assert_eq!(got[0], expected);
         }
     }
 
