@@ -15,7 +15,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::{Duration, Instant};
 
 use tokio::io::Interest;
@@ -34,13 +34,15 @@ use crate::wayland::surface::{WaylandOptions, WaylandState};
 /// bidirectional display, input, and optional clipboard loop until `shutdown`
 /// triggers or `display_rx` closes. Automatically reconnects if the compositor
 /// restarts.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_wayland_client(
     cfg: &Config,
     mut display_rx: mpsc::Receiver<DisplayEvent>,
     input_tx: mpsc::Sender<InputEvent>,
     mut clipboard: Option<ClipboardEndpoints>,
     dmabuf_available: Arc<AtomicBool>,
-    fastframe_active: Arc<AtomicBool>,
+    fastframe_active_mask: Arc<AtomicU32>,
+    wl_ready: watch::Sender<bool>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let sock_path = wayland_socket_path(cfg);
@@ -50,7 +52,7 @@ pub async fn run_wayland_client(
         enable_second_screen: cfg.enable_second_screen,
         enable_dmabuf: cfg.dbus_dmabuf,
         dmabuf_available,
-        fastframe_active,
+        fastframe_active_mask,
     };
 
     while !*shutdown.borrow() {
@@ -81,6 +83,7 @@ pub async fn run_wayland_client(
             &input_tx,
             &mut clipboard,
             options.clone(),
+            &wl_ready,
             &mut shutdown,
         )
         .await
@@ -232,6 +235,7 @@ async fn wait_for_timer(deadline: Option<Instant>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     cfg: &Config,
     conn: Connection,
@@ -239,6 +243,7 @@ async fn run_session(
     input_tx: &mpsc::Sender<InputEvent>,
     clipboard: &mut Option<ClipboardEndpoints>,
     options: WaylandOptions,
+    wl_ready: &watch::Sender<bool>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<SessionExit, String> {
     let mut event_queue = conn.new_event_queue::<WaylandState>();
@@ -260,6 +265,7 @@ async fn run_session(
     event_queue
         .roundtrip(&mut state)
         .map_err(|e| format!("wayland initial registry roundtrip: {e}"))?;
+    let _ = wl_ready.send(true);
 
     state.init_toplevel(&qh)?;
 

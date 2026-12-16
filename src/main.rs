@@ -8,7 +8,7 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Duration;
 
 use selkies_qemu::automation::{AutomationServerConfig, FrameSnapshotHub};
@@ -524,10 +524,11 @@ async fn run_dbus_backend(
     };
 
     let fastframe_link = fastframe.map(|ff| ff.spawn(&cfg, shutdown_rx.clone(), &mut handles));
-    let fastframe_active = fastframe_link
+    let fastframe_active_mask = fastframe_link
         .as_ref()
-        .map(|link| link.activity.active_flag())
-        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        .map(|link| link.activity.active_mask())
+        .unwrap_or_else(|| Arc::new(AtomicU32::new(0)));
+    let (wl_ready_tx, mut wl_ready_rx) = watch::channel(false);
 
     let mut cfg_dbus = cfg.clone();
     if usb_gamepad {
@@ -541,6 +542,19 @@ async fn run_dbus_backend(
     let automation_dbus = automation_hub.clone();
     let dmabuf_dbus = Arc::clone(&dmabuf_available);
     let dbus_task = tokio::spawn(async move {
+        // Give the Wayland client a bounded window to complete its initial
+        // globals roundtrip before registering the QEMU D-Bus listener so
+        // `dmabuf_available` reflects `zwp_linux_dmabuf_v1` on first `GetAll`.
+        if cfg_dbus.dbus_dmabuf && !cfg_dbus.automation_enabled() && !*wl_ready_rx.borrow() {
+            let mut sd_wait = sd_dbus.clone();
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                tokio::select! {
+                    _ = wl_ready_rx.wait_for(|&ready| ready) => {}
+                    _ = sd_wait.changed() => {}
+                }
+            })
+            .await;
+        }
         run_dbus_display_loop(
             cfg_dbus,
             display_tx,
@@ -568,7 +582,8 @@ async fn run_dbus_backend(
             input_tx,
             wl_clip,
             dmabuf_available,
-            fastframe_active,
+            fastframe_active_mask,
+            wl_ready_tx,
             sd_wl,
         )
         .await

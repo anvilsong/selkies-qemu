@@ -3516,7 +3516,7 @@ impl<'a> Session<'a> {
                 };
                 d.counter = (d.counter + 1) & 0x3F;
                 d.dirty = false;
-                d.next_at = now + d.interval;
+                d.next_at = advance_phase_deadline(d.next_at, now, d.interval);
                 let report = encode_ds4_input_report(&st);
                 let rid = self.next_irq_id;
                 self.next_irq_id += 1;
@@ -3560,7 +3560,7 @@ impl<'a> Session<'a> {
                             &report,
                         );
                     }
-                    k.next_at = now + k.interval;
+                    k.next_at = advance_phase_deadline(k.next_at, now, k.interval);
                     let more = !input
                         .shared
                         .keyboard
@@ -3608,7 +3608,7 @@ impl<'a> Session<'a> {
                             &report,
                         );
                     }
-                    t.next_at = now + t.interval;
+                    t.next_at = advance_phase_deadline(t.next_at, now, t.interval);
                     let more = input
                         .shared
                         .tablet
@@ -3670,7 +3670,7 @@ impl<'a> Session<'a> {
                             &report,
                         );
                     }
-                    m.next_at = now + m.interval;
+                    m.next_at = advance_phase_deadline(m.next_at, now, m.interval);
                     let more = if let Some(input) = &self.rt.input {
                         input
                             .shared
@@ -3723,6 +3723,26 @@ impl<'a> Session<'a> {
             }
         }
         deadline
+    }
+}
+
+/// Advances a periodic HID polling deadline along its phase-aligned grid,
+/// skipping any missed periods without accumulating scheduling drift.
+fn advance_phase_deadline(next_at: Instant, now: Instant, interval: Duration) -> Instant {
+    if interval.is_zero() {
+        return now;
+    }
+    let candidate = next_at + interval;
+    if candidate > now {
+        return candidate;
+    }
+    let behind_ns = now.saturating_duration_since(next_at).as_nanos();
+    let period_ns = interval.as_nanos();
+    let periods = (behind_ns / period_ns).saturating_add(1);
+    if let Ok(add_ns) = u64::try_from(periods.saturating_mul(period_ns)) {
+        next_at + Duration::from_nanos(add_ns)
+    } else {
+        now + interval
     }
 }
 
@@ -6712,6 +6732,22 @@ mod tests {
         assert!(
             res.is_err(),
             "peer close must surface as an error to trigger reconnect"
+        );
+    }
+
+    #[test]
+    fn advance_phase_deadline_preserves_grid_and_skips_missed_periods() {
+        let t0 = Instant::now();
+        let period = Duration::from_millis(1);
+        // Late wakeup by 200 us recovers phase instead of drifting.
+        assert_eq!(
+            advance_phase_deadline(t0, t0 + Duration::from_micros(200), period),
+            t0 + period
+        );
+        // Missed 3 full periods -> snaps to next aligned grid tick (t0 + 4 ms).
+        assert_eq!(
+            advance_phase_deadline(t0, t0 + Duration::from_micros(3_400), period),
+            t0 + Duration::from_millis(4)
         );
     }
 }

@@ -262,7 +262,9 @@ impl PcmDropOldestQueue {
             g.buf.clear();
             g.queued_bytes = 0;
             drop(g);
-            let _ = self.format_tx.send(fmt);
+            // `send_replace` updates the stored format even before `pacat`
+            // subscribes, whereas `send` is a no-op with zero receivers.
+            let _ = self.format_tx.send_replace(fmt);
         }
     }
 
@@ -272,14 +274,40 @@ impl PcmDropOldestQueue {
     }
 
     /// Enqueues `chunk`, dropping the oldest queued chunks if chunk-count or
-    /// total queued-byte bounds would be exceeded.
-    pub fn push(&self, chunk: Vec<u8>) {
+    /// total queued-byte bounds would be exceeded. Oversized singletons
+    /// (`chunk.len() > max_bytes`) are trimmed to their newest frame-aligned
+    /// `<= max_bytes` suffix so standing latency never exceeds the byte cap.
+    pub fn push(&self, mut chunk: Vec<u8>) {
         if chunk.is_empty() {
             return;
+        }
+        let mut trimmed_oversized = false;
+        if chunk.len() > self.max_bytes {
+            let frame_bytes = self.format_tx.borrow().frame_bytes.max(1);
+            let keep = if self.max_bytes >= frame_bytes {
+                (self.max_bytes / frame_bytes) * frame_bytes
+            } else {
+                self.max_bytes
+            };
+            let raw_drop = chunk.len() - keep;
+            let aligned_drop = if self.max_bytes >= frame_bytes {
+                raw_drop.div_ceil(frame_bytes) * frame_bytes
+            } else {
+                raw_drop
+            };
+            let start = aligned_drop.min(chunk.len());
+            chunk.drain(..start);
+            trimmed_oversized = true;
         }
         let mut g = self.inner.lock().unwrap();
         if g.closed {
             return;
+        }
+        if trimmed_oversized {
+            g.dropped += 1;
+            if chunk.is_empty() {
+                return;
+            }
         }
         while g.buf.len() >= self.cap
             || (!g.buf.is_empty() && g.queued_bytes.saturating_add(chunk.len()) > self.max_bytes)
@@ -1186,19 +1214,12 @@ pub async fn run_pacat_sink_with_tuning(
         let mut respawn_immediately = false;
         loop {
             tokio::select! {
-                maybe = queue.pop() => {
-                    match maybe {
-                        Some(chunk) => {
-                            if let Err(err) = stdin.write_all(&chunk).await {
-                                warn!(err = %err, "pacat write failed — restarting");
-                                break;
-                            }
-                        }
-                        None => {
-                            let _ = stdin.shutdown().await;
-                            let _ = child.kill().await;
-                            return;
-                        }
+                biased;
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        let _ = stdin.shutdown().await;
+                        let _ = child.kill().await;
+                        return;
                     }
                 }
                 Ok(()) = format_rx.changed() => {
@@ -1218,11 +1239,19 @@ pub async fn run_pacat_sink_with_tuning(
                     warn!(result = ?status, "pacat exited unexpectedly — restarting");
                     break;
                 }
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        let _ = stdin.shutdown().await;
-                        let _ = child.kill().await;
-                        return;
+                maybe = queue.pop() => {
+                    match maybe {
+                        Some(chunk) => {
+                            if let Err(err) = stdin.write_all(&chunk).await {
+                                warn!(err = %err, "pacat write failed — restarting");
+                                break;
+                            }
+                        }
+                        None => {
+                            let _ = stdin.shutdown().await;
+                            let _ = child.kill().await;
+                            return;
+                        }
                     }
                 }
             }
@@ -1820,5 +1849,29 @@ mod tests {
 
         let _ = stop_tx.send(true);
         audio_in_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pcm_queue_trims_oversized_singleton_and_preserves_early_format() {
+        let q = PcmDropOldestQueue::new_bounded(16, 16);
+        let custom_fmt = PcmFormat {
+            rate: 44_100,
+            channels: 2,
+            pacat_format: "s16le",
+            frame_bytes: 4,
+        };
+        // Calling set_format BEFORE subscribe_format must still persist via send_replace.
+        q.set_format(custom_fmt);
+        let rx = q.subscribe_format();
+        assert_eq!(*rx.borrow(), custom_fmt);
+
+        // Oversized 24-byte singleton (6 stereo frames) pushed into a 16-byte cap
+        // keeps the newest 16 bytes (4 frames) and increments dropped.
+        let chunk: Vec<u8> = (0u8..24).collect();
+        q.push(chunk);
+        assert_eq!(q.dropped_count(), 1);
+        let popped = q.pop().await.unwrap();
+        assert_eq!(popped.len(), 16);
+        assert_eq!(popped, (8u8..24).collect::<Vec<u8>>());
     }
 }

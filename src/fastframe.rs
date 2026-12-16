@@ -1722,6 +1722,7 @@ impl ShmPoller {
         if self.map.load(SQSH_OFF_SEQ, Ordering::Relaxed) != seq {
             return Ok(ShmPoll::Torn);
         }
+        let prev_seq = self.last_seq;
         self.last_seq = Some(seq);
 
         let key = match self.validate(&hdr) {
@@ -1732,6 +1733,7 @@ impl ShmPoller {
             }
         };
         self.last_seq_advance = Some(now);
+        let seq_gap = prev_seq.is_some_and(|prev| seq != prev.wrapping_add(1));
 
         if self.last_key != Some(key) {
             // Re-check the file length in case the backing file was resized.
@@ -1741,7 +1743,7 @@ impl ShmPoller {
             }
             let fd = OwnedFd::from(self.file.try_clone()?);
             let damage = self.last_key.and_then(|previous| {
-                (previous.offset != key.offset && previous.geometry() == key.geometry())
+                (!seq_gap && previous.offset != key.offset && previous.geometry() == key.geometry())
                     .then(|| dirty_rect(&hdr, key.width, key.height))
             });
             self.last_key = Some(key);
@@ -1760,14 +1762,19 @@ impl ShmPoller {
             }));
         }
 
-        if hdr.dirty_w == 0 && hdr.dirty_h == 0 {
-            // Same slot & geometry with an empty dirty rect is a guest idle
-            // keepalive (`last_seq_advance` was already refreshed above); skip
-            // `UpdateMap` so Selkies's lossless static paint-over is not reset.
+        if !seq_gap && hdr.dirty_w == 0 && hdr.dirty_h == 0 {
+            // Same slot & geometry with a consecutive seq and an empty dirty
+            // rect is a guest idle keepalive (`last_seq_advance` was already
+            // refreshed above); skip `UpdateMap` so Selkies's lossless static
+            // paint-over is not reset.
             return Ok(ShmPoll::Idle);
         }
 
-        let (x, y, w, h) = dirty_rect(&hdr, key.width, key.height);
+        let (x, y, w, h) = if seq_gap {
+            (0, 0, key.width as i32, key.height as i32)
+        } else {
+            dirty_rect(&hdr, key.width, key.height)
+        };
         Ok(ShmPoll::Event(DisplayEvent::UpdateMap {
             console_idx: key.console_idx,
             x,
@@ -3389,5 +3396,62 @@ mod tests {
         let c = FastFrameConfig::default();
         assert_eq!(c.max_frame_bytes, MAX_FRAME_BYTES);
         assert_eq!(c.shm_poll_interval, DEFAULT_SHM_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn shm_poller_forces_full_damage_on_sequence_gap() {
+        let w = 64u32;
+        let h = 32u32;
+        let shm = TempShm::new((SQSH_HEADER_LEN + 2 * (w * h * 4) as usize) as u64);
+        let mut poller = ShmPoller::open(&shm.path).unwrap();
+
+        // seq 1: initial scanout
+        let h1 = sqsh(1, 0, w, h);
+        shm.write_header(&h1);
+        assert!(matches!(
+            poller.poll().unwrap(),
+            ShmPoll::Event(DisplayEvent::ScanoutMap { damage: None, .. })
+        ));
+
+        // seq 2 (consecutive) with 0x0 dirty rect -> idle keepalive
+        let mut h2 = sqsh(2, 0, w, h);
+        h2.dirty_w = 0;
+        h2.dirty_h = 0;
+        shm.write_header(&h2);
+        assert!(matches!(poller.poll().unwrap(), ShmPoll::Idle));
+
+        // seq 4 (skipped seq 3) with small dirty rect -> forced full-frame UpdateMap
+        let mut h4 = sqsh(4, 0, w, h);
+        h4.dirty_x = 10;
+        h4.dirty_y = 5;
+        h4.dirty_w = 8;
+        h4.dirty_h = 8;
+        shm.write_header(&h4);
+        assert!(matches!(
+            poller.poll().unwrap(),
+            ShmPoll::Event(DisplayEvent::UpdateMap {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 32,
+                ..
+            })
+        ));
+
+        // seq 6 (skipped seq 5) with 0x0 dirty rect -> NOT idle; forced full-frame UpdateMap
+        let mut h6 = sqsh(6, 0, w, h);
+        h6.dirty_w = 0;
+        h6.dirty_h = 0;
+        shm.write_header(&h6);
+        assert!(matches!(
+            poller.poll().unwrap(),
+            ShmPoll::Event(DisplayEvent::UpdateMap {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 32,
+                ..
+            })
+        ));
     }
 }

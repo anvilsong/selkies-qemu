@@ -46,12 +46,17 @@ enum ClipboardOwner {
 pub struct DBusClipboard {
     writer: Arc<Mutex<DBusWriter>>,
     to_wayland: mpsc::Sender<ClipboardEvent>,
-    serial: u32,
+    /// Per-selection serial counter (matches QEMU `cbinfo[selection].serial`).
+    serials: HashMap<u32, u32>,
+    /// Monotonic generation counter to reject late `Request` replies from
+    /// superseded guest grabs.
+    next_gen: u64,
+    selection_gen: HashMap<u32, u64>,
     owners: HashMap<u32, ClipboardOwner>,
     local_text: HashMap<u32, String>,
     local_pngs: HashMap<u32, Vec<u8>>,
-    /// Maps outgoing `Request` D-Bus call serial -> selection ID.
-    pending_requests: HashMap<u32, u32>,
+    /// Maps outgoing `Request` D-Bus call serial -> `(selection, generation)`.
+    pending_requests: HashMap<u32, (u32, u64)>,
 }
 
 impl DBusClipboard {
@@ -59,7 +64,9 @@ impl DBusClipboard {
         Self {
             writer,
             to_wayland,
-            serial: 0,
+            serials: HashMap::new(),
+            next_gen: 0,
+            selection_gen: HashMap::new(),
             owners: HashMap::new(),
             local_text: HashMap::new(),
             local_pngs: HashMap::new(),
@@ -67,9 +74,22 @@ impl DBusClipboard {
         }
     }
 
+    fn bump_generation(&mut self, selection: u32) -> u64 {
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        self.selection_gen.insert(selection, generation);
+        generation
+    }
+
+    fn next_selection_serial(&mut self, selection: u32) -> u32 {
+        let entry = self.serials.entry(selection).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
     /// Records an outstanding `Request` call, evicting the oldest entries
     /// (by wrapping D-Bus serial distance) beyond [`MAX_PENDING_CLIPBOARD_REQUESTS`].
-    fn track_pending_request(&mut self, req_serial: u32, selection: u32) {
+    fn track_pending_request(&mut self, req_serial: u32, selection: u32, generation: u64) {
         while self.pending_requests.len() >= MAX_PENDING_CLIPBOARD_REQUESTS {
             let Some(oldest) = self
                 .pending_requests
@@ -81,12 +101,14 @@ impl DBusClipboard {
             };
             self.pending_requests.remove(&oldest);
         }
-        self.pending_requests.insert(req_serial, selection);
+        self.pending_requests
+            .insert(req_serial, (selection, generation));
     }
 
-    /// Registers this client on `/org/qemu/Display1/Clipboard` and resets serial to 0.
+    /// Registers this client on `/org/qemu/Display1/Clipboard` and resets serials to 0.
     pub async fn register(&mut self) -> Result<(), String> {
-        self.serial = 0;
+        self.serials.clear();
+        self.selection_gen.clear();
         self.owners.clear();
         self.pending_requests.clear();
         let mut w = self.writer.lock().await;
@@ -107,8 +129,8 @@ impl DBusClipboard {
     pub async fn handle_wayland_event(&mut self, ev: ClipboardEvent) -> Result<(), String> {
         match ev {
             ClipboardEvent::Grab { selection, text } => {
-                self.serial = self.serial.saturating_add(1);
-                let serial = self.serial;
+                let serial = self.next_selection_serial(selection);
+                self.bump_generation(selection);
                 self.owners.insert(selection, ClipboardOwner::Client);
                 self.local_text.insert(selection, text);
                 self.local_pngs.remove(&selection);
@@ -134,8 +156,8 @@ impl DBusClipboard {
                         "PNG clipboard payload exceeds {MAX_CLIPBOARD_PNG_BYTES} bytes"
                     ));
                 }
-                self.serial = self.serial.saturating_add(1);
-                let serial = self.serial;
+                let serial = self.next_selection_serial(selection);
+                self.bump_generation(selection);
                 self.owners.insert(selection, ClipboardOwner::Client);
                 self.local_text.remove(&selection);
                 self.local_pngs.insert(selection, png);
@@ -159,6 +181,7 @@ impl DBusClipboard {
                 if self.owners.get(&selection).copied() != Some(ClipboardOwner::Client) {
                     return Ok(());
                 }
+                self.bump_generation(selection);
                 self.owners.insert(selection, ClipboardOwner::None);
                 self.local_text.remove(&selection);
                 self.local_pngs.remove(&selection);
@@ -179,7 +202,10 @@ impl DBusClipboard {
     pub async fn handle_dbus_message(&mut self, msg: DBusMessage) -> Result<(), String> {
         match msg.msg_type {
             DBUS_TYPE_METHOD_RETURN => {
-                if let Some(selection) = self.pending_requests.remove(&msg.reply_serial)
+                if let Some((selection, generation)) =
+                    self.pending_requests.remove(&msg.reply_serial)
+                    && self.owners.get(&selection).copied() == Some(ClipboardOwner::Guest)
+                    && self.selection_gen.get(&selection).copied() == Some(generation)
                     && let Some((mime, data)) = parse_request_reply(&msg.body)
                 {
                     if is_utf8_text_mime(&mime) {
@@ -275,7 +301,8 @@ impl DBusClipboard {
                                 }
                             })
                             .collect();
-                        self.serial = 0;
+                        self.serials.clear();
+                        self.selection_gen.clear();
                         self.owners.clear();
                         self.pending_requests.clear();
                         if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
@@ -287,6 +314,8 @@ impl DBusClipboard {
                         }
                     }
                     "Unregister" => {
+                        self.serials.clear();
+                        self.selection_gen.clear();
                         self.owners.clear();
                         self.local_text.clear();
                         self.local_pngs.clear();
@@ -297,20 +326,22 @@ impl DBusClipboard {
                         }
                     }
                     "Grab" => {
-                        let mut request_sel_mime: Option<(u32, String)> = None;
+                        let mut request_sel_mime: Option<(u32, String, u64)> = None;
                         if let Some((selection, serial, mimes)) = parse_grab_body(&msg.body) {
                             let cur_owner = self
                                 .owners
                                 .get(&selection)
                                 .copied()
                                 .unwrap_or(ClipboardOwner::None);
+                            let cur_serial = self.serials.get(&selection).copied().unwrap_or(0);
                             // Serial tie-break rule (ui/dbus-display1.xml):
                             // - lower serial is discarded
                             // - equal serial favors client over guest
-                            let accept = serial > self.serial
-                                || (serial == self.serial && cur_owner != ClipboardOwner::Client);
+                            let accept = serial > cur_serial
+                                || (serial == cur_serial && cur_owner != ClipboardOwner::Client);
                             if accept {
-                                self.serial = serial;
+                                self.serials.insert(selection, serial);
+                                let generation = self.bump_generation(selection);
                                 self.owners.insert(selection, ClipboardOwner::Guest);
                                 self.local_text.remove(&selection);
                                 self.local_pngs.remove(&selection);
@@ -320,13 +351,14 @@ impl DBusClipboard {
                                         .find(|mime| mime.eq_ignore_ascii_case(CLIPBOARD_MIME_PNG))
                                         .map(String::as_str)
                                 }) {
-                                    request_sel_mime = Some((selection, mime.to_string()));
+                                    request_sel_mime =
+                                        Some((selection, mime.to_string(), generation));
                                 }
                             } else {
                                 debug!(
                                     selection,
                                     guest_serial = serial,
-                                    our_serial = self.serial,
+                                    our_serial = cur_serial,
                                     "discarded stale/tied qemu clipboard grab"
                                 );
                             }
@@ -338,7 +370,7 @@ impl DBusClipboard {
                             let mut w = self.writer.lock().await;
                             w.reply_method_return(msg.serial, "", &[]).await?;
                         }
-                        if let Some((selection, mime)) = request_sel_mime {
+                        if let Some((selection, mime, generation)) = request_sel_mime {
                             let mut req_body = Vec::new();
                             enc_basic(&mut req_body, &DBusVal::Uint32(selection), 0);
                             enc_string_array(&mut req_body, &[mime.as_str()], 0);
@@ -354,13 +386,14 @@ impl DBusClipboard {
                                 )
                                 .await?
                             };
-                            self.track_pending_request(req_serial, selection);
+                            self.track_pending_request(req_serial, selection, generation);
                         }
                     }
                     "Release" => {
                         if msg.body.len() >= 4 {
                             let selection = u32::from_le_bytes(msg.body[0..4].try_into().unwrap());
                             if self.owners.get(&selection).copied() == Some(ClipboardOwner::Guest) {
+                                self.bump_generation(selection);
                                 self.owners.insert(selection, ClipboardOwner::None);
                                 let _ = self
                                     .to_wayland
@@ -853,7 +886,7 @@ mod tests {
         // Thousands of guest grabs whose Request replies never arrive.
         let start = u32::MAX - 100; // exercise serial wraparound
         for i in 0..5000u32 {
-            clip.track_pending_request(start.wrapping_add(i).max(1), i % 2);
+            clip.track_pending_request(start.wrapping_add(i).max(1), i % 2, u64::from(i));
             assert!(clip.pending_requests.len() <= MAX_PENDING_CLIPBOARD_REQUESTS);
         }
         assert_eq!(clip.pending_requests.len(), MAX_PENDING_CLIPBOARD_REQUESTS);
@@ -866,5 +899,139 @@ mod tests {
             );
         }
         assert!(!clip.pending_requests.contains_key(&start));
+    }
+
+    #[tokio::test]
+    async fn clipboard_generation_discards_late_reply_and_tracks_per_selection_serials() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let (to_wl_tx, mut to_wl_rx) = mpsc::channel(8);
+        let mut clip = DBusClipboard::new(Arc::new(Mutex::new(writer)), to_wl_tx);
+
+        // Guest grabs CLIPBOARD with PNG (serial 1) -> issues Request #1.
+        let mut grab1 = Vec::new();
+        enc_basic(
+            &mut grab1,
+            &DBusVal::Uint32(CLIPBOARD_SELECTION_CLIPBOARD),
+            0,
+        );
+        enc_basic(&mut grab1, &DBusVal::Uint32(1), 0);
+        enc_string_array(&mut grab1, &[CLIPBOARD_MIME_PNG], 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 10,
+            reply_serial: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Grab".to_string(),
+            error_name: String::new(),
+            signature: "uuas".to_string(),
+            body: grab1,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let req1 = qemu.read_message().await.unwrap();
+        assert_eq!(req1.member, "Request");
+
+        // Guest grabs CLIPBOARD again with text (serial 2) -> supersedes PNG.
+        let mut grab2 = Vec::new();
+        enc_basic(
+            &mut grab2,
+            &DBusVal::Uint32(CLIPBOARD_SELECTION_CLIPBOARD),
+            0,
+        );
+        enc_basic(&mut grab2, &DBusVal::Uint32(2), 0);
+        enc_string_array(&mut grab2, &[CLIPBOARD_MIME_UTF8], 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 11,
+            reply_serial: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Grab".to_string(),
+            error_name: String::new(),
+            signature: "uuas".to_string(),
+            body: grab2,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let req2 = qemu.read_message().await.unwrap();
+        assert_eq!(req2.member, "Request");
+
+        // Late reply for Request #1 (stale PNG) must be discarded.
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_RETURN,
+            flags: 0,
+            serial: 12,
+            reply_serial: req1.serial,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: String::new(),
+            signature: "say".to_string(),
+            body: encode_request_reply(CLIPBOARD_MIME_PNG, b"\x89PNG"),
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(to_wl_rx.try_recv().is_err());
+
+        // Current reply for Request #2 (text) is forwarded.
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_RETURN,
+            flags: 0,
+            serial: 13,
+            reply_serial: req2.serial,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: String::new(),
+            signature: "say".to_string(),
+            body: encode_request_reply(CLIPBOARD_MIME_UTF8, b"fresh"),
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            to_wl_rx.try_recv().unwrap(),
+            ClipboardEvent::Grab {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                text: "fresh".to_string(),
+            }
+        );
+
+        // PRIMARY has an independent serial counter (starting at 0), so guest
+        // serial 1 on PRIMARY is accepted even though CLIPBOARD is at serial 2.
+        let mut grab_primary = Vec::new();
+        enc_basic(&mut grab_primary, &DBusVal::Uint32(1), 0);
+        enc_basic(&mut grab_primary, &DBusVal::Uint32(1), 0);
+        enc_string_array(&mut grab_primary, &[CLIPBOARD_MIME_UTF8], 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 14,
+            reply_serial: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Grab".to_string(),
+            error_name: String::new(),
+            signature: "uuas".to_string(),
+            body: grab_primary,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let req_primary = qemu.read_message().await.unwrap();
+        assert_eq!(req_primary.member, "Request");
     }
 }

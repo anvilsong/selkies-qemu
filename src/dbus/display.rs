@@ -169,6 +169,7 @@ pub struct DBusInputState {
     guest_w: [Arc<AtomicU32>; 2],
     guest_h: [Arc<AtomicU32>; 2],
     requested_w: [u32; 2],
+    requested_ui: [Option<(u16, u16, u32, u32)>; 2],
     mouse_is_absolute: bool,
     rel_mouse: Option<RelativeMouseHandle>,
     usb_mouse: Option<UsbRedirMouseHandle>,
@@ -229,6 +230,7 @@ impl DBusInputState {
             guest_w,
             guest_h,
             requested_w: [0, 0],
+            requested_ui: [None, None],
             mouse_is_absolute,
             rel_mouse,
             usb_mouse: None,
@@ -586,7 +588,9 @@ impl DBusInputState {
                 let (phys_w, phys_h, width_mm, height_mm) =
                     compute_ui_info_geometry(width, height, scale_120);
                 let slot = Self::console_slot(console_idx);
+                let prev_w0 = self.requested_w[0];
                 self.requested_w[slot] = phys_w;
+                self.requested_ui[slot] = Some((width_mm, height_mm, phys_w, phys_h));
                 if let Some(ref tx) = self.fastframe_resize {
                     // Never block input; a full queue (no guest attached) drops.
                     let _ = tx.try_send((console_idx, phys_w, phys_h));
@@ -620,6 +624,28 @@ impl DBusInputState {
                         ],
                     )
                     .await;
+                if console_idx == 0
+                    && prev_w0 != phys_w
+                    && let Some((sec_wmm, sec_hmm, sec_w, sec_h)) = self.requested_ui[1]
+                {
+                    let sec_obj = dbus_console_path(1);
+                    let _ = c
+                        .call_no_reply(
+                            &sec_obj,
+                            DBUS_CONSOLE_IFACE,
+                            "SetUIInfo",
+                            "qqiiuu",
+                            &[
+                                DBusVal::Uint16(sec_wmm),
+                                DBusVal::Uint16(sec_hmm),
+                                DBusVal::Int32(phys_w as i32),
+                                DBusVal::Int32(0),
+                                DBusVal::Uint32(sec_w),
+                                DBusVal::Uint32(sec_h),
+                            ],
+                        )
+                        .await;
+                }
                 Ok(true)
             }
             InputEvent::OutputDisable { console_idx } => {
@@ -630,6 +656,7 @@ impl DBusInputState {
                 self.guest_w[slot].store(0, Ordering::Relaxed);
                 self.guest_h[slot].store(0, Ordering::Relaxed);
                 self.requested_w[slot] = 0;
+                self.requested_ui[slot] = None;
                 let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
                 let _ = c
@@ -907,7 +934,8 @@ pub struct FastFrameActivity {
     /// Set once QEMU D-Bus has (re)attached its own scanout to the surface, so
     /// the `FastFrame` forwarder replays its own scanout before the next update.
     dbus_claimed: [AtomicBool; ARBITRATED_CONSOLES],
-    fastframe_active: Arc<AtomicBool>,
+    /// Bitmask of consoles (`1 << slot`) with a fresh FastFrame feed.
+    fastframe_active_mask: Arc<AtomicU32>,
 }
 
 impl FastFrameActivity {
@@ -924,7 +952,7 @@ impl FastFrameActivity {
             last_ms: [AtomicU64::new(0), AtomicU64::new(0)],
             frames: [AtomicU64::new(0), AtomicU64::new(0)],
             dbus_claimed: [AtomicBool::new(false), AtomicBool::new(false)],
-            fastframe_active: Arc::new(AtomicBool::new(false)),
+            fastframe_active_mask: Arc::new(AtomicU32::new(0)),
         })
     }
 
@@ -945,13 +973,19 @@ impl FastFrameActivity {
     }
 
     fn sync_active_flag_at(&self, now: Instant) {
-        let active = (0..ARBITRATED_CONSOLES).any(|slot| self.slot_is_fresh_at(slot, now));
-        self.fastframe_active.store(active, Ordering::Release);
+        let mut mask = 0u32;
+        for slot in 0..ARBITRATED_CONSOLES {
+            if self.slot_is_fresh_at(slot, now) {
+                mask |= 1u32 << slot;
+            }
+        }
+        self.fastframe_active_mask.store(mask, Ordering::Release);
     }
 
-    /// Shared cursor-suppression flag for the Wayland frontend.
-    pub fn active_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.fastframe_active)
+    /// Shared per-console cursor-suppression bitmask (`1 << console_idx`) for
+    /// the Wayland frontend.
+    pub fn active_mask(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.fastframe_active_mask)
     }
 
     /// Records a `FastFrame` display event on `console_idx` now.
@@ -2587,7 +2621,8 @@ async fn dispatch_listener_msg_inner(
                 } else {
                     (None, None)
                 };
-                emit_frame(
+                let deadline = tokio::time::Instant::now() + DMABUF_UPDATE_ACK_TIMEOUT;
+                let emit_fut = emit_frame(
                     display_tx,
                     &mut arbiter,
                     &mut automation,
@@ -2600,16 +2635,25 @@ async fn dispatch_listener_msg_inner(
                         height,
                         ack,
                     },
-                )
-                .await;
+                );
                 if let Some(ack_rx) = ack_rx {
-                    if !matches!(timeout(DMABUF_UPDATE_ACK_TIMEOUT, ack_rx).await, Ok(Ok(()))) {
+                    let acked = matches!(
+                        tokio::time::timeout_at(deadline, async {
+                            emit_fut.await;
+                            ack_rx.await
+                        })
+                        .await,
+                        Ok(Ok(()))
+                    );
+                    if !acked {
                         warn!(
                             console_idx,
                             "Wayland DMA-BUF update flush acknowledgement timed out"
                         );
                     }
                     listener.reply_method_return(msg.serial, "", &[]).await?;
+                } else {
+                    emit_fut.await;
                 }
             }
         }
@@ -3816,6 +3860,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(qemu.read_message().await.unwrap().member, "SetUIInfo");
+        let reemitted_sec = qemu.read_message().await.unwrap();
+        assert_eq!(reemitted_sec.path, DBUS_CONSOLE_1_OBJ);
+        assert_eq!(reemitted_sec.member, "SetUIInfo");
+        assert_eq!(
+            i32::from_le_bytes(reemitted_sec.body[4..8].try_into().unwrap()),
+            3200
+        );
         state
             .handle_event(InputEvent::Resize {
                 console_idx: 1,
@@ -4241,18 +4292,18 @@ mod tests {
     #[test]
     fn fastframe_activity_freshness_window_and_claim_flag() {
         let act = FastFrameActivity::with_window(Duration::from_millis(1500));
-        let active_flag = act.active_flag();
+        let active_mask = act.active_mask();
         let t0 = Instant::now();
         assert!(!act.is_fresh_at(0, t0));
-        assert!(!active_flag.load(Ordering::Acquire));
+        assert_eq!(active_mask.load(Ordering::Acquire), 0);
         assert_eq!(act.frame_count(0), 0);
 
         act.mark_frame_at(0, t0);
-        assert!(active_flag.load(Ordering::Acquire));
+        assert_eq!(active_mask.load(Ordering::Acquire), 1 << 0);
         assert_eq!(act.frame_count(0), 1);
         assert!(act.is_fresh_at(0, t0 + Duration::from_millis(1400)));
         assert!(!act.is_fresh_at(0, t0 + Duration::from_millis(1600)));
-        assert!(!active_flag.load(Ordering::Acquire));
+        assert_eq!(active_mask.load(Ordering::Acquire), 0);
         // Per-console: console 1 untouched; out-of-range consoles are ignored.
         assert!(!act.is_fresh_at(1, t0));
         act.mark_frame_at(7, t0);
@@ -4462,5 +4513,60 @@ mod tests {
         }
         recovery.connected();
         assert_eq!(recovery.disconnected(), Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn primary_resize_reemits_secondary_ui_info_with_updated_xoff() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let mut input = DBusInputState::new(
+            Arc::new(Mutex::new(writer)),
+            Arc::new(AtomicU32::new(1920)),
+            Arc::new(AtomicU32::new(1080)),
+        );
+
+        // Configure primary (1920x1080) then secondary (1280x720 -> xoff 1920).
+        input
+            .handle_event(InputEvent::Resize {
+                console_idx: 0,
+                width: 1920,
+                height: 1080,
+                scale_120: 120,
+            })
+            .await
+            .unwrap();
+        let m0 = qemu.read_message().await.unwrap();
+        assert_eq!(m0.path, dbus_console_path(0));
+
+        input
+            .handle_event(InputEvent::Resize {
+                console_idx: 1,
+                width: 1280,
+                height: 720,
+                scale_120: 120,
+            })
+            .await
+            .unwrap();
+        let m1 = qemu.read_message().await.unwrap();
+        assert_eq!(m1.path, dbus_console_path(1));
+        assert_eq!(i32::from_le_bytes(m1.body[4..8].try_into().unwrap()), 1920);
+
+        // Resizing primary alone to 2560x1440 must re-emit Console_1 with xoff=2560.
+        input
+            .handle_event(InputEvent::Resize {
+                console_idx: 0,
+                width: 2560,
+                height: 1440,
+                scale_120: 120,
+            })
+            .await
+            .unwrap();
+        let m2 = qemu.read_message().await.unwrap();
+        assert_eq!(m2.path, dbus_console_path(0));
+        let m3 = qemu.read_message().await.unwrap();
+        assert_eq!(m3.path, dbus_console_path(1));
+        assert_eq!(m3.member, "SetUIInfo");
+        assert_eq!(i32::from_le_bytes(m3.body[4..8].try_into().unwrap()), 2560);
     }
 }
