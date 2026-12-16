@@ -4,6 +4,40 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-16
+
+Unlocks **zero-copy GPU `ScanoutDMABUF2` → `NVENC` streaming** (up to **93.5 unique FPS**, **66.25 FPS 1% low**, **14.41–15.09 ms** mouse latency beating Stock Linux X11, **70.30 dB** static PSNR, and **4.7–8.3× lower sidecar CPU**), **bit-exact end-to-end D-Bus Microphone & `SKWC` UVC 1.10 Webcam**, **`ScanoutDMABUF2` + `:9090` Automation coexistence** via `ext_image_copy_capture_v1`, **native QEMU D-Bus `org.qemu.usbredir` chardevs**, **dynamic N-console `DisplayMailbox`**, **3-slot `wl_buffer.release` SHM ownership**, and **negotiated SQSH v2** (`262/262` tests passing on Rust 1.100, zero `unsafe` in new modules, zero new crates).
+
+### Added
+
+- **Zero-Copy GPU `ScanoutDMABUF2` + `:9090` Automation Coexistence (`src/wayland/surface.rs`, `src/wayland/mod.rs`, `src/automation.rs`, `src/dbus/display.rs`, `src/main.rs`)**:
+  - Tracked `ZwpLinuxDmabufV1` `Format`/`Modifier` advertisements, enforced strict 1–4 plane validation (`fds`/`offsets`/`strides` parity, non-zero strides, crop bounds), and wired `ZwpLinuxBufferParamsV1::Failed` to safely fall back to `ScanoutMap`.
+  - Cached `wl_surface.set_opaque_region(full_rect)` per console (`0` steady-state requests) so `AB24`/`AR24` VM surfaces qualify for direct zero-copy scanout without alpha bleed.
+  - Bound `ext_image_copy_capture_manager_v1` + `ext_output_image_capture_source_manager_v1` on demand (`#![forbid(unsafe_code)]`, `0%` idle CPU/VRAM) so `ScanoutDMABUF2` zero-copy GPU streaming and `:9090` `/api/v1/screenshot` + `/api/v1/wait-change` coexist cleanly on Smithay (falling back automatically to `ScanoutMap` on compositors without image-copy-capture).
+- **Native QEMU D-Bus `org.qemu.usbredir` Chardevs & Split-HID Readiness (`src/dbus/chardev.rs`, `src/dbus/display.rs`, `src/usbredir.rs`)**:
+  - Discovers `-chardev dbus,id=...,name=org.qemu.usbredir` objects via `GetManagedObjects`, hands over Unix socketpair FDs via `Chardev.Register(h)`, and attaches HID, DS4 gamepad, and UVC webcam with **zero extra host Unix sockets** (while keeping static `USBREDIR_*_SOCKET` 100% compatible).
+  - Tracked `keyboard`/`tablet`/`mouse` readiness, `Notify` wakeups, and transition release independently per HID function (supporting split `keyboard=/a.sock,tablet=/b.sock` configs cleanly).
+- **Safe-Rust Selkies 2.3.0 `SKWC` Webcam & D-Bus Mic Hygiene (`src/usbredir.rs`, `src/selkies.rs`, `src/dbus/audio.rs`)**:
+  - Implemented a zero-`unsafe` `SKWC` shared-memory webcam reader (`rustix::net::recvmsg` `SCM_RIGHTS` `memfd` + `FileExt::read_at` even-parity seqlock + MJPEG FourCC check + 1-byte doorbells), auto-discovering `{wayland_runtime_dir}/selkies_webcam0.sock` and setting `SELKIES_WEBCAM_PIXEL_FORMAT=MJPEG` + `SELKIES_UI_SIDEBAR_SHOW_WEBCAM=true`.
+  - Added zero-allocation atomic audio queue-age telemetry (`max_queue_age_us`) and silenced idle `mic_overruns` when `AudioInListener` capture is inactive.
+- **Latest-Frame `DisplayMailbox`, 3-Slot `wl_buffer.release` SHM Ring, Dynamic N-Console & Negotiated SQSH v2 (`src/types.rs`, `src/wayland/`, `src/dbus/display.rs`, `src/fastframe.rs`)**:
+  - Replaced 64-event display queues with a dynamic `BTreeMap<u32, ...>` per-console `DisplayMailbox` (up to 8 consoles) gated by monotonic `barrier_gen` against ordered control barriers, plus `VM.ConsoleIDs` discovery and supervised `Console_0..7` listener spawning with cascading `xoff`.
+  - Wired 3-slot `InlineShmRing` to real `Dispatch<WlBuffer> Release` tracking + 3-entry `ScanoutMapPool` cache so CPU blits never clobber an unreleased compositor buffer.
+  - Added backward-compatible negotiated **SQSH v2** (3-slot `FREE → WRITING → READY → IN_USE → FREE` atomic ownership with seq-validated generation/timestamp snapshots).
+
+### Fixed
+
+- **`ScanoutDMABUF2` `y0_top` Polarity (`src/wayland/surface.rs`)**: Fixed vertical inversion on `virtio-vga-gl` (`y0_top=false` uses `Transform::Normal` + `Flags::empty()`; `y0_top=true` uses `Transform::Flipped180` + inverted damage rects).
+- **Windows 11 `usbvideo.sys` UVC 1.10 `ProblemCode=10` (`0xC01F0000`, `src/usbredir.rs`)**: Added the mandatory trailing 1-byte `bmVideoStandards` field to `VC_PROCESSING_UNIT` (`bLength=12`, `vc_total=52`) for `bcdUVC=0x0110` and handled `VC_VIDEO_POWER_MODE_CONTROL`, fixing Windows 11 `Integrated Camera` (`04F2:B604`) startup.
+- **Smithay Duplicate `ext_image_copy_capture_session_v1::Event::Done` (`src/wayland/surface.rs`)**: Ignored back-to-back `Done`/`BufferSize`/`ShmFormat` events while a capture frame is already in flight.
+
+### Verified Live Results (RTX 3060 Ti GPU + CPU KVM Hosts)
+
+- **Windows 11 `SQSH` 120 Hz → RTX 3060 Ti NVENC**: **`583.2 / 1000` (`14p/0f/2s PASS`)**, peaking at **`93.5 unique FPS` (`66.25 FPS` 1% low = `6.3×` CPU `x264`, `0.0%` hitches)**, **`14.41 ms` rel / `15.09 ms` track mouse latency** (beating Stock Linux X11 `18.5 ms`), **`S3 = 148.0/150` (`17.43 ms` keydown)**, **`1.32 ms` A/V offset**, **`16.2–19.8%` sidecar CPU**, and **`SSIM 1.0 / PSNR 70.30 dB`**.
+- **Linux `virtio-vga-gl` → `ScanoutDMABUF2` → RTX 3060 Ti NVENC + D-Bus HDA**: **All-time green record `636.9 / 1000` (`14p/0f/2s PASS`)** (`60.51 FPS`, **`50.46 FPS` 1% low**, `0.0%` hitches, `motion SSIM 0.9995`, **`15.22 ms` audio gap / `0` drops**, `11.3–16.2%` sidecar CPU), plus live **`ScanoutDMABUF2` + `:9090` `/api/v1/screenshot` coexistence (`HTTP 200`, `1920×1080` RGB PNG in `251 ms`, `0%` idle cost)**.
+- **Bit-Exact D-Bus Mic & Webcam Loopback in Windows 11**: `1000.0 Hz` (`16000` peak) mic sine recorded in Windows `Line In` at `peak=15980, est_hz=1000.0` (`0.12%` error); `640×480` `SKWC` MJPEG decoded by Windows Media Foundation `IMFSourceReader` (`Integrated Camera 04F2:B604`, `Status=OK`, exact `460,800 B` NV12 frames).
+- **CPU-Only KVM Host (`v1.3` + `qemu-dbus` `v11.1.1-dbus.2`)**: `win-dbus` **`530.0 / 1000` (`14p/0f/2s PASS`)**; `mac-dbus` **`485.6–535.1 / 1000` (`PASS`, `65.53 dB` PSNR, `0` drops)**.
+
 ## [1.2.0] - 2026-12-15
 
 Closes the remaining **D-Bus vs. RDP UX and smoothness gap** (HiDPI EDID auto-scaling, debounced zero-flash drag-resize, auto CSS cursor, DWM multi-rect coalescing, PNG clipboard, byte-bounded audio, and `ScanoutDMABUF2` hardening), switches all guest-visible **USB-HID & FreeRDP defaults to realistic generic hardware identities** (zero `"Selkies"`, `"SQ-HID"`, or `1D6B:0109` leaks) with full env + JSON profile overrides, and extends the pure-Rust **`:9090` Host Automation API to `BACKEND=rdp`** (`238/238` tests passing on Rust 1.100).
