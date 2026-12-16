@@ -60,19 +60,23 @@
 //!   native DS4 identification matters.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::io::IoSliceMut;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tracing::{debug, info, warn};
 
-use crate::config::{Config, UsbIdentityOverride, UsbProfileOverrides, UsbRedirDevice};
+use crate::config::{Backend, Config, UsbIdentityOverride, UsbProfileOverrides, UsbRedirDevice};
 use crate::gamepad::{
     ABS_HAT0X, ABS_HAT0Y, ABS_RX, ABS_RY, ABS_RZ, ABS_X, ABS_Y, ABS_Z, BTN_A, BTN_B, BTN_MODE,
     BTN_SELECT, BTN_START, BTN_THUMBL, BTN_THUMBR, BTN_TL, BTN_TR, BTN_X, BTN_Y, EV_ABS, EV_KEY,
@@ -2709,8 +2713,8 @@ impl UvcSession {
 
 /// Per-device state shared across reconnects.
 #[derive(Debug)]
-struct DeviceRuntime {
-    model: DeviceModel,
+pub(crate) struct DeviceRuntime {
+    pub(crate) model: DeviceModel,
     gamepad: Option<Arc<GamepadShared>>,
     mouse: Option<Arc<MouseShared>>,
     input: Option<Arc<UsbRedirInput>>,
@@ -2720,7 +2724,7 @@ struct DeviceRuntime {
 }
 
 impl DeviceRuntime {
-    fn clear_ready(&self) {
+    pub(crate) fn clear_ready(&self) {
         if let Some(g) = &self.gamepad {
             g.ready.store(false, Ordering::Release);
         }
@@ -3859,7 +3863,7 @@ async fn input_notified(input: &Option<Arc<UsbRedirInput>>) {
 }
 
 /// Drives one `usbredir` connection until shutdown (`Ok`) or I/O error.
-async fn run_session<S>(
+pub(crate) async fn run_session<S>(
     stream: S,
     rt: &DeviceRuntime,
     shutdown: &mut watch::Receiver<bool>,
@@ -4027,6 +4031,15 @@ pub struct UsbRedirRuntime {
 }
 
 impl UsbRedirRuntime {
+    /// Returns `true` if any USB function provided by `device` is already
+    /// registered in this runtime (e.g. via an explicit `USBREDIR_SOCKET`).
+    pub fn has_function_conflict(&self, device: UsbRedirDevice) -> bool {
+        (device.has_gamepad() && self.gamepad.is_some())
+            || (device.has_legacy_mouse() && self.mouse.is_some())
+            || (device.has_hid_input() && self.input.is_some())
+            || (device.has_webcam() && self.webcam.is_some())
+    }
+
     /// Waits up to `grace` for tasks to finish after shutdown, then aborts.
     pub async fn shutdown(self, grace: Duration) {
         let deadline = Instant::now() + grace;
@@ -4051,6 +4064,105 @@ pub fn spawn_usbredir(
     spawn_usbredir_with_profile(specs, rumble_tx, &UsbProfileOverrides::default(), shutdown)
 }
 
+/// Builds a [`DeviceRuntime`] for `device`, attaching its control handles
+/// (gamepad, mouse, HID input, webcam, rumble) into `out`.
+pub(crate) fn build_device_runtime(
+    device: UsbRedirDevice,
+    profile: &UsbProfileOverrides,
+    rumble_tx: Option<mpsc::Sender<RumbleState>>,
+    out: &mut UsbRedirRuntime,
+) -> Arc<DeviceRuntime> {
+    let gamepad = device.has_gamepad().then(|| {
+        Arc::new(GamepadShared {
+            tx: watch::channel(Ds4State::default()).0,
+            ready: AtomicBool::new(false),
+        })
+    });
+    let rumble = device.has_gamepad().then(|| {
+        Arc::new(RumbleShared {
+            tx: watch::channel(RumbleState::default()).0,
+        })
+    });
+    let mouse = device
+        .has_legacy_mouse()
+        .then(|| Arc::new(MouseShared::default()));
+    let input = device.has_hid_input().then(|| {
+        Arc::new(UsbRedirInput {
+            shared: Arc::new(InputShared::default()),
+        })
+    });
+    let webcam = device.has_webcam().then(|| {
+        Arc::new(WebcamShared {
+            tx: watch::channel(None).0,
+            streaming: AtomicBool::new(false),
+            resolution: AtomicU32::new(0),
+        })
+    });
+    if let Some(g) = &gamepad {
+        out.gamepad = Some(UsbRedirGamepadHandle {
+            shared: Arc::clone(g),
+        });
+    }
+    if let Some(m) = &mouse {
+        out.mouse = Some(UsbRedirMouseHandle {
+            shared: Arc::clone(m),
+        });
+    }
+    if let Some(r) = &rumble {
+        out.rumble = Some(UsbRedirRumbleHandle {
+            shared: Arc::clone(r),
+        });
+    }
+    if let Some(input) = &input {
+        out.input = Some(Arc::clone(input));
+    }
+    if let Some(w) = &webcam {
+        out.webcam = Some(UsbRedirWebcamHandle {
+            shared: Arc::clone(w),
+        });
+    }
+    let identity = profile.resolve(device);
+    Arc::new(DeviceRuntime {
+        model: DeviceModel::for_device_with_identity(device, &identity),
+        gamepad,
+        mouse,
+        input,
+        webcam,
+        rumble,
+        rumble_tx,
+    })
+}
+
+/// Runs a single pre-connected `usbredir` stream (e.g. a socketpair handed over
+/// via `org.qemu.Display1.Chardev.Register(h)`), clearing readiness on exit.
+pub(crate) async fn run_stream_session<S>(
+    stream: S,
+    rt: Arc<DeviceRuntime>,
+    label: &str,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let kind = rt.model.kind;
+    info!(
+        source = %label,
+        device = %kind,
+        vid = format_args!("{:04x}", rt.model.vendor_id()),
+        pid = format_args!("{:04x}", rt.model.product_id()),
+        "usbredir attached via D-Bus chardev"
+    );
+    let res = run_session(stream, &rt, shutdown).await;
+    rt.clear_ready();
+    match &res {
+        Ok(()) => info!(source = %label, device = %kind, "usbredir D-Bus chardev detached"),
+        Err(err) => {
+            warn!(source = %label, device = %kind, err = %err, "usbredir D-Bus chardev session ended")
+        }
+    }
+    res
+}
+
 /// Spawns one supervised `usbredir` client per spec using resolved USB identity
 /// overrides from [`UsbProfileOverrides`].
 pub fn spawn_usbredir_with_profile(
@@ -4061,66 +4173,7 @@ pub fn spawn_usbredir_with_profile(
 ) -> UsbRedirRuntime {
     let mut out = UsbRedirRuntime::default();
     for spec in specs {
-        let gamepad = spec.device.has_gamepad().then(|| {
-            Arc::new(GamepadShared {
-                tx: watch::channel(Ds4State::default()).0,
-                ready: AtomicBool::new(false),
-            })
-        });
-        let rumble = spec.device.has_gamepad().then(|| {
-            Arc::new(RumbleShared {
-                tx: watch::channel(RumbleState::default()).0,
-            })
-        });
-        let mouse = spec
-            .device
-            .has_legacy_mouse()
-            .then(|| Arc::new(MouseShared::default()));
-        let input = spec.device.has_hid_input().then(|| {
-            Arc::new(UsbRedirInput {
-                shared: Arc::new(InputShared::default()),
-            })
-        });
-        let webcam = spec.device.has_webcam().then(|| {
-            Arc::new(WebcamShared {
-                tx: watch::channel(None).0,
-                streaming: AtomicBool::new(false),
-                resolution: AtomicU32::new(0),
-            })
-        });
-        if let Some(g) = &gamepad {
-            out.gamepad = Some(UsbRedirGamepadHandle {
-                shared: Arc::clone(g),
-            });
-        }
-        if let Some(m) = &mouse {
-            out.mouse = Some(UsbRedirMouseHandle {
-                shared: Arc::clone(m),
-            });
-        }
-        if let Some(r) = &rumble {
-            out.rumble = Some(UsbRedirRumbleHandle {
-                shared: Arc::clone(r),
-            });
-        }
-        if let Some(input) = &input {
-            out.input = Some(Arc::clone(input));
-        }
-        if let Some(w) = &webcam {
-            out.webcam = Some(UsbRedirWebcamHandle {
-                shared: Arc::clone(w),
-            });
-        }
-        let identity = profile.resolve(spec.device);
-        let rt = Arc::new(DeviceRuntime {
-            model: DeviceModel::for_device_with_identity(spec.device, &identity),
-            gamepad,
-            mouse,
-            input,
-            webcam,
-            rumble,
-            rumble_tx: rumble_tx.clone(),
-        });
+        let rt = build_device_runtime(spec.device, profile, rumble_tx.clone(), &mut out);
         let path = spec.path.clone();
         let sd = shutdown.clone();
         out.tasks
@@ -4319,26 +4372,218 @@ async fn run_rumble_json_sink(
     }
 }
 
-async fn open_mjpeg_source(path: &PathBuf) -> std::io::Result<Box<dyn AsyncRead + Unpin + Send>> {
+/// Selkies 2.3.0 `v4l2-interposer` shared-memory webcam protocol magic (`'SKWC'` LE).
+const SKWC_MAGIC: u32 = 0x434B_5753;
+const SKWC_CONFIG_SIZE: usize = 64;
+const SKWC_HEADER_SIZE: usize = 64;
+const SKWC_CTRL_MIN_SIZE: usize = 24;
+const SKWC_MAX_SLOTS: u32 = 64;
+const SKWC_SEQLOCK_RETRIES: usize = 4;
+
+/// Parsed 64-byte `webcam_config_t` header sent by Selkies 2.3.0 on
+/// `selkies_webcam0.sock` alongside an `SCM_RIGHTS` staging `memfd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SkwcWebcamConfig {
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    n_slots: u32,
+    slot_size: u32,
+    data_offset: u32,
+    ctrl_offset: u32,
+    ctrl_stride: u32,
+}
+
+impl SkwcWebcamConfig {
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < SKWC_CONFIG_SIZE {
+            return Err(format!("short SKWC config: {} bytes", bytes.len()));
+        }
+        let u32_at = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let magic = u32_at(0);
+        if magic != SKWC_MAGIC {
+            return Err(format!("unexpected SKWC magic {magic:#x}"));
+        }
+        let version = u32_at(4);
+        if version != 1 {
+            return Err(format!("unsupported SKWC version {version}"));
+        }
+        let width = u32_at(8);
+        let height = u32_at(12);
+        let fourcc = u32_at(16);
+        const FOURCC_MJPG: u32 = u32::from_le_bytes(*b"MJPG");
+        const FOURCC_JPEG: u32 = u32::from_le_bytes(*b"JPEG");
+        if fourcc != FOURCC_MJPG && fourcc != FOURCC_JPEG {
+            let tag = fourcc.to_le_bytes();
+            return Err(format!(
+                "unsupported SKWC pixel format {:?} ({fourcc:#x}); set SELKIES_WEBCAM_PIXEL_FORMAT=MJPEG",
+                String::from_utf8_lossy(&tag)
+            ));
+        }
+        let n_slots = u32_at(28);
+        let slot_size = u32_at(32);
+        let data_offset = u32_at(36);
+        let ctrl_offset = u32_at(40);
+        let ctrl_stride = u32_at(44);
+
+        if n_slots == 0 || n_slots > SKWC_MAX_SLOTS {
+            return Err(format!("invalid SKWC n_slots={n_slots}"));
+        }
+        if slot_size == 0 || (slot_size as usize) > MAX_MJPEG_FRAME_BYTES {
+            return Err(format!("invalid SKWC slot_size={slot_size}"));
+        }
+        if (ctrl_stride as usize) < SKWC_CTRL_MIN_SIZE {
+            return Err(format!("invalid SKWC ctrl_stride={ctrl_stride}"));
+        }
+        let _ = u64::from(ctrl_offset)
+            .checked_add(u64::from(n_slots).saturating_mul(u64::from(ctrl_stride)))
+            .ok_or_else(|| "SKWC ctrl table offset overflow".to_string())?;
+        let _ = u64::from(data_offset)
+            .checked_add(u64::from(n_slots).saturating_mul(u64::from(slot_size)))
+            .ok_or_else(|| "SKWC data region offset overflow".to_string())?;
+
+        Ok(Self {
+            width,
+            height,
+            fourcc,
+            n_slots,
+            slot_size,
+            data_offset,
+            ctrl_offset,
+            ctrl_stride,
+        })
+    }
+}
+
+fn read_skwc_latest_frame(
+    file: &std::fs::File,
+    cfg: &SkwcWebcamConfig,
+    last_frame_seq: &mut u64,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut hdr = [0u8; SKWC_HEADER_SIZE];
+    let mut ctrl1 = [0u8; SKWC_CTRL_MIN_SIZE];
+    let mut ctrl2 = [0u8; 4];
+
+    for _ in 0..SKWC_SEQLOCK_RETRIES {
+        file.read_exact_at(&mut hdr, 0)
+            .map_err(|err| format!("SKWC header read_at: {err}"))?;
+        let latest_slot = u32::from_le_bytes([hdr[48], hdr[49], hdr[50], hdr[51]]);
+        let latest_frame_seq = u64::from_le_bytes([
+            hdr[56], hdr[57], hdr[58], hdr[59], hdr[60], hdr[61], hdr[62], hdr[63],
+        ]);
+        if latest_slot >= cfg.n_slots
+            || (latest_frame_seq != 0 && latest_frame_seq == *last_frame_seq)
+        {
+            return Ok(None);
+        }
+
+        let ctrl_pos =
+            u64::from(cfg.ctrl_offset) + u64::from(latest_slot) * u64::from(cfg.ctrl_stride);
+        let data_pos =
+            u64::from(cfg.data_offset) + u64::from(latest_slot) * u64::from(cfg.slot_size);
+        file.read_exact_at(&mut ctrl1, ctrl_pos)
+            .map_err(|err| format!("SKWC ctrl read_at: {err}"))?;
+        let seq1 = u32::from_le_bytes([ctrl1[0], ctrl1[1], ctrl1[2], ctrl1[3]]);
+        if seq1 & 1 != 0 {
+            std::thread::yield_now();
+            continue;
+        }
+        let bytesused = u32::from_le_bytes([ctrl1[4], ctrl1[5], ctrl1[6], ctrl1[7]]);
+        let frame_seq = u64::from_le_bytes([
+            ctrl1[8], ctrl1[9], ctrl1[10], ctrl1[11], ctrl1[12], ctrl1[13], ctrl1[14], ctrl1[15],
+        ]);
+        if latest_frame_seq != 0 && frame_seq != 0 && frame_seq != latest_frame_seq {
+            std::thread::yield_now();
+            continue;
+        }
+        if bytesused == 0
+            || bytesused > cfg.slot_size
+            || (bytesused as usize) > MAX_MJPEG_FRAME_BYTES
+        {
+            return Ok(None);
+        }
+        if frame_seq != 0 && frame_seq == *last_frame_seq {
+            return Ok(None);
+        }
+        scratch.resize(bytesused as usize, 0);
+        file.read_exact_at(scratch, data_pos)
+            .map_err(|err| format!("SKWC frame read_at: {err}"))?;
+        file.read_exact_at(&mut ctrl2, ctrl_pos)
+            .map_err(|err| format!("SKWC ctrl verify read_at: {err}"))?;
+        let seq2 = u32::from_le_bytes(ctrl2);
+        if seq1 == seq2 {
+            *last_frame_seq = if frame_seq != 0 {
+                frame_seq
+            } else {
+                latest_frame_seq
+            };
+            return Ok(Some(scratch.clone()));
+        }
+        std::thread::yield_now();
+    }
+    Ok(None)
+}
+
+async fn recv_unix_with_fds(
+    stream: &UnixStream,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, Vec<OwnedFd>)> {
+    let mut cmsg_space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+    loop {
+        stream.readable().await?;
+        let res = stream.try_io(Interest::READABLE, || {
+            let mut iov = [IoSliceMut::new(buf)];
+            let mut anc = RecvAncillaryBuffer::new(&mut cmsg_space);
+            #[cfg(target_os = "linux")]
+            let flags = RecvFlags::CMSG_CLOEXEC;
+            #[cfg(not(target_os = "linux"))]
+            let flags = RecvFlags::empty();
+            let msg =
+                recvmsg(stream.as_fd(), &mut iov, &mut anc, flags).map_err(std::io::Error::from)?;
+            let mut fds = Vec::new();
+            for c in anc.drain() {
+                if let RecvAncillaryMessage::ScmRights(iter) = c {
+                    fds.extend(iter);
+                }
+            }
+            Ok((msg.bytes, fds))
+        });
+        match res {
+            Ok(v) => return Ok(v),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+enum OpenedWebcamSource {
+    Unix(UnixStream),
+    File(tokio::fs::File),
+}
+
+async fn open_webcam_source(path: &Path) -> std::io::Result<OpenedWebcamSource> {
     use std::os::unix::fs::FileTypeExt;
 
     let metadata = tokio::fs::metadata(path).await?;
     if metadata.file_type().is_socket() {
-        Ok(Box::new(UnixStream::connect(path).await?))
+        Ok(OpenedWebcamSource::Unix(UnixStream::connect(path).await?))
     } else {
-        Ok(Box::new(tokio::fs::File::open(path).await?))
+        Ok(OpenedWebcamSource::File(tokio::fs::File::open(path).await?))
     }
 }
 
-async fn feed_mjpeg_reader<R>(
+async fn feed_mjpeg_reader_with_parser<R>(
     mut reader: R,
+    mut parser: MjpegStreamParser,
     handle: &UsbRedirWebcamHandle,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), String>
 where
     R: AsyncRead + Unpin,
 {
-    let mut parser = MjpegStreamParser::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
         let n = tokio::select! {
@@ -4356,7 +4601,100 @@ where
     }
 }
 
-/// Reads raw MJPEG frames from a Unix socket, FIFO, or file until shutdown,
+async fn feed_mjpeg_reader<R>(
+    reader: R,
+    handle: &UsbRedirWebcamHandle,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin,
+{
+    feed_mjpeg_reader_with_parser(reader, MjpegStreamParser::new(), handle, shutdown).await
+}
+
+async fn feed_unix_webcam_socket(
+    mut stream: UnixStream,
+    handle: &UsbRedirWebcamHandle,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut initial = vec![0u8; 64 * 1024];
+    let mut n = 0usize;
+    let mut shm_fd: Option<OwnedFd> = None;
+    loop {
+        let (got, fds) = tokio::select! {
+            res = recv_unix_with_fds(&stream, &mut initial[n..]) => {
+                res.map_err(|err| format!("webcam socket initial read: {err}"))?
+            }
+            _ = shutdown.changed() => return Ok(()),
+        };
+        if shm_fd.is_none() {
+            shm_fd = fds.into_iter().next();
+        }
+        if got == 0 {
+            if n == 0 {
+                return Ok(());
+            }
+            break;
+        }
+        n += got;
+        let maybe_skwc = n < 4
+            || u32::from_le_bytes([initial[0], initial[1], initial[2], initial[3]]) == SKWC_MAGIC;
+        if !maybe_skwc || n >= SKWC_CONFIG_SIZE {
+            break;
+        }
+    }
+
+    if n >= SKWC_CONFIG_SIZE
+        && let Some(fd) = shm_fd
+        && u32::from_le_bytes([initial[0], initial[1], initial[2], initial[3]]) == SKWC_MAGIC
+    {
+        let cfg = SkwcWebcamConfig::parse(&initial[..SKWC_CONFIG_SIZE])?;
+        let shm_file = std::fs::File::from(fd);
+        info!(
+            width = cfg.width,
+            height = cfg.height,
+            fourcc = format_args!("{:#x}", cfg.fourcc),
+            n_slots = cfg.n_slots,
+            slot_size = cfg.slot_size,
+            "usbredir Selkies SKWC webcam shared memory attached"
+        );
+        let mut last_frame_seq = 0u64;
+        let mut scratch = Vec::new();
+        if n > SKWC_CONFIG_SIZE
+            && let Some(frame) =
+                read_skwc_latest_frame(&shm_file, &cfg, &mut last_frame_seq, &mut scratch)?
+        {
+            handle.push_mjpeg_frame(frame);
+        }
+        let mut doorbell = [0u8; 64];
+        loop {
+            let k = tokio::select! {
+                res = stream.read(&mut doorbell) => {
+                    res.map_err(|err| format!("SKWC doorbell read: {err}"))?
+                }
+                _ = shutdown.changed() => return Ok(()),
+            };
+            if k == 0 {
+                return Ok(());
+            }
+            if let Some(frame) =
+                read_skwc_latest_frame(&shm_file, &cfg, &mut last_frame_seq, &mut scratch)?
+            {
+                handle.push_mjpeg_frame(frame);
+            }
+        }
+    }
+
+    // Fallback: raw MJPEG byte stream over Unix socket.
+    let mut parser = MjpegStreamParser::new();
+    for frame in parser.push(&initial[..n]) {
+        handle.push_mjpeg_frame(frame);
+    }
+    feed_mjpeg_reader_with_parser(stream, parser, handle, shutdown).await
+}
+
+/// Reads live webcam frames from a Selkies `SKWC` (`SCM_RIGHTS` `memfd` +
+/// doorbell) Unix socket or raw MJPEG socket/FIFO/file until shutdown,
 /// reconnecting with bounded backoff on EOF and source failures.
 pub async fn run_webcam_mjpeg_feeder(
     path: PathBuf,
@@ -4367,15 +4705,23 @@ pub async fn run_webcam_mjpeg_feeder(
     let mut waiting_logged = false;
     while !*shutdown.borrow() {
         let opened = tokio::select! {
-            result = open_mjpeg_source(&path) => result,
+            result = open_webcam_source(&path) => result,
             _ = shutdown.changed() => return,
         };
         match opened {
-            Ok(reader) => {
+            Ok(source) => {
                 waiting_logged = false;
                 info!(source = %path.display(), "usbredir MJPEG webcam source connected");
                 let started = Instant::now();
-                if let Err(err) = feed_mjpeg_reader(reader, &handle, &mut shutdown).await {
+                let res = match source {
+                    OpenedWebcamSource::Unix(stream) => {
+                        feed_unix_webcam_socket(stream, &handle, &mut shutdown).await
+                    }
+                    OpenedWebcamSource::File(file) => {
+                        feed_mjpeg_reader(file, &handle, &mut shutdown).await
+                    }
+                };
+                if let Err(err) = res {
                     debug!(source = %path.display(), err = %err, "usbredir MJPEG source disconnected");
                 }
                 if *shutdown.borrow() {
@@ -4400,7 +4746,9 @@ pub async fn run_webcam_mjpeg_feeder(
     }
 }
 
-/// Wires the configured live MJPEG source into the virtual UVC webcam.
+/// Wires the configured live webcam source into the virtual UVC webcam.
+/// When `ENABLE_WEBCAM=1` on `BACKEND=dbus` and `USBREDIR_WEBCAM_SOURCE` is
+/// empty, defaults to `{wayland_runtime_dir}/selkies_webcam0.sock`.
 pub fn spawn_webcam_feeder_from_config(
     cfg: &Config,
     runtime: &mut UsbRedirRuntime,
@@ -4409,13 +4757,52 @@ pub fn spawn_webcam_feeder_from_config(
     let Some(handle) = runtime.webcam.clone() else {
         return;
     };
-    if cfg.usbredir_webcam_source.is_empty() {
+    let path = if !cfg.usbredir_webcam_source.is_empty() {
+        PathBuf::from(&cfg.usbredir_webcam_source)
+    } else if cfg.enable_webcam && cfg.backend == Backend::DBus {
+        Path::new(&cfg.wayland_runtime_dir).join("selkies_webcam0.sock")
+    } else {
         return;
-    }
-    let path = PathBuf::from(&cfg.usbredir_webcam_source);
+    };
     runtime.tasks.push(tokio::spawn(run_webcam_mjpeg_feeder(
         path, handle, shutdown,
     )));
+}
+
+/// Wires the Selkies gamepad feeder (`selkies_event1000.sock`, slot 0) and
+/// optional rumble JSON sink (`USBREDIR_RUMBLE_SOCKET`) into `runtime` when a
+/// virtual DS4 gamepad is attached.
+pub fn spawn_gamepad_and_rumble_feeders_from_config(
+    cfg: &Config,
+    runtime: &mut UsbRedirRuntime,
+    shutdown: watch::Receiver<bool>,
+) {
+    if !cfg.usbredir_rumble_socket.is_empty()
+        && let Some(handle) = runtime.rumble.clone()
+    {
+        runtime.tasks.push(tokio::spawn(run_rumble_json_sink(
+            PathBuf::from(&cfg.usbredir_rumble_socket),
+            handle,
+            shutdown.clone(),
+        )));
+    }
+    if let Some(g) = runtime.gamepad.clone() {
+        if !cfg.enable_gamepad {
+            warn!(
+                "usbredir gamepad configured but ENABLE_GAMEPAD=0: Selkies will not expose selkies_event1000.sock"
+            );
+        }
+        if cfg.gamepad_slots > 1 {
+            warn!(
+                slots = cfg.gamepad_slots,
+                "usbredir DS4 replaces gamepad slot 0 only; uinput bridges for other slots are disabled"
+            );
+        }
+        let sock = evdev_socket_path(&cfg.wayland_runtime_dir, 0);
+        runtime
+            .tasks
+            .push(tokio::spawn(run_selkies_gamepad_feeder(sock, g, shutdown)));
+    }
 }
 
 /// Spawns the configured `usbredir` devices plus the Selkies gamepad feeder
@@ -4445,34 +4832,7 @@ pub fn spawn_from_config(
         return Ok(None);
     }
     let mut rt = spawn_usbredir_with_profile(&specs, None, &cfg.usbredir_profile, shutdown.clone());
-    if !cfg.usbredir_rumble_socket.is_empty()
-        && let Some(handle) = rt.rumble.clone()
-    {
-        rt.tasks.push(tokio::spawn(run_rumble_json_sink(
-            PathBuf::from(&cfg.usbredir_rumble_socket),
-            handle,
-            shutdown.clone(),
-        )));
-    }
-    if let Some(g) = rt.gamepad.clone() {
-        if !cfg.enable_gamepad {
-            warn!(
-                "usbredir gamepad configured but ENABLE_GAMEPAD=0: Selkies will not expose selkies_event1000.sock"
-            );
-        }
-        if cfg.gamepad_slots > 1 {
-            warn!(
-                slots = cfg.gamepad_slots,
-                "usbredir DS4 replaces gamepad slot 0 only; uinput bridges for other slots are disabled"
-            );
-        }
-        let sock = evdev_socket_path(&cfg.wayland_runtime_dir, 0);
-        rt.tasks.push(tokio::spawn(run_selkies_gamepad_feeder(
-            sock,
-            g,
-            shutdown.clone(),
-        )));
-    }
+    spawn_gamepad_and_rumble_feeders_from_config(cfg, &mut rt, shutdown);
     for s in &specs {
         info!(socket = %s.path.display(), device = %s.device, "usbredir virtual USB device enabled");
     }
@@ -6903,5 +7263,107 @@ mod tests {
         assert_eq!(model_rand.strings[2].len(), 12);
         assert!(model_rand.strings[2].bytes().all(|b| b.is_ascii_hexdigit()));
         assert!(model_rand.string_descriptor(3).is_some());
+    }
+
+    #[tokio::test]
+    async fn skwc_webcam_feeder_reads_scm_rights_shm_and_doorbell_frames() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        use std::io::IoSlice;
+        use std::os::unix::fs::FileExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "selkies-skwc-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shm_path = dir.join("webcam.shm");
+        let shm_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&shm_path)
+            .unwrap();
+        let slot_size: u32 = 4096;
+        let data_offset: u32 = 4096;
+        let ctrl_offset: u32 = 128;
+        let ctrl_stride: u32 = 64;
+        let n_slots: u32 = 2;
+        shm_file
+            .set_len(u64::from(data_offset + n_slots * slot_size))
+            .unwrap();
+
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+
+        let mut cfg_bytes = [0u8; SKWC_CONFIG_SIZE];
+        cfg_bytes[0..4].copy_from_slice(&SKWC_MAGIC.to_le_bytes());
+        cfg_bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        cfg_bytes[8..12].copy_from_slice(&1280u32.to_le_bytes());
+        cfg_bytes[12..16].copy_from_slice(&720u32.to_le_bytes());
+        cfg_bytes[16..20].copy_from_slice(&0x4750_4A4Du32.to_le_bytes()); // MJPG
+        cfg_bytes[20..24].copy_from_slice(&30u32.to_le_bytes());
+        cfg_bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
+        cfg_bytes[28..32].copy_from_slice(&n_slots.to_le_bytes());
+        cfg_bytes[32..36].copy_from_slice(&slot_size.to_le_bytes());
+        cfg_bytes[36..40].copy_from_slice(&data_offset.to_le_bytes());
+        cfg_bytes[40..44].copy_from_slice(&ctrl_offset.to_le_bytes());
+        cfg_bytes[44..48].copy_from_slice(&ctrl_stride.to_le_bytes());
+
+        // Send 64-byte SKWC config + SCM_RIGHTS shm fd.
+        {
+            let iov = [IoSlice::new(&cfg_bytes)];
+            let mut cmsg_space =
+                [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut anc = SendAncillaryBuffer::new(&mut cmsg_space);
+            let fds = [shm_file.as_fd()];
+            assert!(anc.push(SendAncillaryMessage::ScmRights(&fds)));
+            sendmsg(server_sock.as_fd(), &iov, &mut anc, SendFlags::empty()).unwrap();
+        }
+
+        let shared = Arc::new(WebcamShared {
+            tx: watch::channel(None).0,
+            streaming: AtomicBool::new(false),
+            resolution: AtomicU32::new(0),
+        });
+        let handle = UsbRedirWebcamHandle {
+            shared: Arc::clone(&shared),
+        };
+        let mut rx = shared.tx.subscribe();
+        let (sd_tx, mut sd_rx) = watch::channel(false);
+
+        let feeder = tokio::spawn(async move {
+            feed_unix_webcam_socket(client_sock, &handle, &mut sd_rx)
+                .await
+                .unwrap();
+        });
+
+        // Write a valid JPEG frame into slot 1 with even seqlock + header, then ring doorbell.
+        let jpeg = placeholder_mjpeg(640, 480);
+        let slot: u32 = 1;
+        let data_pos = u64::from(data_offset + slot * slot_size);
+        let ctrl_pos = u64::from(ctrl_offset + slot * ctrl_stride);
+        shm_file.write_all_at(&jpeg, data_pos).unwrap();
+        let mut ctrl = [0u8; SKWC_CTRL_MIN_SIZE];
+        ctrl[0..4].copy_from_slice(&2u32.to_le_bytes()); // even seq
+        ctrl[4..8].copy_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        ctrl[8..16].copy_from_slice(&7u64.to_le_bytes()); // frame_seq = 7
+        shm_file.write_all_at(&ctrl, ctrl_pos).unwrap();
+        shm_file.write_all_at(&slot.to_le_bytes(), 48).unwrap();
+        shm_file.write_all_at(&7u64.to_le_bytes(), 56).unwrap();
+
+        let mut server_sock = server_sock;
+        server_sock.write_all(&[1u8]).await.unwrap();
+
+        timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let got = rx.borrow().clone().expect("expected SKWC JPEG frame");
+        assert_eq!(got.as_ref(), jpeg.as_slice());
+
+        let _ = sd_tx.send(true);
+        feeder.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

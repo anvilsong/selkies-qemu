@@ -373,6 +373,25 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
         ));
     }
 
+    // In BACKEND=dbus, Selkies 2.3.0 exports browser camera frames over a
+    // `SKWC` shared-memory socket (`selkies_webcam0.sock`) defaulting to I420.
+    // Request MJPEG + place the socket in `wayland_runtime_dir` + surface the
+    // sidebar webcam button so the virtual UVC 1.1 camera works out of the box.
+    if cfg.enable_webcam && cfg.backend == Backend::DBus {
+        if !has_non_empty_env(base, "SELKIES_WEBCAM_PIXEL_FORMAT") {
+            set.push(("SELKIES_WEBCAM_PIXEL_FORMAT".into(), "MJPEG".into()));
+        }
+        if !has_non_empty_env(base, "SELKIES_WEBCAM_SOCKET_PATH") {
+            set.push((
+                "SELKIES_WEBCAM_SOCKET_PATH".into(),
+                cfg.wayland_runtime_dir.clone(),
+            ));
+        }
+        if !has_non_empty_env(base, "SELKIES_UI_SIDEBAR_SHOW_WEBCAM") {
+            set.push(("SELKIES_UI_SIDEBAR_SHOW_WEBCAM".into(), "true".into()));
+        }
+    }
+
     // Selkies 2.3.0 defaults `enable_player{2,3,4}` to `True`, which allows
     // `?role=viewer&slot=2..4` connections even when gamepads are disabled or
     // single-slot. Lock every unused player slot explicitly.
@@ -1885,6 +1904,57 @@ mod tests {
         assert_eq!(
             env.get("NVIDIA_VISIBLE_DEVICES").map(String::as_str),
             Some("all")
+        );
+    }
+
+    #[test]
+    fn selkies_env_wires_dbus_webcam_mjpeg_socket_and_sidebar_button() {
+        let cfg = Config::load_with_reader(
+            |k| match k {
+                "QMP_SOCKET" => Some("/run/shm/qmp.sock".to_string()),
+                "ENABLE_WEBCAM" => Some("1".to_string()),
+                "XDG_RUNTIME_DIR" => Some("/run/selkies".to_string()),
+                _ => None,
+            },
+            |_| Ok(Vec::new()),
+        )
+        .unwrap();
+        let env = env_map(&selkies_env(&cfg, &[]));
+        assert_eq!(
+            env.get("SELKIES_WEBCAM_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("SELKIES_WEBCAM_PIXEL_FORMAT").map(String::as_str),
+            Some("MJPEG")
+        );
+        assert_eq!(
+            env.get("SELKIES_WEBCAM_SOCKET_PATH").map(String::as_str),
+            Some("/run/selkies")
+        );
+        assert_eq!(
+            env.get("SELKIES_UI_SIDEBAR_SHOW_WEBCAM")
+                .map(String::as_str),
+            Some("true")
+        );
+
+        // Explicit caller overrides are honored.
+        let base = vec![
+            ("SELKIES_WEBCAM_PIXEL_FORMAT".into(), "YUYV".into()),
+            ("SELKIES_WEBCAM_SOCKET_PATH".into(), "/custom/cam".into()),
+        ];
+        let env_override = env_map(&selkies_env(&cfg, &base));
+        assert_eq!(
+            env_override
+                .get("SELKIES_WEBCAM_PIXEL_FORMAT")
+                .map(String::as_str),
+            Some("YUYV")
+        );
+        assert_eq!(
+            env_override
+                .get("SELKIES_WEBCAM_SOCKET_PATH")
+                .map(String::as_str),
+            Some("/custom/cam")
         );
     }
 }

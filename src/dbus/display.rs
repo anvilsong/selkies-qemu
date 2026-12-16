@@ -9,7 +9,7 @@
 //! - `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2` (`ScanoutDMABUF2` zero-copy DMA-BUF)
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
@@ -24,6 +24,9 @@ use crate::automation::{DisplayAutomationTap, FrameSnapshotHub};
 use crate::config::{Config, QemuAudioMode, RefreshPumpMode};
 use crate::dbus::audio::{
     MicRingBuffer, PcmDropOldestQueue, try_register_dbus_audio, try_register_dbus_audio_in,
+};
+use crate::dbus::chardev::{
+    attach_usbredir_chardevs_into, discover_usbredir_chardevs, infer_usbredir_device,
 };
 use crate::dbus::clipboard::DBusClipboard;
 use crate::dbus::wire::{
@@ -42,8 +45,13 @@ use crate::qmp::{
 use crate::types::{
     ClipboardEvent, DisplayEvent, InputEvent, TouchKind, ViewerCountFn, is_native_xrgb_pixman,
 };
-use crate::usbredir::{UsbRedirInput, UsbRedirMouseHandle};
+use crate::usbredir::{
+    UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime, parse_socket_specs,
+    spawn_gamepad_and_rumble_feeders_from_config, spawn_webcam_feeder_from_config,
+};
 
+pub const DBUS_VM_OBJ: &str = "/org/qemu/Display1/VM";
+pub const DBUS_VM_IFACE: &str = "org.qemu.Display1.VM";
 pub const DBUS_CONSOLE_OBJ: &str = "/org/qemu/Display1/Console_0";
 pub const DBUS_CONSOLE_1_OBJ: &str = "/org/qemu/Display1/Console_1";
 pub const DBUS_CONSOLE_IFACE: &str = "org.qemu.Display1.Console";
@@ -156,26 +164,70 @@ impl HidKeyPacer {
     }
 }
 
+/// Per-console input and geometry state tracked by [`DBusInputState`] for
+/// dynamic N-console routing (`Console_0`, `Console_1`, ..., `Console_N`).
+#[derive(Debug, Clone)]
+pub struct ConsoleState {
+    pub last_abs: (u32, u32),
+    pub rel_accum: (f64, f64),
+    pub guest_w: Arc<AtomicU32>,
+    pub guest_h: Arc<AtomicU32>,
+    pub requested_w: u32,
+    pub requested_ui: Option<(u16, u16, u32, u32)>,
+    pub usb_relative: bool,
+    pub disabled: bool,
+}
+
+impl ConsoleState {
+    pub fn new(guest_w: Arc<AtomicU32>, guest_h: Arc<AtomicU32>) -> Self {
+        Self {
+            last_abs: (0, 0),
+            rel_accum: (0.0, 0.0),
+            guest_w,
+            guest_h,
+            requested_w: 0,
+            requested_ui: None,
+            usb_relative: false,
+            disabled: false,
+        }
+    }
+
+    /// Effective horizontal width used to compute `xoff` for downstream consoles:
+    /// returns `0` while disabled, otherwise prefers the latest requested
+    /// `SetUIInfo` width over the last observed scanout width so back-to-back
+    /// resizes never use stale guest geometry.
+    pub fn effective_width(&self) -> u32 {
+        if self.disabled {
+            return 0;
+        }
+        if self.requested_w != 0 {
+            self.requested_w
+        } else {
+            self.guest_w.load(Ordering::Relaxed)
+        }
+    }
+}
+
+impl Default for ConsoleState {
+    fn default() -> Self {
+        Self::new(Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)))
+    }
+}
+
 /// Tracks active keyboard/pointer state for `ReleaseAll` on disconnect, routes
-/// multi-console pointer/resize events (`Console_0` / `Console_1`), and handles
-/// raw pointer relative motion (`Mouse.RelMotion`, opt-in uinput `EV_REL`, or
-/// clamped absolute integration fallback).
+/// dynamic N-console pointer/resize events (`Console_0`, `Console_1`, ...,
+/// `Console_N`), and handles raw pointer relative motion (`Mouse.RelMotion`,
+/// opt-in uinput `EV_REL`, or clamped absolute integration fallback).
 pub struct DBusInputState {
     client: Arc<Mutex<DBusWriter>>,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<(u32, u32)>,
-    last_abs: [(u32, u32); 2],
-    rel_accum: [(f64, f64); 2],
-    guest_w: [Arc<AtomicU32>; 2],
-    guest_h: [Arc<AtomicU32>; 2],
-    requested_w: [u32; 2],
-    requested_ui: [Option<(u16, u16, u32, u32)>; 2],
+    consoles: BTreeMap<u32, ConsoleState>,
     mouse_is_absolute: bool,
     rel_mouse: Option<RelativeMouseHandle>,
     usb_mouse: Option<UsbRedirMouseHandle>,
     usb_input: Option<Arc<UsbRedirInput>>,
     using_usbredir: bool,
-    usb_relative: [bool; 2],
     fastframe_resize: Option<mpsc::Sender<(u32, u32, u32)>>,
     key_pacer: HidKeyPacer,
 }
@@ -221,24 +273,114 @@ impl DBusInputState {
         mouse_is_absolute: bool,
         rel_mouse: Option<RelativeMouseHandle>,
     ) -> Self {
+        let [gw0, gw1] = guest_w;
+        let [gh0, gh1] = guest_h;
+        Self::new_with_consoles(
+            client,
+            [(0, gw0, gh0), (1, gw1, gh1)],
+            mouse_is_absolute,
+            rel_mouse,
+        )
+    }
+
+    /// Constructs input state pre-populated with an arbitrary set of QEMU
+    /// console IDs (e.g. from `org.qemu.Display1.VM.ConsoleIDs`).
+    pub fn new_with_consoles<I>(
+        client: Arc<Mutex<DBusWriter>>,
+        consoles: I,
+        mouse_is_absolute: bool,
+        rel_mouse: Option<RelativeMouseHandle>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = (u32, Arc<AtomicU32>, Arc<AtomicU32>)>,
+    {
+        let mut map = BTreeMap::new();
+        for (idx, gw, gh) in consoles {
+            map.insert(idx, ConsoleState::new(gw, gh));
+        }
         Self {
             client,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
-            last_abs: [(0, 0); 2],
-            rel_accum: [(0.0, 0.0); 2],
-            guest_w,
-            guest_h,
-            requested_w: [0, 0],
-            requested_ui: [None, None],
+            consoles: map,
             mouse_is_absolute,
             rel_mouse,
             usb_mouse: None,
             usb_input: None,
             using_usbredir: false,
-            usb_relative: [false; 2],
             fastframe_resize: None,
             key_pacer: HidKeyPacer::new(HID_KEY_GAP, HID_KEY_BURST),
+        }
+    }
+
+    /// Registers or replaces the tracked state for `console_idx`.
+    pub fn register_console(
+        &mut self,
+        console_idx: u32,
+        guest_w: Arc<AtomicU32>,
+        guest_h: Arc<AtomicU32>,
+    ) {
+        self.consoles
+            .insert(console_idx, ConsoleState::new(guest_w, guest_h));
+    }
+
+    /// Unregisters `console_idx`, clearing any tracked button state on it and
+    /// returning its previous [`ConsoleState`] if present.
+    pub fn unregister_console(&mut self, console_idx: u32) -> Option<ConsoleState> {
+        self.pressed_buttons.retain(|&(idx, _)| idx != console_idx);
+        self.consoles.remove(&console_idx)
+    }
+
+    /// Returns the sorted list of currently registered QEMU console IDs.
+    pub fn console_ids(&self) -> Vec<u32> {
+        self.consoles.keys().copied().collect()
+    }
+
+    /// Returns an immutable reference to a registered console's state, if any.
+    pub fn console_state(&self, console_idx: u32) -> Option<&ConsoleState> {
+        self.consoles.get(&console_idx)
+    }
+
+    fn console_mut(&mut self, console_idx: u32) -> &mut ConsoleState {
+        self.consoles.entry(console_idx).or_default()
+    }
+
+    /// Computes the horizontal `xoff` for `console_idx` by summing the effective
+    /// widths of all registered consoles with ID `< console_idx`.
+    pub fn xoff_for(&self, console_idx: u32) -> i32 {
+        let mut total: u32 = 0;
+        for (_, st) in self.consoles.range(..console_idx) {
+            total = total.saturating_add(st.effective_width());
+        }
+        total.min(i32::MAX as u32) as i32
+    }
+
+    /// Re-emits `SetUIInfo` with updated `xoff` values for every registered
+    /// console with ID `> changed_console_idx` that has an active requested mode.
+    async fn cascade_xoff_after(&self, c: &mut DBusWriter, changed_console_idx: u32) {
+        let mut running_xoff = self.xoff_for(changed_console_idx.saturating_add(1));
+        for (&id, st) in self.consoles.range(changed_console_idx.saturating_add(1)..) {
+            if let Some((wmm, hmm, w, h)) = st.requested_ui {
+                let obj = dbus_console_path(id);
+                let _ = c
+                    .call_no_reply(
+                        &obj,
+                        DBUS_CONSOLE_IFACE,
+                        "SetUIInfo",
+                        "qqiiuu",
+                        &[
+                            DBusVal::Uint16(wmm),
+                            DBusVal::Uint16(hmm),
+                            DBusVal::Int32(running_xoff),
+                            DBusVal::Int32(0),
+                            DBusVal::Uint32(w),
+                            DBusVal::Uint32(h),
+                        ],
+                    )
+                    .await;
+            }
+            running_xoff =
+                running_xoff.saturating_add(st.effective_width().min(i32::MAX as u32) as i32);
         }
     }
 
@@ -271,10 +413,6 @@ impl DBusInputState {
     /// (`ResizeCmd`) in addition to QEMU `SetUIInfo`.
     pub fn set_fastframe_resize(&mut self, tx: Option<mpsc::Sender<(u32, u32, u32)>>) {
         self.fastframe_resize = tx;
-    }
-
-    fn console_slot(console_idx: u32) -> usize {
-        (console_idx as usize).min(1)
     }
 
     pub async fn handle_event(&mut self, ev: InputEvent) -> Result<bool, String> {
@@ -328,13 +466,17 @@ impl DBusInputState {
                 surface_w,
                 surface_h,
             } => {
-                let slot = Self::console_slot(console_idx);
-                self.usb_relative[slot] = false;
                 let (gx, gy) = self.scale_pointer(console_idx, x, y, surface_w, surface_h);
-                self.last_abs[slot] = (gx, gy);
+                let (gw, gh) = {
+                    let st = self.console_mut(console_idx);
+                    st.usb_relative = false;
+                    st.last_abs = (gx, gy);
+                    (
+                        st.guest_w.load(Ordering::Relaxed),
+                        st.guest_h.load(Ordering::Relaxed),
+                    )
+                };
                 if use_usbredir {
-                    let gw = self.guest_w[slot].load(Ordering::Relaxed);
-                    let gh = self.guest_h[slot].load(Ordering::Relaxed);
                     let width = if gw == 0 { surface_w } else { gw };
                     let height = if gh == 0 { surface_h } else { gh };
                     if let Some(input) = &self.usb_input {
@@ -362,14 +504,17 @@ impl DBusInputState {
                 dx,
                 dy,
             } => {
-                let slot = Self::console_slot(console_idx);
-                self.usb_relative[slot] = true;
-                self.rel_accum[slot].0 += dx;
-                self.rel_accum[slot].1 += dy;
-                let ix = self.rel_accum[slot].0.trunc() as i32;
-                let iy = self.rel_accum[slot].1.trunc() as i32;
-                self.rel_accum[slot].0 -= f64::from(ix);
-                self.rel_accum[slot].1 -= f64::from(iy);
+                let (ix, iy) = {
+                    let st = self.console_mut(console_idx);
+                    st.usb_relative = true;
+                    st.rel_accum.0 += dx;
+                    st.rel_accum.1 += dy;
+                    let ix = st.rel_accum.0.trunc() as i32;
+                    let iy = st.rel_accum.1.trunc() as i32;
+                    st.rel_accum.0 -= f64::from(ix);
+                    st.rel_accum.1 -= f64::from(iy);
+                    (ix, iy)
+                };
                 if ix == 0 && iy == 0 {
                     return Ok(false);
                 }
@@ -415,21 +560,25 @@ impl DBusInputState {
 
                 // Fallback when `ENABLE_RAW_POINTER=0`: integrate smoothly into clamped
                 // absolute coordinates so desktop pointer lock works with zero QEMU errors.
-                let gw = self.guest_w[slot].load(Ordering::Relaxed);
-                let gh = self.guest_h[slot].load(Ordering::Relaxed);
-                let max_x = i64::from(gw.saturating_sub(1));
-                let max_y = i64::from(gh.saturating_sub(1));
-                let nx = if gw > 0 {
-                    (i64::from(self.last_abs[slot].0) + i64::from(ix)).clamp(0, max_x) as u32
-                } else {
-                    (i64::from(self.last_abs[slot].0) + i64::from(ix)).max(0) as u32
+                let (nx, ny) = {
+                    let st = self.console_mut(console_idx);
+                    let gw = st.guest_w.load(Ordering::Relaxed);
+                    let gh = st.guest_h.load(Ordering::Relaxed);
+                    let max_x = i64::from(gw.saturating_sub(1));
+                    let max_y = i64::from(gh.saturating_sub(1));
+                    let nx = if gw > 0 {
+                        (i64::from(st.last_abs.0) + i64::from(ix)).clamp(0, max_x) as u32
+                    } else {
+                        (i64::from(st.last_abs.0) + i64::from(ix)).max(0) as u32
+                    };
+                    let ny = if gh > 0 {
+                        (i64::from(st.last_abs.1) + i64::from(iy)).clamp(0, max_y) as u32
+                    } else {
+                        (i64::from(st.last_abs.1) + i64::from(iy)).max(0) as u32
+                    };
+                    st.last_abs = (nx, ny);
+                    (nx, ny)
                 };
-                let ny = if gh > 0 {
-                    (i64::from(self.last_abs[slot].1) + i64::from(iy)).clamp(0, max_y) as u32
-                } else {
-                    (i64::from(self.last_abs[slot].1) + i64::from(iy)).max(0) as u32
-                };
-                self.last_abs[slot] = (nx, ny);
                 let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
                 c.call_no_reply(
@@ -448,7 +597,10 @@ impl DBusInputState {
                 pressed,
             } => {
                 if use_usbredir {
-                    let slot = Self::console_slot(console_idx);
+                    let is_relative = self
+                        .consoles
+                        .get(&console_idx)
+                        .is_some_and(|st| st.usb_relative);
                     if let (Some(input), Some(btn)) =
                         (&self.usb_input, linux_button_to_hid(linux_button))
                     {
@@ -457,7 +609,7 @@ impl DBusInputState {
                             // entering/exiting pointer-lock can never stick.
                             input.tablet_button(btn, false);
                             input.rel_button(btn, false);
-                        } else if self.usb_relative[slot] {
+                        } else if is_relative {
                             input.rel_button(btn, true);
                         } else {
                             input.tablet_button(btn, true);
@@ -492,11 +644,14 @@ impl DBusInputState {
                 horizontal_steps,
             } => {
                 if use_usbredir {
-                    let slot = Self::console_slot(console_idx);
+                    let is_relative = self
+                        .consoles
+                        .get(&console_idx)
+                        .is_some_and(|st| st.usb_relative);
                     let vertical = vertical_steps.clamp(-127, 127) as i8;
                     let horizontal = horizontal_steps.clamp(-127, 127) as i8;
                     if let Some(input) = &self.usb_input {
-                        if self.usb_relative[slot] {
+                        if is_relative {
                             input.rel_wheel(vertical, horizontal);
                         } else {
                             input.tablet_wheel(vertical, horizontal);
@@ -587,25 +742,22 @@ impl DBusInputState {
                 }
                 let (phys_w, phys_h, width_mm, height_mm) =
                     compute_ui_info_geometry(width, height, scale_120);
-                let slot = Self::console_slot(console_idx);
-                let prev_w0 = self.requested_w[0];
-                self.requested_w[slot] = phys_w;
-                self.requested_ui[slot] = Some((width_mm, height_mm, phys_w, phys_h));
+                let prev_eff_w = self
+                    .consoles
+                    .get(&console_idx)
+                    .map_or(0, ConsoleState::effective_width);
+                {
+                    let st = self.console_mut(console_idx);
+                    st.disabled = false;
+                    st.requested_w = phys_w;
+                    st.requested_ui = Some((width_mm, height_mm, phys_w, phys_h));
+                }
                 if let Some(ref tx) = self.fastframe_resize {
                     // Never block input; a full queue (no guest attached) drops.
                     let _ = tx.try_send((console_idx, phys_w, phys_h));
                 }
-                // Use the latest primary request, not a scanout from the preceding mode.
-                let xoff = if console_idx > 0 {
-                    let requested = self.requested_w[0];
-                    if requested == 0 {
-                        self.guest_w[0].load(Ordering::Relaxed) as i32
-                    } else {
-                        requested as i32
-                    }
-                } else {
-                    0
-                };
+                // Sum effective widths of all consoles with ID < console_idx.
+                let xoff = self.xoff_for(console_idx);
                 let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
                 let _ = c
@@ -624,27 +776,8 @@ impl DBusInputState {
                         ],
                     )
                     .await;
-                if console_idx == 0
-                    && prev_w0 != phys_w
-                    && let Some((sec_wmm, sec_hmm, sec_w, sec_h)) = self.requested_ui[1]
-                {
-                    let sec_obj = dbus_console_path(1);
-                    let _ = c
-                        .call_no_reply(
-                            &sec_obj,
-                            DBUS_CONSOLE_IFACE,
-                            "SetUIInfo",
-                            "qqiiuu",
-                            &[
-                                DBusVal::Uint16(sec_wmm),
-                                DBusVal::Uint16(sec_hmm),
-                                DBusVal::Int32(phys_w as i32),
-                                DBusVal::Int32(0),
-                                DBusVal::Uint32(sec_w),
-                                DBusVal::Uint32(sec_h),
-                            ],
-                        )
-                        .await;
+                if prev_eff_w != phys_w {
+                    self.cascade_xoff_after(&mut c, console_idx).await;
                 }
                 Ok(true)
             }
@@ -652,11 +785,17 @@ impl DBusInputState {
                 if console_idx == 0 {
                     return Ok(false);
                 }
-                let slot = Self::console_slot(console_idx);
-                self.guest_w[slot].store(0, Ordering::Relaxed);
-                self.guest_h[slot].store(0, Ordering::Relaxed);
-                self.requested_w[slot] = 0;
-                self.requested_ui[slot] = None;
+                let prev_eff_w = self
+                    .consoles
+                    .get(&console_idx)
+                    .map_or(0, ConsoleState::effective_width);
+                if let Some(st) = self.consoles.get_mut(&console_idx) {
+                    st.disabled = true;
+                    st.guest_w.store(0, Ordering::Relaxed);
+                    st.guest_h.store(0, Ordering::Relaxed);
+                    st.requested_w = 0;
+                    st.requested_ui = None;
+                }
                 let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
                 let _ = c
@@ -675,6 +814,9 @@ impl DBusInputState {
                         ],
                     )
                     .await;
+                if prev_eff_w != 0 {
+                    self.cascade_xoff_after(&mut c, console_idx).await;
+                }
                 Ok(false)
             }
             InputEvent::ReleaseAll => {
@@ -699,9 +841,12 @@ impl DBusInputState {
         surface_w: u32,
         surface_h: u32,
     ) -> (f64, f64) {
-        let slot = Self::console_slot(console_idx);
-        let gw = self.guest_w[slot].load(Ordering::Relaxed);
-        let gh = self.guest_h[slot].load(Ordering::Relaxed);
+        let (gw, gh) = self.consoles.get(&console_idx).map_or((0, 0), |st| {
+            (
+                st.guest_w.load(Ordering::Relaxed),
+                st.guest_h.load(Ordering::Relaxed),
+            )
+        });
         if gw == 0 || gh == 0 {
             return (x.max(0.0), y.max(0.0));
         }
@@ -770,7 +915,9 @@ impl DBusInputState {
             input.release_all();
         }
         self.using_usbredir = false;
-        self.usb_relative = [false; 2];
+        for st in self.consoles.values_mut() {
+            st.usb_relative = false;
+        }
     }
 
     /// Releases both Meta/Super keys regardless of tracked state on connect.
@@ -1835,11 +1982,12 @@ async fn run_dbus_session(
         Err(e) => return (Err(e), input_rx),
     };
 
-    // 2. Optional xHCI USB tablet heal + fast FD-free D-Bus probes BEFORE
-    // `Console_0.RegisterListener`! Once `RegisterListener` runs, QEMU's main
-    // loop synchronously blocks on `listener.Properties.GetAll` until our
-    // `tokio::select!` loop begins servicing `listener`, so probing first while
-    // QEMU's main loop is idle avoids any 1-second deadlock.
+    // 2. Optional xHCI USB tablet heal + fast FD-free D-Bus probes + native
+    // `org.qemu.usbredir` D-Bus chardev attachment BEFORE `Console_0.RegisterListener`!
+    // Once `RegisterListener` runs, QEMU's main loop synchronously blocks on
+    // `listener.Properties.GetAll` until our `tokio::select!` loop begins
+    // servicing `listener`, so probing/registering first while QEMU's main loop
+    // is idle avoids any 1-second deadlock.
     if cfg.heal_xhci_tablet {
         qmp.ensure_xhci_tablet().await;
     }
@@ -1856,12 +2004,68 @@ async fn run_dbus_session(
         false
     };
 
+    let (session_stop_tx, session_stop_rx) = watch::channel(false);
+    let mut dbus_usb_rt = UsbRedirRuntime {
+        mouse: usb_mouse.clone(),
+        input: usb_input.clone(),
+        ..UsbRedirRuntime::default()
+    };
+    let mut dbus_usb_attached = 0usize;
+    match discover_usbredir_chardevs(&mut client, Duration::from_millis(500)).await {
+        Ok(chardevs) if !chardevs.is_empty() => {
+            let static_specs =
+                parse_socket_specs(&cfg.usbredir_socket, cfg.usbredir_device).unwrap_or_default();
+            let static_has_gamepad = static_specs.iter().any(|s| s.device.has_gamepad());
+            let static_has_webcam = static_specs.iter().any(|s| s.device.has_webcam());
+            let eligible: Vec<_> = chardevs
+                .into_iter()
+                .filter(|info| {
+                    let dev = infer_usbredir_device(info, cfg.usbredir_device);
+                    !(dev.has_gamepad() && static_has_gamepad
+                        || dev.has_webcam() && static_has_webcam)
+                })
+                .collect();
+            dbus_usb_attached = attach_usbredir_chardevs_into(
+                &eligible,
+                &mut client,
+                Duration::from_secs(1),
+                cfg.usbredir_device,
+                &cfg.usbredir_profile,
+                None,
+                session_stop_rx.clone(),
+                &mut dbus_usb_rt,
+            )
+            .await;
+            if dbus_usb_attached > 0 {
+                spawn_webcam_feeder_from_config(cfg, &mut dbus_usb_rt, session_stop_rx.clone());
+                spawn_gamepad_and_rumble_feeders_from_config(
+                    cfg,
+                    &mut dbus_usb_rt,
+                    session_stop_rx.clone(),
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            debug!(err = %err, "D-Bus ObjectManager.GetManagedObjects probe skipped");
+        }
+    }
+    let dbus_usb_gamepad = dbus_usb_rt.gamepad.is_some();
+    let effective_usb_mouse = dbus_usb_rt.mouse.clone().or(usb_mouse);
+    let effective_usb_input = dbus_usb_rt.input.clone().or(usb_input);
+
     // 3. Register primary display listener (`Console_0`) via SCM_RIGHTS. Keep
     // `qemu_listener` alive until `DBusConn::connect` succeeds (proving QEMU
     // already `recvmsg`'d it) so an in-flight FD is never collected early.
     let (our_listener, qemu_listener) = match unix_socketpair_handover() {
         Ok(pair) => pair,
-        Err(e) => return (Err(e), input_rx),
+        Err(e) => {
+            let _ = session_stop_tx.send(true);
+            for t in dbus_usb_rt.tasks {
+                t.abort();
+            }
+            return (Err(e), input_rx);
+        }
     };
     if let Err(e) = client
         .call(
@@ -1874,12 +2078,22 @@ async fn run_dbus_session(
         )
         .await
     {
+        let _ = session_stop_tx.send(true);
+        for t in dbus_usb_rt.tasks {
+            t.abort();
+        }
         return (Err(e), input_rx);
     }
 
     let mut listener = match DBusConn::connect(our_listener, true, &cfg.dbus_keyring_dir).await {
         Ok(l) => l,
-        Err(e) => return (Err(e), input_rx),
+        Err(e) => {
+            let _ = session_stop_tx.send(true);
+            for t in dbus_usb_rt.tasks {
+                t.abort();
+            }
+            return (Err(e), input_rx);
+        }
     };
     drop(qemu_listener);
 
@@ -1890,6 +2104,7 @@ async fn run_dbus_session(
         qmp = %cfg.qmp_socket,
         mouse_is_absolute,
         second_console = has_console_1,
+        dbus_usbredir = dbus_usb_attached,
         "dbus capture connected"
     );
 
@@ -1898,8 +2113,11 @@ async fn run_dbus_session(
     //    bridge (ENABLE_GAMEPAD=1), and opt-in raw pointer relative mouse bridge.
     // `Console_1` registers asynchronously so the main `tokio::select!` loop is
     // already servicing `Console_0`'s initial `Properties.GetAll` / `ScanoutMap`.
-    let (session_stop_tx, session_stop_rx) = watch::channel(false);
-    let mut uinput_tasks = spawn_gamepad_bridges(cfg, Arc::clone(&qmp), session_stop_rx.clone());
+    let mut uinput_tasks = if dbus_usb_gamepad {
+        Vec::new()
+    } else {
+        spawn_gamepad_bridges(cfg, Arc::clone(&qmp), session_stop_rx.clone())
+    };
     let rel_mouse = if let Some((handle, task)) =
         spawn_relative_mouse_bridge(cfg, Arc::clone(&qmp), session_stop_rx.clone())
     {
@@ -2006,8 +2224,8 @@ async fn run_dbus_session(
         mouse_is_absolute,
         rel_mouse,
     );
-    input_state.set_usb_mouse(usb_mouse);
-    input_state.set_usb_input(usb_input);
+    input_state.set_usb_mouse(effective_usb_mouse);
+    input_state.set_usb_input(effective_usb_input);
     input_state.set_fastframe_resize(fastframe.and_then(|l| l.resize_tx.clone()));
     input_state.release_meta().await;
 
@@ -2211,6 +2429,9 @@ async fn run_dbus_session(
 
     gate.stop();
     let _ = session_stop_tx.send(true);
+    if !dbus_usb_rt.tasks.is_empty() {
+        dbus_usb_rt.shutdown(Duration::from_millis(500)).await;
+    }
     let returned_rx = match input_task.await {
         Ok(rx) => rx,
         Err(_) => {
@@ -2267,6 +2488,76 @@ async fn probe_console_exists(client: &mut DBusConn, obj_path: &str) -> bool {
     .await;
 
     matches!(wait_res, Ok(Ok(reply)) if reply.msg_type == DBUS_TYPE_METHOD_RETURN)
+}
+
+/// Parses a D-Bus variant (`v`) containing an array of console IDs (`au`) as
+/// returned by `Properties.Get("/org/qemu/Display1/VM", "org.qemu.Display1.VM", "ConsoleIDs")`.
+pub fn parse_vm_console_ids_variant(body: &[u8]) -> Result<Vec<u32>, String> {
+    if body.len() < 4 {
+        return Err("VM.ConsoleIDs variant body too short".into());
+    }
+    let sig_len = body[0] as usize;
+    let sig_end = 1 + sig_len;
+    if sig_end >= body.len() || body[sig_end] != 0 {
+        return Err("VM.ConsoleIDs variant missing signature NUL".into());
+    }
+    if &body[1..sig_end] != b"au" {
+        return Err(format!(
+            "VM.ConsoleIDs unexpected variant signature: {:?}",
+            String::from_utf8_lossy(&body[1..sig_end])
+        ));
+    }
+    let mut pos = align(sig_end + 1, 4);
+    if pos + 4 > body.len() {
+        return Err("VM.ConsoleIDs array length truncated".into());
+    }
+    let byte_len = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+    if !byte_len.is_multiple_of(4) || pos.saturating_add(byte_len) > body.len() {
+        return Err("VM.ConsoleIDs array payload invalid or truncated".into());
+    }
+    let count = byte_len / 4;
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = pos + i * 4;
+        ids.push(u32::from_le_bytes(body[off..off + 4].try_into().unwrap()));
+    }
+    Ok(ids)
+}
+
+/// Queries `/org/qemu/Display1/VM` (`org.qemu.Display1.VM.ConsoleIDs`) via an
+/// FD-free `Properties.Get` RPC to discover all QEMU consoles dynamically.
+pub async fn probe_vm_console_ids(client: &mut DBusConn) -> Option<Vec<u32>> {
+    let Ok(serial) = client
+        .call(
+            DBUS_VM_OBJ,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            "ss",
+            &[DBusVal::Str(DBUS_VM_IFACE), DBusVal::Str("ConsoleIDs")],
+            None,
+        )
+        .await
+    else {
+        return None;
+    };
+
+    let wait_res = timeout(Duration::from_secs(1), async {
+        loop {
+            let msg = client.read_message().await?;
+            if msg.reply_serial == serial {
+                return Ok::<DBusMessage, String>(msg);
+            }
+        }
+    })
+    .await;
+
+    match wait_res {
+        Ok(Ok(reply)) if reply.msg_type == DBUS_TYPE_METHOD_RETURN => {
+            parse_vm_console_ids_variant(&reply.body).ok()
+        }
+        _ => None,
+    }
 }
 
 async fn register_secondary_console_async(
@@ -4647,5 +4938,205 @@ mod tests {
         // Valid 2-plane DMABUF2 accepted cleanly.
         let mut ok_2plane = make_msg(&[0, 1], &[0, 4096], &[5120, 2560], 2);
         assert!(parse_scanout_dmabuf2(&mut ok_2plane, 0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn dynamic_three_console_map_cascades_xoff_and_routes_input() {
+        let (a, b) = unix_socketpair().unwrap();
+        let client = DBusConn::from_authenticated_stream(a);
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let (_, writer) = client.into_split();
+        let writer = Arc::new(Mutex::new(writer));
+
+        let gw0 = Arc::new(AtomicU32::new(1920));
+        let gh0 = Arc::new(AtomicU32::new(1080));
+        let gw1 = Arc::new(AtomicU32::new(1280));
+        let gh1 = Arc::new(AtomicU32::new(720));
+        let gw2 = Arc::new(AtomicU32::new(1600));
+        let gh2 = Arc::new(AtomicU32::new(900));
+
+        let mut input = DBusInputState::new_with_consoles(
+            Arc::clone(&writer),
+            [
+                (0, Arc::clone(&gw0), Arc::clone(&gh0)),
+                (1, Arc::clone(&gw1), Arc::clone(&gh1)),
+            ],
+            true,
+            None,
+        );
+        input.register_console(2, Arc::clone(&gw2), Arc::clone(&gh2));
+        assert_eq!(input.console_ids(), vec![0, 1, 2]);
+        assert_eq!(input.xoff_for(0), 0);
+        assert_eq!(input.xoff_for(1), 1920);
+        assert_eq!(input.xoff_for(2), 3200);
+
+        // 1. Resize Console_0 -> Console_1 -> Console_2 and verify cumulative xoff.
+        input
+            .handle_event(InputEvent::Resize {
+                console_idx: 0,
+                width: 1920,
+                height: 1080,
+                scale_120: 120,
+            })
+            .await
+            .unwrap();
+        let r0 = qemu.read_message().await.unwrap();
+        assert_eq!(r0.path, dbus_console_path(0));
+        assert_eq!(i32::from_le_bytes(r0.body[4..8].try_into().unwrap()), 0);
+
+        input
+            .handle_event(InputEvent::Resize {
+                console_idx: 1,
+                width: 1280,
+                height: 720,
+                scale_120: 120,
+            })
+            .await
+            .unwrap();
+        let r1 = qemu.read_message().await.unwrap();
+        assert_eq!(r1.path, dbus_console_path(1));
+        assert_eq!(i32::from_le_bytes(r1.body[4..8].try_into().unwrap()), 1920);
+
+        input
+            .handle_event(InputEvent::Resize {
+                console_idx: 2,
+                width: 1600,
+                height: 900,
+                scale_120: 120,
+            })
+            .await
+            .unwrap();
+        let r2 = qemu.read_message().await.unwrap();
+        assert_eq!(r2.path, dbus_console_path(2));
+        assert_eq!(i32::from_le_bytes(r2.body[4..8].try_into().unwrap()), 3200);
+
+        // 2. Resize Console_0 to 2560x1440 -> cascades updated xoff to Console_1 (2560)
+        //    and Console_2 (3840).
+        input
+            .handle_event(InputEvent::Resize {
+                console_idx: 0,
+                width: 2560,
+                height: 1440,
+                scale_120: 120,
+            })
+            .await
+            .unwrap();
+        let c0 = qemu.read_message().await.unwrap();
+        assert_eq!(c0.path, dbus_console_path(0));
+        assert_eq!(i32::from_le_bytes(c0.body[4..8].try_into().unwrap()), 0);
+
+        let c1 = qemu.read_message().await.unwrap();
+        assert_eq!(c1.path, dbus_console_path(1));
+        assert_eq!(c1.member, "SetUIInfo");
+        assert_eq!(i32::from_le_bytes(c1.body[4..8].try_into().unwrap()), 2560);
+
+        let c2 = qemu.read_message().await.unwrap();
+        assert_eq!(c2.path, dbus_console_path(2));
+        assert_eq!(c2.member, "SetUIInfo");
+        assert_eq!(i32::from_le_bytes(c2.body[4..8].try_into().unwrap()), 3840);
+
+        // 3. Pointer scaling & clamped relative motion on Console_2 use Console_2's own state.
+        input
+            .handle_event(InputEvent::PointerMotionAbs {
+                console_idx: 2,
+                x: 400.0,
+                y: 225.0,
+                surface_w: 800,
+                surface_h: 450,
+            })
+            .await
+            .unwrap();
+        let abs2 = qemu.read_message().await.unwrap();
+        assert_eq!(abs2.path, dbus_console_path(2));
+        assert_eq!(abs2.member, "SetAbsPosition");
+        assert_eq!(u32::from_le_bytes(abs2.body[0..4].try_into().unwrap()), 800);
+        assert_eq!(u32::from_le_bytes(abs2.body[4..8].try_into().unwrap()), 450);
+
+        input
+            .handle_event(InputEvent::PointerMotionRel {
+                console_idx: 2,
+                dx: 25.0,
+                dy: -10.0,
+            })
+            .await
+            .unwrap();
+        let rel2 = qemu.read_message().await.unwrap();
+        assert_eq!(rel2.path, dbus_console_path(2));
+        assert_eq!(rel2.member, "SetAbsPosition");
+        assert_eq!(u32::from_le_bytes(rel2.body[0..4].try_into().unwrap()), 825);
+        assert_eq!(u32::from_le_bytes(rel2.body[4..8].try_into().unwrap()), 440);
+
+        // 4. Disabling Console_1 sends zero SetUIInfo to Console_1 AND shifts Console_2
+        //    left to xoff=2560.
+        input
+            .handle_event(InputEvent::OutputDisable { console_idx: 1 })
+            .await
+            .unwrap();
+        let d1 = qemu.read_message().await.unwrap();
+        assert_eq!(d1.path, dbus_console_path(1));
+        assert_eq!(d1.member, "SetUIInfo");
+        assert_eq!(u32::from_le_bytes(d1.body[12..16].try_into().unwrap()), 0);
+        assert_eq!(gw1.load(Ordering::Relaxed), 0);
+
+        let d2 = qemu.read_message().await.unwrap();
+        assert_eq!(d2.path, dbus_console_path(2));
+        assert_eq!(d2.member, "SetUIInfo");
+        assert_eq!(i32::from_le_bytes(d2.body[4..8].try_into().unwrap()), 2560);
+
+        // Late scanout on disabled Console_1 must not re-inflate Console_2's xoff.
+        gw1.store(1280, Ordering::Relaxed);
+        assert_eq!(input.xoff_for(2), 2560);
+
+        // 5. Dynamic unregister & reconnect of Console_2.
+        assert!(input.unregister_console(2).is_some());
+        assert_eq!(input.console_ids(), vec![0, 1]);
+        input.register_console(
+            2,
+            Arc::new(AtomicU32::new(1024)),
+            Arc::new(AtomicU32::new(768)),
+        );
+        assert_eq!(input.console_ids(), vec![0, 1, 2]);
+        assert_eq!(input.xoff_for(2), 2560);
+    }
+
+    #[tokio::test]
+    async fn probe_vm_console_ids_parses_variant_and_handles_error() {
+        let (a, b) = unix_socketpair().unwrap();
+        let mut client = DBusConn::from_authenticated_stream(a);
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+
+        let server = tokio::spawn(async move {
+            // 1. Valid reply with ConsoleIDs = [0, 1, 2].
+            let req = qemu.read_message().await.unwrap();
+            assert_eq!(req.path, DBUS_VM_OBJ);
+            assert_eq!(req.member, "Get");
+            let mut body = Vec::new();
+            body.push(2);
+            body.extend_from_slice(b"au\0");
+            body.extend_from_slice(&12u32.to_le_bytes());
+            for id in [0u32, 1, 2] {
+                body.extend_from_slice(&id.to_le_bytes());
+            }
+            qemu.reply_method_return(req.serial, "v", &body)
+                .await
+                .unwrap();
+
+            // 2. Error reply when VM object is unavailable.
+            let req2 = qemu.read_message().await.unwrap();
+            qemu.reply_error(
+                req2.serial,
+                "org.freedesktop.DBus.Error.UnknownObject",
+                "No such object",
+            )
+            .await
+            .unwrap();
+        });
+
+        assert_eq!(probe_vm_console_ids(&mut client).await, Some(vec![0, 1, 2]));
+        assert_eq!(probe_vm_console_ids(&mut client).await, None);
+        server.await.unwrap();
+
+        // Malformed variant signature is rejected cleanly.
+        assert!(parse_vm_console_ids_variant(&[1, b'b', 0, 0, 1, 0, 0, 0]).is_err());
     }
 }
