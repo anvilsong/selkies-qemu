@@ -71,10 +71,10 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
 
 ## Quick Start
 
-Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.4.0` release notes:
+Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.5.0` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.4.0   # or :latest
+docker pull ghcr.io/anvilsong/selkies-qemu:1.5.0   # or :latest
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
@@ -107,14 +107,16 @@ docker pull ghcr.io/anvilsong/selkies-qemu:1.4.0   # or :latest
 
 > **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. `QEMU_HW_CURSOR=auto` (default) hides the Wayland cursor until QEMU supplies a non-empty sprite; set `QEMU_HW_CURSOR=off` for macOS EFI GOP guests whose composited cursor is baked into scanout and must never be duplicated.
 
-> **Optional [`qemu-dbus`](https://github.com/anvilsong/qemu-dbus) Drop-In (`v11.1.1-dbus.3`, Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus framerate (`116.26 unique FPS` / `822.1 / 1000 PASS` tear-free Linux `virtio-vga-gl` → `ScanoutDMABUF2` → NVENC), zero-copy EFI GOP `ScanoutMap`, and `0.0 ms/hr` audio drift, drop in the companion `qemu-dbus` binary and pass:
+> **Optional [`qemu-dbus`](https://github.com/anvilsong/qemu-dbus) Drop-In (`v11.1.1-dbus.4`, Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus framerate (bundled `virglrenderer 1.2.0` with `VIRGL_RENDERER_ASYNC_FENCE_CB` eliminating the `10 ms` fence-polling timer — **`120.00 unique FPS` / `0.0%` dup & drop / `8.64 ms` mouse / `8.45 ms` key** on Linux `virtio-vga-gl` → `ScanoutDMABUF2` → NVENC), zero-copy EFI GOP `ScanoutMap`, and `0.0 ms/hr` audio drift, drop in the companion `qemu-dbus` binary and pass:
 > ```bash
 > -display dbus,p2p=yes,refresh-rate=120 \
 > -global vmware-svga.force-shadow=on \
 > -device usb-kbd,poll-interval-ms=1 \
 > -audiodev dbus,id=snd0,timer-period=5000,nsamples=720
 > ```
-> For **macOS 12–15 (SIP ON) zero-HAL bidirectional audio**, attach `-device virtio-sound-pci,audiodev=snd0,streams=2` alongside `-audiodev dbus,id=snd0,timer-period=5000,nsamples=720` — macOS natively binds Apple's in-box `AppleVirtIOSound.driver` (`Apple Virtual Sound Device`, 2ch out + 2ch in @ `48 kHz`) with zero custom kext or HAL.
+> For **macOS 12–15 (SIP ON) zero-kext in-box Apple drivers**:
+> - **Audio (`AppleVirtIOSound.driver`)**: attach `-device virtio-sound-pci,audiodev=snd0,streams=2` alongside `-audiodev dbus,id=snd0,timer-period=5000,nsamples=720` (native 2ch out + 2ch in @ `48 kHz`, zero custom HAL).
+> - **Display (`AppleBochVGAFB` vs `vmware-svga`)**: `-vga vmware -global vmware-svga.force-shadow=on` gives peak fixed-1080p software FPS (`29.1 FPS`), whereas `-device VGA,vgamem_mb=64,edid=on,xres=1920,yres=1080 -global VGA.force-shadow=on` natively binds Apple's signed `AppleVirtualGraphics.kext` (`AppleBochVGAFB`, clearing `IOFB0Hz` and unlocking **10 native live display modes up to 5K `5120×2880 @ 85 Hz` + 2× Retina HiDPI** with zero kext!).
 
 ---
 
@@ -175,11 +177,12 @@ All configuration is environment-first for container deployments.
 | `DBUS_DISPLAY_SERVER` | `wayland` | No | Display server for `BACKEND=dbus`: `wayland` (embedded Smithay 0-copy, 0 `Xvfb`, default) or `x11`. |
 | `QMP_SOCKET` | _(empty)_ | When `BACKEND=dbus` | Path to QEMU's QMP Unix socket (e.g. `/run/vmshare/qmp.sock`). |
 | `QEMU_AUDIO_MODE` | `auto` | No | Guest audio mode for `BACKEND=dbus`: `auto` (probes `org.qemu.Display1.Audio` asynchronously with 500 ms timeout, falls back to `AUDIO_SOCKET`), `socket`, or `dbus`. |
-| `QEMU_AUDIO_LATENCY_MSEC` | `12` | No | PulseAudio target stream latency in milliseconds (`4`–`200`, clamped). |
-| `QEMU_AUDIO_PROCESS_TIME_MSEC` | `4` | No | PulseAudio request/fragment period in milliseconds (`2`–`50`, clamped). |
+| `QEMU_AUDIO_LATENCY_MSEC` | `6` | No | PulseAudio target stream latency in milliseconds (`4`–`200`, clamped). |
+| `QEMU_AUDIO_PROCESS_TIME_MSEC` | `2` | No | PulseAudio request/fragment period in milliseconds (`2`–`50`, clamped). |
 | `AUDIO_SOCKET` | _(empty)_ | No | Optional Unix socket streaming raw 48 kHz s16le stereo PCM audio from QEMU (e.g. `/run/shm/audio.sock`). |
 | `QEMU_HEAL_XHCI_TABLET` | `0` | No | Set `1` to hot-add `usb-tablet` on `xhci.0` (`port=4`) via QMP if missing (detects existing named `/machine/peripheral/*` tablets like `mac-tab0`). |
 | `QEMU_HW_CURSOR` | `auto` | No | `auto` captures QEMU `CursorDefine`/`MouseSet` sprites once a non-empty sprite arrives and unlocks instant browser CSS cursors; `on` always enables the cursor plane; `off` keeps it hidden and locks CSS cursors off. `FastFrame`/`SQSH` activity suppresses the separate cursor plane to prevent doubles. |
+| `QEMU_INPUT_PACING` | `usbhid` | No | Keyboard pacing policy for `org.qemu.Display1.Keyboard`: `usbhid` (default, burst-credit 2 ms gap protecting QEMU's 16-entry USB HID queue) or `virtio`/`none` (zero-delay synchronous MSI-X path for native `virtio-keyboard-pci`). |
 | `QEMU_DBUS_RESIZE` | `0` | No | Set `1` to unlock `SELKIES_ENABLE_RESIZE=true` on `BACKEND=dbus`. Browser drag-resizes live-scale immediately and trail by 175 ms before QEMU `Console.SetUIInfo`; fractional scale produces aligned physical-pixel modes and EDID dimensions. Keep `0` on stock macOS EFI GOP. |
 | `QEMU_DBUS_CLIPBOARD` | `0` | No | Set `1` to bridge Selkies Wayland clipboard (`ext_data_control`) to QEMU `org.qemu.Display1.Clipboard` (`qemu-vdagent`) **or** directly to unified `com.redhat.spice.0` D-Bus chardev (`vdagent.rs`: bidirectional UTF-8 text and multi-chunk `image/png`, capped at 16 MiB, with echo-loop suppression). |
 | `VDAGENT_FILE_XFER_DIR` | _(auto: `FILE_TRANSFER_DIR`)_ | No | Optional directory watched by the pure-Rust SPICE `vdagent` bridge (`com.redhat.spice.0`) for atomic Browser → Guest file upload (`VD_AGENT_FILE_XFER_*`, `< 300 KiB` RAM, ignores `.selkies-upload-*.part`). Strictly gated on `ENABLE_FILE_TRANSFERS` allowing `upload`. |
@@ -253,24 +256,24 @@ All configuration is environment-first for container deployments.
 
 ## Benchmarks & Stock Linux Selkies Parity
 
-Measured end-to-end on a Linux x86_64 KVM host (CPU-only software encoding) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu` `v1.0.0`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
+Measured end-to-end on Linux x86_64 KVM hosts (both CPU-only `x264` and **RTX 3060 Ti NVENC**) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu` `v1.5.0`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
 
-- **Windows 11 Zero-Copy 120 Hz `SQSH` (`win-dbus`, `ivshmem-plain` + DXGI VDD):** Reached **`572.9 / 1000`** (**16/16 hard gates PASS**) with **`53.6–54.4` unique FPS** (`97–98.5%` of Stock Linux Selkies' `55.2 FPS` CPU x264 floor), **`19.9 ms`** 250 Hz mouse tracking (beating Stock Linux Wayland `20.3 ms`), **`22.8 ms`** keydown `p50` latency, **`SSIM 0.9998`**, **`0 KiB`** RSS leak, and **`485.5 MB/s` (`3.88 Gbps`)** BAR2 zero-copy capture.
+- **Linux GPU `virtio-vga-gl` → `ScanoutDMABUF2` → RTX 3060 Ti NVENC (`v1.5.0` + `qemu-dbus v11.1.1-dbus.4` with `virglrenderer 1.2.0`):** Reached an all-time green record of **`785.5 / 1000` (`14p / 0f / 2s ALL-GREEN PASS`, `~855 / 1000` with S5 interactive soak probe `21.91 ms`)** — saturating **`120.00 unique FPS`** (`0.0%` dup, `0.0%` drop, `82.39 FPS` 1% low, `232.4/250`), **`8.64 ms` abs / `7.83 ms` rel / `6.53 ms` 250 Hz track mouse** (`218.9/220` — **2.2× faster than Stock Linux X11's `18.5 ms`**!), **`8.45 ms` keydown / `9.49 ms` keyup** (`150.0/150` PERFECT S3), **`94.29 FPS` drag (`7.35 ms` lag)**, **`21.39 ms` `virtio-sound-pci` audio max gap (`0` drops)**, **`14.7–20.2%` sidecar CPU**, and **`SSIM 0.9999` / `51.17 dB` PSNR**.
+- **Windows 11 Zero-Copy 120 Hz `SQSH` (`win-dbus`, `ivshmem-plain` + DXGI VDD):** Reached **`583.2 / 1000` PASS** on RTX 3060 Ti NVENC (**`93.5 unique FPS`**, `66.25 FPS` 1% low, **`14.41 ms` rel / `15.09 ms` track mouse**, **`1.32 ms` A/V offset**, **`70.30 dB` PSNR**, `16.2%` sidecar CPU) and **`572.9 / 1000` PASS** on CPU `x264` (`54.4 FPS` = `98.5%` of Stock Linux Selkies' `55.2 FPS` CPU floor, `0 KiB` RSS leak).
 - **30-Minute Endurance Soak (`sq-relmouse` 58× Audio-Gap Fix):** Eliminating non-retryable QEMU `/dev/input/event*` QMP retry storms cut 30-minute soak `audio_max_gap` by **58×** (`2388.7 ms → 40.8 ms`).
-- **macOS 14 (`mac-dbus`, SIP ON):** First-ever **`16/16` GREEN (`452.5 / 1000`)** paired with the optional loopback-TCP `SelkiesAudio.driver` on [`wip/guest-agents`](https://github.com/anvilsong/selkies-qemu/tree/wip/guest-agents/guests) — holding **`15.2–22.7 ms` `audio_max_gap`** (**219×** better than stock QEMU `usb-audio`'s `4992 ms`) and **`12.7 ms` A/V sync**, alongside **3/3 zero-driver `usbredir` devices with SIP ON** (DS4 v2 + rumble, HID relative mouse, and UVC 1.1 `720p30` webcam).
+- **macOS 14 (`mac-dbus`, SIP ON):** **`535.1 / 1000` PASS** (`65.53 dB` PSNR, `0` drops, `29.1 FPS` on `vmware-svga`), plus **zero-kext in-box Apple drivers** verified on macOS 14.8.9 SIP ON: `virtio-sound-pci,streams=2` (`AppleVirtIOSound.driver`, 2ch out + 2ch in @ `48 kHz`) and `VGA=std` (`AppleBochVGAFB`, clearing `IOFB0Hz` and unlocking **10 native live modes up to 5K `5120×2880 @ 85 Hz` + 2× Retina HiDPI**).
 - **Windows 11 FreeRDP 3.15 (`win-rdp`):** **`372.5 / 1000`** (**16/16 PASS**) on `xfreerdp3` + XLibre `Xvfb` + pure-Rust X11 RANDR HiDPI resize watcher (`51.5 FPS` sustained `rfx`).
-- **Sustained 60 Hz Motion, Audio Floor & Sidecar Footprint:** **`58.2 FPS`** single-encode `virtio-vga` D-Bus (**2.3×** Stock QEMU VNC `25.2 FPS`), **`3.1 ms`** PulseAudio sink onset floor (`126 ms` end-to-end `hda-duplex`), and **`30.5–51.6 MiB`** sidecar RAM on macOS Wayland (`0 Xvfb`) / **`56.0–76.6 MiB`** on Windows D-Bus (**2.1×** lower active RAM than RDP `158.4 MiB`).
 - **Full Codec & Streaming Mode Parity:** **48/48** live matrix combinations verified with zero crashes across `H.264`/`H.265`/`VP8`/`VP9`/`AV1`/`JPEG`, `CRF`/`CBR`, true `4:4:4` (`I444`), `10-bit`, `Turbo`, `Paint-Overs`, `Multithreaded CPU` (`2.28×` faster encode), `FPS [8–240]`, Dual-Mode WebRTC, and all 7 Webcam Encoders.
 
-![RSI Wave Progression: Baseline through v1.1.0 (1000 Hz HID & Zero-Copy SQSH)](docs/benchmarks/07_rsi_wave_progression.png)
+![RSI Wave Progression: Baseline through v1.5.0 (virglrenderer 1.2.0 & RTX 3060 Ti NVENC)](docs/benchmarks/07_rsi_wave_progression.png)
 
-![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.1.0 Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
+![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.5.0 Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
 
-![Endurance Audio Soak (58x Fix), v1.1.0 1000 Hz HID & 120 FPS Roofline](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
+![Endurance Audio, Static IQ (70.3 dB) & RTX 3060 Ti 120.0 FPS Roofline (v1.5.0)](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
 
 ![Stock Linux Selkies vs. selkies-qemu Performance Scorecard](docs/benchmarks/05_stock_linux_vs_selkies_qemu_perf.png)
 
-![Stock Linux Selkies 2.3.0 vs. selkies-qemu v1.1.0 Feature and Codec Parity Matrix](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
+![Stock Linux Selkies 2.3.0 vs. selkies-qemu v1.5.0 Feature and Codec Parity Matrix](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
 
 <details>
 <summary>Detailed latency, FPS/TTFF/bandwidth, audio &amp; memory charts</summary>
@@ -306,7 +309,7 @@ All optional guest capabilities default to **fail-closed (`0` / `none`)** so exi
 | --- | --- | --- | --- |
 | **Video (60 fps)** | **Supported** (`xfreerdp3` + XLibre `SELKIES-FRAMEBUFFER`, `rfx`/`avc444`/`progressive`/`avc420`) | **Supported** (Wayland Smithay 0-copy `ScanoutMap` / `ScanoutDMABUF2`, 0 `Xvfb`) | **Supported** (Wayland Smithay 0-copy, 0 `Xvfb`, audio-safe BQL pump) |
 | **Audio Output** | **Supported** (`rdpsnd latency:30` → `sq_audio.monitor`) | **Supported** (`org.qemu.Display1.Audio` `-audiodev dbus` or `/run/shm/audio.sock`) | **Supported** (`virtio-sound-pci,streams=2` + `-audiodev dbus` native `AppleVirtIOSound.driver` on macOS 12–15 SIP ON, or `/run/shm/audio.sock`) |
-| **Dynamic Resize** | **Supported** (`+dynamic-resolution` + `SELKIES_ENABLE_RESIZE=true`) | **Opt-in** (`QEMU_DBUS_RESIZE=1` → `Console.SetUIInfo` + `VD_AGENT_MONITORS_CONFIG`) | Fixed (`QEMU_DBUS_RESIZE=0`; EFI GOP / `vmware_vga` fixed at boot) |
+| **Dynamic Resize** | **Supported** (`+dynamic-resolution` + `SELKIES_ENABLE_RESIZE=true`) | **Opt-in** (`QEMU_DBUS_RESIZE=1` → `Console.SetUIInfo` + `VD_AGENT_MONITORS_CONFIG`) | **Native 10-Mode 5K @ 85 Hz** (`VGA=std` `AppleBochVGAFB`, zero kext, SIP ON) or Fixed (`vmware_vga` peak FPS) |
 | **Clipboard (UTF-8 Text)** | **Supported** (bidirectional `CLIPRDR`, `/clipboard:direction-to:all,files-to:off`) | **Opt-in** (`QEMU_DBUS_CLIPBOARD=1` → unified `com.redhat.spice.0` `vdagent.rs` or `org.qemu.Display1.Clipboard`) | Not built-in (macOS has no stock `vdagent`; optional `utmapp/vd_agent`) |
 | **Clipboard (Binary Images)** | **Locked Off** (`SELKIES_ENABLE_BINARY_CLIPBOARD=false\|locked`; the bundled FreeRDP X11 build has no PNG encoder) | **Opt-in** (`QEMU_DBUS_CLIPBOARD=1` → bidirectional multi-chunk `image/png`, 16 MiB cap) | **Locked Off** (unless `utmapp/vd_agent` is installed) |
 | **Dual-Monitor (`Add Screen +`)** | **Locked Off** (`SELKIES_SECOND_SCREEN=false\|locked`; single-head RDP) | **Opt-in** (`ENABLE_SECOND_SCREEN=1` + `virtio-vga,max_outputs=2..8` → dynamic `wl_output` bridged to `Console_1..7` via `VM.ConsoleIDs`) | **Locked Off** (single EFI GOP output) |

@@ -900,11 +900,11 @@ pub async fn try_register_dbus_audio_in(
 
 /// Target PulseAudio stream latency in milliseconds (`--latency-msec`).
 ///
-/// Paired with `PULSE_PROCESS_TIME_MSEC = 4`, this keeps the D-Bus audio path
-/// below 15 ms of buffering jitter while avoiding idle PulseAudio CPU.
-pub const PULSE_LATENCY_MSEC: u32 = 12;
+/// Paired with `PULSE_PROCESS_TIME_MSEC = 2`, this tightens D-Bus audio
+/// standing latency to 6 ms while keeping `PcmDropOldestQueue` glitch-free.
+pub const PULSE_LATENCY_MSEC: u32 = 6;
 /// PulseAudio request/fragment period in milliseconds (`--process-time-msec`).
-pub const PULSE_PROCESS_TIME_MSEC: u32 = 4;
+pub const PULSE_PROCESS_TIME_MSEC: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PulseAudioTuning {
@@ -1465,8 +1465,8 @@ mod tests {
         assert_eq!(PULSE_SOCK, "/tmp/pulse-native");
         assert_eq!(PULSE_SINK_NAME, crate::selkies::PULSE_SINK_NAME);
         assert_eq!(PULSE_PRIME_SILENCE_BYTES, 1920);
-        assert_eq!(PULSE_LATENCY_MSEC, 12);
-        assert_eq!(PULSE_PROCESS_TIME_MSEC, 4);
+        assert_eq!(PULSE_LATENCY_MSEC, 6);
+        assert_eq!(PULSE_PROCESS_TIME_MSEC, 2);
         let args = pacat_args();
         assert!(args.contains(&"--raw".to_string()));
         assert!(args.contains(&"--format=s16le".to_string()));
@@ -1478,8 +1478,8 @@ mod tests {
         let mic_args = parec_mic_args();
         assert!(mic_args.contains(&format!("--latency-msec={PULSE_LATENCY_MSEC}")));
         assert!(mic_args.contains(&format!("--process-time-msec={PULSE_PROCESS_TIME_MSEC}")));
-        assert!(args.contains(&"--latency-msec=12".to_string()));
-        assert!(args.contains(&"--process-time-msec=4".to_string()));
+        assert!(args.contains(&"--latency-msec=6".to_string()));
+        assert!(args.contains(&"--process-time-msec=2".to_string()));
 
         let tuned = pacat_args_for_format_with_tuning(
             PcmFormat::default(),

@@ -173,6 +173,45 @@ async fn recv_guest_clipboard(
     }
 }
 
+fn is_blocking_dmabuf_update(ev: &DisplayEvent) -> bool {
+    matches!(ev, DisplayEvent::UpdateDmabuf { ack: Some(_), .. })
+}
+
+/// Drains queued control barriers from `display_rx` into `batch`, stopping
+/// immediately once an acknowledged `UpdateDmabuf` is queued so `conn.flush()`
+/// and `notify_frames_flushed()` release QEMU's `gl_block` with minimal hold
+/// time without weakening explicit sync.
+fn drain_display_rx_batch(
+    first: Option<DisplayEvent>,
+    display_rx: &mut mpsc::Receiver<DisplayEvent>,
+    display_mailbox: &DisplayMailbox,
+    batch: &mut Vec<DisplayEvent>,
+) {
+    if let Some(ev) = first {
+        let stop = is_blocking_dmabuf_update(&ev);
+        push_display_event_coalesced(batch, ev);
+        display_mailbox.note_barrier_applied();
+        if stop {
+            return;
+        }
+    }
+    let mut batched = 0usize;
+    while batched < 32 {
+        match display_rx.try_recv() {
+            Ok(more) => {
+                let stop = is_blocking_dmabuf_update(&more);
+                push_display_event_coalesced(batch, more);
+                display_mailbox.note_barrier_applied();
+                batched += 1;
+                if stop {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn push_display_event_coalesced(batch: &mut Vec<DisplayEvent>, mut ev: DisplayEvent) {
     let supersedes = match (batch.last(), &ev) {
         (
@@ -409,21 +448,7 @@ async fn run_session(
                 match maybe_ev {
                     Some(ev) => {
                         display_batch.clear();
-                        push_display_event_coalesced(&mut display_batch, ev);
-                        display_mailbox.note_barrier_applied();
-                        // Drain queued control barriers in one flush batch, then
-                        // append any eligible replaceable frames from the mailbox.
-                        let mut batched = 0usize;
-                        while batched < 32 {
-                            match display_rx.try_recv() {
-                                Ok(more) => {
-                                    push_display_event_coalesced(&mut display_batch, more);
-                                    display_mailbox.note_barrier_applied();
-                                    batched += 1;
-                                }
-                                Err(_) => break,
-                            }
-                        }
+                        drain_display_rx_batch(Some(ev), display_rx, display_mailbox, &mut display_batch);
                         display_mailbox.take_ready(&mut display_batch);
                         walk_display_batch(&mut display_batch, |step| match step {
                             DisplayBatchStep::FlushDamage => state.flush_deferred_commits(),
@@ -445,17 +470,7 @@ async fn run_session(
                 display_batch.clear();
                 // Drain any pending control barriers before mailbox frames so
                 // Disable/mode-switch ordering is strictly preserved.
-                let mut batched = 0usize;
-                while batched < 32 {
-                    match display_rx.try_recv() {
-                        Ok(more) => {
-                            push_display_event_coalesced(&mut display_batch, more);
-                            display_mailbox.note_barrier_applied();
-                            batched += 1;
-                        }
-                        Err(_) => break,
-                    }
-                }
+                drain_display_rx_batch(None, display_rx, display_mailbox, &mut display_batch);
                 display_mailbox.take_ready(&mut display_batch);
                 if !display_batch.is_empty() {
                     walk_display_batch(&mut display_batch, |step| match step {
@@ -644,6 +659,78 @@ mod tests {
                 damage: None,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn drain_display_rx_batch_stops_immediately_on_acked_dmabuf_update() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mailbox = DisplayMailbox::new();
+
+        let (ack_tx1, _ack_rx1) = tokio::sync::oneshot::channel();
+        let dmabuf_acked = DisplayEvent::UpdateDmabuf {
+            console_idx: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            ack: Some(ack_tx1),
+        };
+        let cursor1 = DisplayEvent::CursorPos {
+            x: 10,
+            y: 20,
+            on: true,
+        };
+        let cursor2 = DisplayEvent::CursorPos {
+            x: 30,
+            y: 40,
+            on: true,
+        };
+
+        // Case 1: `first` itself is an acked UpdateDmabuf -> stops before touching `rx`.
+        tx.try_send(cursor1).unwrap();
+        let mut batch = Vec::new();
+        drain_display_rx_batch(Some(dmabuf_acked), &mut rx, &mailbox, &mut batch);
+        assert_eq!(batch.len(), 1);
+        assert!(is_blocking_dmabuf_update(&batch[0]));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DisplayEvent::CursorPos { x: 10, y: 20, .. })
+        ));
+
+        // Case 2: queued acked UpdateDmabuf stops further try_recv draining.
+        let (ack_tx2, _ack_rx2) = tokio::sync::oneshot::channel();
+        tx.try_send(DisplayEvent::UpdateDmabuf {
+            console_idx: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            ack: Some(ack_tx2),
+        })
+        .unwrap();
+        tx.try_send(cursor2).unwrap();
+        batch.clear();
+        drain_display_rx_batch(
+            Some(DisplayEvent::CursorPos {
+                x: 1,
+                y: 2,
+                on: true,
+            }),
+            &mut rx,
+            &mailbox,
+            &mut batch,
+        );
+        assert_eq!(batch.len(), 2);
+        assert!(matches!(
+            batch[0],
+            DisplayEvent::CursorPos { x: 1, y: 2, .. }
+        ));
+        assert!(is_blocking_dmabuf_update(&batch[1]));
+        // Trailing event remains queued for the next loop iteration.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DisplayEvent::CursorPos { x: 30, y: 40, .. })
         ));
     }
 }

@@ -129,6 +129,32 @@ pub const HID_KEY_GAP: Duration = Duration::from_millis(2);
 /// a full burst occupies at most 8 of QEMU's 16 HID queue slots.
 pub const HID_KEY_BURST: u32 = 4;
 
+/// Keyboard event pacing policy for `org.qemu.Display1.Keyboard` delivery.
+///
+/// - [`InputPacing::UsbHid`]: applies [`HidKeyPacer`] (burst-credit 2 ms gap)
+///   to avoid overflowing QEMU's 16-entry emulated USB HID keyboard queue
+///   (`hw/input/hid.c` `QUEUE_LENGTH`).
+/// - [`InputPacing::Virtio`]: bypasses `HidKeyPacer` so native QEMU
+///   `virtio-keyboard-pci` fires synchronously with `<0.1 ms` MSI-X latency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputPacing {
+    #[default]
+    UsbHid,
+    Virtio,
+}
+
+impl InputPacing {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "usbhid" | "usb-hid" | "hid" | "auto" => Ok(Self::UsbHid),
+            "virtio" | "none" | "off" | "0" | "false" => Ok(Self::Virtio),
+            other => Err(format!(
+                "invalid QEMU_INPUT_PACING={other:?} (expected usbhid or virtio/none)"
+            )),
+        }
+    }
+}
+
 /// Burst-credit (GCRA / leaky-bucket) keyboard pacer.
 ///
 /// Holds up to `burst` credits that refill continuously at one credit per
@@ -238,6 +264,7 @@ pub struct DBusInputState {
     using_usb_mouse: bool,
     fastframe_resize: Option<mpsc::Sender<(u32, u32, u32)>>,
     vdagent_monitors: Option<watch::Sender<Vec<VdAgentMonitorConfig>>>,
+    input_pacing: InputPacing,
     key_pacer: HidKeyPacer,
 }
 
@@ -321,8 +348,21 @@ impl DBusInputState {
             using_usb_mouse: false,
             fastframe_resize: None,
             vdagent_monitors: None,
+            input_pacing: InputPacing::UsbHid,
             key_pacer: HidKeyPacer::new(HID_KEY_GAP, HID_KEY_BURST),
         }
+    }
+
+    /// Configures keyboard pacing for `org.qemu.Display1.Keyboard`.
+    /// Use [`InputPacing::Virtio`] for native `virtio-keyboard-pci` guests to
+    /// bypass USB HID queue pacing completely.
+    pub fn set_input_pacing(&mut self, pacing: InputPacing) {
+        self.input_pacing = pacing;
+    }
+
+    /// Returns the active keyboard pacing policy.
+    pub fn input_pacing(&self) -> InputPacing {
+        self.input_pacing
     }
 
     /// Registers or replaces the tracked state for `console_idx`.
@@ -521,9 +561,11 @@ impl DBusInputState {
                 let Some(qemu_key) = evdev_to_qemu_key_number(evdev_code) else {
                     return Ok(false);
                 };
-                let wait = self.key_pacer.reserve(Instant::now());
-                if !wait.is_zero() {
-                    sleep(wait).await;
+                if self.input_pacing == InputPacing::UsbHid {
+                    let wait = self.key_pacer.reserve(Instant::now());
+                    if !wait.is_zero() {
+                        sleep(wait).await;
+                    }
                 }
                 let member = if pressed { "Press" } else { "Release" };
                 {
@@ -2415,6 +2457,7 @@ async fn run_dbus_session(
     );
     input_state.set_usb_mouse(effective_usb_mouse);
     input_state.set_usb_input(effective_usb_input);
+    input_state.set_input_pacing(cfg.qemu_input_pacing);
     input_state.set_fastframe_resize(fastframe.and_then(|l| l.resize_tx.clone()));
     input_state.set_vdagent_monitors(vdagent_mon_tx);
     input_state.release_meta().await;
@@ -4843,6 +4886,51 @@ mod tests {
             assert_eq!(m.member, member);
             assert_eq!(m.flags, DBUS_FLAG_NO_REPLY_EXPECTED);
         }
+    }
+
+    #[tokio::test]
+    async fn virtio_input_pacing_bypasses_hid_key_pacer_on_sustained_flood() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let mut state = DBusInputState::new(
+            Arc::new(Mutex::new(writer)),
+            Arc::new(AtomicU32::new(1920)),
+            Arc::new(AtomicU32::new(1080)),
+        );
+        assert_eq!(state.input_pacing(), InputPacing::UsbHid);
+        state.set_input_pacing(InputPacing::Virtio);
+        assert_eq!(state.input_pacing(), InputPacing::Virtio);
+
+        let started = Instant::now();
+        for i in 0..16u32 {
+            state
+                .handle_event(InputEvent::Key {
+                    evdev_code: 17 + (i % 4),
+                    pressed: i % 2 == 0,
+                })
+                .await
+                .unwrap();
+        }
+        // `HidKeyPacer` was never touched, so burst credit is completely untouched.
+        assert_eq!(state.key_pacer.reserve(started), Duration::ZERO);
+        for i in 0..16u32 {
+            let m = qemu.read_message().await.unwrap();
+            assert_eq!(m.iface, DBUS_KEYBOARD_IFACE);
+            assert_eq!(m.member, if i % 2 == 0 { "Press" } else { "Release" });
+            assert_eq!(m.flags, DBUS_FLAG_NO_REPLY_EXPECTED);
+        }
+    }
+
+    #[test]
+    fn input_pacing_parse_accepts_usbhid_and_virtio_variants() {
+        for raw in ["", "usbhid", "USB-HID", "hid", "auto"] {
+            assert_eq!(InputPacing::parse(raw).unwrap(), InputPacing::UsbHid);
+        }
+        for raw in ["virtio", "VIRTIO", "none", "off", "0", "false"] {
+            assert_eq!(InputPacing::parse(raw).unwrap(), InputPacing::Virtio);
+        }
+        assert!(InputPacing::parse("ps2").is_err());
     }
 
     #[test]

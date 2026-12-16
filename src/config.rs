@@ -522,6 +522,7 @@ pub struct Config {
     pub qemu_audio_process_time_msec: u32,
     pub dbus_display_server: DbusDisplayServer,
     pub hw_cursor: HwCursorMode,
+    pub qemu_input_pacing: crate::dbus::display::InputPacing,
     pub qemu_dbus_resize: bool,
     pub qemu_dbus_clipboard: bool,
 
@@ -647,6 +648,7 @@ impl fmt::Debug for Config {
             )
             .field("dbus_display_server", &self.dbus_display_server)
             .field("hw_cursor", &self.hw_cursor)
+            .field("qemu_input_pacing", &self.qemu_input_pacing)
             .field("qemu_dbus_resize", &self.qemu_dbus_resize)
             .field("qemu_dbus_clipboard", &self.qemu_dbus_clipboard)
             .field("rdp_host", &self.rdp_host)
@@ -972,6 +974,7 @@ impl Config {
             )? as u32,
             dbus_display_server,
             hw_cursor: HwCursorMode::parse(&get("QEMU_HW_CURSOR"))?,
+            qemu_input_pacing: crate::dbus::display::InputPacing::parse(&get("QEMU_INPUT_PACING"))?,
             qemu_dbus_resize: parse_bool_env("QEMU_DBUS_RESIZE", &get("QEMU_DBUS_RESIZE"), false)?,
             qemu_dbus_clipboard: parse_bool_env(
                 "QEMU_DBUS_CLIPBOARD",
@@ -1874,10 +1877,21 @@ mod tests {
         let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
         let defaults = load(&[qmp]).unwrap();
         assert_eq!(defaults.hw_cursor, HwCursorMode::Auto);
-        assert_eq!(defaults.qemu_audio_latency_msec, 12);
-        assert_eq!(defaults.qemu_audio_process_time_msec, 4);
-        assert_eq!(defaults.pulse_audio_tuning().latency_msec, 12);
-        assert_eq!(defaults.pulse_audio_tuning().process_time_msec, 4);
+        assert_eq!(
+            defaults.qemu_input_pacing,
+            crate::dbus::display::InputPacing::UsbHid
+        );
+        assert_eq!(defaults.qemu_audio_latency_msec, 6);
+        assert_eq!(defaults.qemu_audio_process_time_msec, 2);
+        assert_eq!(defaults.pulse_audio_tuning().latency_msec, 6);
+        assert_eq!(defaults.pulse_audio_tuning().process_time_msec, 2);
+        assert_eq!(
+            load(&[qmp, ("QEMU_INPUT_PACING", "virtio")])
+                .unwrap()
+                .qemu_input_pacing,
+            crate::dbus::display::InputPacing::Virtio
+        );
+        assert!(load(&[qmp, ("QEMU_INPUT_PACING", "bogus")]).is_err());
 
         for raw in ["auto", "", " AUTO "] {
             assert_eq!(
