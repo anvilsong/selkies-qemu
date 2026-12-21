@@ -8,20 +8,30 @@
 
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
-
-#include "sqff.h"
+#include <stddef.h>
+#include <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
+#define SELKIES_CLIP_MSG_TEXT 3u
+#define SELKIES_CLIP_MSG_PNG 4u
 #define SELKIES_CLIP_MAX_TEXT (16u * 1024u * 1024u)
 #define SELKIES_CLIP_MAX_PNG (16u * 1024u * 1024u)
+
+typedef int (*selkies_clip_send_fn)(void *_Nullable ctx, uint8_t msg_type, uint32_t seq,
+                                    const void *data, size_t len);
+
+typedef struct selkies_clip_sink {
+    selkies_clip_send_fn _Nullable fn;
+    void *_Nullable ctx;
+} selkies_clip_sink_t;
 
 @interface SelkiesClipboard : NSObject
 
 + (BOOL)probe:(NSMutableString *)report;
 
 // `pasteboard` is usually +generalPasteboard; tests inject a uniquely named one.
-- (instancetype)initWithPasteboard:(NSPasteboard *)pasteboard sink:(sqff_sink_t)sink;
+- (instancetype)initWithPasteboard:(NSPasteboard *)pasteboard sink:(selkies_clip_sink_t)sink;
 
 // Inspect the pasteboard once; sends local changes to the sink.
 // Returns the number of messages sent (0 when nothing new / echo suppressed).

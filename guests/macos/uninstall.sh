@@ -37,6 +37,4 @@ run_as_user() {
 run_as_user launchctl bootout "gui/$TARGET_UID/$LABEL" >/dev/null 2>&1 || true
 run_as_user rm -f "$PLIST"
 run_root rm -f /usr/local/bin/selkies-mac-agent
-run_root rm -rf /Library/Audio/Plug-Ins/HAL/SelkiesAudio.driver
-run_root killall coreaudiod >/dev/null 2>&1 || true
-echo "Removed $LABEL, selkies-mac-agent, and SelkiesAudio.driver for $TARGET_USER."
+echo "Removed $LABEL and selkies-mac-agent for $TARGET_USER."

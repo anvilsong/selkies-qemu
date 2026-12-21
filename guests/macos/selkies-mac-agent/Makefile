@@ -15,13 +15,11 @@ ARCHS     := x86_64 arm64
 WARN      := -Wall -Wextra -Wno-unused-parameter -Werror
 CFLAGS    := -O2 $(WARN) -mmacosx-version-min=$(MINOS) -std=gnu11
 OBJCFLAGS := -O2 $(WARN) -mmacosx-version-min=$(MINOS) -fobjc-arc
-FRAMEWORKS := -framework Foundation -framework AppKit -framework CoreGraphics \
-              -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo \
-              -framework CoreAudio
+FRAMEWORKS := -framework Foundation -framework AppKit -framework CoreGraphics
 
-C_SRCS    := sqff.c logging.c
-M_SRCS    := main.m display.m capture.m clipboard.m
-HDRS      := sqff.h display.h capture.h clipboard.h logging.h
+C_SRCS    := logging.c
+M_SRCS    := main.m display.m clipboard.m
+HDRS      := display.h clipboard.h logging.h
 
 UNIVERSAL := $(BUILD)/$(NAME)
 SLICES    := $(foreach a,$(ARCHS),$(BUILD)/$(NAME)-$(a))
@@ -65,14 +63,14 @@ test: $(UNIVERSAL)
 	@echo "== $(NATIVE) (native) probe =="
 	./$(UNIVERSAL) --probe
 	./$(UNIVERSAL) --version
-	./$(UNIVERSAL) --check --no-video
+	./$(UNIVERSAL) --check
 ifeq ($(NATIVE),arm64)
 	@echo "== x86_64 (Rosetta) self-test =="
 	arch -x86_64 ./$(UNIVERSAL) --self-test
 	@echo "== x86_64 (Rosetta) probe =="
 	arch -x86_64 ./$(UNIVERSAL) --probe
 	arch -x86_64 ./$(UNIVERSAL) --version
-	arch -x86_64 ./$(UNIVERSAL) --check --no-video
+	arch -x86_64 ./$(UNIVERSAL) --check
 endif
 
 install: all

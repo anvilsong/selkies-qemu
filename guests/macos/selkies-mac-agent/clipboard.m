@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// clipboard.m - NSPasteboard <-> SQFF clipboard bridge.
+// clipboard.m - bidirectional NSPasteboard bridge with FNV-1a echo suppression.
 
 #import "clipboard.h"
+#include <string.h>
+
+static uint64_t clip_fnv1a64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
 
 @implementation SelkiesClipboard {
     NSPasteboard *_pb;
-    sqff_sink_t _sink;
+    selkies_clip_sink_t _sink;
     NSInteger _lastChangeCount;
     // Hash of the content currently shared with the sidecar, per type (0 = none).
     uint64_t _textHash;
@@ -23,11 +34,12 @@
     BOOL sels = [NSPasteboard instancesRespondToSelector:@selector(changeCount)] &&
                 [NSPasteboard instancesRespondToSelector:@selector(dataForType:)] &&
                 [NSPasteboard instancesRespondToSelector:@selector(setData:forType:)];
-    [report appendFormat:@"  [%@] NSPasteboard (string + PNG types, changeCount)\n", cls && types && sels ? @" OK " : @"MISS"];
+    [report appendFormat:@"  [%@] NSPasteboard (string + PNG types, changeCount)\n",
+                         cls && types && sels ? @" OK " : @"MISS"];
     return cls && types && sels;
 }
 
-- (instancetype)initWithPasteboard:(NSPasteboard *)pasteboard sink:(sqff_sink_t)sink {
+- (instancetype)initWithPasteboard:(NSPasteboard *)pasteboard sink:(selkies_clip_sink_t)sink {
     if ((self = [super init])) {
         _pb = pasteboard;
         _sink = sink;
@@ -38,9 +50,8 @@
 }
 
 - (int)sendType:(uint8_t)type data:(NSData *)data {
-    sqff_hdr_t hdr = sqff_hdr_make(type, 0, _seq++);
-    hdr.payload_len = (uint32_t)data.length;
-    return _sink.fn ? (_sink.fn(_sink.ctx, &hdr, data.bytes) == 0 ? 1 : 0) : 0;
+    if (!_sink.fn) return 0;
+    return _sink.fn(_sink.ctx, type, _seq++, data.bytes, data.length) == 0 ? 1 : 0;
 }
 
 - (NSData *)currentPNG {
@@ -62,16 +73,16 @@
         NSData *text = s ? [s dataUsingEncoding:NSUTF8StringEncoding] : nil;
         uint64_t th = 0;
         if (text && text.length > 0 && text.length <= SELKIES_CLIP_MAX_TEXT) {
-            th = sqff_fnv1a64(text.bytes, text.length);
-            if (th != _textHash) sent += [self sendType:SQFF_MSG_CLIPBOARD_TEXT data:text];
+            th = clip_fnv1a64(text.bytes, text.length);
+            if (th != _textHash) sent += [self sendType:SELKIES_CLIP_MSG_TEXT data:text];
         }
         _textHash = th;
 
         NSData *png = [self currentPNG];
         uint64_t ph = 0;
         if (png && png.length > 0 && png.length <= SELKIES_CLIP_MAX_PNG) {
-            ph = sqff_fnv1a64(png.bytes, png.length);
-            if (ph != _pngHash) sent += [self sendType:SQFF_MSG_CLIPBOARD_PNG data:png];
+            ph = clip_fnv1a64(png.bytes, png.length);
+            if (ph != _pngHash) sent += [self sendType:SELKIES_CLIP_MSG_PNG data:png];
         }
         _pngHash = ph;
     }
@@ -106,7 +117,7 @@
     [_pb clearContents];
     BOOL ok = [_pb setString:s forType:NSPasteboardTypeString];
     _lastChangeCount = _pb.changeCount;
-    _textHash = ok ? sqff_fnv1a64(utf8, len) : 0;
+    _textHash = ok ? clip_fnv1a64(utf8, len) : 0;
     _pngHash = 0;
     return ok;
 }
@@ -118,7 +129,7 @@
     [_pb clearContents];
     BOOL ok = [_pb setData:d forType:NSPasteboardTypePNG];
     _lastChangeCount = _pb.changeCount;
-    _pngHash = ok ? sqff_fnv1a64(png, len) : 0;
+    _pngHash = ok ? clip_fnv1a64(png, len) : 0;
     _textHash = 0;
     return ok;
 }

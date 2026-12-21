@@ -1,13 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!--
-  LaunchAgent template for selkies-mac-agent.
-  1. Replace __SIDECAR_HOST__, __SIDECAR_PORT__, __LOG_FILE__, and the
-     optional __NO_VIDEO_OPTION__ marker (../install.sh does this safely).
+  LaunchAgent template for selkies-mac-agent (bidirectional clipboard & optional display helper).
+  1. Replace __SIDECAR_HOST__, __SIDECAR_PORT__, and __LOG_FILE__ (../install.sh does this safely).
   2. Install:  cp com.selkies.mac-agent.plist ~/Library/LaunchAgents/
                launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.selkies.mac-agent.plist
-  Runs inside the logged-in Aqua session (required for CGVirtualDisplay,
-  ScreenCaptureKit and NSPasteboard).
+  Runs inside the logged-in Aqua session (required for NSPasteboard and optional CGVirtualDisplay).
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -21,20 +19,8 @@
 		<string>__SIDECAR_HOST__</string>
 		<string>--port</string>
 		<string>__SIDECAR_PORT__</string>
-		<string>--fps</string>
-		<string>60</string>
-		<string>--width</string>
-		<string>1920</string>
-		<string>--height</string>
-		<string>1080</string>
-		<string>--hidpi</string>
-		<string>--spk-port</string>
-		<string>47101</string>
-		<string>--mic-port</string>
-		<string>47102</string>
 		<string>--log-file</string>
 		<string>__LOG_FILE__</string>
-		<!-- __NO_VIDEO_OPTION__ -->
 	</array>
 	<key>LimitLoadToSessionType</key>
 	<string>Aqua</string>
