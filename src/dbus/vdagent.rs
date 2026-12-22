@@ -14,7 +14,7 @@
 //!   deduplicated `VDAgentMonitorsConfig` updates (`height` before `width` per
 //!   `<spice/vd_agent.h>`) for dynamic resize & multi-monitor layouts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -51,6 +51,14 @@ pub const MAX_CONCURRENT_XFERS: usize = 4;
 /// Hard anti-OOM cap on any incoming `VDAgentMessage` body (`16 MiB + 16 B`
 /// header overhead for selection + type prefixes), enforced BEFORE allocation.
 pub const MAX_REASSEMBLY_BYTES: usize = MAX_CLIPBOARD_PNG_BYTES + 16;
+/// Maximum UTF-8 clipboard text payload accepted from the guest (`4 MiB`).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Standard 8-byte PNG signature required on `VD_AGENT_CLIPBOARD_IMAGE_PNG`.
+const PNG_MAGIC: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+/// Capacity shrink threshold after draining large reassembly buffers.
+const REASSEMBLY_SHRINK_THRESHOLD: usize = 64 * 1024;
+/// Maximum entries retained in the `delivered` file-xfer stamp map.
+const MAX_DELIVERED_ENTRIES: usize = 1024;
 
 /// Maximum directory entries queued per scan pass.
 const MAX_SCAN_CANDIDATES: usize = 64;
@@ -143,6 +151,7 @@ pub struct VdAgentSessionConfig {
     pub upload_dir: Option<PathBuf>,
     pub clipboard: Option<VdAgentClipboardChannels>,
     pub monitors_rx: Option<watch::Receiver<Vec<VdAgentMonitorConfig>>>,
+    pub automation_hub: Option<std::sync::Arc<crate::automation::FrameSnapshotHub>>,
 }
 
 /// `VDAgentFileXferStatusMessage.result` values (`<spice/vd_agent.h>`).
@@ -507,72 +516,82 @@ impl VdiMessageReassembler {
                 payload = &payload[drop_now..];
                 continue;
             }
-            if self.buf.len().saturating_add(payload.len()) > MAX_REASSEMBLY_BYTES + 20 {
+            // Drain any already-complete messages before checking reassembly
+            // capacity so back-to-back messages in a single stream never trip
+            // the ceiling prematurely.
+            self.drain_complete(&mut out);
+
+            let max_chunk = (MAX_REASSEMBLY_BYTES + 20).saturating_sub(self.buf.len());
+            if max_chunk == 0 {
                 self.buf.clear();
+                self.buf.shrink_to(REASSEMBLY_SHRINK_THRESHOLD);
                 self.expected_total = None;
                 return Err("incoming VDAgentMessage exceeds MAX_REASSEMBLY_BYTES".to_string());
             }
-            self.buf.extend_from_slice(payload);
-            payload = &[];
+            let take = payload.len().min(max_chunk);
+            self.buf.extend_from_slice(&payload[..take]);
+            payload = &payload[take..];
 
-            loop {
-                if self.expected_total.is_none() {
-                    if self.buf.len() < 20 {
-                        break;
-                    }
-                    let body_len = u32::from_le_bytes([
-                        self.buf[16],
-                        self.buf[17],
-                        self.buf[18],
-                        self.buf[19],
-                    ]) as usize;
-                    if body_len > MAX_REASSEMBLY_BYTES {
-                        warn!(
-                            body_len,
-                            cap = MAX_REASSEMBLY_BYTES,
-                            "dropping oversized incoming VDAgentMessage without disconnecting"
-                        );
-                        let already_buffered = self.buf.len() - 20;
-                        if already_buffered >= body_len {
-                            self.buf.drain(..20 + body_len);
-                            continue;
-                        }
-                        self.discard_remaining = body_len - already_buffered;
-                        self.buf.clear();
-                        break;
-                    }
-                    self.expected_total = Some(20 + body_len);
-                }
-                let total = self.expected_total.unwrap();
-                if self.buf.len() < total {
-                    break;
-                }
-                let protocol =
-                    u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
-                let msg_type =
-                    u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]);
-                let opaque = u64::from_le_bytes([
-                    self.buf[8],
-                    self.buf[9],
-                    self.buf[10],
-                    self.buf[11],
-                    self.buf[12],
-                    self.buf[13],
-                    self.buf[14],
-                    self.buf[15],
-                ]);
-                let body = self.buf[20..total].to_vec();
-                self.buf.drain(..total);
-                self.expected_total = None;
-                out.push(VdAgentMessage {
-                    protocol,
-                    msg_type,
-                    opaque,
-                    body,
-                });
-            }
+            self.drain_complete(&mut out);
+        }
+        if self.buf.is_empty() && self.buf.capacity() > REASSEMBLY_SHRINK_THRESHOLD {
+            self.buf.shrink_to(REASSEMBLY_SHRINK_THRESHOLD);
         }
         Ok(out)
+    }
+
+    fn drain_complete(&mut self, out: &mut Vec<VdAgentMessage>) {
+        loop {
+            if self.expected_total.is_none() {
+                if self.buf.len() < 20 {
+                    break;
+                }
+                let body_len =
+                    u32::from_le_bytes([self.buf[16], self.buf[17], self.buf[18], self.buf[19]])
+                        as usize;
+                if body_len > MAX_REASSEMBLY_BYTES {
+                    warn!(
+                        body_len,
+                        cap = MAX_REASSEMBLY_BYTES,
+                        "dropping oversized incoming VDAgentMessage without disconnecting"
+                    );
+                    let already_buffered = self.buf.len() - 20;
+                    if already_buffered >= body_len {
+                        self.buf.drain(..20 + body_len);
+                        continue;
+                    }
+                    self.discard_remaining = body_len - already_buffered;
+                    self.buf.clear();
+                    break;
+                }
+                self.expected_total = Some(20 + body_len);
+            }
+            let total = self.expected_total.unwrap();
+            if self.buf.len() < total {
+                break;
+            }
+            let protocol = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+            let msg_type = u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]);
+            let opaque = u64::from_le_bytes([
+                self.buf[8],
+                self.buf[9],
+                self.buf[10],
+                self.buf[11],
+                self.buf[12],
+                self.buf[13],
+                self.buf[14],
+                self.buf[15],
+            ]);
+            let body = self.buf[20..total].to_vec();
+            self.buf.drain(..total);
+            self.expected_total = None;
+            out.push(VdAgentMessage {
+                protocol,
+                msg_type,
+                opaque,
+                body,
+            });
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -773,6 +792,14 @@ impl VdAgentClipboardState {
             VD_AGENT_CLIPBOARD_UTF8_TEXT => {
                 // Trim optional trailing NUL emitted by some Windows vdagent builds.
                 let trimmed = payload.strip_suffix(&[0]).unwrap_or(payload);
+                if trimmed.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                    warn!(
+                        bytes = trimmed.len(),
+                        cap = MAX_CLIPBOARD_TEXT_BYTES,
+                        "discarding oversized guest vdagent UTF-8 clipboard payload"
+                    );
+                    return None;
+                }
                 let text = String::from_utf8_lossy(trimmed).into_owned();
                 self.last_from_guest_hash
                     .insert(sel, fnv1a64(text.as_bytes()));
@@ -781,7 +808,9 @@ impl VdAgentClipboardState {
                     text,
                 })
             }
-            VD_AGENT_CLIPBOARD_IMAGE_PNG if !payload.is_empty() => {
+            VD_AGENT_CLIPBOARD_IMAGE_PNG
+                if payload.len() >= PNG_MAGIC.len() && payload.starts_with(&PNG_MAGIC) =>
+            {
                 self.last_from_guest_hash.insert(sel, fnv1a64(payload));
                 Some(ClipboardEvent::GrabPng {
                     selection: u32::from(sel),
@@ -952,6 +981,24 @@ async fn wait_deadline(deadline: Option<Instant>) {
     }
 }
 
+fn record_delivered(
+    delivered: &mut HashMap<String, FileStamp>,
+    order: &mut VecDeque<String>,
+    filename: String,
+    stamp: FileStamp,
+) {
+    if !delivered.contains_key(&filename) {
+        while delivered.len() >= MAX_DELIVERED_ENTRIES {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            delivered.remove(&oldest);
+        }
+        order.push_back(filename.clone());
+    }
+    delivered.insert(filename, stamp);
+}
+
 /// Runs the unified `com.redhat.spice.0` SPICE `vdagent` bridge (`CLIPBOARD`
 /// UTF-8 + PNG up to 16 MiB, `FILE_XFER` streaming upload, and
 /// `MONITORS_CONFIG` dynamic resize) over a handed-over
@@ -978,6 +1025,7 @@ pub async fn run_vdagent_session(
     let mut guest_caps_known = false;
     let mut clip_state = VdAgentClipboardState::default();
     let mut delivered: HashMap<String, FileStamp> = HashMap::new();
+    let mut delivered_order: VecDeque<String> = VecDeque::new();
     let mut active: HashMap<u32, ActiveTransfer> = HashMap::new();
     let mut next_id: u32 = 1;
     let mut last_sent_monitors: Vec<VdAgentMonitorConfig> = Vec::new();
@@ -1005,7 +1053,12 @@ pub async fn run_vdagent_session(
                     phase = ?xfer.phase,
                     "vdagent file-xfer timed out waiting for guest status; cancelling"
                 );
-                delivered.insert(xfer.filename, xfer.stamp);
+                record_delivered(
+                    &mut delivered,
+                    &mut delivered_order,
+                    xfer.filename,
+                    xfer.stamp,
+                );
                 let cancel = encode_file_xfer_status(id, FileXferStatus::Cancelled);
                 let _ = send_vdi_msg(&mut stream, VD_AGENT_FILE_XFER_STATUS, &cancel).await;
             }
@@ -1148,6 +1201,9 @@ pub async fn run_vdagent_session(
                                 if let Some(ev) = clip_state.handle_guest_data(&msg.body, sel_cap)
                                     && let Some(ch) = cfg.clipboard.as_ref()
                                 {
+                                    if let Some(hub) = cfg.automation_hub.as_ref() {
+                                        hub.record_guest_clipboard(&ev);
+                                    }
                                     let _ = ch.to_wayland.try_send(ev);
                                 }
                             }
@@ -1156,6 +1212,9 @@ pub async fn run_vdagent_session(
                                 if let Some(ev) = clip_state.handle_guest_release(&msg.body, sel_cap)
                                     && let Some(ch) = cfg.clipboard.as_ref()
                                 {
+                                    if let Some(hub) = cfg.automation_hub.as_ref() {
+                                        hub.record_guest_clipboard(&ev);
+                                    }
                                     let _ = ch.to_wayland.try_send(ev);
                                 }
                             }
@@ -1177,7 +1236,12 @@ pub async fn run_vdagent_session(
                                             && xfer.phase == TransferPhase::AwaitingSuccess
                                         {
                                             let xfer = active.remove(&id).unwrap();
-                                            delivered.insert(xfer.filename.clone(), xfer.stamp);
+                                            record_delivered(
+                                                &mut delivered,
+                                                &mut delivered_order,
+                                                xfer.filename.clone(),
+                                                xfer.stamp,
+                                            );
                                             info!(
                                                 id,
                                                 filename = %xfer.filename,
@@ -1196,7 +1260,7 @@ pub async fn run_vdagent_session(
                                             );
                                             // Record stamp so locked sessions / guest errors do
                                             // not spin-retry the same unchanged file every 500 ms.
-                                            delivered.insert(xfer.filename, xfer.stamp);
+                                            record_delivered(&mut delivered, &mut delivered_order, xfer.filename, xfer.stamp);
                                         }
                                     }
                                 }
@@ -1297,6 +1361,7 @@ pub async fn run_vdagent_file_xfer_session(
             upload_dir: Some(upload_dir),
             clipboard: None,
             monitors_rx: None,
+            automation_hub: None,
         },
         shutdown,
     )
@@ -1568,6 +1633,7 @@ mod tests {
                         to_wayland: to_wl_tx,
                     }),
                     monitors_rx: Some(mon_rx),
+                    automation_hub: None,
                 },
                 sd_rx,
             )
@@ -1824,5 +1890,52 @@ mod tests {
         let _ = sd_tx.send(true);
         host_task.await.unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vdagent_clipboard_enforces_text_cap_png_magic_and_delivered_cap() {
+        let mut st = VdAgentClipboardState::default();
+        st.owners.insert(0, ClipboardOwner::Guest);
+
+        // Oversized UTF-8 text (> 4 MiB) is rejected.
+        let mut big_text = Vec::with_capacity(4 + 4 + MAX_CLIPBOARD_TEXT_BYTES + 1);
+        big_text.extend_from_slice(&0u32.to_le_bytes()); // selection 0
+        big_text.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
+        big_text.resize(8 + MAX_CLIPBOARD_TEXT_BYTES + 1, b'a');
+        assert!(st.handle_guest_data(&big_text, true).is_none());
+
+        // Non-PNG bytes claiming IMAGE_PNG are rejected.
+        let mut bad_png = Vec::new();
+        bad_png.extend_from_slice(&0u32.to_le_bytes());
+        bad_png.extend_from_slice(&VD_AGENT_CLIPBOARD_IMAGE_PNG.to_le_bytes());
+        bad_png.extend_from_slice(b"NOT_A_PNG_HEADER");
+        assert!(st.handle_guest_data(&bad_png, true).is_none());
+
+        // Valid 8-byte PNG signature is accepted.
+        let mut good_png = Vec::new();
+        good_png.extend_from_slice(&0u32.to_le_bytes());
+        good_png.extend_from_slice(&VD_AGENT_CLIPBOARD_IMAGE_PNG.to_le_bytes());
+        good_png.extend_from_slice(&PNG_MAGIC);
+        good_png.extend_from_slice(b"rest");
+        assert!(matches!(
+            st.handle_guest_data(&good_png, true),
+            Some(ClipboardEvent::GrabPng { selection: 0, .. })
+        ));
+
+        // Delivered stamp map stays strictly capped at MAX_DELIVERED_ENTRIES.
+        let mut delivered = HashMap::new();
+        let mut order = VecDeque::new();
+        let stamp = FileStamp {
+            dev: 1,
+            ino: 1,
+            mtime_ns: 0,
+            size: 10,
+        };
+        for i in 0..(MAX_DELIVERED_ENTRIES + 50) {
+            record_delivered(&mut delivered, &mut order, format!("f{i}.bin"), stamp);
+        }
+        assert_eq!(delivered.len(), MAX_DELIVERED_ENTRIES);
+        assert!(!delivered.contains_key("f0.bin"));
+        assert!(delivered.contains_key(&format!("f{}.bin", MAX_DELIVERED_ENTRIES + 49)));
     }
 }

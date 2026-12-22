@@ -29,7 +29,7 @@ use selkies_qemu::fastframe::{
 use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
 use selkies_qemu::types::{
-    ClipboardEndpoints, ClipboardEvent, DisplayEvent, DisplayMailbox, InputEvent,
+    ClipboardEndpoints, ClipboardEvent, DisplayEvent, DisplayMailbox, InputEvent, ViewerCountFn,
 };
 use selkies_qemu::usbredir::{
     UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime, spawn_from_config,
@@ -408,7 +408,12 @@ async fn run_dbus_backend(
         (None, None)
     };
 
-    let viewers = active_viewers_fn(cfg.selkies_port);
+    let base_viewers = active_viewers_fn(cfg.selkies_port);
+    let viewers: ViewerCountFn = if automation_hub.is_some() {
+        Arc::new(move || base_viewers().max(1))
+    } else {
+        base_viewers
+    };
 
     // Optional audio pipeline (shared drop-oldest PCM queue fed by D-Bus Audio
     // and/or AUDIO_SOCKET, drained by pacat into PulseAudio sq_audio).
@@ -680,9 +685,9 @@ impl FastFrameSetup {
             ff_display_rx,
             display_tx,
             fwd_activity,
+            automation_hub,
         )));
         let mut channels = FastFrameChannels::new(ff_display_tx);
-        channels.automation_hub = automation_hub;
         let keepalive_activity = Arc::clone(&activity);
         channels.hooks.on_keepalive = Some(Arc::new(move |console_idx| {
             keepalive_activity.touch_alive(console_idx);

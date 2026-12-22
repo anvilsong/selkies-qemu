@@ -1,7 +1,7 @@
 # selkies-qemu
 
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.1.0-2EA043)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v1.6.0-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.0](https://img.shields.io/badge/Selkies-2.3.0-6E56CF)](https://github.com/selkies-project/selkies)
@@ -71,10 +71,10 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
 
 ## Quick Start
 
-Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.5.0` release notes:
+Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.6.0` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.5.0   # or :latest
+docker pull ghcr.io/anvilsong/selkies-qemu:1.6.0   # or :latest
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
@@ -107,7 +107,7 @@ docker pull ghcr.io/anvilsong/selkies-qemu:1.5.0   # or :latest
 
 > **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. `QEMU_HW_CURSOR=auto` (default) hides the Wayland cursor until QEMU supplies a non-empty sprite; set `QEMU_HW_CURSOR=off` for macOS EFI GOP guests whose composited cursor is baked into scanout and must never be duplicated.
 
-> **Optional [`qemu-dbus`](https://github.com/anvilsong/qemu-dbus) Drop-In (`v11.1.1-dbus.4`, Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus framerate (bundled `virglrenderer 1.2.0` with `VIRGL_RENDERER_ASYNC_FENCE_CB` eliminating the `10 ms` fence-polling timer — **`120.00 unique FPS` / `0.0%` dup & drop / `8.64 ms` mouse / `8.45 ms` key** on Linux `virtio-vga-gl` → `ScanoutDMABUF2` → NVENC), zero-copy EFI GOP `ScanoutMap`, and `0.0 ms/hr` audio drift, drop in the companion `qemu-dbus` binary and pass:
+> **Optional [`qemu-dbus`](https://github.com/anvilsong/qemu-dbus) Drop-In (`v11.1.1-dbus.5`, Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus smoothness (bundled `virglrenderer 1.2.0` with `VIRGL_RENDERER_ASYNC_FENCE_CB` plus `0016` `dbus_buffer_get_free` `-9.0 ms` audio buffer cap — **`901.10 / 1000` ALL-GREEN Full-6**, **`120.00 unique FPS` / `81.53` 1% low / `0.0%` dup & drop / `8.51 ms` mouse / `7.73 ms` key / `179.7/180` drag** on Linux `virtio-vga-gl` → `ScanoutDMABUF2` → NVENC), zero-copy EFI GOP `ScanoutMap`, and sub-10 ms ASRC audio residence, drop in the companion `qemu-dbus` binary and pass:
 > ```bash
 > -display dbus,p2p=yes,refresh-rate=120 \
 > -global vmware-svga.force-shadow=on \
@@ -188,10 +188,11 @@ All configuration is environment-first for container deployments.
 | `VDAGENT_FILE_XFER_DIR` | _(auto: `FILE_TRANSFER_DIR`)_ | No | Optional directory watched by the pure-Rust SPICE `vdagent` bridge (`com.redhat.spice.0`) for atomic Browser → Guest file upload (`VD_AGENT_FILE_XFER_*`, `< 300 KiB` RAM, ignores `.selkies-upload-*.part`). Strictly gated on `ENABLE_FILE_TRANSFERS` allowing `upload`. |
 | `QEMU_REFRESH_PUMP` | `auto` | No | QMP `screendump /dev/null` fallback refresh pump mode: `auto` (suppresses redundant dumps when native QEMU updates arrive fast), `on`, or `off`. |
 | `QEMU_REFRESH_BREATHING_GAP_MS` | `60` | No | Minimum delay (`4`–`250` ms) after each fallback QMP `screendump` to protect QEMU BQL headroom for guest audio. |
-| `AUTOMATION_SOCKET` | _(empty)_ | No | Opt-in zero-guest-agent screenshot/input HTTP API on a Unix socket (mode `0600`). Supported on `BACKEND=dbus` and `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); disabled by default. See [`docs/automation-api.md`](docs/automation-api.md). |
-| `AUTOMATION_LISTEN` | _(empty)_ | No | Opt-in automation TCP listen address (`127.0.0.1`, `[::1]`, or `localhost` by default) on `BACKEND=dbus` or `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); requires `AUTOMATION_TOKEN`. |
-| `AUTOMATION_TOKEN` | _(empty)_ | With `AUTOMATION_LISTEN` | Non-empty Bearer token required on every automation TCP request (redacted from debug output). Unix sockets use `0600` filesystem permissions instead. |
+| `AUTOMATION_SOCKET` | _(empty)_ | No | Opt-in Decision-Model-Native host automation HTTP/1.1 API on a Unix socket (mode `0600`). Supported on `BACKEND=dbus` and `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); disabled by default. See [`docs/automation-api.md`](docs/automation-api.md). |
+| `AUTOMATION_LISTEN` | _(empty)_ | No | Opt-in automation TCP listen address (`127.0.0.1`, `[::1]`, or `localhost` by default; enforces loopback `Host`/`Origin` `403` guard) on `BACKEND=dbus` or `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); requires `AUTOMATION_TOKEN`. |
+| `AUTOMATION_TOKEN` | _(empty)_ | With `AUTOMATION_LISTEN` | Non-empty Bearer token verified pre-body with constant-time comparison (`>= 16` bytes when `AUTOMATION_ALLOW_REMOTE=1`; redacted from debug output). Unix sockets use `0600` filesystem permissions instead. |
 | `AUTOMATION_ALLOW_REMOTE` | `0` | No | Set `1` to explicitly permit a non-loopback automation TCP bind; use a trusted network or authenticated TLS tunnel. |
+| `AUTOMATION_OCR_MODEL_DIR` | _(empty)_ | No | Optional absolute path to SHA-256-verified `ocrs` ONNX weights (`SHA256SUMS`) for opt-in `--features automation-ocr` / `Dockerfile.ocr` builds (lazy-loaded, zero runtime downloads). |
 | `FASTFRAME_LISTEN` | _(empty)_ | No | Opt-in `SQFF` v1 TCP listen address (`host:port`) for 120 Hz guest capture agents ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
 | `FASTFRAME_SHM_PATH` | _(empty)_ | No | Opt-in `SQSH` v1 `ivshmem-plain` backing file (e.g. `/run/vmshare/fastframe.shm`) for zero-copy guest-to-`wl_shm` 120 Hz video ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
 | `FASTFRAME_SHM_POLL_MS` | `1` | No | Active `SQSH` poll cadence in milliseconds (`1`–`100`, clamped; backs off `4×` when idle). |
@@ -256,24 +257,25 @@ All configuration is environment-first for container deployments.
 
 ## Benchmarks & Stock Linux Selkies Parity
 
-Measured end-to-end on Linux x86_64 KVM hosts (both CPU-only `x264` and **RTX 3060 Ti NVENC**) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu` `v1.5.0`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
+Measured end-to-end on Linux x86_64 KVM hosts (both CPU-only `x264` and **RTX 3060 Ti NVENC**) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu` `v1.6.0`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
 
-- **Linux GPU `virtio-vga-gl` → `ScanoutDMABUF2` → RTX 3060 Ti NVENC (`v1.5.0` + `qemu-dbus v11.1.1-dbus.4` with `virglrenderer 1.2.0`):** Reached an all-time green record of **`785.5 / 1000` (`14p / 0f / 2s ALL-GREEN PASS`, `~855 / 1000` with S5 interactive soak probe `21.91 ms`)** — saturating **`120.00 unique FPS`** (`0.0%` dup, `0.0%` drop, `82.39 FPS` 1% low, `232.4/250`), **`8.64 ms` abs / `7.83 ms` rel / `6.53 ms` 250 Hz track mouse** (`218.9/220` — **2.2× faster than Stock Linux X11's `18.5 ms`**!), **`8.45 ms` keydown / `9.49 ms` keyup** (`150.0/150` PERFECT S3), **`94.29 FPS` drag (`7.35 ms` lag)**, **`21.39 ms` `virtio-sound-pci` audio max gap (`0` drops)**, **`14.7–20.2%` sidecar CPU**, and **`SSIM 0.9999` / `51.17 dB` PSNR**.
+- **Linux GPU `virtio-vga-gl` → `ScanoutDMABUF2` → RTX 3060 Ti NVENC (`v1.6.0` + `qemu-dbus v11.1.1-dbus.5` with `virglrenderer 1.2.0` + `0016` + Pure-Rust ASRC):** First-ever **900+ zero-agent QEMU VM Full-6 record — `901.10 / 1000` (`14/14` ALL-GREEN PASS, `+92.4` over baseline)** — delivering **`120.00 unique FPS`** (`0.0%` dup/drop/hitch, **`81.53 FPS` 1% low**, `231.5/250`), **`8.51 ms` abs / `8.11 ms` rel / `6.54 ms` 250 Hz track mouse** (`218.9/220` — **2.2× faster than Stock Linux X11's `18.5 ms`**!), **`7.73 ms` keydown / `9.29 ms` keyup** (`150.0/150` PERFECT S3), **`119.87 FPS` drag (`104.49 FPS` 1% low, `7.52 ms` lag, `179.7/180` S4)**, **`54.70 ms` A/V offset (`-12.4 ms` via `0016` + ASRC converging queue age to `12.88 ms` with `0` evictions, `24.53 ms` audio max gap)**, **`20.9%` sidecar CPU**, and **`SSIM 0.9999` / `51.17 dB` PSNR**.
+- **Decision-Model-Native `:9090` Automation (`v1.6.0`, [`docs/automation-api.md`](docs/automation-api.md)):** **`4×–977×` faster** via HTTP/1.1 keep-alive + `TCP_NODELAY`, fast JPEG Q80 & compressed PNG, `ui.1` columnar diffs, annotated multimodal crops, icon NCC templates, bounded micro-plans (`NEEDS_DECISION → RESUME`, atomic `state_hash`, `irreversible` safety), bidirectional clipboard (`com.redhat.spice.0` + `org.qemu.Display1.Clipboard`), atomic `/api/v1/upload`, optional `Dockerfile.ocr`, and **26 red-team security/stealth fixes** — live autonomous E2E verified on **Linux RTX 3060 Ti**, **Windows 11**, and **macOS 14.8.9 Sonoma (SIP ON, zero agent)**.
 - **Windows 11 Zero-Copy 120 Hz `SQSH` (`win-dbus`, `ivshmem-plain` + DXGI VDD):** Reached **`583.2 / 1000` PASS** on RTX 3060 Ti NVENC (**`93.5 unique FPS`**, `66.25 FPS` 1% low, **`14.41 ms` rel / `15.09 ms` track mouse**, **`1.32 ms` A/V offset**, **`70.30 dB` PSNR**, `16.2%` sidecar CPU) and **`572.9 / 1000` PASS** on CPU `x264` (`54.4 FPS` = `98.5%` of Stock Linux Selkies' `55.2 FPS` CPU floor, `0 KiB` RSS leak).
 - **30-Minute Endurance Soak (`sq-relmouse` 58× Audio-Gap Fix):** Eliminating non-retryable QEMU `/dev/input/event*` QMP retry storms cut 30-minute soak `audio_max_gap` by **58×** (`2388.7 ms → 40.8 ms`).
 - **macOS 14 (`mac-dbus`, SIP ON):** **`535.1 / 1000` PASS** (`65.53 dB` PSNR, `0` drops, `29.1 FPS` on `vmware-svga`), plus **zero-kext in-box Apple drivers** verified on macOS 14.8.9 SIP ON: `virtio-sound-pci,streams=2` (`AppleVirtIOSound.driver`, 2ch out + 2ch in @ `48 kHz`) and `VGA=std` (`AppleBochVGAFB`, clearing `IOFB0Hz` and unlocking **10 native live modes up to 5K `5120×2880 @ 85 Hz` + 2× Retina HiDPI**).
 - **Windows 11 FreeRDP 3.15 (`win-rdp`):** **`372.5 / 1000`** (**16/16 PASS**) on `xfreerdp3` + XLibre `Xvfb` + pure-Rust X11 RANDR HiDPI resize watcher (`51.5 FPS` sustained `rfx`).
 - **Full Codec & Streaming Mode Parity:** **48/48** live matrix combinations verified with zero crashes across `H.264`/`H.265`/`VP8`/`VP9`/`AV1`/`JPEG`, `CRF`/`CBR`, true `4:4:4` (`I444`), `10-bit`, `Turbo`, `Paint-Overs`, `Multithreaded CPU` (`2.28×` faster encode), `FPS [8–240]`, Dual-Mode WebRTC, and all 7 Webcam Encoders.
 
-![RSI Wave Progression: Baseline through v1.5.0 (virglrenderer 1.2.0 & RTX 3060 Ti NVENC)](docs/benchmarks/07_rsi_wave_progression.png)
+![RSI Wave Progression: Baseline through v1.6.0 (901.1/1000 Smoothness Ceiling, ASRC & RTX 3060 Ti NVENC)](docs/benchmarks/07_rsi_wave_progression.png)
 
-![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.5.0 Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
+![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.6.0 Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
 
-![Endurance Audio, Static IQ (70.3 dB) & RTX 3060 Ti 120.0 FPS Roofline (v1.5.0)](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
+![Endurance Audio, ASRC, Static IQ (70.3 dB) & RTX 3060 Ti 120.0 FPS Roofline (v1.6.0)](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
 
 ![Stock Linux Selkies vs. selkies-qemu Performance Scorecard](docs/benchmarks/05_stock_linux_vs_selkies_qemu_perf.png)
 
-![Stock Linux Selkies 2.3.0 vs. selkies-qemu v1.5.0 Feature and Codec Parity Matrix](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
+![Stock Linux Selkies 2.3.0 vs. selkies-qemu v1.6.0 Feature and Codec Parity Matrix](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
 
 <details>
 <summary>Detailed latency, FPS/TTFF/bandwidth, audio &amp; memory charts</summary>
@@ -297,7 +299,7 @@ Measured end-to-end on Linux x86_64 KVM hosts (both CPU-only `x264` and **RTX 30
 - **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust (zero `unsafe`) SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) attaching directly onto QEMU's `xhci.0` controller across macOS (SIP ON), Windows, and Linux with zero guest drivers or QEMU patches:
   - **1000 Hz Composite HID (`USBREDIR_INPUT_SOCKET`, default `0x413c:0x2113` Dell `hid-generic`):** Single-chardev High-Speed (`1 ms`) Boot Keyboard + Absolute 5-Button Tablet + Relative Mouse with automatic pre-boot QEMU D-Bus fallback and full `USBREDIR_*` / `USBREDIR_PROFILE_FILE` customization.
   - **Peripherals (`USBREDIR_SOCKET`):** Sony DualShock 4 v2 gamepad (`054C:09CC`) with `0x05` rumble JSON output, 7-byte HID relative mouse (`EV_REL`), and UVC 1.0/1.1/1.5 MJPEG webcam (`640x480` / `1280x720` @ 30 fps, decoded natively by macOS `AVFoundation`).
-- **Zero-Guest-Agent Host Automation & Screenshot API ([`docs/automation-api.md`](docs/automation-api.md)):** Opt-in, fail-closed pure-Rust HTTP/1.1 API (`AUTOMATION_SOCKET` `0600` Unix socket and/or `AUTOMATION_LISTEN` + constant-time Bearer `AUTOMATION_TOKEN`) exposing live PNG screenshots (crop + `scale=1|2|4`), ROI `wait-change`, and `1000 Hz` HID mouse/keyboard/batch control for external OCR/VLM/MCP agents with zero guest software.
+- **Decision-Model-Native Host Automation & Perception API ([`docs/automation-api.md`](docs/automation-api.md)):** Opt-in, fail-closed pure-Rust HTTP/1.1 keep-alive API (`AUTOMATION_SOCKET` `0600` Unix socket and/or `AUTOMATION_LISTEN` + pre-auth Bearer `AUTOMATION_TOKEN` + loopback `Host`/`Origin` `403` guard) delivering fast JPEG Q80 & compressed PNG screenshots, `ui.1` columnar diffs, annotated multimodal crops (`/api/v1/ui-tree/crop`), icon NCC templates, bounded conditional micro-plans (`POST /api/v1/plan` + `NEEDS_DECISION → RESUME`), bidirectional clipboard (`com.redhat.spice.0` + `org.qemu.Display1.Clipboard`), atomic `/api/v1/upload`, `wait-stable`, optional pure-Rust `Dockerfile.ocr`, and `1000 Hz` HID control with zero guest software.
 
 ---
 
@@ -346,7 +348,7 @@ Continuous blind 60 Hz QMP `screendump /dev/null` calls can contend on QEMU's Bi
 
 - **Synchronous in-flight=1 + BQL breathing gap + activity gate:** Each `screendump /dev/null` waits synchronously for its QMP JSON response, sleeps a `>= 60 ms` BQL breathing gap afterward, and runs only during a `400 ms` activity window armed by input events or initial `Scanout*` mode switches (never self-re-arming on dirty rects) — yielding **0% BQL overhead** during idle/audio playback and **>75% free BQL headroom** during active mouse motion (verified lossless `peak=6412` / `peak=6137` PCM during simultaneous WebSocket streaming + macOS `afplay`).
 - **Dual audio ingestion (`QEMU_AUDIO_MODE=auto`):** Asynchronously probes QEMU's native `org.qemu.Display1.Audio` (`-audiodev dbus`, 500 ms timeout with 0 ms startup delay when absent) and seamlessly falls back to `/run/shm/audio.sock` (4-byte frame-aligned 48 kHz s16le stereo PCM through a bounded drop-oldest ring into `pacat` → `sq_audio.monitor`).
-- **Sub-15 ms D-Bus audio buffering:** Use `-audiodev dbus,id=snd0,timer-period=5000,nsamples=240` for `<15 ms` D-Bus audio jitter. The PulseAudio defaults are `--latency-msec=12` and `--process-time-msec=4`; `QEMU_AUDIO_LATENCY_MSEC` (`4`–`200`) and `QEMU_AUDIO_PROCESS_TIME_MSEC` (`2`–`50`) provide clamped overrides.
+- **Continuous Pure-Rust ASRC Audio Rate-Matcher & Sub-10 ms Buffering:** Use `-audiodev dbus,id=snd0,timer-period=5000,nsamples=720` alongside `qemu-dbus v11.1.1-dbus.5` (`0016` `dbus_buffer_get_free`). `src/dbus/audio.rs` runs a zero-`unsafe` continuous variable-ratio linear resampler (`f64` phase accumulator with carried boundary frame) driven by a critically damped PI controller (`7 ms` target, `20 ms` cadence, `250 ms` EMA, `±3,000 ppm` clamp, `<= 500 ppm/s` slew, anti-windup, and saturated-only `>20 ms → 8 ms` emergency fallback) into `pacat` (`--latency-msec=6 --process-time-msec=2`, overridable via `QEMU_AUDIO_LATENCY_MSEC` / `QEMU_AUDIO_PROCESS_TIME_MSEC`).
 
 ### 3. `DBUS_COOKIE_SHA1` Cross-PID-Namespace Handshake
 

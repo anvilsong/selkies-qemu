@@ -1958,8 +1958,10 @@ pub async fn run_fastframe_display_forwarder(
     mut from_fastframe: mpsc::Receiver<DisplayEvent>,
     display_tx: mpsc::Sender<DisplayEvent>,
     activity: Arc<FastFrameActivity>,
+    automation_hub: Option<Arc<FrameSnapshotHub>>,
 ) {
     let mut caches = [FrameReplayCache::new(0), FrameReplayCache::new(1)];
+    let mut automation = automation_hub.map(|hub| DisplayAutomationTap::new(hub, 0));
     while let Some(ev) = from_fastframe.recv().await {
         if let Some(console_idx) = frame_event_console(&ev)
             && let Some(cache) = usize::try_from(console_idx)
@@ -1970,11 +1972,18 @@ pub async fn run_fastframe_display_forwarder(
             if activity.take_dbus_claim(console_idx)
                 && !is_scanout_event(&ev)
                 && let Some(replay) = cache.replay()
-                && display_tx.send(replay).await.is_err()
             {
-                return;
+                if let Some(tap) = automation.as_mut() {
+                    tap.observe(&replay);
+                }
+                if display_tx.send(replay).await.is_err() {
+                    return;
+                }
             }
             cache.observe(&ev);
+        }
+        if let Some(tap) = automation.as_mut() {
+            tap.observe(&ev);
         }
         if display_tx.send(ev).await.is_err() {
             return;
@@ -2216,7 +2225,8 @@ async fn run_dbus_session(
             }
             let want_vdagent = cfg.vdagent_file_xfer_dir.is_some()
                 || (cfg.qemu_dbus_clipboard && clipboard.is_some())
-                || cfg.qemu_dbus_resize;
+                || cfg.qemu_dbus_resize
+                || automation_hub.is_some();
             if want_vdagent
                 && let Some(spice_info) = chardevs
                     .iter()
@@ -2230,14 +2240,21 @@ async fn run_dbus_session(
                 .await
                 {
                     Ok(stream) => {
-                        let vd_clip = if cfg.qemu_dbus_clipboard
-                            && let Some(ch) = clipboard.as_ref()
+                        let vd_clip = if (cfg.qemu_dbus_clipboard && clipboard.is_some())
+                            || automation_hub.is_some()
                         {
                             let (tx, rx) = mpsc::channel(16);
+                            if let Some(hub) = automation_hub.as_ref() {
+                                hub.set_clipboard_tx(Some(tx.clone()));
+                            }
                             vdagent_clip_tx = Some(tx);
+                            let to_wayland = match clipboard.as_ref() {
+                                Some(ch) => ch.to_wayland.clone(),
+                                None => mpsc::channel(1).0,
+                            };
                             Some(VdAgentClipboardChannels {
                                 from_wayland: rx,
-                                to_wayland: ch.to_wayland.clone(),
+                                to_wayland,
                             })
                         } else {
                             None
@@ -2256,11 +2273,16 @@ async fn run_dbus_session(
                                 .map(std::path::PathBuf::from),
                             clipboard: vd_clip,
                             monitors_rx: vd_mon_rx,
+                            automation_hub: automation_hub.clone(),
                         };
                         let sd = session_stop_rx.clone();
+                        let clear_hub = automation_hub.clone();
                         dbus_usb_rt.tasks.push(tokio::spawn(async move {
                             if let Err(err) = run_vdagent_session(stream, vd_cfg, sd).await {
                                 debug!(err = %err, "unified vdagent session ended");
+                            }
+                            if let Some(hub) = clear_hub {
+                                hub.set_clipboard_tx(None);
                             }
                         }));
                     }
@@ -2431,13 +2453,26 @@ async fn run_dbus_session(
 
     // Optional QEMU D-Bus clipboard state machine (skipped when unified
     // `vdagent.rs` owns `com.redhat.spice.0` directly).
+    let mut auto_clip_rx: Option<mpsc::Receiver<ClipboardEvent>> = None;
+    let mut dbus_registered_auto_clip = false;
     let mut clip_state = if cfg.qemu_dbus_clipboard
         && vdagent_clip_tx.is_none()
         && let Some(ch) = clipboard.as_ref()
     {
-        let mut st = DBusClipboard::new(Arc::clone(&client), ch.to_wayland.clone());
-        if let Err(err) = st.register().await {
-            debug!(err = %err, "qemu dbus clipboard register failed");
+        let mut st = DBusClipboard::new(Arc::clone(&client), ch.to_wayland.clone())
+            .with_automation_hub(automation_hub.clone());
+        match st.register().await {
+            Ok(()) => {
+                if let Some(hub) = automation_hub.as_ref() {
+                    let (tx, rx) = mpsc::channel::<ClipboardEvent>(16);
+                    hub.set_clipboard_tx(Some(tx));
+                    auto_clip_rx = Some(rx);
+                    dbus_registered_auto_clip = true;
+                }
+            }
+            Err(err) => {
+                debug!(err = %err, "qemu dbus clipboard register failed");
+            }
         }
         Some(st)
     } else {
@@ -2476,7 +2511,9 @@ async fn run_dbus_session(
         })
         .collect();
 
-    let mut automation_tap = automation_hub.map(|hub| DisplayAutomationTap::new(hub, 0));
+    let mut automation_tap = automation_hub
+        .as_ref()
+        .map(|hub| DisplayAutomationTap::new(Arc::clone(hub), 0));
 
     // Opt-in FastFrame arbitration (`None` = unchanged D-Bus frame path).
     let mut arbiters = fastframe.map(|l| {
@@ -2674,6 +2711,25 @@ async fn run_dbus_session(
                     }
                 }
             }
+            auto_clip = async {
+                match auto_clip_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if clip_state.is_some() && auto_clip_rx.is_some() => {
+                match auto_clip {
+                    Some(ev) => {
+                        if let Some(ref mut st) = clip_state
+                            && let Err(err) = st.handle_wayland_event(ev).await
+                        {
+                            debug!(err = %err, "dbus clipboard automation->qemu failed");
+                        }
+                    }
+                    None => {
+                        auto_clip_rx = None;
+                    }
+                }
+            }
             _ = async {
                 match reclaim_tick.as_mut() {
                     Some(t) => {
@@ -2699,6 +2755,9 @@ async fn run_dbus_session(
         }
     };
 
+    if dbus_registered_auto_clip && let Some(hub) = automation_hub.as_ref() {
+        hub.set_clipboard_tx(None);
+    }
     gate.stop();
     let _ = session_stop_tx.send(true);
     if !dbus_usb_rt.tasks.is_empty() {
@@ -5182,6 +5241,7 @@ mod tests {
             ff_rx,
             out_tx,
             Arc::clone(&act),
+            None,
         ));
 
         ff_tx.send(inline_scanout(0, 0x10)).await.unwrap();
@@ -5226,6 +5286,115 @@ mod tests {
 
         drop(ff_tx);
         fwd.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fastframe_forwarder_and_dbus_reclaim_advance_automation_hub() {
+        let act = FastFrameActivity::new();
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut arb = DbusFrameArbiter::new(0, Arc::clone(&act));
+        let (ff_tx, ff_rx) = mpsc::channel(8);
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let fwd = tokio::spawn(run_fastframe_display_forwarder(
+            ff_rx,
+            out_tx.clone(),
+            Arc::clone(&act),
+            Some(Arc::clone(&hub)),
+        ));
+
+        // 1. FastFrame ScanoutInline + UpdateInline advance FrameSnapshotHub directly.
+        ff_tx.send(inline_scanout(0, 0x11)).await.unwrap();
+        let _ = out_rx.recv().await.unwrap();
+        let seq1 = hub.frame_seq();
+        assert!(
+            seq1 >= 1,
+            "FastFrame scanout must populate FrameSnapshotHub"
+        );
+        assert_eq!(hub.snapshot().unwrap().pixels[0], 0x11);
+
+        ff_tx.send(inline_update(0, 0x22)).await.unwrap();
+        let _ = out_rx.recv().await.unwrap();
+        let seq2 = hub.frame_seq();
+        assert!(seq2 > seq1, "FastFrame update must advance frame_seq");
+
+        // 2. D-Bus reclaim after FastFrame goes stale updates both DisplayAutomationTap & FrameSnapshotHub.
+        let mut dbus_tap = DisplayAutomationTap::new(Arc::clone(&hub), 0);
+        let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
+
+        // Cache a QEMU D-Bus ScanoutMap while FastFrame is fresh (suppressed).
+        let mut tmp = tempfile_shm_pixels(4, 4, 0x55);
+        let fd = tmp.try_clone().unwrap().into();
+        let suppressed = arb.route_at(
+            DisplayEvent::ScanoutMap {
+                console_idx: 0,
+                fd,
+                backing_id: (1, 1),
+                offset: 0,
+                width: 4,
+                height: 4,
+                stride: 16,
+                pixman_format: crate::types::PIXMAN_X8R8G8B8,
+                damage: None,
+            },
+            Instant::now(),
+        );
+        assert!(suppressed.forward.is_none());
+
+        // FastFrame releases -> DbusFrameArbiter reclaims and populates dbus_tap.map & hub!
+        act.release(0);
+        arb.reclaim_and_emit(&out_tx, &gate, Some(&mut dbus_tap))
+            .await;
+        let _ = out_rx.recv().await.unwrap();
+        let seq3 = hub.frame_seq();
+        assert!(seq3 > seq2, "D-Bus reclaim must advance FrameSnapshotHub");
+        assert_eq!(hub.snapshot().unwrap().pixels[0], 0x55);
+
+        // Subsequent D-Bus UpdateMap reads updated pixels through dbus_tap.map!
+        use std::io::{Seek, SeekFrom, Write};
+        tmp.seek(SeekFrom::Start(0)).unwrap();
+        tmp.write_all(&[0x77; 16 * 4]).unwrap();
+        let mut arb_opt = Some(&mut arb);
+        let mut tap_opt = Some(&mut dbus_tap);
+        emit_frame(
+            &out_tx,
+            &mut arb_opt,
+            &mut tap_opt,
+            &gate,
+            DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+        )
+        .await;
+        let _ = out_rx.recv().await.unwrap();
+        let seq4 = hub.frame_seq();
+        assert!(seq4 > seq3, "post-reclaim UpdateMap must advance frame_seq");
+        assert_eq!(hub.snapshot().unwrap().pixels[0], 0x77);
+
+        drop(ff_tx);
+        fwd.await.unwrap();
+    }
+
+    fn tempfile_shm_pixels(w: u32, h: u32, fill: u8) -> std::fs::File {
+        use std::io::Write;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "selkies-dbus-reclaim-test-{}-{id}",
+            std::process::id()
+        ));
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        f.write_all(&vec![fill; (w * h * 4) as usize]).unwrap();
+        f
     }
 
     #[tokio::test]

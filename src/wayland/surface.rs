@@ -916,6 +916,7 @@ struct ImageCopyCaptureState {
     chosen_format: Option<wl_shm::Format>,
     stride: u32,
     transform: wl_output::Transform,
+    start_damage_gen: u64,
 }
 
 impl ImageCopyCaptureState {
@@ -1035,10 +1036,14 @@ pub(crate) struct WaylandState {
     // Optional Wayland globals.
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
     pub(crate) presentation: Option<WpPresentation>,
+    presentation_qh: Option<QueueHandle<Self>>,
     presentation_feedback_inflight: bool,
     presentation_presented: u64,
     presentation_discarded: u64,
     presentation_refresh_ns: u32,
+    presentation_last_ns: Option<u64>,
+    #[cfg(test)]
+    presentation_feedback_requests: usize,
     pub(crate) viewporter: Option<WpViewporter>,
     pub(crate) fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
     pub(crate) data_control_mgr: Option<ExtDataControlManagerV1>,
@@ -1132,10 +1137,14 @@ impl WaylandState {
             outputs: Vec::new(),
             dmabuf: None,
             presentation: None,
+            presentation_qh: None,
             presentation_feedback_inflight: false,
             presentation_presented: 0,
             presentation_discarded: 0,
             presentation_refresh_ns: 0,
+            presentation_last_ns: None,
+            #[cfg(test)]
+            presentation_feedback_requests: 0,
             viewporter: None,
             fractional_scale_mgr: None,
             data_control_mgr: None,
@@ -1221,6 +1230,10 @@ impl WaylandState {
         if !self.last_scanout_was_dmabuf && hub.frame_seq() > 0 {
             return;
         }
+        if self.last_scanout_was_dmabuf && hub.is_on_demand_fresh() {
+            return;
+        }
+        let start_damage_gen = hub.damage_gen();
         let (Some(mgr), Some(src_mgr), Some((_, primary_output))) = (
             self.image_copy_capture_mgr.as_ref(),
             self.output_capture_source_mgr.as_ref(),
@@ -1248,6 +1261,7 @@ impl WaylandState {
             chosen_format: None,
             stride: 0,
             transform: wl_output::Transform::Normal,
+            start_damage_gen,
         });
     }
 
@@ -1318,6 +1332,7 @@ impl WaylandState {
     }
 
     pub(crate) fn init_toplevel(&mut self, qh: &QueueHandle<Self>) -> Result<(), String> {
+        self.presentation_qh = Some(qh.clone());
         let compositor = self
             .compositor
             .as_ref()
@@ -1745,15 +1760,50 @@ impl WaylandState {
         self.handle_display_event_inner(ev, qh, true);
     }
 
+    /// Attaches at most one in-flight async `wp_presentation` feedback request
+    /// to the primary surface right before a DMA-BUF `wl_surface.commit()`.
+    /// Strictly non-blocking: never gates QEMU's `gl_block` / `frame_flush_acks`.
+    fn maybe_attach_presentation_feedback(
+        &mut self,
+        console_idx: u32,
+        qh: Option<&QueueHandle<Self>>,
+    ) {
+        if console_idx != 0 || self.presentation_feedback_inflight {
+            return;
+        }
+        let Some(pres) = self.presentation.as_ref() else {
+            return;
+        };
+        let Some(qh) = qh.or(self.presentation_qh.as_ref()) else {
+            return;
+        };
+        let Some(primary) = self.primary.as_ref() else {
+            return;
+        };
+        if !primary.configured
+            || !matches!(primary.active_buffer, Some(ActiveBuffer::Dmabuf { .. }))
+        {
+            return;
+        }
+        let _ = pres.feedback(&primary.surface, qh, ());
+        self.presentation_feedback_inflight = true;
+        #[cfg(test)]
+        {
+            self.presentation_feedback_requests += 1;
+        }
+    }
+
     /// Flushes any accumulated damage rectangles queued by
     /// [`Self::handle_display_event_batched`] as one `wl_surface.commit()` per
-    /// damaged console.
+    /// damaged console, attaching async `wp_presentation` feedback (max 1
+    /// in-flight) whenever a DMA-BUF primary surface commits.
     pub(crate) fn flush_deferred_commits(&mut self) {
         for console_idx in 0u32..2 {
             let rects = std::mem::take(&mut self.deferred_damage[console_idx as usize]);
             if rects.is_empty() {
                 continue;
             }
+            self.maybe_attach_presentation_feedback(console_idx, None);
             if let Some(ds) = self.surface_mut(console_idx) {
                 ds.commit_active_buffer_rects(&rects);
             }
@@ -1766,6 +1816,9 @@ impl WaylandState {
         qh: &QueueHandle<Self>,
         defer_commit: bool,
     ) {
+        if self.presentation_qh.is_none() {
+            self.presentation_qh = Some(qh.clone());
+        }
         match ev {
             DisplayEvent::ScanoutMap {
                 console_idx,
@@ -1943,6 +1996,11 @@ impl WaylandState {
 
     fn disable_surface_now(&mut self, console_idx: u32) {
         self.clear_deferred_damage(console_idx);
+        if console_idx == 0
+            && let Some(hub) = self.automation_hub.as_ref()
+        {
+            hub.mark_damage();
+        }
         if console_idx == 1 && self.secondary.is_none() {
             if let Some(old) = self.pending_secondary_buffer.take() {
                 old.destroy();
@@ -2100,6 +2158,9 @@ impl WaylandState {
     ) {
         if console_idx == 0 {
             self.last_scanout_was_dmabuf = false;
+            if let Some(cap) = self.active_capture.take() {
+                cap.teardown();
+            }
             if let Some(hub) = self.automation_hub.as_ref() {
                 hub.set_on_demand_active(false);
             }
@@ -2251,18 +2312,16 @@ impl WaylandState {
             return false;
         };
         let rect = active.map_damage_rect(rect);
+        if kind == "dmabuf"
+            && console_idx == 0
+            && let Some(hub) = self.automation_hub.as_ref()
+        {
+            hub.mark_damage();
+        }
         if defer_commit {
             self.push_deferred_damage(console_idx, rect);
         } else {
-            if kind == "dmabuf"
-                && console_idx == 0
-                && !self.presentation_feedback_inflight
-                && let (Some(pres), Some(qh)) = (self.presentation.as_ref(), presentation_qh)
-                && let Some(primary) = self.primary.as_ref()
-            {
-                let _ = pres.feedback(&primary.surface, qh, ());
-                self.presentation_feedback_inflight = true;
-            }
+            self.maybe_attach_presentation_feedback(console_idx, presentation_qh);
             if let Some(ds) = self.surface_mut(console_idx) {
                 ds.commit_active_buffer(rect.0, rect.1, rect.2, rect.3);
             }
@@ -2283,13 +2342,46 @@ impl WaylandState {
     ) {
         if console_idx == 0 {
             self.last_scanout_was_dmabuf = false;
+            if let Some(cap) = self.active_capture.take() {
+                cap.teardown();
+            }
             if let Some(hub) = self.automation_hub.as_ref() {
                 hub.set_on_demand_active(false);
             }
         }
+        self.destroy_scanout_pool(console_idx);
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            warn!(
+                target: "wayland",
+                console_idx,
+                width,
+                height,
+                "rejecting inline scanout outside 1..=8192 bounds"
+            );
+            return;
+        }
         let Some(dst_stride) = width.checked_mul(4) else {
             return;
         };
+        let Some(needed_src) = (height as usize - 1)
+            .checked_mul(stride as usize)
+            .and_then(|n| n.checked_add(dst_stride as usize))
+        else {
+            return;
+        };
+        if stride < dst_stride || data.len() < needed_src {
+            warn!(
+                target: "wayland",
+                console_idx,
+                width,
+                height,
+                stride,
+                data_len = data.len(),
+                needed_src,
+                "rejecting inline scanout with invalid stride or truncated data"
+            );
+            return;
+        }
         let Some(total_bytes) = (dst_stride as usize).checked_mul(height as usize) else {
             return;
         };
@@ -2462,8 +2554,10 @@ impl WaylandState {
             self.last_scanout_was_dmabuf = true;
             if let Some(hub) = self.automation_hub.as_ref() {
                 hub.set_on_demand_active(true);
+                hub.mark_damage();
             }
         }
+        self.destroy_scanout_pool(console_idx);
         let Some(ref dmabuf) = self.dmabuf else {
             if !self.dmabuf_warned {
                 self.dmabuf_warned = true;
@@ -3027,6 +3121,7 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "wp_presentation" if state.dmabuf_enabled && state.presentation.is_none() => {
                     state.presentation =
                         Some(registry.bind::<WpPresentation, _, _>(name, version.min(2), qh, ()));
+                    state.presentation_qh = Some(qh.clone());
                 }
                 "ext_image_copy_capture_manager_v1"
                     if state.automation_hub.is_some() && state.image_copy_capture_mgr.is_none() =>
@@ -3614,29 +3709,40 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for WaylandState {
                 {
                     let mut raw = vec![0u8; byte_len];
                     match file.read_exact_at(&mut raw, 0) {
-                        Ok(()) => match normalize_capture_bgra(
-                            &raw,
-                            cap.width,
-                            cap.height,
-                            cap.stride,
-                            fmt,
-                            cap.transform,
-                        ) {
-                            Ok(bgra) => {
-                                let packed_stride = cap.width.saturating_mul(4);
-                                if let Err(err) = hub.update_full_bgra(
+                        Ok(()) => {
+                            let packed_stride = cap.width.saturating_mul(4);
+                            let fast_packed_bgra =
+                                matches!(fmt, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888)
+                                    && cap.transform == wl_output::Transform::Normal
+                                    && cap.stride == packed_stride;
+                            let normalized = if fast_packed_bgra {
+                                Ok(raw)
+                            } else {
+                                normalize_capture_bgra(
+                                    &raw,
                                     cap.width,
                                     cap.height,
-                                    packed_stride,
-                                    &bgra,
-                                ) {
-                                    debug!(target: "wayland", err = %err, "automation capture hub update failed");
+                                    cap.stride,
+                                    fmt,
+                                    cap.transform,
+                                )
+                            };
+                            match normalized {
+                                Ok(bgra) => {
+                                    if let Err(err) = hub.update_full_bgra_owned_with_capture_gen(
+                                        cap.width,
+                                        cap.height,
+                                        bgra,
+                                        Some(cap.start_damage_gen),
+                                    ) {
+                                        debug!(target: "wayland", err = %err, "automation capture hub update failed");
+                                    }
+                                }
+                                Err(err) => {
+                                    debug!(target: "wayland", err = %err, "automation capture normalize failed");
                                 }
                             }
-                            Err(err) => {
-                                debug!(target: "wayland", err = %err, "automation capture normalize failed");
-                            }
-                        },
+                        }
                         Err(err) => {
                             debug!(target: "wayland", err = %err, "automation capture read_exact_at failed");
                         }
@@ -3670,16 +3776,30 @@ impl Dispatch<WpPresentationFeedback, ()> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wp_presentation_feedback::Event::Presented { refresh, .. } => {
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                ..
+            } => {
                 state.presentation_feedback_inflight = false;
                 state.presentation_presented = state.presentation_presented.saturating_add(1);
                 state.presentation_refresh_ns = refresh;
+                let present_ns = (((u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo))
+                    .saturating_mul(1_000_000_000))
+                .saturating_add(u64::from(tv_nsec));
+                let delta_us = state
+                    .presentation_last_ns
+                    .map(|prev| present_ns.saturating_sub(prev) / 1_000);
+                state.presentation_last_ns = Some(present_ns);
                 if state.presentation_presented.is_multiple_of(120) {
                     debug!(
                         target: "wayland",
                         presented = state.presentation_presented,
                         discarded = state.presentation_discarded,
                         refresh_ns = state.presentation_refresh_ns,
+                        last_present_delta_us = delta_us.unwrap_or(0),
                         "wp_presentation cadence telemetry"
                     );
                 }
@@ -4888,5 +5008,171 @@ mod tests {
         state.sync_dmabuf_available();
         // Both globals present -> full zero-copy ScanoutDMABUF2 unlocked!
         assert!(dmabuf_available.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn wp_presentation_feedback_attaches_in_batched_dmabuf_flush_without_blocking_acks() {
+        let (a, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let queue = conn.new_event_queue::<WaylandState>();
+        let qh = queue.handle();
+        let weak = conn.backend().downgrade();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut st = WaylandState::new(
+            1280,
+            720,
+            tx,
+            None,
+            WaylandOptions {
+                enable_dmabuf: true,
+                ..WaylandOptions::default()
+            },
+        );
+        st.presentation = Some(WpPresentation::inert(weak.clone()));
+        st.primary = Some(DisplaySurface {
+            surface: WlSurface::inert(weak.clone()),
+            xdg_surface: XdgSurface::inert(weak.clone()),
+            xdg_toplevel: XdgToplevel::inert(weak.clone()),
+            fractional_scale: None,
+            viewport: None,
+            configured: true,
+            configured_request: None,
+            surface_width: 1280,
+            surface_height: 720,
+            pending_width: 1280,
+            pending_height: 720,
+            scale_120: 120,
+            last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
+            needs_commit_on_configure: false,
+            needs_remap: false,
+            last_opaque_size: None,
+            active_buffer: Some(ActiveBuffer::Dmabuf {
+                _fds: Vec::new(),
+                buffer: WlBuffer::inert(weak.clone()),
+                crop_x: 0,
+                crop_y: 0,
+                width: 1280,
+                height: 720,
+                backing_height: 720,
+                y0_top: false,
+            }),
+            commit_count: 0,
+        });
+
+        // 1. Batched UpdateDmabuf queues damage + ack; feedback is NOT requested until flush.
+        let (ack_tx, mut ack_rx) = oneshot::channel();
+        st.handle_display_event_batched(
+            DisplayEvent::UpdateDmabuf {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                ack: Some(ack_tx),
+            },
+            &qh,
+        );
+        assert!(!st.presentation_feedback_inflight);
+        assert_eq!(st.presentation_feedback_requests, 0);
+        assert_eq!(st.frame_flush_acks.len(), 1);
+
+        // 2. flush_deferred_commits attaches 1 async feedback before commit; gl_block ack resolves immediately.
+        st.flush_deferred_commits();
+        assert_eq!(st.primary.as_ref().unwrap().commit_count, 1);
+        assert!(st.presentation_feedback_inflight);
+        assert_eq!(st.presentation_feedback_requests, 1);
+        st.notify_frames_flushed();
+        assert!(
+            ack_rx.try_recv().is_ok(),
+            "wp_presentation must never block QEMU gl_block flush ack"
+        );
+
+        // 3. Second batched DMA-BUF flush while feedback is in-flight commits without spawning a 2nd feedback.
+        st.handle_display_event_batched(
+            DisplayEvent::UpdateDmabuf {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 360,
+                ack: None,
+            },
+            &qh,
+        );
+        st.flush_deferred_commits();
+        assert_eq!(st.primary.as_ref().unwrap().commit_count, 2);
+        assert!(st.presentation_feedback_inflight);
+        assert_eq!(st.presentation_feedback_requests, 1);
+
+        // 4. Presented event clears inflight & records refresh_ns; next batched flush attaches feedback #2.
+        let dummy_fb = WpPresentationFeedback::inert(weak.clone());
+        <WaylandState as Dispatch<WpPresentationFeedback, ()>>::event(
+            &mut st,
+            &dummy_fb,
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi: 0,
+                tv_sec_lo: 1,
+                tv_nsec: 8_333_333,
+                refresh: 8_333_333,
+                seq_hi: 0,
+                seq_lo: 1,
+                flags: wayland_client::WEnum::Value(wp_presentation_feedback::Kind::Vsync),
+            },
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(!st.presentation_feedback_inflight);
+        assert_eq!(st.presentation_presented, 1);
+        assert_eq!(st.presentation_refresh_ns, 8_333_333);
+
+        st.handle_display_event_batched(
+            DisplayEvent::UpdateDmabuf {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+                ack: None,
+            },
+            &qh,
+        );
+        st.flush_deferred_commits();
+        assert!(st.presentation_feedback_inflight);
+        assert_eq!(st.presentation_feedback_requests, 2);
+
+        // 5. Discarded clears inflight and increments discarded counter.
+        <WaylandState as Dispatch<WpPresentationFeedback, ()>>::event(
+            &mut st,
+            &dummy_fb,
+            wp_presentation_feedback::Event::Discarded,
+            &(),
+            &conn,
+            &qh,
+        );
+        assert!(!st.presentation_feedback_inflight);
+        assert_eq!(st.presentation_discarded, 1);
+
+        // 6. Non-DMA-BUF (ScanoutMap) batched commit does NOT attach wp_presentation feedback.
+        st.primary.as_mut().unwrap().active_buffer = Some(ActiveBuffer::ScanoutMap {
+            buffer: WlBuffer::inert(weak),
+            width: 1280,
+            height: 720,
+        });
+        st.handle_display_event_batched(
+            DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            &qh,
+        );
+        st.flush_deferred_commits();
+        assert!(!st.presentation_feedback_inflight);
+        assert_eq!(st.presentation_feedback_requests, 2);
     }
 }

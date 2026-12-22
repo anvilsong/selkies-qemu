@@ -1,6 +1,6 @@
 [package]
 name = "selkies-qemu"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -8,6 +8,10 @@ description = "Pure-Rust QEMU D-Bus & FreeRDP bridge to Selkies WebRTC/WebSocket
 
 [dependencies]
 getrandom = "0.3"
+jpeg-encoder = "0.6"
+miniz_oxide = "0.8"
+ocrs = { version = "0.12", optional = true }
+rten = { version = "0.24", optional = true }
 rustix = { version = "1", features = ["fs", "mm", "net", "param", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -17,6 +21,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[features]
+default = []
+automation-ocr = ["dep:ocrs", "dep:rten"]
 
 [profile.release]
 lto = "thin"

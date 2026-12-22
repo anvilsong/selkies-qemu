@@ -1,0 +1,108 @@
+# syntax=docker/dockerfile:1.7
+
+# selkies-qemu:1.6.0-ocr — Opt-in pure-Rust OCR image (`--features automation-ocr`)
+# with pinned, SHA-256-verified immutable OCR weights in a separate Docker layer.
+#
+# Keeps the default `Dockerfile` (`selkies-qemu:1.6.0`) at 0 MB ML weights and
+# 0 native inference runtime dependencies. Models are lazy-loaded on first OCR
+# request from `AUTOMATION_OCR_MODEL_DIR` with fail-closed `SHA256SUMS` checks
+# (zero runtime network downloads).
+
+# ---- Stage 1: build selkies-qemu with pure-Rust `automation-ocr` feature ----
+FROM rust:1-bookworm AS rust-ocr-builder
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+
+RUN cargo test --locked --features automation-ocr \
+ && cargo build --release --locked --features automation-ocr --bin selkies-qemu \
+ && mkdir -p /out \
+ && cp /src/target/release/selkies-qemu /out/selkies-qemu \
+ && strip /out/selkies-qemu
+
+# ---- Stage 2: fetch & SHA-256 verify pinned ocrs models ----------------------
+FROM debian:trixie-slim AS ocr-models
+
+ARG OCR_DET_URL="https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.onnx"
+ARG OCR_DET_SHA256="a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe"
+ARG OCR_REC_URL="https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.onnx"
+ARG OCR_REC_SHA256="86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5"
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /opt/selkies/models/ocr \
+ && curl --proto '=https' --tlsv1.2 --fail --show-error --location --silent -o /opt/selkies/models/ocr/text-detection.onnx "${OCR_DET_URL}" \
+ && curl --proto '=https' --tlsv1.2 --fail --show-error --location --silent -o /opt/selkies/models/ocr/text-recognition.onnx "${OCR_REC_URL}" \
+ && printf '%s  text-detection.onnx\n%s  text-recognition.onnx\n' \
+      "${OCR_DET_SHA256}" "${OCR_REC_SHA256}" > /opt/selkies/models/ocr/SHA256SUMS \
+ && (cd /opt/selkies/models/ocr && sha256sum -c SHA256SUMS) \
+ && chmod 0755 /opt/selkies/models /opt/selkies/models/ocr \
+ && chmod 0644 /opt/selkies/models/ocr/*
+
+# ---- Stage 3: runtime (extends default Debian trixie + Selkies 2.3.0 stack) --
+FROM debian:trixie-slim
+
+ARG SELKIES_VERSION=2.3.0
+ARG SELKIES_BUNDLE_SHA256=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
+
+LABEL org.opencontainers.image.title="selkies-qemu-ocr" \
+      org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP & FreeRDP sidecar for Selkies 2.3.0 with opt-in pure-Rust ocrs OCR weights" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/selkies-qemu/selkies-qemu"
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      freerdp3-x11 \
+      freerdp3-wayland \
+      pulseaudio \
+      pulseaudio-utils \
+      x11-xserver-utils \
+      xclip \
+      libgbm1 \
+      ca-certificates \
+      curl \
+      procps \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 --fail --show-error --location --silent -o /tmp/selkies.tar.gz \
+      "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz" \
+ && echo "${SELKIES_BUNDLE_SHA256}  /tmp/selkies.tar.gz" | sha256sum -c - \
+ && mkdir -p /opt \
+ && tar -xzf /tmp/selkies.tar.gz -C /opt \
+ && mv "/opt/selkies-${SELKIES_VERSION}-x86_64-linux-gnu" /opt/selkies \
+ && rm -f /tmp/selkies.tar.gz \
+ && ln -sf /opt/selkies/bin/selkies /usr/local/bin/selkies \
+ && ln -sf /opt/selkies/libexec/selkies/Xvfb /usr/local/bin/Xvfb
+
+# Separate immutable model weight layer (cached independently of binary rebuilds).
+COPY --from=ocr-models /opt/selkies/models/ocr /opt/selkies/models/ocr
+COPY --from=rust-ocr-builder /out/selkies-qemu /usr/local/bin/selkies-qemu
+
+RUN ln -sf /usr/bin/xfreerdp3 /usr/local/bin/xfreerdp \
+ && ln -sf /usr/bin/wlfreerdp3 /usr/local/bin/wlfreerdp \
+ && mkdir -p /var/run/pulse /run/qemu /var/lib/xkb /tmp/selkies-runtime /transfer \
+ && chmod 0755 /usr/local/bin/selkies-qemu /var/run/pulse /run/qemu /transfer \
+ && chmod 1777 /var/lib/xkb \
+ && chmod 0700 /tmp/selkies-runtime
+
+ENV BACKEND=dbus \
+    DBUS_DISPLAY_SERVER=wayland \
+    RDP_DISPLAY_SERVER=x11 \
+    DISPLAY_NUM=:99 \
+    DISPLAY_WIDTH=1920 \
+    DISPLAY_HEIGHT=1080 \
+    FPS=60 \
+    SELKIES_PORT=8080 \
+    SELKIES_BIND_HOST=0.0.0.0 \
+    SELKIES_ENCODER=h264enc \
+    XKB_CONFIG_ROOT=/opt/selkies/share/selkies/xkb \
+    XDG_RUNTIME_DIR=/tmp/selkies-runtime \
+    AUTOMATION_OCR_MODEL_DIR=/opt/selkies/models/ocr \
+    LOG_LEVEL=info
+
+RUN ldconfig \
+ && selkies --version \
+ && (cd /opt/selkies/models/ocr && sha256sum -c SHA256SUMS) \
+ && test -x /usr/local/bin/selkies-qemu

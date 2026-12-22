@@ -60,10 +60,10 @@ pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
 
 pub const REL_MOUSE_QMP_ID: &str = "sq-relmouse";
-pub const REL_MOUSE_VENDOR: u16 = 0x1d6b;
-pub const REL_MOUSE_PRODUCT: u16 = 0x0105;
+pub const REL_MOUSE_VENDOR: u16 = 0x413c;
+pub const REL_MOUSE_PRODUCT: u16 = 0x301a;
 pub const REL_MOUSE_VERSION: u16 = 0x0100;
-pub const REL_MOUSE_NAME: &str = "Selkies Virtual Relative Mouse";
+pub const REL_MOUSE_NAME: &str = "Dell MS116 USB Optical Mouse";
 
 // Linux joystick button range (`0x120..0x12F`) required by Windows `vioinput` (`HidJoystick.c:153`).
 pub const BTN_JOYSTICK: u16 = 0x120;
@@ -120,20 +120,21 @@ pub const XBOX_PRODUCT: u16 = 0x028e;
 pub const XBOX_VERSION: u16 = 0x0114;
 pub const XBOX_PAD_NAME: &str = "Microsoft X-Box 360 pad";
 
-pub const WIN_JOY_VENDOR: u16 = 0x1d6b;
-pub const WIN_JOY_PRODUCT: u16 = 0x0104;
+pub const WIN_JOY_VENDOR: u16 = 0x0079;
+pub const WIN_JOY_PRODUCT: u16 = 0x0006;
 pub const WIN_JOY_VERSION: u16 = 0x0100;
-pub const WIN_JOY_PAD_NAME: &str = "Selkies Virtual Gamepad";
+pub const WIN_JOY_PAD_NAME: &str = "Generic USB Joystick";
 
 /// Returns Selkies' evdev interposer Unix socket path for zero-based `slot` (`0..4`).
 pub fn evdev_socket_path(runtime_dir: &str, slot: u8) -> PathBuf {
     Path::new(runtime_dir).join(format!("selkies_event{}.sock", 1000 + u16::from(slot)))
 }
 
-/// Returns the per-VM unique `UI_SET_PHYS` string for `slot`, avoiding collisions
-/// when multiple `selkies-qemu` containers share a Linux host kernel.
+/// Returns the per-VM unique neutral `UI_SET_PHYS` string for `slot`, avoiding
+/// collisions when multiple containers share a Linux host kernel while exposing
+/// no virtualization/project markers to the guest.
 pub fn gamepad_phys_path(pid: u32, slot: u8) -> String {
-    format!("selkies-qemu/{pid}/pad{slot}")
+    format!("usb-0000:00:14.0-{pid}/input{slot}")
 }
 
 /// Returns the deterministic QMP device ID for gamepad `slot`.
@@ -277,7 +278,7 @@ pub fn resolve_sysfs_event_node(sysfs_base: &Path, sysname: &str) -> Option<Stri
 /// Returns the per-VM unique `UI_SET_PHYS` string for the relative pointer mouse
 /// (`ENABLE_RAW_POINTER=1`), avoiding cross-container collisions.
 pub fn rel_mouse_phys_path(pid: u32) -> String {
-    format!("selkies-qemu/{pid}/relmouse")
+    format!("usb-0000:00:14.0-{pid}/input0")
 }
 
 /// Resolves the QMP PCIe bus name for the opt-in relative mouse device:
@@ -1059,8 +1060,25 @@ mod tests {
             evdev_socket_path("/tmp/selkies-runtime", 3),
             PathBuf::from("/tmp/selkies-runtime/selkies_event1003.sock")
         );
-        assert_eq!(gamepad_phys_path(42, 0), "selkies-qemu/42/pad0");
-        assert_eq!(rel_mouse_phys_path(42), "selkies-qemu/42/relmouse");
+        assert_eq!(gamepad_phys_path(42, 0), "usb-0000:00:14.0-42/input0");
+        assert_eq!(rel_mouse_phys_path(42), "usb-0000:00:14.0-42/input0");
+    }
+
+    #[test]
+    fn stealth_descriptors_contain_zero_selkies_or_1d6b_markers() {
+        for name in [XBOX_PAD_NAME, WIN_JOY_PAD_NAME, REL_MOUSE_NAME] {
+            let lower = name.to_ascii_lowercase();
+            assert!(!lower.contains("selkies"), "leaked marker in {name}");
+            assert!(!lower.contains("qemu"), "leaked marker in {name}");
+        }
+        for vid in [XBOX_VENDOR, WIN_JOY_VENDOR, REL_MOUSE_VENDOR] {
+            assert_ne!(vid, 0x1d6b, "Linux Foundation 0x1D6B leaked");
+        }
+        for phys in [gamepad_phys_path(1234, 0), rel_mouse_phys_path(1234)] {
+            let lower = phys.to_ascii_lowercase();
+            assert!(!lower.contains("selkies"), "leaked marker in {phys}");
+            assert!(!lower.contains("qemu"), "leaked marker in {phys}");
+        }
         assert_eq!(gamepad_qmp_id(0), "sq-pad0");
         assert_eq!(gamepad_bus_for_slot("sq-rp0", 0), "sq-rp0");
         assert_eq!(gamepad_bus_for_slot("sq-rp0", 2), "sq-rp2");

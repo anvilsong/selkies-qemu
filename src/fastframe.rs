@@ -2791,8 +2791,8 @@ mod tests {
         }
         assert_eq!(automation.dimensions(), Some((2, 1)));
         assert_eq!(
-            automation.snapshot().unwrap().pixels,
-            [1, 2, 3, 4, 5, 6, 7, 8]
+            &*automation.snapshot().unwrap().pixels,
+            &[1, 2, 3, 4, 5, 6, 7, 8]
         );
 
         // Incremental tile on same geometry.

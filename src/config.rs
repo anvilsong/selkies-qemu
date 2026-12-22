@@ -622,6 +622,9 @@ pub struct Config {
     pub automation_token: Option<String>,
     /// Explicitly permits a non-loopback automation TCP bind.
     pub automation_allow_remote: bool,
+    /// Optional directory containing pinned OCR model weights + `SHA256SUMS`
+    /// (`AUTOMATION_OCR_MODEL_DIR`, lazy-loaded only when `--features automation-ocr` is built).
+    pub automation_ocr_model_dir: Option<PathBuf>,
 
     // Logging.
     pub log_level: LogLevel,
@@ -733,6 +736,7 @@ impl fmt::Debug for Config {
                 &self.automation_token.as_ref().map(|_| "<redacted>"),
             )
             .field("automation_allow_remote", &self.automation_allow_remote)
+            .field("automation_ocr_model_dir", &self.automation_ocr_model_dir)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -1151,6 +1155,10 @@ impl Config {
                 &get("AUTOMATION_ALLOW_REMOTE"),
                 false,
             )?,
+            automation_ocr_model_dir: parse_optional_abs_path(
+                "AUTOMATION_OCR_MODEL_DIR",
+                getenv("AUTOMATION_OCR_MODEL_DIR"),
+            )?,
             log_level,
         };
 
@@ -1337,7 +1345,8 @@ impl Config {
             return Err("AUTOMATION_SOCKET must be non-empty and contain no NUL bytes".to_string());
         }
         if let Some(listen) = &self.automation_listen {
-            if self.automation_token.as_deref().is_none_or(str::is_empty) {
+            let token = self.automation_token.as_deref().unwrap_or("");
+            if token.is_empty() {
                 return Err("AUTOMATION_LISTEN requires a non-empty AUTOMATION_TOKEN".to_string());
             }
             validate_listen_addr("AUTOMATION_LISTEN", listen)?;
@@ -1345,6 +1354,14 @@ impl Config {
                 return Err(format!(
                     "AUTOMATION_LISTEN {listen:?} is non-loopback; set AUTOMATION_ALLOW_REMOTE=1 to override"
                 ));
+            }
+            if (self.automation_allow_remote || !automation_listen_is_loopback(listen))
+                && token.len() < 16
+            {
+                return Err(
+                    "AUTOMATION_ALLOW_REMOTE=1 requires AUTOMATION_TOKEN with at least 16 bytes"
+                        .to_string(),
+                );
             }
         }
         Ok(())
@@ -1386,6 +1403,24 @@ fn parse_automation_socket(raw: Option<String>) -> Result<Option<PathBuf>, Strin
         return Err("AUTOMATION_SOCKET must not contain a NUL byte".to_string());
     }
     Ok(Some(PathBuf::from(path)))
+}
+
+fn parse_optional_abs_path(name: &str, raw: Option<String>) -> Result<Option<PathBuf>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let path = raw.trim();
+    if path.is_empty() {
+        return Ok(None);
+    }
+    if path.contains('\0') {
+        return Err(format!("{name} must not contain a NUL byte"));
+    }
+    let pb = PathBuf::from(path);
+    if !pb.is_absolute() {
+        return Err(format!("{name} must be an absolute path"));
+    }
+    Ok(Some(pb))
 }
 
 fn automation_listen_is_loopback(raw: &str) -> bool {
@@ -2374,7 +2409,16 @@ mod tests {
         assert_eq!(defaults.automation_listen, None);
         assert_eq!(defaults.automation_token, None);
         assert!(!defaults.automation_allow_remote);
+        assert_eq!(defaults.automation_ocr_model_dir, None);
         assert!(!defaults.automation_enabled());
+
+        let with_ocr =
+            load(&[qmp, ("AUTOMATION_OCR_MODEL_DIR", "/opt/selkies/models/ocr")]).unwrap();
+        assert_eq!(
+            with_ocr.automation_ocr_model_dir.as_deref(),
+            Some(Path::new("/opt/selkies/models/ocr"))
+        );
+        assert!(load(&[qmp, ("AUTOMATION_OCR_MODEL_DIR", "relative/ocr")]).is_err());
 
         for (key, value) in [
             ("AUTOMATION_LISTEN", "127.0.0.1:9090"),
@@ -2427,10 +2471,20 @@ mod tests {
             assert!(load(&pairs).is_err(), "expected {pairs:?} to be rejected");
         }
 
+        assert!(
+            load(&[
+                qmp,
+                ("AUTOMATION_LISTEN", "0.0.0.0:9090"),
+                ("AUTOMATION_TOKEN", "short-token"),
+                ("AUTOMATION_ALLOW_REMOTE", "1"),
+            ])
+            .is_err(),
+            "remote automation bind must reject tokens shorter than 16 bytes"
+        );
         let remote = load(&[
             qmp,
             ("AUTOMATION_LISTEN", "0.0.0.0:9090"),
-            ("AUTOMATION_TOKEN", "token"),
+            ("AUTOMATION_TOKEN", "0123456789abcdef"),
             ("AUTOMATION_ALLOW_REMOTE", "1"),
         ])
         .unwrap();

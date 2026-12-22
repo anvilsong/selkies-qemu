@@ -78,13 +78,367 @@ impl Default for PcmFormat {
     }
 }
 
+/// Normal ASRC target queue residence in milliseconds (`336` frames = `1,344 B`
+/// @ 48 kHz stereo `s16le`).
+pub const ASRC_TARGET_MS: f64 = 7.0;
+/// Emergency high-water queue residence in milliseconds (`960` frames = `3,840 B`
+/// @ 48 kHz stereo `s16le`). Triggers an emergency trim ONLY if the PI rate
+/// controller is positively saturated.
+pub const ASRC_EMERGENCY_HIGH_MS: f64 = 20.0;
+/// Post-trim low-water target in milliseconds (`384` frames = `1,536 B`
+/// @ 48 kHz stereo `s16le`) when the emergency high-water guard fires.
+pub const ASRC_EMERGENCY_LOW_MS: f64 = 8.0;
+/// PI controller update cadence in milliseconds.
+pub const ASRC_UPDATE_CADENCE_MS: f64 = 20.0;
+/// Exponential moving average smoothing factor (`tau ~= 250 ms` at 20 ms cadence).
+pub const ASRC_EMA_ALPHA: f64 = 0.0769;
+/// Proportional gain (`ppm` per millisecond of smoothed queue error).
+pub const ASRC_KP_PPM_PER_MS: f64 = 200.0;
+/// Integral gain (`ppm` per millisecond-second of smoothed queue error).
+pub const ASRC_KI_PPM_PER_MS_S: f64 = 10.0;
+/// Symmetric rate-adjustment clamp (`+-3,000 ppm`, i.e. ratio `1.0 +- 0.003`).
+pub const ASRC_MAX_PPM: f64 = 3_000.0;
+/// Maximum rate slew (`500 ppm/s`, i.e. `<= 10 ppm` per 20 ms update).
+pub const ASRC_MAX_SLEW_PPM_PER_S: f64 = 500.0;
+
 impl PcmFormat {
     /// Returns a 10 ms silence buffer size aligned to `frame_bytes`.
     pub fn prime_silence_bytes(self) -> usize {
         let frames = (self.rate as usize / 100).max(1);
         frames.saturating_mul(self.frame_bytes.max(1))
     }
+
+    /// Bytes per millisecond of PCM audio for this format.
+    pub fn bytes_per_ms(self) -> f64 {
+        (f64::from(self.rate) * self.frame_bytes.max(1) as f64) / 1_000.0
+    }
+
+    /// Converts a duration in milliseconds to a frame-aligned byte count.
+    pub fn ms_to_aligned_bytes(self, ms: f64) -> usize {
+        let fb = self.frame_bytes.max(1);
+        let frames = ((f64::from(self.rate) * ms) / 1_000.0).round().max(1.0) as usize;
+        frames.saturating_mul(fb)
+    }
+
+    /// Converts a byte count into milliseconds of PCM audio for this format.
+    pub fn bytes_to_ms(self, bytes: usize) -> f64 {
+        let bpm = self.bytes_per_ms();
+        if bpm > 0.0 { bytes as f64 / bpm } else { 0.0 }
+    }
+
+    /// Returns `true` when this format is 16-bit little-endian signed PCM
+    /// supported by [`LinearS16leResampler`].
+    pub fn is_s16le_resamplable(self) -> bool {
+        self.pacat_format == "s16le"
+            && (1..=8).contains(&self.channels)
+            && self.frame_bytes == (self.channels as usize) * 2
+    }
 }
+
+#[forbid(unsafe_code)]
+mod asrc {
+    use super::{
+        ASRC_EMA_ALPHA, ASRC_KI_PPM_PER_MS_S, ASRC_KP_PPM_PER_MS, ASRC_MAX_PPM,
+        ASRC_MAX_SLEW_PPM_PER_S, ASRC_TARGET_MS, ASRC_UPDATE_CADENCE_MS, PcmFormat,
+    };
+
+    const MAX_ASRC_CHANNELS: usize = 8;
+
+    /// Bounded PI clock-drift controller regulating playback queue residence
+    /// around [`ASRC_TARGET_MS`] (`7.0 ms`) with 250 ms EMA smoothing,
+    /// `+-3,000 ppm` ratio clamping, `<= 500 ppm/s` slew limiting, and
+    /// conditional-integration anti-windup.
+    #[derive(Debug, Clone)]
+    pub struct AsrcPiController {
+        q_ema_ms: f64,
+        integral_ppm: f64,
+        ratio_ppm: f64,
+        saturated: bool,
+        accum_s: f64,
+    }
+
+    impl Default for AsrcPiController {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl AsrcPiController {
+        pub fn new() -> Self {
+            Self {
+                q_ema_ms: ASRC_TARGET_MS,
+                integral_ppm: 0.0,
+                ratio_ppm: 0.0,
+                saturated: false,
+                accum_s: 0.0,
+            }
+        }
+
+        pub fn reset(&mut self) {
+            *self = Self::new();
+        }
+
+        /// Current slew-limited rate adjustment in ppm (`> 0` consumes guest
+        /// input faster to drain excess backlog; `< 0` stretches input).
+        pub fn ratio_ppm(&self) -> f64 {
+            self.ratio_ppm
+        }
+
+        /// Output-to-input frame ratio `r = 1 / (1 + u * 1e-6)`.
+        pub fn ratio(&self) -> f64 {
+            1.0 / (1.0 + self.ratio_ppm * 1e-6)
+        }
+
+        /// Smoothed queue occupancy estimate in milliseconds.
+        pub fn q_ema_ms(&self) -> f64 {
+            self.q_ema_ms
+        }
+
+        /// Returns `true` when the PI controller is positively saturated at
+        /// `+ASRC_MAX_PPM`, permitting the emergency `> 20 ms -> 8 ms` trim.
+        pub fn is_saturated(&self) -> bool {
+            self.saturated
+        }
+
+        /// Synchronizes the EMA estimate immediately after an emergency trim so
+        /// the controller resumes cleanly at the post-trim occupancy without
+        /// double-trimming.
+        pub fn note_emergency_trim(&mut self, post_trim_q_ms: f64) {
+            self.q_ema_ms = post_trim_q_ms;
+            self.accum_s = 0.0;
+            let error_ms = self.q_ema_ms - ASRC_TARGET_MS;
+            let unclamped = ASRC_KP_PPM_PER_MS * error_ms + self.integral_ppm;
+            self.saturated = self.ratio_ppm >= ASRC_MAX_PPM - 1e-6 && unclamped >= ASRC_MAX_PPM;
+        }
+
+        /// Runs one PI update step for observed queue depth `q_ms` over
+        /// elapsed audio duration `dt_s`.
+        pub fn update_step(&mut self, q_ms: f64, dt_s: f64) -> f64 {
+            if dt_s <= 0.0 || !q_ms.is_finite() || !dt_s.is_finite() {
+                return self.ratio_ppm;
+            }
+            let cadence_s = ASRC_UPDATE_CADENCE_MS / 1_000.0;
+            let alpha = if (dt_s - cadence_s).abs() < 1e-9 {
+                ASRC_EMA_ALPHA
+            } else {
+                1.0 - (1.0 - ASRC_EMA_ALPHA).powf(dt_s / cadence_s)
+            };
+            self.q_ema_ms += alpha * (q_ms - self.q_ema_ms);
+            let error_ms = self.q_ema_ms - ASRC_TARGET_MS;
+            let p_term = ASRC_KP_PPM_PER_MS * error_ms;
+            let candidate_i = self.integral_ppm + ASRC_KI_PPM_PER_MS_S * error_ms * dt_s;
+            let unclamped = p_term + candidate_i;
+            let clamped = unclamped.clamp(-ASRC_MAX_PPM, ASRC_MAX_PPM);
+
+            // Conditional-integration anti-windup: freeze the integrator when
+            // saturated and error pushes further into saturation.
+            let winding_up = (unclamped > ASRC_MAX_PPM && error_ms > 0.0)
+                || (unclamped < -ASRC_MAX_PPM && error_ms < 0.0);
+            if !winding_up {
+                self.integral_ppm = candidate_i.clamp(-ASRC_MAX_PPM, ASRC_MAX_PPM);
+            }
+
+            let max_step = ASRC_MAX_SLEW_PPM_PER_S * dt_s;
+            let delta = (clamped - self.ratio_ppm).clamp(-max_step, max_step);
+            self.ratio_ppm = (self.ratio_ppm + delta).clamp(-ASRC_MAX_PPM, ASRC_MAX_PPM);
+            self.saturated = self.ratio_ppm >= ASRC_MAX_PPM - 1e-6;
+            self.ratio_ppm
+        }
+
+        /// Accumulates audio time and triggers a PI step whenever the 20 ms
+        /// update cadence elapses.
+        pub fn advance_audio_time(&mut self, q_ms: f64, chunk_dt_s: f64) -> f64 {
+            if chunk_dt_s <= 0.0 || !chunk_dt_s.is_finite() {
+                return self.ratio_ppm;
+            }
+            self.accum_s += chunk_dt_s;
+            let cadence_s = ASRC_UPDATE_CADENCE_MS / 1_000.0;
+            if self.accum_s + 1e-9 >= cadence_s {
+                let dt = self.accum_s;
+                self.accum_s = 0.0;
+                self.update_step(q_ms, dt);
+            }
+            self.ratio_ppm
+        }
+    }
+
+    /// Continuous variable-ratio linear resampler for interleaved `s16le` PCM
+    /// (`1..=8` channels) using an `f64` phase accumulator with carried
+    /// previous-chunk final frame for click-free chunk boundaries and bit-exact
+    /// unity passthrough at `0 ppm`.
+    #[derive(Debug, Clone)]
+    pub struct LinearS16leResampler {
+        channels: usize,
+        prev_frame: [i16; MAX_ASRC_CHANNELS],
+        has_prev: bool,
+        phase: f64,
+    }
+
+    impl LinearS16leResampler {
+        pub fn new(channels: u32) -> Self {
+            Self {
+                channels: (channels as usize).clamp(1, MAX_ASRC_CHANNELS),
+                prev_frame: [0; MAX_ASRC_CHANNELS],
+                has_prev: false,
+                phase: 0.0,
+            }
+        }
+
+        pub fn reset(&mut self, channels: u32) {
+            *self = Self::new(channels);
+        }
+
+        /// Resamples a frame-aligned `s16le` byte slice using rate adjustment
+        /// `ratio_ppm` (clamped to `+-ASRC_MAX_PPM`).
+        pub fn process(&mut self, input: &[u8], ratio_ppm: f64) -> Vec<u8> {
+            let channels = self.channels;
+            let frame_bytes = channels * 2;
+            let in_frames = input.len() / frame_bytes;
+            if in_frames == 0 {
+                return Vec::new();
+            }
+
+            let clamped_ppm = if ratio_ppm.is_finite() {
+                ratio_ppm.clamp(-ASRC_MAX_PPM, ASRC_MAX_PPM)
+            } else {
+                0.0
+            };
+            let step = 1.0 + clamped_ppm * 1e-6;
+
+            // Bit-exact unity fast path when phase is aligned and ratio is 1.0.
+            if step == 1.0 && self.phase == 0.0 {
+                let last_off = (in_frames - 1) * frame_bytes;
+                for ch in 0..channels {
+                    let off = last_off + ch * 2;
+                    self.prev_frame[ch] = i16::from_le_bytes([input[off], input[off + 1]]);
+                }
+                self.has_prev = true;
+                return input[..in_frames * frame_bytes].to_vec();
+            }
+
+            let read_sample = |frame_idx: usize, ch: usize| -> i16 {
+                let off = frame_idx * frame_bytes + ch * 2;
+                i16::from_le_bytes([input[off], input[off + 1]])
+            };
+
+            let est_out = ((in_frames as f64) / step).ceil() as usize + 2;
+            let mut out = Vec::with_capacity(est_out.saturating_mul(frame_bytes));
+            let max_pos = (in_frames - 1) as f64;
+
+            while self.phase <= max_pos {
+                if self.phase < 0.0 {
+                    let frac = (self.phase + 1.0).clamp(0.0, 1.0);
+                    for ch in 0..channels {
+                        let a = if self.has_prev {
+                            f64::from(self.prev_frame[ch])
+                        } else {
+                            f64::from(read_sample(0, ch))
+                        };
+                        let b = f64::from(read_sample(0, ch));
+                        let sample = (a + (b - a) * frac)
+                            .round()
+                            .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+                            as i16;
+                        out.extend_from_slice(&sample.to_le_bytes());
+                    }
+                } else {
+                    let idx = self.phase.floor() as usize;
+                    let frac = self.phase - idx as f64;
+                    if idx + 1 < in_frames {
+                        for ch in 0..channels {
+                            let a = f64::from(read_sample(idx, ch));
+                            let b = f64::from(read_sample(idx + 1, ch));
+                            let sample = (a + (b - a) * frac)
+                                .round()
+                                .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+                                as i16;
+                            out.extend_from_slice(&sample.to_le_bytes());
+                        }
+                    } else {
+                        for ch in 0..channels {
+                            let sample = read_sample(in_frames - 1, ch);
+                            out.extend_from_slice(&sample.to_le_bytes());
+                        }
+                    }
+                }
+                self.phase += step;
+            }
+
+            for ch in 0..channels {
+                self.prev_frame[ch] = read_sample(in_frames - 1, ch);
+            }
+            self.has_prev = true;
+            self.phase -= in_frames as f64;
+            out
+        }
+    }
+
+    /// Combines [`AsrcPiController`] and [`LinearS16leResampler`] into a single
+    /// consumer-side rate matcher for `pacat` playback.
+    #[derive(Debug, Clone)]
+    pub struct AudioRateMatcher {
+        fmt: PcmFormat,
+        controller: AsrcPiController,
+        resampler: LinearS16leResampler,
+    }
+
+    impl AudioRateMatcher {
+        pub fn new(fmt: PcmFormat) -> Self {
+            Self {
+                fmt,
+                controller: AsrcPiController::new(),
+                resampler: LinearS16leResampler::new(fmt.channels),
+            }
+        }
+
+        pub fn reset(&mut self, fmt: PcmFormat) {
+            self.fmt = fmt;
+            self.controller.reset();
+            self.resampler.reset(fmt.channels);
+        }
+
+        pub fn ratio_ppm(&self) -> f64 {
+            self.controller.ratio_ppm()
+        }
+
+        pub fn ratio(&self) -> f64 {
+            self.controller.ratio()
+        }
+
+        pub fn q_ema_ms(&self) -> f64 {
+            self.controller.q_ema_ms()
+        }
+
+        pub fn is_saturated(&self) -> bool {
+            self.controller.is_saturated()
+        }
+
+        pub fn note_emergency_trim(&mut self, post_trim_bytes: usize) {
+            let post_trim_ms = self.fmt.bytes_to_ms(post_trim_bytes);
+            self.controller.note_emergency_trim(post_trim_ms);
+        }
+
+        /// Updates the PI controller using the remaining queue occupancy after
+        /// pop and resamples `input` continuously for `pacat`.
+        pub fn process_chunk(&mut self, input: &[u8], queued_bytes_after_pop: usize) -> Vec<u8> {
+            let fb = self.fmt.frame_bytes.max(1);
+            let in_frames = input.len() / fb;
+            if in_frames == 0 {
+                return Vec::new();
+            }
+            let q_ms = self.fmt.bytes_to_ms(queued_bytes_after_pop);
+            let chunk_dt_s = in_frames as f64 / f64::from(self.fmt.rate.max(1));
+            let ppm = self.controller.advance_audio_time(q_ms, chunk_dt_s);
+            if self.fmt.is_s16le_resamplable() {
+                self.resampler.process(input, ppm)
+            } else {
+                input[..in_frames * fb].to_vec()
+            }
+        }
+    }
+}
+
+pub use asrc::{AsrcPiController, AudioRateMatcher, LinearS16leResampler};
 
 /// Parses `org.qemu.Display1.AudioOutListener.Init(id: t, bits: y, is_signed: b,
 /// is_float: b, freq: u, nchannels: y, bytes_per_frame: u, bytes_per_second: u,
@@ -229,6 +583,10 @@ pub struct PcmDropOldestQueue {
     queued_bytes_atomic: AtomicUsize,
     last_queue_age_us: AtomicU64,
     max_queue_age_us: AtomicU64,
+    asrc_ratio_ppm_bits: AtomicU64,
+    asrc_saturated: AtomicBool,
+    clear_gen: AtomicU64,
+    emergency_trim_gen: AtomicU64,
 }
 
 struct QueueState {
@@ -238,13 +596,74 @@ struct QueueState {
     dropped: u64,
 }
 
-/// Lock-free snapshot of playback queue occupancy and dwell-time telemetry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Lock-free snapshot of playback queue occupancy, dwell-time, and ASRC telemetry.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AudioQueueTelemetry {
     pub queued_bytes: usize,
     pub last_age_us: u64,
     pub max_age_us: u64,
     pub dropped: u64,
+    pub asrc_ratio_ppm: f64,
+}
+
+impl AudioQueueTelemetry {
+    /// Peak queue dwell time during the telemetry window in milliseconds.
+    pub fn max_queue_age_ms(self) -> f64 {
+        self.max_age_us as f64 / 1_000.0
+    }
+
+    /// Cumulative evicted/trimmed playback chunk count.
+    pub fn dropped_chunks(self) -> u64 {
+        self.dropped
+    }
+}
+
+/// Emergency high-water trim (`> high_water -> <= low_water`), preserving
+/// frame alignment and retaining the newest `low_water` bytes so playback
+/// never underruns immediately after a burst.
+fn trim_queue_to_low_water(
+    g: &mut QueueState,
+    frame_bytes: usize,
+    high_water: usize,
+    low_water: usize,
+) -> bool {
+    if g.queued_bytes <= high_water || g.buf.is_empty() {
+        return false;
+    }
+    let fb = frame_bytes.max(1);
+    let mut trimmed = false;
+    while g.queued_bytes > low_water {
+        let Some(front_len) = g.buf.front().map(|(c, _)| c.len()) else {
+            break;
+        };
+        if g.queued_bytes.saturating_sub(front_len) >= low_water {
+            if let Some((evicted, _)) = g.buf.pop_front() {
+                g.queued_bytes = g.queued_bytes.saturating_sub(evicted.len());
+                g.dropped = g.dropped.saturating_add(1);
+                trimmed = true;
+            }
+        } else {
+            let excess = g.queued_bytes - low_water;
+            let aligned_drop = excess.div_ceil(fb).saturating_mul(fb).min(front_len);
+            if aligned_drop == 0 {
+                break;
+            }
+            if aligned_drop >= front_len {
+                if let Some((evicted, _)) = g.buf.pop_front() {
+                    g.queued_bytes = g.queued_bytes.saturating_sub(evicted.len());
+                    g.dropped = g.dropped.saturating_add(1);
+                    trimmed = true;
+                }
+            } else if let Some((front, _)) = g.buf.front_mut() {
+                front.drain(..aligned_drop);
+                g.queued_bytes = g.queued_bytes.saturating_sub(aligned_drop);
+                g.dropped = g.dropped.saturating_add(1);
+                trimmed = true;
+            }
+            break;
+        }
+    }
+    trimmed
 }
 
 impl PcmDropOldestQueue {
@@ -269,6 +688,10 @@ impl PcmDropOldestQueue {
             queued_bytes_atomic: AtomicUsize::new(0),
             last_queue_age_us: AtomicU64::new(0),
             max_queue_age_us: AtomicU64::new(0),
+            asrc_ratio_ppm_bits: AtomicU64::new(0.0f64.to_bits()),
+            asrc_saturated: AtomicBool::new(false),
+            clear_gen: AtomicU64::new(0),
+            emergency_trim_gen: AtomicU64::new(0),
         })
     }
 
@@ -284,10 +707,12 @@ impl PcmDropOldestQueue {
             g.buf.clear();
             g.queued_bytes = 0;
             self.queued_bytes_atomic.store(0, Ordering::Relaxed);
-            drop(g);
+            self.clear_gen.fetch_add(1, Ordering::Release);
+            self.set_asrc_state(0.0, false);
             // `send_replace` updates the stored format even before `pacat`
             // subscribes, whereas `send` is a no-op with zero receivers.
             let _ = self.format_tx.send_replace(fmt);
+            drop(g);
         }
     }
 
@@ -296,17 +721,92 @@ impl PcmDropOldestQueue {
         self.format_tx.subscribe()
     }
 
+    /// Returns the currently queued playback byte count without locking.
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes_atomic.load(Ordering::Relaxed)
+    }
+
+    /// Publishes the active ASRC rate adjustment (`ppm`) and saturation flag.
+    pub fn set_asrc_state(&self, ratio_ppm: f64, saturated: bool) {
+        self.asrc_ratio_ppm_bits
+            .store(ratio_ppm.to_bits(), Ordering::Relaxed);
+        self.asrc_saturated.store(saturated, Ordering::Release);
+    }
+
+    /// Returns the latest published ASRC rate adjustment in ppm.
+    pub fn asrc_ratio_ppm(&self) -> f64 {
+        f64::from_bits(self.asrc_ratio_ppm_bits.load(Ordering::Relaxed))
+    }
+
+    /// Returns whether the ASRC PI controller is currently positively saturated.
+    pub fn is_asrc_saturated(&self) -> bool {
+        self.asrc_saturated.load(Ordering::Acquire)
+    }
+
+    /// Monotonic generation bumped on [`Self::clear`] and format changes.
+    pub fn clear_generation(&self) -> u64 {
+        self.clear_gen.load(Ordering::Acquire)
+    }
+
+    /// Monotonic generation bumped whenever an emergency `> 20 ms -> 8 ms` trim runs.
+    pub fn emergency_trim_generation(&self) -> u64 {
+        self.emergency_trim_gen.load(Ordering::Acquire)
+    }
+
+    fn emergency_watermarks(&self, fmt: PcmFormat) -> (usize, usize) {
+        let high_water = fmt
+            .ms_to_aligned_bytes(ASRC_EMERGENCY_HIGH_MS)
+            .min(self.max_bytes);
+        let low_water = fmt
+            .ms_to_aligned_bytes(ASRC_EMERGENCY_LOW_MS)
+            .min(high_water);
+        (high_water, low_water)
+    }
+
+    /// Trims the oldest queued PCM down to [`ASRC_EMERGENCY_LOW_MS`] (`8 ms`)
+    /// if and ONLY if the PI controller is positively saturated AND queue
+    /// occupancy exceeds [`ASRC_EMERGENCY_HIGH_MS`] (`20 ms`).
+    ///
+    /// Returns `Some(post_trim_bytes)` when a trim occurred.
+    pub fn maybe_emergency_trim(&self) -> Option<usize> {
+        if !self.asrc_saturated.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if !self.asrc_saturated.load(Ordering::Acquire) {
+            return None;
+        }
+        let fmt = *self.format_tx.borrow();
+        let (high_water, low_water) = self.emergency_watermarks(fmt);
+        if trim_queue_to_low_water(&mut g, fmt.frame_bytes, high_water, low_water) {
+            let remaining = g.queued_bytes;
+            self.queued_bytes_atomic.store(remaining, Ordering::Relaxed);
+            self.emergency_trim_gen.fetch_add(1, Ordering::Release);
+            Some(remaining)
+        } else {
+            None
+        }
+    }
+
     /// Enqueues `chunk`, dropping the oldest queued chunks if chunk-count or
     /// total queued-byte bounds would be exceeded. Oversized singletons
     /// (`chunk.len() > max_bytes`) are trimmed to their newest frame-aligned
     /// `<= max_bytes` suffix so standing latency never exceeds the byte cap.
+    ///
+    /// If the ASRC PI controller is positively saturated and total queued bytes
+    /// exceed `20 ms`, trims the oldest PCM down to `8 ms`.
     pub fn push(&self, mut chunk: Vec<u8>) {
         if chunk.is_empty() {
             return;
         }
-        let mut trimmed_oversized = false;
+        let enqueued_us = self.now_us();
+        let mut g = self.inner.lock().unwrap();
+        if g.closed {
+            return;
+        }
+        let fmt = *self.format_tx.borrow();
         if chunk.len() > self.max_bytes {
-            let frame_bytes = self.format_tx.borrow().frame_bytes.max(1);
+            let frame_bytes = fmt.frame_bytes.max(1);
             let keep = if self.max_bytes >= frame_bytes {
                 (self.max_bytes / frame_bytes) * frame_bytes
             } else {
@@ -320,14 +820,6 @@ impl PcmDropOldestQueue {
             };
             let start = aligned_drop.min(chunk.len());
             chunk.drain(..start);
-            trimmed_oversized = true;
-        }
-        let enqueued_us = self.now_us();
-        let mut g = self.inner.lock().unwrap();
-        if g.closed {
-            return;
-        }
-        if trimmed_oversized {
             g.dropped += 1;
             if chunk.is_empty() {
                 return;
@@ -342,9 +834,15 @@ impl PcmDropOldestQueue {
             }
         }
         g.queued_bytes = g.queued_bytes.saturating_add(chunk.len());
+        g.buf.push_back((chunk, enqueued_us));
+        if self.asrc_saturated.load(Ordering::Acquire) {
+            let (high_water, low_water) = self.emergency_watermarks(fmt);
+            if trim_queue_to_low_water(&mut g, fmt.frame_bytes, high_water, low_water) {
+                self.emergency_trim_gen.fetch_add(1, Ordering::Release);
+            }
+        }
         self.queued_bytes_atomic
             .store(g.queued_bytes, Ordering::Relaxed);
-        g.buf.push_back((chunk, enqueued_us));
         drop(g);
         self.notify.notify_one();
     }
@@ -387,19 +885,23 @@ impl PcmDropOldestQueue {
         g.buf.clear();
         g.queued_bytes = 0;
         self.queued_bytes_atomic.store(0, Ordering::Relaxed);
+        self.clear_gen.fetch_add(1, Ordering::Release);
+        self.set_asrc_state(0.0, false);
     }
 
     pub fn dropped_count(&self) -> u64 {
         self.inner.lock().unwrap().dropped
     }
 
-    /// Returns lock-free occupancy and resets the interval peak queue-age watermark.
+    /// Returns lock-free occupancy, ASRC ratio, and resets the interval peak
+    /// queue-age watermark.
     pub fn take_telemetry_snapshot(&self) -> AudioQueueTelemetry {
         AudioQueueTelemetry {
             queued_bytes: self.queued_bytes_atomic.load(Ordering::Relaxed),
             last_age_us: self.last_queue_age_us.load(Ordering::Relaxed),
             max_age_us: self.max_queue_age_us.swap(0, Ordering::Relaxed),
             dropped: self.dropped_count(),
+            asrc_ratio_ppm: self.asrc_ratio_ppm(),
         }
     }
 }
@@ -578,8 +1080,8 @@ fn audio_telemetry_delta(
     (dropped_delta > 0 || delta.mic_underrun > 0).then_some(delta)
 }
 
-/// Reports production audio loss and drift at a bounded cadence, staying silent
-/// while playback and microphone counters remain clean.
+/// Reports production audio loss, drift, and active ASRC rate-matching
+/// telemetry at a bounded cadence, staying silent while idle.
 pub async fn run_audio_telemetry(
     queue: Option<Arc<PcmDropOldestQueue>>,
     ring: Option<Arc<MicRingBuffer>>,
@@ -600,11 +1102,26 @@ pub async fn run_audio_telemetry(
                     let snap = queue.as_deref().map(PcmDropOldestQueue::take_telemetry_snapshot);
                     warn!(
                         playback_dropped = delta.playback_dropped,
+                        dropped_chunks = snap.map_or(0, AudioQueueTelemetry::dropped_chunks),
                         mic_overruns = delta.mic_overrun,
                         mic_underruns = delta.mic_underrun,
                         queued_bytes = snap.map_or(0, |s| s.queued_bytes),
-                        max_queue_age_ms = snap.map_or(0.0, |s| s.max_age_us as f64 / 1000.0),
+                        max_queue_age_ms = snap.map_or(0.0, AudioQueueTelemetry::max_queue_age_ms),
+                        asrc_ratio_ppm = snap.map_or(0.0, |s| s.asrc_ratio_ppm),
                         "audio drop/drift detected"
+                    );
+                } else if let Some(snap) =
+                    queue.as_deref().map(PcmDropOldestQueue::take_telemetry_snapshot)
+                    && (snap.max_age_us > 0
+                        || snap.queued_bytes > 0
+                        || snap.asrc_ratio_ppm.abs() > 0.0)
+                {
+                    info!(
+                        queued_bytes = snap.queued_bytes,
+                        max_queue_age_ms = snap.max_queue_age_ms(),
+                        asrc_ratio_ppm = snap.asrc_ratio_ppm,
+                        dropped_chunks = snap.dropped_chunks(),
+                        "audio asrc telemetry"
                     );
                 }
             }
@@ -1204,12 +1721,18 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, shutdown: watch::Rec
     run_pacat_sink_with_tuning(queue, PulseAudioTuning::default(), shutdown).await;
 }
 
+/// Minimum interval between consecutive `pacat` respawns (including guest
+/// audio format switches) so a malicious guest toggling format at high rate
+/// cannot trigger a fork/exec storm.
+pub const PACAT_MIN_RESPAWN_INTERVAL: Duration = Duration::from_millis(250);
+
 pub async fn run_pacat_sink_with_tuning(
     queue: Arc<PcmDropOldestQueue>,
     tuning: PulseAudioTuning,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut format_rx = queue.subscribe_format();
+    let mut last_spawn: Option<Instant> = None;
 
     while !*shutdown.borrow() {
         // Wait until PulseAudio Unix socket exists before spawning pacat.
@@ -1220,6 +1743,21 @@ pub async fn run_pacat_sink_with_tuning(
             }
             continue;
         }
+
+        if let Some(prev) = last_spawn {
+            let elapsed = prev.elapsed();
+            if elapsed < PACAT_MIN_RESPAWN_INTERVAL {
+                let wait = PACAT_MIN_RESPAWN_INTERVAL - elapsed;
+                tokio::select! {
+                    _ = sleep(wait) => {}
+                    _ = shutdown.changed() => return,
+                }
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+        last_spawn = Some(Instant::now());
 
         let fmt = *format_rx.borrow_and_update();
         let prime_silence = vec![0u8; fmt.prime_silence_bytes()];
@@ -1268,6 +1806,11 @@ pub async fn run_pacat_sink_with_tuning(
             continue;
         }
 
+        let mut rate_matcher = AudioRateMatcher::new(fmt);
+        let mut last_clear_gen = queue.clear_generation();
+        let mut last_trim_gen = queue.emergency_trim_generation();
+        queue.set_asrc_state(0.0, false);
+
         let mut respawn_immediately = false;
         loop {
             tokio::select! {
@@ -1299,7 +1842,36 @@ pub async fn run_pacat_sink_with_tuning(
                 maybe = queue.pop() => {
                     match maybe {
                         Some(chunk) => {
-                            if let Err(err) = stdin.write_all(&chunk).await {
+                            let clear_gen = queue.clear_generation();
+                            if clear_gen != last_clear_gen {
+                                last_clear_gen = clear_gen;
+                                last_trim_gen = queue.emergency_trim_generation();
+                                rate_matcher.reset(fmt);
+                                queue.set_asrc_state(0.0, false);
+                            }
+                            let trim_gen = queue.emergency_trim_generation();
+                            if trim_gen != last_trim_gen {
+                                last_trim_gen = trim_gen;
+                                rate_matcher.note_emergency_trim(queue.queued_bytes());
+                            }
+                            let resampled = rate_matcher.process_chunk(&chunk, queue.queued_bytes());
+                            queue.set_asrc_state(
+                                rate_matcher.ratio_ppm(),
+                                rate_matcher.is_saturated(),
+                            );
+                            if rate_matcher.is_saturated()
+                                && let Some(post_trim_bytes) = queue.maybe_emergency_trim()
+                            {
+                                last_trim_gen = queue.emergency_trim_generation();
+                                rate_matcher.note_emergency_trim(post_trim_bytes);
+                                queue.set_asrc_state(
+                                    rate_matcher.ratio_ppm(),
+                                    rate_matcher.is_saturated(),
+                                );
+                            }
+                            if !resampled.is_empty()
+                                && let Err(err) = stdin.write_all(&resampled).await
+                            {
                                 warn!(err = %err, "pacat write failed — restarting");
                                 break;
                             }
@@ -1962,5 +2534,337 @@ mod tests {
         ring.push(&[0x22; 12]);
         assert_eq!(ring.overrun_count(), 0);
         assert_eq!(ring.drain_up_to(16), vec![0x22; 12]);
+    }
+
+    fn make_stereo_sine_chunk(start_frame: u64, frames: usize, freq_hz: f64, amp: f64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(frames * PCM_FRAME_BYTES);
+        let omega = 2.0 * std::f64::consts::PI * freq_hz / f64::from(PCM_SAMPLE_RATE);
+        for i in 0..frames {
+            let phase = omega * (start_frame + i as u64) as f64;
+            let left = (phase.sin() * amp).round() as i16;
+            let right = (phase.cos() * amp).round() as i16;
+            out.extend_from_slice(&left.to_le_bytes());
+            out.extend_from_slice(&right.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn asrc_zero_ppm_is_bit_exact_unity_passthrough() {
+        // Direct multi-channel unity passthrough across arbitrary chunk splits.
+        for channels in [1u32, 2, 6] {
+            let mut resampler = LinearS16leResampler::new(channels);
+            let frame_bytes = (channels as usize) * 2;
+            let mut full = Vec::new();
+            for f in 0..512u32 {
+                for ch in 0..channels {
+                    let s = ((f as i32 * 97 + ch as i32 * 3_113) % 60_000 - 30_000) as i16;
+                    full.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            let mut reconstructed = Vec::new();
+            let mut pos = 0;
+            for chunk_frames in [1usize, 7, 13, 64, 127, 300] {
+                let end = (pos + chunk_frames * frame_bytes).min(full.len());
+                if pos < end {
+                    let out = resampler.process(&full[pos..end], 0.0);
+                    assert_eq!(out, &full[pos..end]);
+                    reconstructed.extend_from_slice(&out);
+                    pos = end;
+                }
+            }
+            assert_eq!(reconstructed, full);
+        }
+
+        // Full AudioRateMatcher at exact 7.0 ms (1,344 B) target stays at 0 ppm bit-exact.
+        let fmt = PcmFormat::default();
+        assert_eq!(fmt.ms_to_aligned_bytes(ASRC_TARGET_MS), 1_344);
+        assert_eq!(fmt.ms_to_aligned_bytes(ASRC_EMERGENCY_LOW_MS), 1_536);
+        assert_eq!(fmt.ms_to_aligned_bytes(ASRC_EMERGENCY_HIGH_MS), 3_840);
+        let mut matcher = AudioRateMatcher::new(fmt);
+        let target_bytes = fmt.ms_to_aligned_bytes(ASRC_TARGET_MS);
+        for chunk_idx in 0..50u64 {
+            let input = make_stereo_sine_chunk(chunk_idx * 240, 240, 440.0, 20_000.0);
+            let out = matcher.process_chunk(&input, target_bytes);
+            assert_eq!(matcher.ratio_ppm(), 0.0);
+            assert_eq!(matcher.ratio(), 1.0);
+            assert!(!matcher.is_saturated());
+            assert_eq!(out, input);
+        }
+    }
+
+    #[tokio::test]
+    async fn asrc_positive_1500_ppm_converges_to_7ms_zero_evictions_click_free() {
+        let fmt = PcmFormat::default();
+        let queue = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
+        let mut matcher = AudioRateMatcher::new(fmt);
+
+        // Prefill queue to 7 ms (336 frames = 1,344 B).
+        let mut prod_frame: u64 = 0;
+        let prefill_frames = 336usize;
+        queue.push(make_stereo_sine_chunk(
+            prod_frame,
+            prefill_frames,
+            440.0,
+            20_000.0,
+        ));
+        prod_frame += prefill_frames as u64;
+
+        let drift_ppm = 1_500.0;
+        let guest_rate = f64::from(PCM_SAMPLE_RATE) * (1.0 + drift_ppm * 1e-6);
+        let host_rate = f64::from(PCM_SAMPLE_RATE);
+        let chunk_frames = 240usize; // 5 ms chunks
+
+        let mut host_time_s = 0.0f64;
+        let mut guest_frame_accum = 0.0f64;
+        let mut out_samples_l: Vec<i16> = Vec::new();
+        let mut out_samples_r: Vec<i16> = Vec::new();
+        let mut steady_q_ms_sum = 0.0f64;
+        let mut steady_q_samples = 0u64;
+        let mut max_q_ms = 0.0f64;
+        let mut prev_ppm = 0.0f64;
+
+        // Simulate 60 seconds of continuous +1,500 ppm guest drift.
+        while host_time_s < 60.0 {
+            let chunk = queue
+                .pop()
+                .await
+                .expect("queue must not underrun on +1500 ppm");
+            let remaining_bytes = queue.queued_bytes();
+            let q_ms = fmt.bytes_to_ms(remaining_bytes);
+            max_q_ms = max_q_ms.max(q_ms);
+            if host_time_s >= 45.0 {
+                steady_q_ms_sum += q_ms;
+                steady_q_samples += 1;
+            }
+
+            let resampled = matcher.process_chunk(&chunk, remaining_bytes);
+            assert_eq!(resampled.len() % PCM_FRAME_BYTES, 0);
+            let ppm = matcher.ratio_ppm();
+            // Verify slew rate <= 500 ppm/s (at 20 ms cadence, <= 10 ppm per step).
+            assert!(
+                (ppm - prev_ppm).abs() <= ASRC_MAX_SLEW_PPM_PER_S * 0.025 + 1e-6,
+                "slew violation: prev={prev_ppm}, next={ppm}"
+            );
+            prev_ppm = ppm;
+            queue.set_asrc_state(ppm, matcher.is_saturated());
+
+            // Collect first 5 seconds of output waveform for click/discontinuity audit.
+            if host_time_s < 5.0 {
+                for frame in resampled.chunks_exact(PCM_FRAME_BYTES) {
+                    out_samples_l.push(i16::from_le_bytes([frame[0], frame[1]]));
+                    out_samples_r.push(i16::from_le_bytes([frame[2], frame[3]]));
+                }
+            }
+
+            let out_frames = resampled.len() / PCM_FRAME_BYTES;
+            let dt_s = out_frames as f64 / host_rate;
+            host_time_s += dt_s;
+
+            // Advance guest audio producer by dt_s at +1500 ppm faster clock.
+            guest_frame_accum += guest_rate * dt_s;
+            while guest_frame_accum >= chunk_frames as f64 {
+                queue.push(make_stereo_sine_chunk(
+                    prod_frame,
+                    chunk_frames,
+                    440.0,
+                    20_000.0,
+                ));
+                prod_frame += chunk_frames as u64;
+                guest_frame_accum -= chunk_frames as f64;
+            }
+        }
+
+        assert_eq!(
+            queue.dropped_count(),
+            0,
+            "ASRC must absorb +1500 ppm with zero evictions"
+        );
+        assert!(!matcher.is_saturated());
+        assert!(
+            max_q_ms < ASRC_EMERGENCY_HIGH_MS,
+            "peak queue {max_q_ms:.2} ms must stay well below 20 ms emergency threshold"
+        );
+        let steady_mean_ms = steady_q_ms_sum / steady_q_samples as f64;
+        assert!(
+            (steady_mean_ms - ASRC_TARGET_MS).abs() < 1.0,
+            "steady-state queue mean {steady_mean_ms:.2} ms should converge near 7.0 ms"
+        );
+        assert!(
+            (matcher.ratio_ppm() - drift_ppm).abs() < 60.0,
+            "ratio_ppm {:.1} should track +1500 ppm",
+            matcher.ratio_ppm()
+        );
+        let snap = queue.take_telemetry_snapshot();
+        assert_eq!(snap.dropped_chunks(), 0);
+        assert!((snap.asrc_ratio_ppm - matcher.ratio_ppm()).abs() < 1e-9);
+
+        // Verify continuous sine waveform across all chunk boundaries (zero clicks).
+        // For 440 Hz @ 48 kHz with amp=20000:
+        //   max |y[k] - y[k-1]| ~= 1152 LSB
+        //   max |y[k] - 2*y[k-1] + y[k-2]| ~= 67 LSB
+        assert!(out_samples_l.len() > 200_000);
+        for channel in [&out_samples_l, &out_samples_r] {
+            let max_d1 = channel
+                .windows(2)
+                .map(|w| (i32::from(w[1]) - i32::from(w[0])).abs())
+                .max()
+                .unwrap_or(0);
+            let max_d2 = channel
+                .windows(3)
+                .map(|w| (i32::from(w[2]) - 2 * i32::from(w[1]) + i32::from(w[0])).abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_d1 <= 1_220,
+                "first-difference spike {max_d1} indicates waveform discontinuity"
+            );
+            assert!(
+                max_d2 <= 120,
+                "second-difference spike {max_d2} indicates chunk-boundary click"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn asrc_negative_1500_ppm_converges_underrun_free() {
+        let fmt = PcmFormat::default();
+        let queue = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
+        let mut matcher = AudioRateMatcher::new(fmt);
+
+        // Prefill queue to ~8 ms as 4 x 2 ms chunks (matching producer chunk size).
+        let chunk_frames = 96usize; // 2 ms chunks
+        for _ in 0..4 {
+            queue.push(vec![0u8; chunk_frames * PCM_FRAME_BYTES]);
+        }
+
+        let drift_ppm = -1_500.0;
+        let guest_rate = f64::from(PCM_SAMPLE_RATE) * (1.0 + drift_ppm * 1e-6);
+        let host_rate = f64::from(PCM_SAMPLE_RATE);
+
+        let mut host_time_s = 0.0f64;
+        let mut guest_frame_accum = 0.0f64;
+        let mut underruns = 0u64;
+        let mut min_before_pop_ms = f64::MAX;
+        let mut min_steady_after_pop_ms = f64::MAX;
+        let mut steady_q_ms_sum = 0.0f64;
+        let mut steady_q_samples = 0u64;
+
+        while host_time_s < 60.0 {
+            let before_bytes = queue.queued_bytes();
+            if before_bytes == 0 {
+                underruns += 1;
+                break;
+            }
+            min_before_pop_ms = min_before_pop_ms.min(fmt.bytes_to_ms(before_bytes));
+            let chunk = queue.pop().await.unwrap();
+            let remaining_bytes = queue.queued_bytes();
+            let q_ms = fmt.bytes_to_ms(remaining_bytes);
+            if host_time_s >= 45.0 {
+                min_steady_after_pop_ms = min_steady_after_pop_ms.min(q_ms);
+                steady_q_ms_sum += q_ms;
+                steady_q_samples += 1;
+            }
+
+            let resampled = matcher.process_chunk(&chunk, remaining_bytes);
+            assert_eq!(resampled.len() % PCM_FRAME_BYTES, 0);
+            let out_frames = resampled.len() / PCM_FRAME_BYTES;
+            let dt_s = out_frames as f64 / host_rate;
+            host_time_s += dt_s;
+
+            guest_frame_accum += guest_rate * dt_s;
+            while guest_frame_accum >= chunk_frames as f64 {
+                queue.push(vec![0u8; chunk_frames * PCM_FRAME_BYTES]);
+                guest_frame_accum -= chunk_frames as f64;
+            }
+        }
+
+        assert_eq!(underruns, 0, "ASRC must remain underrun-free on -1500 ppm");
+        assert_eq!(queue.dropped_count(), 0);
+        assert!(
+            min_before_pop_ms >= 2.0,
+            "consumer always had a full chunk available (min_before_pop={min_before_pop_ms:.2} ms)"
+        );
+        assert!(
+            min_steady_after_pop_ms >= 4.0,
+            "steady-state post-pop cushion must stay >=4 ms (got {min_steady_after_pop_ms:.2} ms)"
+        );
+        let steady_mean_ms = steady_q_ms_sum / steady_q_samples as f64;
+        assert!(
+            (steady_mean_ms - ASRC_TARGET_MS).abs() < 1.0,
+            "steady-state queue mean {steady_mean_ms:.2} ms should converge near 7.0 ms"
+        );
+        assert!(
+            (matcher.ratio_ppm() - drift_ppm).abs() < 60.0,
+            "ratio_ppm {:.1} should track -1500 ppm",
+            matcher.ratio_ppm()
+        );
+    }
+
+    #[test]
+    fn asrc_emergency_trim_fires_only_when_pi_saturated_and_above_20ms() {
+        let fmt = PcmFormat::default();
+        let queue = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
+        let mut matcher = AudioRateMatcher::new(fmt);
+        let high_water = fmt.ms_to_aligned_bytes(ASRC_EMERGENCY_HIGH_MS); // 3,840 B (20 ms)
+        let low_water = fmt.ms_to_aligned_bytes(ASRC_EMERGENCY_LOW_MS); // 1,536 B (8 ms)
+
+        // 1. Burst to 25 ms (4,800 B) while PI is NOT saturated -> 0 drops (40 ms cap absorbs jitter).
+        for i in 0..5u8 {
+            queue.push(vec![i; 960]); // 5 x 5 ms = 25 ms
+        }
+        assert_eq!(queue.queued_bytes(), 4_800);
+        assert_eq!(queue.dropped_count(), 0);
+        assert_eq!(queue.maybe_emergency_trim(), None);
+
+        // 2. Sustained >20 ms backlog must NOT report saturated while still
+        //    slewing up (2.0 s @ 500 ppm/s <= 1,000 ppm), and ONLY saturates
+        //    once the applied slew-limited rate reaches +3,000 ppm (>= 6.0 s).
+        let mut step_input = vec![0u8; 960];
+        for _ in 0..400 {
+            let _ = matcher.process_chunk(&step_input, 5_760); // 2.0 s at 30 ms
+        }
+        assert!(
+            !matcher.is_saturated(),
+            "must not trigger emergency trim while applied ratio_ppm ({:.1}) is still slewing",
+            matcher.ratio_ppm()
+        );
+        for _ in 0..1_000 {
+            let _ = matcher.process_chunk(&step_input, 5_760); // +5.0 s -> 7.0 s total
+            assert!(matcher.ratio_ppm() <= ASRC_MAX_PPM);
+            assert!(matcher.ratio_ppm() >= -ASRC_MAX_PPM);
+        }
+        assert!(
+            matcher.is_saturated(),
+            "sustained 30 ms backlog must saturate PI"
+        );
+        assert!((matcher.ratio_ppm() - ASRC_MAX_PPM).abs() < 1e-6);
+
+        // Publish saturation -> emergency trim drops >20 ms backlog down to 8 ms (1,536 B).
+        queue.set_asrc_state(matcher.ratio_ppm(), matcher.is_saturated());
+        assert!(queue.queued_bytes() > high_water);
+        let post_trim = queue
+            .maybe_emergency_trim()
+            .expect("saturated >20 ms queue must emergency-trim");
+        assert_eq!(post_trim, low_water);
+        assert_eq!(queue.queued_bytes(), low_water);
+        assert_eq!(post_trim % PCM_FRAME_BYTES, 0);
+        assert!(queue.dropped_count() > 0);
+
+        // Synchronizing EMA after trim prevents double-trimming and lets PI recover.
+        matcher.note_emergency_trim(post_trim);
+        assert!((matcher.q_ema_ms() - ASRC_EMERGENCY_LOW_MS).abs() < 1e-6);
+        assert_eq!(queue.maybe_emergency_trim(), None);
+
+        // Anti-windup check: once queue returns to 7 ms, ratio_ppm starts backing off promptly.
+        let before_recovery = matcher.ratio_ppm();
+        step_input.fill(1);
+        for _ in 0..20 {
+            let _ = matcher.process_chunk(&step_input, fmt.ms_to_aligned_bytes(ASRC_TARGET_MS));
+        }
+        assert!(
+            matcher.ratio_ppm() < before_recovery,
+            "anti-windup must let PI recover smoothly once backlog clears"
+        );
     }
 }

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, warn};
 
+use crate::automation::FrameSnapshotHub;
 use crate::dbus::wire::{
     DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_ERROR, DBUS_TYPE_METHOD_CALL, DBUS_TYPE_METHOD_RETURN,
     DBusMessage, DBusVal, DBusWriter, enc_basic, enc_byte_array, enc_string_array,
@@ -34,6 +35,12 @@ pub const DBUS_CLIPBOARD_IFACE: &str = "org.qemu.Display1.Clipboard";
 /// normally clear entries immediately; the cap guarantees replies dropped by
 /// a stalled or rebooting guest can never grow the map over multi-hour runs.
 pub const MAX_PENDING_CLIPBOARD_REQUESTS: usize = 64;
+/// Maximum UTF-8 clipboard text payload accepted from the guest (`4 MiB`).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Standard 8-byte PNG signature required on `image/png` clipboard payloads.
+const PNG_MAGIC: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+/// Maximum valid SPICE/QEMU D-Bus clipboard selection index (`0..=2`).
+const MAX_CLIPBOARD_SELECTION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardOwner {
@@ -46,6 +53,7 @@ enum ClipboardOwner {
 pub struct DBusClipboard {
     writer: Arc<Mutex<DBusWriter>>,
     to_wayland: mpsc::Sender<ClipboardEvent>,
+    automation_hub: Option<Arc<FrameSnapshotHub>>,
     /// Per-selection serial counter (matches QEMU `cbinfo[selection].serial`).
     serials: HashMap<u32, u32>,
     /// Monotonic generation counter to reject late `Request` replies from
@@ -64,6 +72,7 @@ impl DBusClipboard {
         Self {
             writer,
             to_wayland,
+            automation_hub: None,
             serials: HashMap::new(),
             next_gen: 0,
             selection_gen: HashMap::new(),
@@ -72,6 +81,13 @@ impl DBusClipboard {
             local_pngs: HashMap::new(),
             pending_requests: HashMap::new(),
         }
+    }
+
+    /// Attaches an optional `:9090` [`FrameSnapshotHub`] so guest clipboard
+    /// grabs and releases are mirrored for `GET /api/v1/clipboard`.
+    pub fn with_automation_hub(mut self, hub: Option<Arc<FrameSnapshotHub>>) -> Self {
+        self.automation_hub = hub;
+        self
     }
 
     fn bump_generation(&mut self, selection: u32) -> u64 {
@@ -211,11 +227,18 @@ impl DBusClipboard {
                     if is_utf8_text_mime(&mime) {
                         // Windows spice-vdagent / qemu-vdagent may include a trailing NUL byte.
                         let trimmed = data.strip_suffix(b"\0").unwrap_or(data);
-                        if let Ok(text) = String::from_utf8(trimmed.to_vec()) {
-                            let _ = self
-                                .to_wayland
-                                .send(ClipboardEvent::Grab { selection, text })
-                                .await;
+                        if trimmed.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                            warn!(
+                                bytes = trimmed.len(),
+                                cap = MAX_CLIPBOARD_TEXT_BYTES,
+                                "discarding oversized QEMU UTF-8 clipboard reply"
+                            );
+                        } else if let Ok(text) = String::from_utf8(trimmed.to_vec()) {
+                            let ev = ClipboardEvent::Grab { selection, text };
+                            if let Some(hub) = self.automation_hub.as_ref() {
+                                hub.record_guest_clipboard(&ev);
+                            }
+                            let _ = self.to_wayland.try_send(ev);
                         }
                     } else if mime.eq_ignore_ascii_case(CLIPBOARD_MIME_PNG) {
                         if data.len() > MAX_CLIPBOARD_PNG_BYTES {
@@ -223,14 +246,20 @@ impl DBusClipboard {
                                 bytes = data.len(),
                                 "discarding oversized QEMU PNG clipboard reply"
                             );
+                        } else if data.len() >= PNG_MAGIC.len() && data.starts_with(&PNG_MAGIC) {
+                            let ev = ClipboardEvent::GrabPng {
+                                selection,
+                                png: data.to_vec(),
+                            };
+                            if let Some(hub) = self.automation_hub.as_ref() {
+                                hub.record_guest_clipboard(&ev);
+                            }
+                            let _ = self.to_wayland.try_send(ev);
                         } else {
-                            let _ = self
-                                .to_wayland
-                                .send(ClipboardEvent::GrabPng {
-                                    selection,
-                                    png: data.to_vec(),
-                                })
-                                .await;
+                            warn!(
+                                bytes = data.len(),
+                                "discarding invalid QEMU PNG clipboard reply (bad magic)"
+                            );
                         }
                     }
                 }
@@ -271,7 +300,7 @@ impl DBusClipboard {
                     }
                     return Ok(());
                 }
-                if msg.iface != DBUS_CLIPBOARD_IFACE && msg.path != DBUS_CLIPBOARD_OBJ {
+                if msg.iface != DBUS_CLIPBOARD_IFACE || msg.path != DBUS_CLIPBOARD_OBJ {
                     return Ok(());
                 }
                 match msg.member.as_str() {
@@ -327,7 +356,9 @@ impl DBusClipboard {
                     }
                     "Grab" => {
                         let mut request_sel_mime: Option<(u32, String, u64)> = None;
-                        if let Some((selection, serial, mimes)) = parse_grab_body(&msg.body) {
+                        if let Some((selection, serial, mimes)) = parse_grab_body(&msg.body)
+                            && selection <= MAX_CLIPBOARD_SELECTION
+                        {
                             let cur_owner = self
                                 .owners
                                 .get(&selection)
@@ -395,10 +426,11 @@ impl DBusClipboard {
                             if self.owners.get(&selection).copied() == Some(ClipboardOwner::Guest) {
                                 self.bump_generation(selection);
                                 self.owners.insert(selection, ClipboardOwner::None);
-                                let _ = self
-                                    .to_wayland
-                                    .send(ClipboardEvent::Release { selection })
-                                    .await;
+                                let ev = ClipboardEvent::Release { selection };
+                                if let Some(hub) = self.automation_hub.as_ref() {
+                                    hub.record_guest_clipboard(&ev);
+                                }
+                                let _ = self.to_wayland.send(ev).await;
                             }
                         }
                         if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
@@ -798,7 +830,7 @@ mod tests {
         .unwrap();
         let request = qemu.read_message().await.unwrap();
         assert_eq!(request.member, "Request");
-        let guest_png = b"guest-png-payload".to_vec();
+        let guest_png = b"\x89PNG\r\n\x1a\nguest-png-payload".to_vec();
         clip.handle_dbus_message(DBusMessage {
             msg_type: DBUS_TYPE_METHOD_RETURN,
             flags: 0,
@@ -1033,5 +1065,184 @@ mod tests {
         .unwrap();
         let req_primary = qemu.read_message().await.unwrap();
         assert_eq!(req_primary.member, "Request");
+    }
+
+    #[tokio::test]
+    async fn dbus_clipboard_rejects_bad_selection_bad_iface_oversize_text_and_bad_png() {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let (_r, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let _qemu = DBusConn::from_authenticated_stream(b);
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut clip = DBusClipboard::new(Arc::new(Mutex::new(writer)), tx);
+
+        // Out-of-range selection (> 2) is ignored and does not pollute maps.
+        let mut bad_grab = Vec::new();
+        enc_basic(&mut bad_grab, &DBusVal::Uint32(99), 0);
+        enc_basic(&mut bad_grab, &DBusVal::Uint32(1), 0);
+        enc_string_array(&mut bad_grab, &[CLIPBOARD_MIME_UTF8], 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 20,
+            reply_serial: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Grab".to_string(),
+            error_name: String::new(),
+            signature: "uuas".to_string(),
+            body: bad_grab,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(!clip.owners.contains_key(&99));
+
+        // Mismatched interface with matching path must be ignored (`||` filter).
+        let mut wrong_iface_grab = Vec::new();
+        enc_basic(&mut wrong_iface_grab, &DBusVal::Uint32(0), 0);
+        enc_basic(&mut wrong_iface_grab, &DBusVal::Uint32(1), 0);
+        enc_string_array(&mut wrong_iface_grab, &[CLIPBOARD_MIME_UTF8], 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 21,
+            reply_serial: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: "org.evil.WrongInterface".to_string(),
+            member: "Grab".to_string(),
+            error_name: String::new(),
+            signature: "uuas".to_string(),
+            body: wrong_iface_grab,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(!clip.owners.contains_key(&0));
+
+        // Invalid PNG magic is dropped on Request reply.
+        clip.owners.insert(0, ClipboardOwner::Guest);
+        clip.selection_gen.insert(0, 1);
+        clip.pending_requests.insert(50, (0, 1));
+        let mut bad_png_reply = Vec::new();
+        enc_basic(&mut bad_png_reply, &DBusVal::Str(CLIPBOARD_MIME_PNG), 0);
+        enc_byte_array(&mut bad_png_reply, b"NOT_PNG_BYTES", 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_RETURN,
+            flags: 0,
+            serial: 51,
+            reply_serial: 50,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: String::new(),
+            signature: "say".to_string(),
+            body: bad_png_reply,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dbus_clipboard_records_guest_text_png_and_release_into_automation_hub() {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let (_r, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let _qemu = DBusConn::from_authenticated_stream(b);
+        let (tx, mut rx) = mpsc::channel(4);
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut clip = DBusClipboard::new(Arc::new(Mutex::new(writer)), tx)
+            .with_automation_hub(Some(Arc::clone(&hub)));
+
+        // 1. Guest UTF-8 text reply is recorded in FrameSnapshotHub and forwarded to Wayland.
+        clip.owners.insert(0, ClipboardOwner::Guest);
+        clip.selection_gen.insert(0, 1);
+        clip.pending_requests.insert(10, (0, 1));
+        let mut text_reply = Vec::new();
+        enc_basic(&mut text_reply, &DBusVal::Str(CLIPBOARD_MIME_UTF8), 0);
+        enc_byte_array(&mut text_reply, b"WIN11-E2E-CLIP\0", 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_RETURN,
+            flags: 0,
+            serial: 11,
+            reply_serial: 10,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: String::new(),
+            signature: "say".to_string(),
+            body: text_reply,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let snap1 = hub.clipboard_snapshot();
+        assert_eq!(snap1.text.as_deref(), Some("WIN11-E2E-CLIP"));
+        assert_eq!(snap1.seq, 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClipboardEvent::Grab { selection: 0, text }) if text == "WIN11-E2E-CLIP"
+        ));
+
+        // 2. Guest PNG reply is recorded in FrameSnapshotHub.
+        clip.pending_requests.insert(12, (0, 1));
+        let mut png_bytes = PNG_MAGIC.to_vec();
+        png_bytes.extend_from_slice(&[0x00, 0x01, 0x02, 0x03]);
+        let mut png_reply = Vec::new();
+        enc_basic(&mut png_reply, &DBusVal::Str(CLIPBOARD_MIME_PNG), 0);
+        enc_byte_array(&mut png_reply, &png_bytes, 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_RETURN,
+            flags: 0,
+            serial: 13,
+            reply_serial: 12,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: String::new(),
+            signature: "say".to_string(),
+            body: png_reply,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let snap2 = hub.clipboard_snapshot();
+        assert_eq!(snap2.png.as_deref(), Some(png_bytes.as_slice()));
+        assert_eq!(snap2.text, None);
+        assert_eq!(snap2.seq, 2);
+        assert!(matches!(rx.try_recv(), Ok(ClipboardEvent::GrabPng { .. })));
+
+        // 3. Guest Release clears FrameSnapshotHub clipboard state.
+        let mut rel_body = Vec::new();
+        enc_basic(&mut rel_body, &DBusVal::Uint32(0), 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 14,
+            reply_serial: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Release".to_string(),
+            error_name: String::new(),
+            signature: "u".to_string(),
+            body: rel_body,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let snap3 = hub.clipboard_snapshot();
+        assert_eq!(snap3.text, None);
+        assert_eq!(snap3.png, None);
+        assert_eq!(snap3.seq, 3);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClipboardEvent::Release { selection: 0 })
+        ));
     }
 }

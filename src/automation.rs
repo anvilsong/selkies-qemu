@@ -21,9 +21,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::{FileExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -31,29 +31,70 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::{Mutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use crate::automation_perception::{
+    PerceptionEngine, Rect, TemplateRegistry, UiScope, diff_bgra_tiles, sha256_hex,
+};
+use crate::automation_plan::{
+    AutomationHost, BoxFuture, HostClipboard, HostError, HostTemplateMatch, HostUiElement,
+    HostUiTree, HostUploadResult, HostWaitChange, HostWaitStable, PlanEngine, PlanRequest,
+    ResumePlanRequest,
+};
 use crate::config::{Backend, Config};
 use crate::types::{
-    DisplayEvent, InputEvent, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
+    CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, InputEvent,
+    MAX_CLIPBOARD_PNG_BYTES, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
     is_native_xrgb_pixman,
 };
 use crate::usbredir::UsbRedirInput;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_UPLOAD_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_CONCURRENT_CPU_JOBS: usize = 4;
+const MAX_AUTOMATION_FRAME_DIM: u32 = 8192;
+const MAX_TEMPLATE_DIM: u32 = 256;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REQUESTS_PER_CONN: usize = 1000;
 const MAX_BATCH_ACTIONS: usize = 64;
 const MAX_TYPE_BYTES: usize = 4096;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Validates clipboard payload size and PNG signature across all automation paths.
+pub(crate) fn validate_clipboard_event(ev: &ClipboardEvent) -> Result<(), String> {
+    match ev {
+        ClipboardEvent::Grab { text, .. } => {
+            if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+                return Err("clipboard text exceeds 4 MiB".to_string());
+            }
+            Ok(())
+        }
+        ClipboardEvent::GrabPng { png, .. } => {
+            if png.len() > MAX_CLIPBOARD_PNG_BYTES {
+                return Err("clipboard PNG exceeds 16 MiB".to_string());
+            }
+            if png.len() < PNG_MAGIC.len() || &png[..PNG_MAGIC.len()] != PNG_MAGIC {
+                return Err("clipboard PNG payload missing valid PNG header".to_string());
+            }
+            Ok(())
+        }
+        ClipboardEvent::Release { .. } => Ok(()),
+    }
+}
 
 #[derive(Debug, Clone)]
 struct StoredFrame {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: Arc<[u8]>,
     frame_seq: u64,
     updated_at: Instant,
 }
@@ -63,7 +104,7 @@ struct StoredFrame {
 pub struct FrameSnapshot {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<[u8]>,
     pub frame_seq: u64,
     pub updated_at: Instant,
 }
@@ -77,6 +118,14 @@ pub struct WaitChangeResult {
     pub elapsed_ms: u64,
 }
 
+/// Latest clipboard snapshot observed by the automation bridge.
+#[derive(Debug, Clone, Default)]
+pub struct AutomationClipboardSnapshot {
+    pub text: Option<String>,
+    pub png: Option<Vec<u8>>,
+    pub seq: u64,
+}
+
 /// Latest primary-console pixels and a sequence notification channel.
 ///
 /// The synchronous lock is only held while copying or comparing pixels, never
@@ -88,6 +137,10 @@ pub struct FrameSnapshotHub {
     refresh_notify: Option<Arc<Notify>>,
     on_demand_active: AtomicBool,
     active_waiters: AtomicUsize,
+    damage_gen: AtomicU64,
+    captured_gen: AtomicU64,
+    clipboard_state: RwLock<AutomationClipboardSnapshot>,
+    clipboard_tx: RwLock<Option<mpsc::Sender<ClipboardEvent>>>,
 }
 
 impl Default for FrameSnapshotHub {
@@ -115,6 +168,10 @@ impl FrameSnapshotHub {
             refresh_notify: None,
             on_demand_active: AtomicBool::new(false),
             active_waiters: AtomicUsize::new(0),
+            damage_gen: AtomicU64::new(1),
+            captured_gen: AtomicU64::new(0),
+            clipboard_state: RwLock::new(AutomationClipboardSnapshot::default()),
+            clipboard_tx: RwLock::new(None),
         }
     }
 
@@ -130,7 +187,83 @@ impl FrameSnapshotHub {
             refresh_notify: Some(refresh_notify),
             on_demand_active: AtomicBool::new(true),
             active_waiters: AtomicUsize::new(0),
+            damage_gen: AtomicU64::new(1),
+            captured_gen: AtomicU64::new(0),
+            clipboard_state: RwLock::new(AutomationClipboardSnapshot::default()),
+            clipboard_tx: RwLock::new(None),
         }
+    }
+
+    /// Registers or clears the guest-bound clipboard sender (wired by `vdagent.rs`).
+    pub fn set_clipboard_tx(&self, tx: Option<mpsc::Sender<ClipboardEvent>>) {
+        *self
+            .clipboard_tx
+            .write()
+            .expect("clipboard_tx lock poisoned") = tx;
+    }
+
+    /// Returns `true` when a live guest clipboard bridge is connected.
+    pub fn has_clipboard(&self) -> bool {
+        self.clipboard_tx
+            .read()
+            .expect("clipboard_tx lock poisoned")
+            .is_some()
+    }
+
+    /// Records a guest-originated clipboard update for `GET /api/v1/clipboard`.
+    pub fn record_guest_clipboard(&self, ev: &ClipboardEvent) {
+        if let Err(err) = validate_clipboard_event(ev) {
+            warn!(target: "automation", err = %err, "ignoring invalid clipboard event in automation hub");
+            return;
+        }
+        let mut st = self
+            .clipboard_state
+            .write()
+            .expect("clipboard_state lock poisoned");
+        match ev {
+            ClipboardEvent::Grab { text, .. } => {
+                st.text = Some(text.clone());
+                st.png = None;
+                st.seq = st.seq.saturating_add(1);
+            }
+            ClipboardEvent::GrabPng { png, .. } => {
+                st.png = Some(png.clone());
+                st.text = None;
+                st.seq = st.seq.saturating_add(1);
+            }
+            ClipboardEvent::Release { .. } => {
+                st.text = None;
+                st.png = None;
+                st.seq = st.seq.saturating_add(1);
+            }
+        }
+    }
+
+    /// Returns the latest cached clipboard snapshot.
+    pub fn clipboard_snapshot(&self) -> AutomationClipboardSnapshot {
+        self.clipboard_state
+            .read()
+            .expect("clipboard_state lock poisoned")
+            .clone()
+    }
+
+    /// Pushes a host-originated clipboard update to the guest via `vdagent` and
+    /// updates the cached snapshot (bounded by a 2 s timeout so a stalled
+    /// `vdagent` queue can never deadlock subsequent input operations).
+    pub async fn send_clipboard(&self, ev: ClipboardEvent) -> Result<u64, String> {
+        validate_clipboard_event(&ev)?;
+        let tx = self
+            .clipboard_tx
+            .read()
+            .expect("clipboard_tx lock poisoned")
+            .clone()
+            .ok_or_else(|| "guest clipboard bridge is not connected".to_string())?;
+        tokio::time::timeout(Duration::from_secs(2), tx.send(ev.clone()))
+            .await
+            .map_err(|_| "guest clipboard send timed out".to_string())?
+            .map_err(|_| "guest clipboard channel closed".to_string())?;
+        self.record_guest_clipboard(&ev);
+        Ok(self.clipboard_snapshot().seq)
     }
 
     /// Enables or disables on-demand refresh waiting (e.g. `true` while
@@ -145,33 +278,83 @@ impl FrameSnapshotHub {
         self.on_demand_active.load(Ordering::Acquire)
     }
 
+    /// Records new display damage (called by Wayland when applying DMA-BUF
+    /// scanout/update/disable events) so on-demand captures know the cached
+    /// snapshot is stale.
+    pub fn mark_damage(&self) -> u64 {
+        self.damage_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Returns the current display damage generation counter.
+    pub fn damage_gen(&self) -> u64 {
+        self.damage_gen.load(Ordering::Acquire)
+    }
+
+    /// Marks `start_gen` (snapshotted *before* starting capture) as captured
+    /// after publishing a completed frame. Never advances past concurrent
+    /// damage that arrived mid-capture.
+    pub fn mark_captured(&self, start_gen: u64) {
+        self.captured_gen.fetch_max(start_gen, Ordering::AcqRel);
+    }
+
+    /// Returns `true` when display damage has occurred since the last completed
+    /// on-demand capture (or no capture has completed yet).
+    pub fn has_pending_damage(&self) -> bool {
+        self.damage_gen.load(Ordering::Acquire) > self.captured_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when at least one snapshot exists and no new damage has
+    /// arrived since it was captured.
+    pub fn is_on_demand_fresh(&self) -> bool {
+        self.frame_seq() > 0 && !self.has_pending_damage()
+    }
+
     /// Number of in-flight `wait_change` requests currently observing this hub.
     pub fn active_waiters(&self) -> usize {
         self.active_waiters.load(Ordering::Acquire)
     }
 
     /// Signals an on-demand capture producer (when configured and active) and
-    /// waits up to `timeout` for `frame_seq` to advance. No-op when
-    /// `refresh_notify` is `None` or push-based CPU capture already populated
-    /// the hub.
+    /// waits up to `timeout` for capture to cover the current `damage_gen`
+    /// (or for `frame_seq` to advance on backends that do not track
+    /// `captured_gen`, such as X11 RDP). No-op when `refresh_notify` is `None`,
+    /// push-based CPU capture already populated the hub, or an on-demand
+    /// capture already matches the latest `damage_gen`.
     pub async fn request_refresh(&self, timeout: Duration) {
         let Some(notify) = self.refresh_notify.as_ref() else {
             return;
         };
-        if !self.on_demand_active.load(Ordering::Acquire) && self.frame_seq() > 0 {
-            return;
-        }
+        // Subscribe BEFORE checking freshness so a completion racing with the
+        // check can never cause a lost wakeup.
         let mut changes = self.change_tx.subscribe();
         let start_seq = *changes.borrow_and_update();
+        let on_demand = self.on_demand_active.load(Ordering::Acquire);
+        if !on_demand && start_seq > 0 {
+            return;
+        }
+        let target_gen = self.damage_gen();
+        if on_demand && start_seq > 0 && self.captured_gen.load(Ordering::Acquire) >= target_gen {
+            return;
+        }
         notify.notify_one();
         let wait = async {
             loop {
                 if changes.changed().await.is_err() {
                     return;
                 }
-                if *changes.borrow_and_update() != start_seq {
+                let seq = *changes.borrow_and_update();
+                if !self.on_demand_active.load(Ordering::Acquire) {
                     return;
                 }
+                let cap_gen = self.captured_gen.load(Ordering::Acquire);
+                if cap_gen >= target_gen || (cap_gen == 0 && seq != start_seq) {
+                    return;
+                }
+                // An older in-flight capture finished before `target_gen`;
+                // re-signal the producer to capture the newer damage.
+                notify.notify_one();
             }
         };
         let _ = tokio::time::timeout(timeout, wait).await;
@@ -201,17 +384,27 @@ impl FrameSnapshotHub {
         self.read_frame().as_ref().map(|f| FrameSnapshot {
             width: f.width,
             height: f.height,
-            pixels: f.pixels.clone(),
+            pixels: Arc::clone(&f.pixels),
             frame_seq: f.frame_seq,
             updated_at: f.updated_at,
         })
     }
 
-    /// Clones only a validated crop while holding the read lock.
+    /// Returns a zero-copy `Arc<[u8]>` snapshot when uncropped, or clones only
+    /// the validated crop rectangle while holding the read lock.
     pub fn snapshot_region(&self, crop: Option<(u32, u32, u32, u32)>) -> Option<FrameSnapshot> {
         let guard = self.read_frame();
         let frame = guard.as_ref()?;
         let (x, y, w, h) = validate_crop(frame.width, frame.height, crop).ok()?;
+        if x == 0 && y == 0 && w == frame.width && h == frame.height {
+            return Some(FrameSnapshot {
+                width: frame.width,
+                height: frame.height,
+                pixels: Arc::clone(&frame.pixels),
+                frame_seq: frame.frame_seq,
+                updated_at: frame.updated_at,
+            });
+        }
         let row_bytes = w as usize * 4;
         let mut pixels = Vec::with_capacity(row_bytes.checked_mul(h as usize)?);
         for row in 0..h as usize {
@@ -221,7 +414,7 @@ impl FrameSnapshotHub {
         Some(FrameSnapshot {
             width: w,
             height: h,
-            pixels,
+            pixels: Arc::from(pixels),
             frame_seq: frame.frame_seq,
             updated_at: frame.updated_at,
         })
@@ -232,11 +425,48 @@ impl FrameSnapshotHub {
         *guard = Some(StoredFrame {
             width,
             height,
-            pixels,
+            pixels: Arc::from(pixels),
             frame_seq,
             updated_at: Instant::now(),
         });
         self.change_tx.send_replace(frame_seq);
+    }
+
+    /// Replaces the framebuffer from an already-packed BGRA `Vec<u8>` with zero
+    /// extra pixel copy, optionally advancing `captured_gen` BEFORE notifying
+    /// `change_tx` waiters so `request_refresh` never observes stale `captured_gen`.
+    pub fn update_full_bgra_owned(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> Result<(), String> {
+        self.update_full_bgra_owned_with_capture_gen(width, height, pixels, None)
+    }
+
+    pub fn update_full_bgra_owned_with_capture_gen(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        captured_gen: Option<u64>,
+    ) -> Result<(), String> {
+        let stride = width
+            .checked_mul(4)
+            .ok_or_else(|| "frame stride overflow".to_string())?;
+        let (_, packed_len) = validate_frame_geometry(width, height, stride, pixels.len())?;
+        if pixels.len() != packed_len {
+            return Err(format!(
+                "owned BGRA buffer has {} bytes, expected {packed_len}",
+                pixels.len()
+            ));
+        }
+        let mut guard = self.write_frame();
+        if let Some(start_gen) = captured_gen {
+            self.captured_gen.fetch_max(start_gen, Ordering::AcqRel);
+        }
+        self.publish(&mut guard, width, height, pixels);
+        Ok(())
     }
 
     /// Replaces the framebuffer from tightly packed or padded BGRA/XRGB rows.
@@ -286,12 +516,14 @@ impl FrameSnapshotHub {
                 frame.width, frame.height
             ));
         }
+        let mut buf = frame.pixels.to_vec();
         for row in 0..h as usize {
             let src_start = row * src_stride as usize;
             let dst_start = (y as usize + row) * frame.width as usize * 4 + x as usize * 4;
-            frame.pixels[dst_start..dst_start + row_bytes]
+            buf[dst_start..dst_start + row_bytes]
                 .copy_from_slice(&src[src_start..src_start + row_bytes]);
         }
+        frame.pixels = Arc::from(buf);
         frame.frame_seq = frame.frame_seq.wrapping_add(1);
         frame.updated_at = Instant::now();
         let frame_seq = frame.frame_seq;
@@ -574,6 +806,15 @@ fn read_map_rows(
     offset: u64,
 ) -> Result<Vec<u8>, String> {
     validate_frame_geometry(frame_width, frame_height, stride, usize::MAX)?;
+    if frame_width > MAX_AUTOMATION_FRAME_DIM
+        || frame_height > MAX_AUTOMATION_FRAME_DIM
+        || w > MAX_AUTOMATION_FRAME_DIM
+        || h > MAX_AUTOMATION_FRAME_DIM
+    {
+        return Err(format!(
+            "mapped frame exceeds {MAX_AUTOMATION_FRAME_DIM}x{MAX_AUTOMATION_FRAME_DIM} automation limit"
+        ));
+    }
     let x_end = x
         .checked_add(w)
         .ok_or_else(|| "mapped x overflow".to_string())?;
@@ -943,7 +1184,8 @@ fn update_mapped_rect(
     }
 }
 
-/// Encodes 24-bit RGB PNG with zlib stored deflate blocks and no dependencies.
+/// Encodes a 24-bit RGB PNG using fast pure-Rust zlib deflate (`miniz_oxide`),
+/// fusing BGRA->RGB conversion and PNG filter bytes into a single buffer.
 pub fn encode_png(
     width: u32,
     height: u32,
@@ -955,7 +1197,184 @@ pub fn encode_png(
         return Err("scale must be one of 1, 2, or 4".to_string());
     }
     if width == 0 || height == 0 {
+        return Err("image dimensions must be non-zero".to_string());
+    }
+    let (x, y, w, h) = validate_crop(width, height, crop)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "BGRA buffer size overflow".to_string())?;
+    if bgra.len() != expected {
+        return Err(format!(
+            "BGRA buffer has {} bytes, expected {expected}",
+            bgra.len()
+        ));
+    }
+    let out_w = w.div_ceil(scale);
+    let out_h = h.div_ceil(scale);
+    let raw_row_bytes = (out_w as usize)
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| "PNG row size overflow".to_string())?;
+    let raw_len = raw_row_bytes
+        .checked_mul(out_h as usize)
+        .ok_or_else(|| "PNG raw buffer overflow".to_string())?;
+    let mut raw = Vec::with_capacity(raw_len);
+    let step = scale as usize;
+    let src_stride = width as usize * 4;
+    for oy in 0..out_h as usize {
+        raw.push(0); // PNG filter type 0 (None)
+        let sy = y as usize + oy * step;
+        let row_base = sy * src_stride;
+        if step == 1 {
+            let start = row_base + x as usize * 4;
+            let end = start + w as usize * 4;
+            for px in bgra[start..end].as_chunks::<4>().0 {
+                raw.push(px[2]);
+                raw.push(px[1]);
+                raw.push(px[0]);
+            }
+        } else {
+            for ox in 0..out_w as usize {
+                let sx = x as usize + ox * step;
+                let idx = row_base + sx * 4;
+                raw.push(bgra[idx + 2]);
+                raw.push(bgra[idx + 1]);
+                raw.push(bgra[idx]);
+            }
+        }
+    }
+    encode_png_from_raw(out_w, out_h, &raw)
+}
+
+fn encode_png_from_raw(width: u32, height: u32, raw: &[u8]) -> Result<Vec<u8>, String> {
+    let zlib = miniz_oxide::deflate::compress_to_vec_zlib(raw, 1);
+    let mut png = Vec::with_capacity(zlib.len() + 57);
+    png.extend_from_slice(PNG_MAGIC);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_png_chunk(&mut png, *b"IHDR", &ihdr)?;
+    push_png_chunk(&mut png, *b"IDAT", &zlib)?;
+    push_png_chunk(&mut png, *b"IEND", &[])?;
+    Ok(png)
+}
+
+/// Encodes a packed 24-bit RGB buffer into a fast zlib-compressed PNG.
+pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
         return Err("PNG dimensions must be non-zero".to_string());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "RGB buffer size overflow".to_string())?;
+    if rgb.len() != expected {
+        return Err(format!(
+            "RGB buffer has {} bytes, expected {expected}",
+            rgb.len()
+        ));
+    }
+    let row_bytes = width as usize * 3;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
+    for row in rgb.chunks_exact(row_bytes) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    encode_png_from_raw(width, height, &raw)
+}
+
+/// Encodes a BGRA framebuffer (with optional crop and integer downscale) into a
+/// pure-Rust JPEG at `quality` (`1..=100`, typically `80`).
+///
+/// Uses native `jpeg_encoder::ColorType::Bgra` directly when uncropped at
+/// `scale == 1`, avoiding a 6.22 MiB intermediate RGB swizzle buffer at 1080p.
+pub fn encode_jpeg(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    crop: Option<(u32, u32, u32, u32)>,
+    scale: u32,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    if crop.is_none() && scale == 1 {
+        let w16 = u16::try_from(width)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| "JPEG width must be in 1..=65535".to_string())?;
+        let h16 = u16::try_from(height)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| "JPEG height must be in 1..=65535".to_string())?;
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "BGRA buffer size overflow".to_string())?;
+        if bgra.len() != expected {
+            return Err(format!(
+                "BGRA buffer has {} bytes, expected {expected}",
+                bgra.len()
+            ));
+        }
+        let quality = quality.clamp(1, 100);
+        let mut out = Vec::with_capacity((expected / 16).max(4096));
+        let encoder = jpeg_encoder::Encoder::new(&mut out, quality);
+        encoder
+            .encode(bgra, w16, h16, jpeg_encoder::ColorType::Bgra)
+            .map_err(|e| format!("JPEG encode failed: {e}"))?;
+        return Ok(out);
+    }
+    let (out_w, out_h, rgb) = extract_rgb_scaled(width, height, bgra, crop, scale)?;
+    encode_rgb_jpeg(out_w, out_h, &rgb, quality)
+}
+
+/// Encodes a packed 24-bit RGB buffer into a pure-Rust JPEG.
+pub fn encode_rgb_jpeg(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    let w16 = u16::try_from(width)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "JPEG width must be in 1..=65535".to_string())?;
+    let h16 = u16::try_from(height)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "JPEG height must be in 1..=65535".to_string())?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "RGB buffer size overflow".to_string())?;
+    if rgb.len() != expected {
+        return Err(format!(
+            "RGB buffer has {} bytes, expected {expected}",
+            rgb.len()
+        ));
+    }
+    let quality = quality.clamp(1, 100);
+    let mut out = Vec::with_capacity((expected / 12).max(4096));
+    let encoder = jpeg_encoder::Encoder::new(&mut out, quality);
+    encoder
+        .encode(rgb, w16, h16, jpeg_encoder::ColorType::Rgb)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(out)
+}
+
+fn extract_rgb_scaled(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    crop: Option<(u32, u32, u32, u32)>,
+    scale: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if !matches!(scale, 1 | 2 | 4) {
+        return Err("scale must be one of 1, 2, or 4".to_string());
+    }
+    if width == 0 || height == 0 {
+        return Err("image dimensions must be non-zero".to_string());
     }
     let (x, y, w, h) = validate_crop(width, height, crop)?;
     let expected = (width as usize)
@@ -970,31 +1389,19 @@ pub fn encode_png(
     }
     let out_w = w.div_ceil(scale);
     let out_h = h.div_ceil(scale);
-    let scanline_bytes = out_w as usize * 3 + 1;
-    let mut raw = Vec::with_capacity(scanline_bytes * out_h as usize);
+    let mut rgb = Vec::with_capacity(out_w as usize * out_h as usize * 3);
     for dy in 0..out_h {
-        raw.push(0);
         let sy = y + dy * scale;
         for dx in 0..out_w {
             let sx = x + dx * scale;
             let at = (sy * width + sx) as usize * 4;
-            raw.extend_from_slice(&[bgra[at + 2], bgra[at + 1], bgra[at]]);
+            rgb.extend_from_slice(&[bgra[at + 2], bgra[at + 1], bgra[at]]);
         }
     }
-
-    let zlib = encode_zlib_stored(&raw);
-    let mut png = Vec::with_capacity(zlib.len() + 57);
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&out_w.to_be_bytes());
-    ihdr.extend_from_slice(&out_h.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-    push_png_chunk(&mut png, *b"IHDR", &ihdr)?;
-    push_png_chunk(&mut png, *b"IDAT", &zlib)?;
-    push_png_chunk(&mut png, *b"IEND", &[])?;
-    Ok(png)
+    Ok((out_w, out_h, rgb))
 }
 
+#[cfg(test)]
 fn encode_zlib_stored(raw: &[u8]) -> Vec<u8> {
     let blocks = raw.len().div_ceil(65_535).max(1);
     let mut out = Vec::with_capacity(raw.len() + blocks * 5 + 6);
@@ -1014,6 +1421,7 @@ fn encode_zlib_stored(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn adler32(bytes: &[u8]) -> u32 {
     const MOD: u32 = 65_521;
     let mut a = 1u32;
@@ -1100,6 +1508,8 @@ fn default_type_delay() -> u64 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MouseMoveRequest {
+    #[serde(default)]
+    console_idx: u32,
     x: u32,
     y: u32,
     #[serde(default = "default_move_steps")]
@@ -1111,6 +1521,8 @@ struct MouseMoveRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MouseClickRequest {
+    #[serde(default)]
+    console_idx: u32,
     x: Option<u32>,
     y: Option<u32>,
     button: Option<String>,
@@ -1121,6 +1533,8 @@ struct MouseClickRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MouseDragRequest {
+    #[serde(default)]
+    console_idx: u32,
     from: [u32; 2],
     to: [u32; 2],
     button: Option<String>,
@@ -1133,6 +1547,8 @@ struct MouseDragRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MouseScrollRequest {
+    #[serde(default)]
+    console_idx: u32,
     x: Option<u32>,
     y: Option<u32>,
     dx: Option<i32>,
@@ -1142,6 +1558,8 @@ struct MouseScrollRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MouseRelRequest {
+    #[serde(default)]
+    console_idx: u32,
     dx: f64,
     dy: f64,
     button: Option<String>,
@@ -1151,6 +1569,9 @@ struct MouseRelRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyboardKeyRequest {
+    #[serde(default)]
+    #[allow(dead_code)]
+    console_idx: u32,
     key: String,
     #[serde(default = "default_key_action")]
     action: String,
@@ -1163,18 +1584,87 @@ struct KeyboardKeyRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyboardTypeRequest {
+    #[serde(default)]
+    #[allow(dead_code)]
+    console_idx: u32,
     text: String,
     #[serde(default = "default_type_delay")]
     key_delay_ms: u64,
+    #[serde(default)]
+    paste: bool,
+    #[serde(default)]
+    paste_shortcut: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WaitChangeRequest {
+    #[serde(default)]
+    #[allow(dead_code)]
+    console_idx: u32,
     rect: Option<[u32; 4]>,
     timeout_ms: Option<u64>,
     min_changed_pixels: Option<u32>,
     sample_step: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WaitStableRequest {
+    #[serde(default)]
+    console_idx: u32,
+    quiet_ms: Option<u64>,
+    timeout_ms: Option<u64>,
+    max_changed_ratio: Option<f32>,
+    channel_tol: Option<u8>,
+    rect: Option<[u32; 4]>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UiTreePostRequest {
+    #[serde(default)]
+    #[allow(dead_code)]
+    console_idx: u32,
+    since: Option<u64>,
+    scope: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterTemplateRequest {
+    id: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    bgra_base64: Option<String>,
+    rect: Option<[u32; 4]>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindTemplateRequest {
+    id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    console_idx: u32,
+    region: Option<[u32; 4]>,
+    threshold: Option<f32>,
+    max_matches: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipboardSetRequest {
+    text: Option<String>,
+    png_base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadJsonRequest {
+    filename: String,
+    content_base64: String,
 }
 
 #[derive(Debug)]
@@ -1260,6 +1750,7 @@ impl InputController {
         &self,
         cursor: &mut CursorState,
         hub: &FrameSnapshotHub,
+        console_idx: u32,
         x: f64,
         y: f64,
     ) -> Result<(), ApiError> {
@@ -1267,7 +1758,7 @@ impl InputController {
         let x = x.clamp(0.0, f64::from(width.saturating_sub(1)));
         let y = y.clamp(0.0, f64::from(height.saturating_sub(1)));
         self.send(InputEvent::PointerMotionAbs {
-            console_idx: 0,
+            console_idx,
             x,
             y,
             surface_w: width,
@@ -1279,10 +1770,12 @@ impl InputController {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn move_smooth(
         &self,
         cursor: &mut CursorState,
         hub: &FrameSnapshotHub,
+        console_idx: u32,
         x: u32,
         y: u32,
         steps: u32,
@@ -1300,7 +1793,7 @@ impl InputController {
             let t = f64::from(step) / f64::from(steps);
             let px = start.x + (f64::from(x) - start.x) * t;
             let py = start.y + (f64::from(y) - start.y) * t;
-            self.send_motion(cursor, hub, px, py).await?;
+            self.send_motion(cursor, hub, console_idx, px, py).await?;
             if duration_ms > 0 && step < steps {
                 tokio::time::sleep(delay).await;
             }
@@ -1316,9 +1809,19 @@ impl InputController {
     ) -> Result<Value, ApiError> {
         match action {
             Action::Move(req) => {
-                self.move_smooth(cursor, hub, req.x, req.y, req.steps, req.duration_ms)
-                    .await?;
-                Ok(json!({"ok": true, "x": cursor.x, "y": cursor.y}))
+                self.move_smooth(
+                    cursor,
+                    hub,
+                    req.console_idx,
+                    req.x,
+                    req.y,
+                    req.steps,
+                    req.duration_ms,
+                )
+                .await?;
+                Ok(
+                    json!({"ok": true, "x": cursor.x, "y": cursor.y, "console_idx": req.console_idx}),
+                )
             }
             Action::Click(req) => {
                 let button = parse_button(req.button.as_deref().unwrap_or("left"))?;
@@ -1333,11 +1836,12 @@ impl InputController {
                 if req.x.is_some() || req.y.is_some() {
                     let x = req.x.unwrap_or(cursor.x as u32);
                     let y = req.y.unwrap_or(cursor.y as u32);
-                    self.move_smooth(cursor, hub, x, y, 1, 0).await?;
+                    self.move_smooth(cursor, hub, req.console_idx, x, y, 1, 0)
+                        .await?;
                 }
                 for _ in 0..count {
                     self.send(InputEvent::PointerButton {
-                        console_idx: 0,
+                        console_idx: req.console_idx,
                         linux_button: button,
                         pressed: true,
                     })
@@ -1346,13 +1850,15 @@ impl InputController {
                         tokio::time::sleep(Duration::from_millis(hold_ms)).await;
                     }
                     self.send(InputEvent::PointerButton {
-                        console_idx: 0,
+                        console_idx: req.console_idx,
                         linux_button: button,
                         pressed: false,
                     })
                     .await?;
                 }
-                Ok(json!({"ok": true, "count": count, "button": button}))
+                Ok(
+                    json!({"ok": true, "count": count, "button": button, "console_idx": req.console_idx}),
+                )
             }
             Action::Drag(req) => {
                 if !(1..=256).contains(&req.steps) {
@@ -1362,10 +1868,10 @@ impl InputController {
                     return Err(ApiError::bad_request("duration_ms must be at most 5000"));
                 }
                 let button = parse_button(req.button.as_deref().unwrap_or("left"))?;
-                self.move_smooth(cursor, hub, req.from[0], req.from[1], 1, 0)
+                self.move_smooth(cursor, hub, req.console_idx, req.from[0], req.from[1], 1, 0)
                     .await?;
                 self.send(InputEvent::PointerButton {
-                    console_idx: 0,
+                    console_idx: req.console_idx,
                     linux_button: button,
                     pressed: true,
                 })
@@ -1374,6 +1880,7 @@ impl InputController {
                     .move_smooth(
                         cursor,
                         hub,
+                        req.console_idx,
                         req.to[0],
                         req.to[1],
                         req.steps,
@@ -1382,30 +1889,33 @@ impl InputController {
                     .await;
                 let released = self
                     .send(InputEvent::PointerButton {
-                        console_idx: 0,
+                        console_idx: req.console_idx,
                         linux_button: button,
                         pressed: false,
                     })
                     .await;
                 moved?;
                 released?;
-                Ok(json!({"ok": true, "x": cursor.x, "y": cursor.y}))
+                Ok(
+                    json!({"ok": true, "x": cursor.x, "y": cursor.y, "console_idx": req.console_idx}),
+                )
             }
             Action::Scroll(req) => {
                 if req.x.is_some() || req.y.is_some() {
                     let x = req.x.unwrap_or(cursor.x as u32);
                     let y = req.y.unwrap_or(cursor.y as u32);
-                    self.move_smooth(cursor, hub, x, y, 1, 0).await?;
+                    self.move_smooth(cursor, hub, req.console_idx, x, y, 1, 0)
+                        .await?;
                 }
                 let vertical_steps = req.dy.unwrap_or(0);
                 let horizontal_steps = req.dx.unwrap_or(0);
                 self.send(InputEvent::PointerAxis {
-                    console_idx: 0,
+                    console_idx: req.console_idx,
                     vertical_steps,
                     horizontal_steps,
                 })
                 .await?;
-                Ok(json!({"ok": true}))
+                Ok(json!({"ok": true, "console_idx": req.console_idx}))
             }
             Action::Rel(req) => {
                 if !req.dx.is_finite() || !req.dy.is_finite() {
@@ -1416,20 +1926,20 @@ impl InputController {
                 }
                 let button = req.button.as_deref().map(parse_button).transpose()?;
                 self.send(InputEvent::PointerMotionRel {
-                    console_idx: 0,
+                    console_idx: req.console_idx,
                     dx: req.dx,
                     dy: req.dy,
                 })
                 .await?;
                 if let Some(button) = button {
                     self.send(InputEvent::PointerButton {
-                        console_idx: 0,
+                        console_idx: req.console_idx,
                         linux_button: button,
                         pressed: req.pressed.unwrap_or(true),
                     })
                     .await?;
                 }
-                Ok(json!({"ok": true}))
+                Ok(json!({"ok": true, "console_idx": req.console_idx}))
             }
             Action::Key(req) => {
                 let code = parse_key_code(&req.key)?;
@@ -1491,6 +2001,59 @@ impl InputController {
             Action::Type(req) => {
                 if req.text.len() > MAX_TYPE_BYTES {
                     return Err(ApiError::bad_request("text must be at most 4096 bytes"));
+                }
+                if req.paste && hub.has_clipboard() {
+                    let mod_code = match req
+                        .paste_shortcut
+                        .as_deref()
+                        .unwrap_or("ctrl")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "meta" | "cmd" | "super" => 125u32, // KEY_LEFTMETA
+                        "ctrl" | "control" => 29u32,        // KEY_LEFTCTRL
+                        _ => {
+                            return Err(ApiError::bad_request(
+                                "paste_shortcut must be ctrl or meta",
+                            ));
+                        }
+                    };
+                    if hub
+                        .send_clipboard(ClipboardEvent::Grab {
+                            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                            text: req.text.clone(),
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        self.send(InputEvent::Key {
+                            evdev_code: mod_code,
+                            pressed: true,
+                        })
+                        .await?;
+                        self.send(InputEvent::Key {
+                            evdev_code: 47, // KEY_V
+                            pressed: true,
+                        })
+                        .await?;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        self.send(InputEvent::Key {
+                            evdev_code: 47,
+                            pressed: false,
+                        })
+                        .await?;
+                        self.send(InputEvent::Key {
+                            evdev_code: mod_code,
+                            pressed: false,
+                        })
+                        .await?;
+                        return Ok(json!({
+                            "ok": true,
+                            "chars": req.text.chars().count(),
+                            "method": "clipboard_paste",
+                        }));
+                    }
                 }
                 let keys = ascii_type_plan(&req.text)?;
                 let delay = Duration::from_millis(req.key_delay_ms.min(500));
@@ -1704,10 +2267,15 @@ pub struct AutomationServerConfig {
     pub socket: Option<PathBuf>,
     pub listen: Option<String>,
     pub token: Option<String>,
+    pub allow_remote: bool,
     pub backend: Backend,
     pub default_input_transport: &'static str,
     pub display_width: u32,
     pub display_height: u32,
+    /// Optional upload directory (fail-closed `None` unless `ENABLE_FILE_TRANSFERS` permits upload).
+    pub upload_dir: Option<PathBuf>,
+    /// Optional OCR model directory (`AUTOMATION_OCR_MODEL_DIR`).
+    pub ocr_model_dir: Option<PathBuf>,
 }
 
 impl AutomationServerConfig {
@@ -1716,6 +2284,7 @@ impl AutomationServerConfig {
             socket: config.automation_socket.clone(),
             listen: config.automation_listen.clone(),
             token: config.automation_token.clone(),
+            allow_remote: config.automation_allow_remote,
             backend: config.backend,
             default_input_transport: match config.backend {
                 Backend::DBus => "qemu-dbus",
@@ -1723,16 +2292,94 @@ impl AutomationServerConfig {
             },
             display_width: config.display_width,
             display_height: config.display_height,
+            upload_dir: config.vdagent_file_xfer_dir.as_ref().map(PathBuf::from),
+            ocr_model_dir: config.automation_ocr_model_dir.clone(),
         }
     }
 }
 
-#[derive(Debug)]
 struct ServerState {
     config: AutomationServerConfig,
     hub: Arc<FrameSnapshotHub>,
     input: InputController,
     usb_input: Option<Arc<UsbRedirInput>>,
+    perception: Arc<Mutex<PerceptionEngine>>,
+    templates: Arc<Mutex<TemplateRegistry>>,
+    plans: PlanEngine,
+    conn_semaphore: Arc<Semaphore>,
+    cpu_semaphore: Arc<Semaphore>,
+    console_locks: std::sync::Mutex<HashMap<u32, Arc<Mutex<()>>>>,
+}
+
+impl ServerState {
+    fn new(
+        config: AutomationServerConfig,
+        hub: Arc<FrameSnapshotHub>,
+        input_tx: mpsc::Sender<InputEvent>,
+        usb_input: Option<Arc<UsbRedirInput>>,
+    ) -> Self {
+        #[cfg(feature = "automation-ocr")]
+        let ocr_backend: Option<Arc<dyn crate::automation_perception::OcrBackend>> =
+            config.ocr_model_dir.as_ref().map(|dir| {
+                Arc::new(crate::automation_perception::ocrs_backend::OcrsBackend::new(dir.clone()))
+                    as Arc<dyn crate::automation_perception::OcrBackend>
+            });
+        #[cfg(not(feature = "automation-ocr"))]
+        let ocr_backend = None;
+
+        let display_width = config.display_width;
+        let display_height = config.display_height;
+        Self {
+            config,
+            hub,
+            input: InputController {
+                tx: input_tx,
+                cursor: Mutex::new(CursorState { x: 0.0, y: 0.0 }),
+                fallback_width: display_width,
+                fallback_height: display_height,
+            },
+            usb_input,
+            perception: Arc::new(Mutex::new(PerceptionEngine::new(ocr_backend))),
+            templates: Arc::new(Mutex::new(TemplateRegistry::new())),
+            plans: PlanEngine::new(),
+            conn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            cpu_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CPU_JOBS)),
+            console_locks: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn console_lock(&self, console_idx: u32) -> Result<Arc<Mutex<()>>, ApiError> {
+        if console_idx as usize >= crate::types::MAX_CONSOLES {
+            return Err(ApiError::bad_request(format!(
+                "console_idx {console_idx} exceeds maximum consoles"
+            )));
+        }
+        let mut map = self.console_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Arc::clone(
+            map.entry(console_idx)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        ))
+    }
+
+    async fn run_cpu_job<T, F>(&self, f: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = Arc::clone(&self.cpu_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::unavailable("automation CPU worker pool closed"))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|e| ApiError {
+            status: 500,
+            message: format!("automation worker task failed: {e}"),
+        })
+    }
 }
 
 impl std::fmt::Debug for AutomationServerConfig {
@@ -1745,6 +2392,8 @@ impl std::fmt::Debug for AutomationServerConfig {
             .field("default_input_transport", &self.default_input_transport)
             .field("display_width", &self.display_width)
             .field("display_height", &self.display_height)
+            .field("upload_dir", &self.upload_dir)
+            .field("ocr_model_dir", &self.ocr_model_dir)
             .finish()
     }
 }
@@ -1764,17 +2413,7 @@ pub async fn run_server(
     if config.listen.is_some() && config.token.as_deref().is_none_or(|token| token.is_empty()) {
         return Err("automation TCP requires a non-empty bearer token".to_string());
     }
-    let state = Arc::new(ServerState {
-        input: InputController {
-            tx: input_tx,
-            cursor: Mutex::new(CursorState { x: 0.0, y: 0.0 }),
-            fallback_width: config.display_width,
-            fallback_height: config.display_height,
-        },
-        config,
-        hub,
-        usb_input,
-    });
+    let state = Arc::new(ServerState::new(config, hub, input_tx, usb_input));
 
     let unix = async {
         if let Some(path) = state.config.socket.as_deref() {
@@ -1841,8 +2480,16 @@ async fn run_unix_listener(
             _ = automation_shutdown(&mut shutdown) => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
+                    let Ok(permit) = Arc::clone(&state.conn_semaphore).try_acquire_owned() else {
+                        warn!(target: "automation", limit = MAX_CONCURRENT_CONNECTIONS, "automation Unix connection cap reached; rejecting client");
+                        drop(stream);
+                        continue;
+                    };
                     let state = Arc::clone(&state);
-                    connections.spawn(async move { serve_connection(stream, Transport::Unix, state).await });
+                    connections.spawn(async move {
+                        let _permit = permit;
+                        serve_connection(stream, Transport::Unix, state).await;
+                    });
                 }
                 Err(err) => {
                     warn!(target: "automation", err = %err, "automation Unix accept failed");
@@ -1867,8 +2514,17 @@ async fn run_tcp_listener(
             _ = automation_shutdown(&mut shutdown) => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
+                    let Ok(permit) = Arc::clone(&state.conn_semaphore).try_acquire_owned() else {
+                        warn!(target: "automation", %peer, limit = MAX_CONCURRENT_CONNECTIONS, "automation TCP connection cap reached; rejecting client");
+                        drop(stream);
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
                     let state = Arc::clone(&state);
-                    connections.spawn(async move { serve_connection(stream, Transport::Tcp, state).await });
+                    connections.spawn(async move {
+                        let _permit = permit;
+                        serve_connection(stream, Transport::Tcp, state).await;
+                    });
                     debug!(target: "automation", %peer, "automation TCP client connected");
                 }
                 Err(err) => {
@@ -1893,19 +2549,46 @@ async fn serve_connection<S>(mut stream: S, transport: Transport, state: Arc<Ser
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let response = match read_request(&mut stream).await {
-        Ok(request) => {
-            if transport == Transport::Tcp && !authorized(&request, state.config.token.as_deref()) {
-                json_error(401, "missing or invalid Authorization: Bearer token")
-            } else {
-                route_request(request, &state).await
+    let mut read_buf = Vec::with_capacity(4096);
+    let required_token =
+        (transport == Transport::Tcp).then(|| state.config.token.as_deref().unwrap_or(""));
+    let enforce_loopback_host = transport == Transport::Tcp && !state.config.allow_remote;
+    for req_count in 0..MAX_REQUESTS_PER_CONN {
+        let idle_timeout = if req_count == 0 {
+            REQUEST_TIMEOUT
+        } else {
+            KEEP_ALIVE_IDLE_TIMEOUT
+        };
+        let (response, keep_alive) = match read_request(
+            &mut stream,
+            &mut read_buf,
+            idle_timeout,
+            required_token,
+            enforce_loopback_host,
+        )
+        .await
+        {
+            Ok(Some(request)) => {
+                let want_ka = request.keep_alive && (req_count + 1) < MAX_REQUESTS_PER_CONN;
+                (route_request(request, &state).await, want_ka)
             }
+            Ok(None) => {
+                // Clean EOF between keep-alive requests or idle timeout.
+                let _ = stream.shutdown().await;
+                return;
+            }
+            Err(err) => (json_error(err.status, err.message), false),
+        };
+        if let Err(err) = write_response(&mut stream, response, keep_alive).await {
+            debug!(target: "automation", err = %err, "automation response write failed");
+            return;
         }
-        Err(err) => json_error(err.status, err.message),
-    };
-    if let Err(err) = write_response(&mut stream, response).await {
-        debug!(target: "automation", err = %err, "automation response write failed");
+        if !keep_alive {
+            let _ = stream.shutdown().await;
+            return;
+        }
     }
+    let _ = stream.shutdown().await;
 }
 
 #[derive(Debug)]
@@ -1915,6 +2598,7 @@ struct Request {
     query: HashMap<String, String>,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+    keep_alive: bool,
 }
 
 impl Request {
@@ -1924,22 +2608,88 @@ impl Request {
     }
 }
 
-async fn read_request<S>(stream: &mut S) -> Result<Request, ApiError>
+async fn read_request<S>(
+    stream: &mut S,
+    buffer: &mut Vec<u8>,
+    idle_timeout: Duration,
+    required_token: Option<&str>,
+    enforce_loopback_host: bool,
+) -> Result<Option<Request>, ApiError>
 where
     S: AsyncRead + Unpin,
 {
-    tokio::time::timeout(REQUEST_TIMEOUT, read_request_inner(stream))
-        .await
-        .map_err(|_| ApiError::bad_request("request read timed out"))?
+    if buffer.is_empty() {
+        let mut chunk = [0u8; 2048];
+        match tokio::time::timeout(idle_timeout, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => return Ok(None),
+            Ok(Ok(n)) => buffer.extend_from_slice(&chunk[..n]),
+            Ok(Err(e)) => return Err(ApiError::bad_request(format!("request read failed: {e}"))),
+            Err(_) => return Ok(None),
+        }
+    }
+    tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        read_request_inner(stream, buffer, required_token, enforce_loopback_host),
+    )
+    .await
+    .map_err(|_| ApiError::bad_request("request read timed out"))?
+    .map(Some)
 }
 
-async fn read_request_inner<S>(stream: &mut S) -> Result<Request, ApiError>
+fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty()
+            && !tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        ipv6
+    } else if let Some((h, port)) = trimmed.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        trimmed
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_origin_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    is_loopback_host_header(authority)
+}
+
+async fn read_request_inner<S>(
+    stream: &mut S,
+    buffer: &mut Vec<u8>,
+    required_token: Option<&str>,
+    enforce_loopback_host: bool,
+) -> Result<Request, ApiError>
 where
     S: AsyncRead + Unpin,
 {
-    let mut buffer = Vec::with_capacity(4096);
     let header_end = loop {
-        if let Some(pos) = find_subslice(&buffer, b"\r\n\r\n") {
+        if let Some(pos) = find_subslice(buffer, b"\r\n\r\n") {
             let end = pos + 4;
             if end > MAX_HEADER_BYTES {
                 return Err(payload_too_large("HTTP headers exceed 16 KiB"));
@@ -1978,36 +2728,98 @@ where
         ));
     }
     let mut headers = HashMap::new();
+    let mut header_count = 0usize;
     for line in lines {
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err(ApiError::bad_request("too many HTTP headers"));
+        }
         let (name, value) = line
             .split_once(':')
             .ok_or_else(|| ApiError::bad_request("malformed HTTP header"))?;
         if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
             return Err(ApiError::bad_request("invalid HTTP header name"));
         }
-        headers.insert(name.to_ascii_lowercase(), value.trim().to_string());
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-length" | "host" | "authorization" | "origin"
+        ) && headers.contains_key(&lower)
+        {
+            return Err(ApiError::bad_request(format!("duplicate {lower} header")));
+        }
+        headers.insert(lower, value.trim().to_string());
     }
     if headers.contains_key("transfer-encoding") {
         return Err(ApiError::bad_request("Transfer-Encoding is not supported"));
     }
+    if enforce_loopback_host {
+        if let Some(host) = headers.get("host")
+            && !is_loopback_host_header(host)
+        {
+            return Err(ApiError {
+                status: 403,
+                message: "non-loopback Host header rejected".to_string(),
+            });
+        }
+        if let Some(origin) = headers.get("origin")
+            && !is_loopback_origin_header(origin)
+        {
+            return Err(ApiError {
+                status: 403,
+                message: "cross-origin Origin header rejected".to_string(),
+            });
+        }
+    }
+    // Verify Bearer auth right after headers, before buffering up to 8 MiB of body.
+    if let Some(token) = required_token
+        && !authorized_headers(&headers, Some(token))
+    {
+        return Err(ApiError {
+            status: 401,
+            message: "missing or invalid Authorization: Bearer token".to_string(),
+        });
+    }
+    let (path, query) = parse_target(target)?;
+    let max_body = if matches!(path.as_str(), "/api/v1/upload" | "/api/v1/clipboard") {
+        MAX_UPLOAD_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
     let content_length = match headers.get("content-length") {
-        Some(raw) => raw
-            .parse::<usize>()
-            .map_err(|_| ApiError::bad_request("invalid Content-Length"))?,
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ApiError::bad_request("invalid Content-Length"));
+            }
+            raw.parse::<usize>()
+                .map_err(|_| ApiError::bad_request("invalid Content-Length"))?
+        }
         None => 0,
     };
-    if content_length > MAX_BODY_BYTES {
-        return Err(payload_too_large("request body exceeds 256 KiB"));
+    if content_length > max_body {
+        return Err(payload_too_large(format!(
+            "request body exceeds {} bytes",
+            max_body
+        )));
     }
-    let mut body = buffer[header_end..].to_vec();
-    if body.len() > content_length {
-        body.truncate(content_length);
-    }
-    while body.len() < content_length {
-        let remaining = content_length - body.len();
-        let mut chunk = vec![0u8; remaining.min(8192)];
+    let conn_hdr = headers
+        .get("connection")
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let keep_alive = match version {
+        "HTTP/1.1" => !conn_hdr.split(',').any(|t| t.trim() == "close"),
+        "HTTP/1.0" => conn_hdr.split(',').any(|t| t.trim() == "keep-alive"),
+        _ => false,
+    };
+
+    let method = method.to_string();
+    buffer.drain(..header_end);
+    let mut body_chunk = [0u8; 16384];
+    while buffer.len() < content_length {
+        let remaining = content_length - buffer.len();
+        let cap = remaining.min(body_chunk.len());
         let n = stream
-            .read(&mut chunk)
+            .read(&mut body_chunk[..cap])
             .await
             .map_err(|e| ApiError::bad_request(format!("request body read failed: {e}")))?;
         if n == 0 {
@@ -2015,15 +2827,16 @@ where
                 "connection closed during request body",
             ));
         }
-        body.extend_from_slice(&chunk[..n]);
+        buffer.extend_from_slice(&body_chunk[..n]);
     }
-    let (path, query) = parse_target(target)?;
+    let body: Vec<u8> = buffer.drain(..content_length).collect();
     Ok(Request {
-        method: method.to_string(),
+        method,
         path,
         query,
         headers,
         body,
+        keep_alive,
     })
 }
 
@@ -2097,11 +2910,11 @@ fn constant_time_eq(actual: &[u8], expected: &[u8]) -> bool {
     difference == 0
 }
 
-fn authorized(request: &Request, token: Option<&str>) -> bool {
+fn authorized_headers(headers: &HashMap<String, String>, token: Option<&str>) -> bool {
     let Some(token) = token.filter(|token| !token.is_empty()) else {
         return false;
     };
-    let Some(actual) = request.headers.get("authorization") else {
+    let Some(actual) = headers.get("authorization") else {
         return false;
     };
     let expected = format!("Bearer {token}");
@@ -2134,7 +2947,11 @@ fn api_error(err: ApiError) -> HttpResponse {
     json_error(err.status, err.message)
 }
 
-async fn write_response<S>(stream: &mut S, response: HttpResponse) -> io::Result<()>
+async fn write_response<S>(
+    stream: &mut S,
+    response: HttpResponse,
+    keep_alive: bool,
+) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
@@ -2144,16 +2961,26 @@ where
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
+    let conn_line = if keep_alive {
+        format!(
+            "Connection: keep-alive\r\nKeep-Alive: timeout={}, max={MAX_REQUESTS_PER_CONN}\r\n",
+            KEEP_ALIVE_IDLE_TIMEOUT.as_secs()
+        )
+    } else {
+        "Connection: close\r\n".to_string()
+    };
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{}",
         response.status,
         reason,
         response.content_type,
-        response.body.len()
+        response.body.len(),
+        conn_line
     );
     for (name, value) in response.extra_headers {
         head.push_str(&name);
@@ -2162,9 +2989,19 @@ where
         head.push_str("\r\n");
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&response.body).await?;
-    stream.shutdown().await
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        if response.body.len() <= 256 * 1024 {
+            let mut combined = head.into_bytes();
+            combined.extend_from_slice(&response.body);
+            stream.write_all(&combined).await?;
+        } else {
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(&response.body).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "response write timed out"))?
 }
 
 async fn route_request(request: Request, state: &Arc<ServerState>) -> HttpResponse {
@@ -2208,7 +3045,132 @@ async fn route_inner(
                 }),
             ))
         }
-        ("GET", "/api/v1/screenshot") => screenshot(request, &state.hub).await,
+        ("GET", "/api/v1/screenshot") => screenshot(request, state).await,
+        ("GET", "/api/v1/clipboard") => {
+            let snap = state.hub.clipboard_snapshot();
+            Ok(json_response(
+                200,
+                json!({
+                    "available": state.hub.has_clipboard(),
+                    "text": snap.text,
+                    "png_base64": snap.png.as_deref().map(base64_encode),
+                    "seq": snap.seq,
+                }),
+            ))
+        }
+        ("POST", "/api/v1/clipboard") => {
+            let req: ClipboardSetRequest = request.json()?;
+            let ev = match (req.text, req.png_base64) {
+                (Some(text), None) => ClipboardEvent::Grab {
+                    selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                    text,
+                },
+                (None, Some(b64)) => {
+                    let png = base64_decode(&b64).map_err(ApiError::bad_request)?;
+                    ClipboardEvent::GrabPng {
+                        selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                        png,
+                    }
+                }
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "provide exactly one of text or png_base64",
+                    ));
+                }
+            };
+            if let Err(err) = validate_clipboard_event(&ev) {
+                if err.contains("exceeds") {
+                    return Err(payload_too_large(err));
+                }
+                return Err(ApiError::bad_request(err));
+            }
+            let seq = state
+                .hub
+                .send_clipboard(ev)
+                .await
+                .map_err(ApiError::unavailable)?;
+            Ok(json_response(200, json!({"ok": true, "seq": seq})))
+        }
+        ("POST", "/api/v1/upload") => handle_upload(request, state).await,
+        ("POST", "/api/v1/wait-stable") => {
+            let req: WaitStableRequest = if request.body.is_empty() {
+                WaitStableRequest::default()
+            } else {
+                request.json()?
+            };
+            let res = wait_stable_impl(
+                &state.hub,
+                req.quiet_ms.unwrap_or(80),
+                req.timeout_ms.unwrap_or(5_000),
+                req.max_changed_ratio.unwrap_or(0.002),
+                req.channel_tol.unwrap_or(6),
+                req.rect.map(|[x, y, w, h]| Rect::new(x, y, w, h)),
+            )
+            .await?;
+            Ok(json_response(
+                200,
+                json!({
+                    "stable": res.stable,
+                    "frame_seq": res.frame_seq,
+                    "changed_ratio": res.changed_ratio,
+                    "elapsed_ms": res.elapsed_ms,
+                    "console_idx": req.console_idx,
+                }),
+            ))
+        }
+        ("GET", "/api/v1/ui-tree") => {
+            let since = query_u32(request, "since")?.map(u64::from);
+            let scope = parse_ui_scope(request.query.get("scope").map(String::as_str))?;
+            let limit = query_u32(request, "limit")?.unwrap_or(256) as usize;
+            handle_ui_tree(state, since, scope, limit).await
+        }
+        ("POST", "/api/v1/ui-tree") => {
+            let req: UiTreePostRequest = if request.body.is_empty() {
+                UiTreePostRequest::default()
+            } else {
+                request.json()?
+            };
+            let scope = parse_ui_scope(req.scope.as_deref())?;
+            handle_ui_tree(state, req.since, scope, req.limit.unwrap_or(256)).await
+        }
+        ("GET", "/api/v1/ui-tree/crop") => handle_ui_tree_crop(request, state).await,
+        ("POST", "/api/v1/templates") => handle_register_template(request, state).await,
+        ("DELETE", "/api/v1/templates") => {
+            let id = request
+                .query
+                .get("id")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("query parameter id is required"))?;
+            let removed = state.templates.lock().await.remove(id);
+            Ok(json_response(200, json!({"ok": true, "removed": removed})))
+        }
+        ("POST", "/api/v1/find-template") => handle_find_template(request, state).await,
+        ("POST", "/api/v1/plan") => {
+            let req: PlanRequest = request.json()?;
+            match state.plans.execute_plan(state.as_ref(), req).await {
+                Ok(resp) => Ok(json_response(
+                    200,
+                    serde_json::to_value(resp).expect("PlanResponse serializes"),
+                )),
+                Err(err) => Err(ApiError {
+                    status: err.status_code,
+                    message: format!("{}: {}", err.code, err.message),
+                }),
+            }
+        }
+        ("POST", "/api/v1/plan/resume") => {
+            let req: ResumePlanRequest = request.json()?;
+            match state.plans.resume_plan(state.as_ref(), req).await {
+                Ok(resp) => Ok(json_response(
+                    200,
+                    serde_json::to_value(resp).expect("PlanResponse serializes"),
+                )),
+                Err(err) => Err(ApiError {
+                    status: err.status_code,
+                    message: format!("{}: {}", err.code, err.message),
+                }),
+            }
+        }
         ("POST", "/api/v1/wait-change") => {
             let req: WaitChangeRequest = if request.body.is_empty() {
                 WaitChangeRequest::default()
@@ -2238,6 +3200,8 @@ async fn route_inner(
         ("POST", "/api/v1/keyboard/key") => execute_single(request, state, Action::Key).await,
         ("POST", "/api/v1/keyboard/type") => execute_single(request, state, Action::Type).await,
         ("POST", "/api/v1/keyboard/release-all") => {
+            let lock = state.console_lock(0)?;
+            let _console_guard = lock.lock().await;
             let mut cursor = state.input.cursor.lock().await;
             let result = state
                 .input
@@ -2250,6 +3214,8 @@ async fn route_inner(
             if batch.actions.len() > MAX_BATCH_ACTIONS {
                 return Err(ApiError::bad_request("batch supports at most 64 actions"));
             }
+            let lock = state.console_lock(0)?;
+            let _console_guard = lock.lock().await;
             let mut results = Vec::with_capacity(batch.actions.len());
             let mut steps_executed = 0usize;
             let mut cursor = state.input.cursor.lock().await;
@@ -2286,7 +3252,16 @@ fn is_api_path(path: &str) -> bool {
         path,
         "/api/v1/info"
             | "/api/v1/screenshot"
+            | "/api/v1/clipboard"
+            | "/api/v1/upload"
             | "/api/v1/wait-change"
+            | "/api/v1/wait-stable"
+            | "/api/v1/ui-tree"
+            | "/api/v1/ui-tree/crop"
+            | "/api/v1/templates"
+            | "/api/v1/find-template"
+            | "/api/v1/plan"
+            | "/api/v1/plan/resume"
             | "/api/v1/mouse/move"
             | "/api/v1/mouse/click"
             | "/api/v1/mouse/drag"
@@ -2308,12 +3283,28 @@ where
     T: for<'de> Deserialize<'de>,
 {
     let req: T = request.json()?;
+    let action = wrap(req);
+    let console_idx = action_console_idx(&action);
+    let lock = state.console_lock(console_idx)?;
+    let _console_guard = lock.lock().await;
     let mut cursor = state.input.cursor.lock().await;
-    let result = state
-        .input
-        .execute(&mut cursor, &state.hub, wrap(req))
-        .await?;
+    let result = state.input.execute(&mut cursor, &state.hub, action).await?;
     Ok(json_response(200, result))
+}
+
+fn action_console_idx(action: &Action) -> u32 {
+    match action {
+        Action::Move(r) => r.console_idx,
+        Action::Click(r) => r.console_idx,
+        Action::Drag(r) => r.console_idx,
+        Action::Scroll(r) => r.console_idx,
+        Action::Rel(r) => r.console_idx,
+        Action::Key(_)
+        | Action::Type(_)
+        | Action::Sleep(_)
+        | Action::WaitChange(_)
+        | Action::ReleaseAll => 0,
+    }
 }
 
 fn action_name(action: &Action) -> &'static str {
@@ -2331,9 +3322,213 @@ fn action_name(action: &Action) -> &'static str {
     }
 }
 
-async fn screenshot(request: &Request, hub: &FrameSnapshotHub) -> Result<HttpResponse, ApiError> {
-    if request.query.get("format").is_some_and(|v| v != "png") {
-        return Err(ApiError::bad_request("only format=png is supported"));
+async fn handle_upload(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    let upload_dir = state.config.upload_dir.as_deref().ok_or_else(|| {
+        ApiError::unavailable(
+            "file upload is disabled (enable ENABLE_FILE_TRANSFERS=upload or upload,download)",
+        )
+    })?;
+    let (filename, bytes) = if let Some(hdr_name) = request.headers.get("x-filename") {
+        (hdr_name.clone(), request.body.clone())
+    } else {
+        let req: UploadJsonRequest = request.json()?;
+        let bytes = base64_decode(&req.content_base64).map_err(ApiError::bad_request)?;
+        (req.filename, bytes)
+    };
+    let clean_name = sanitize_upload_filename(&filename).map_err(ApiError::bad_request)?;
+    if bytes.len() > MAX_UPLOAD_BODY_BYTES {
+        return Err(payload_too_large("upload exceeds 8 MiB limit"));
+    }
+    let byte_len = bytes.len();
+    let dir_owned = upload_dir.to_path_buf();
+    let name_owned = clean_name.clone();
+    state
+        .run_cpu_job(move || atomic_write_upload(&dir_owned, &name_owned, &bytes))
+        .await?
+        .map_err(|e| ApiError {
+            status: 500,
+            message: format!("upload write failed: {e}"),
+        })?;
+    Ok(json_response(
+        200,
+        json!({
+            "ok": true,
+            "filename": clean_name,
+            "bytes": byte_len,
+        }),
+    ))
+}
+
+fn sanitize_upload_filename(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 200 {
+        return Err("filename must be 1..=200 bytes".to_string());
+    }
+    if name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err("filename contains disallowed path or control characters".to_string());
+    }
+    Ok(name.to_string())
+}
+
+struct TempPartGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempPartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn atomic_write_upload(dir: &Path, filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+
+    std::fs::create_dir_all(dir).map_err(|e| format!("create upload dir: {e}"))?;
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| format!("csprng: {e}"))?;
+    let mut hex = String::with_capacity(16);
+    for b in rnd {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    // `.selkies-upload-*.part` is explicitly ignored by `vdagent.rs` until renamed.
+    // `create_new(true)` uses `O_CREAT | O_EXCL` so symlinks are never followed.
+    let part_path = dir.join(format!(".selkies-upload-{hex}.part"));
+    let final_path = dir.join(filename);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&part_path)
+        .map_err(|e| format!("create temp part: {e}"))?;
+    let mut guard = TempPartGuard::new(part_path.clone());
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("write temp part: {e}"))?;
+    drop(file);
+    std::fs::rename(&part_path, &final_path).map_err(|e| format!("atomic rename: {e}"))?;
+    guard.disarm();
+    Ok(final_path)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            vals.push(0u8);
+            continue;
+        }
+        if pad > 0 {
+            return Err("invalid base64 padding".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("invalid base64 character".to_string()),
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 != 0 || pad > 2 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for chunk in vals.as_chunks::<4>().0 {
+        let n = (u32::from(chunk[0]) << 18)
+            | (u32::from(chunk[1]) << 12)
+            | (u32::from(chunk[2]) << 6)
+            | u32::from(chunk[3]);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+    }
+    for _ in 0..pad {
+        out.pop();
+    }
+    Ok(out)
+}
+
+async fn screenshot(request: &Request, state: &Arc<ServerState>) -> Result<HttpResponse, ApiError> {
+    let hub = &state.hub;
+    let format = request
+        .query
+        .get("format")
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    let is_jpeg = match format.as_str() {
+        "png" => false,
+        "jpeg" | "jpg" => true,
+        _ => {
+            return Err(ApiError::bad_request("format must be png or jpeg"));
+        }
+    };
+    let quality = query_u32(request, "quality")?.unwrap_or(80);
+    if !(1..=100).contains(&quality) {
+        return Err(ApiError::bad_request("quality must be between 1 and 100"));
+    }
+    let console_idx = query_u32(request, "console_idx")?.unwrap_or(0);
+    if console_idx != 0 {
+        return Err(ApiError::bad_request(
+            "screenshot only supports primary console_idx=0",
+        ));
     }
     let scale = query_u32(request, "scale")?.unwrap_or(1);
     if !matches!(scale, 1 | 2 | 4) {
@@ -2368,24 +3563,789 @@ async fn screenshot(request: &Request, hub: &FrameSnapshotHub) -> Result<HttpRes
         .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
     let image_width = snapshot.width.div_ceil(scale);
     let image_height = snapshot.height.div_ceil(scale);
-    let png = encode_png(
-        snapshot.width,
-        snapshot.height,
-        &snapshot.pixels,
-        None,
-        scale,
-    )
-    .map_err(ApiError::bad_request)?;
+    let frame_seq = snapshot.frame_seq;
+    let t_enc = Instant::now();
+    let content_type = if is_jpeg { "image/jpeg" } else { "image/png" };
+    let body = state
+        .run_cpu_job(move || {
+            if is_jpeg {
+                encode_jpeg(
+                    snapshot.width,
+                    snapshot.height,
+                    &snapshot.pixels,
+                    None,
+                    scale,
+                    quality as u8,
+                )
+            } else {
+                encode_png(
+                    snapshot.width,
+                    snapshot.height,
+                    &snapshot.pixels,
+                    None,
+                    scale,
+                )
+            }
+        })
+        .await?
+        .map_err(ApiError::bad_request)?;
+    let encode_ms = u64::try_from(t_enc.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(HttpResponse {
         status: 200,
-        content_type: "image/png",
-        body: png,
+        content_type,
+        body,
         extra_headers: vec![
-            ("X-Frame-Seq".to_string(), snapshot.frame_seq.to_string()),
+            ("X-Frame-Seq".to_string(), frame_seq.to_string()),
             ("X-Frame-Width".to_string(), image_width.to_string()),
             ("X-Frame-Height".to_string(), image_height.to_string()),
+            ("X-Encode-Ms".to_string(), encode_ms.to_string()),
         ],
     })
+}
+
+fn parse_ui_scope(raw: Option<&str>) -> Result<UiScope, ApiError> {
+    match raw.unwrap_or("active").trim().to_ascii_lowercase().as_str() {
+        "" | "active" => Ok(UiScope::Active),
+        "full" => Ok(UiScope::Full),
+        other => Err(ApiError::bad_request(format!(
+            "invalid scope {other:?} (expected active or full)"
+        ))),
+    }
+}
+
+async fn wait_stable_impl(
+    hub: &FrameSnapshotHub,
+    quiet_ms: u64,
+    timeout_ms: u64,
+    max_changed_ratio: f32,
+    channel_tol: u8,
+    region: Option<Rect>,
+) -> Result<HostWaitStable, ApiError> {
+    if quiet_ms > 30_000 || timeout_ms > 60_000 {
+        return Err(ApiError::bad_request(
+            "quiet_ms must be <= 30000 and timeout_ms <= 60000",
+        ));
+    }
+    if !(0.0..=1.0).contains(&max_changed_ratio) || !max_changed_ratio.is_finite() {
+        return Err(ApiError::bad_request(
+            "max_changed_ratio must be in 0.0..=1.0",
+        ));
+    }
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
+    let quiet = Duration::from_millis(quiet_ms);
+    hub.request_refresh(Duration::from_millis(500)).await;
+    let mut prev = hub
+        .snapshot_region(None)
+        .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
+    let mut quiet_since = Instant::now();
+    let mut last_ratio = 0.0f32;
+    let poll_step = Duration::from_millis(20);
+
+    loop {
+        if quiet_since.elapsed() >= quiet {
+            return Ok(HostWaitStable {
+                stable: true,
+                frame_seq: prev.frame_seq,
+                changed_ratio: last_ratio,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(HostWaitStable {
+                stable: false,
+                frame_seq: prev.frame_seq,
+                changed_ratio: last_ratio,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+        let wait = poll_step.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(wait).await;
+        hub.request_refresh(Duration::from_millis(100)).await;
+        if hub.frame_seq() == prev.frame_seq {
+            continue;
+        }
+        if let Some(cur) = hub.snapshot_region(None)
+            && cur.frame_seq != prev.frame_seq
+        {
+            let diff = diff_bgra_tiles(
+                prev.width,
+                prev.height,
+                &prev.pixels,
+                cur.width,
+                cur.height,
+                &cur.pixels,
+                region,
+                channel_tol,
+            );
+            last_ratio = diff.changed_ratio;
+            if diff.changed_ratio > max_changed_ratio {
+                quiet_since = Instant::now();
+            }
+            prev = cur;
+        }
+    }
+}
+
+async fn handle_ui_tree(
+    state: &Arc<ServerState>,
+    since: Option<u64>,
+    scope: UiScope,
+    limit: usize,
+) -> Result<HttpResponse, ApiError> {
+    state.hub.request_refresh(Duration::from_millis(500)).await;
+    let snap = state
+        .hub
+        .snapshot_region(None)
+        .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
+    let mut eng = Arc::clone(&state.perception).lock_owned().await;
+    let resp = state
+        .run_cpu_job(move || {
+            eng.observe_snapshot(&snap).map_err(|e| ApiError {
+                status: 500,
+                message: e,
+            })?;
+            eng.build_ui_tree(since, scope, limit)
+                .ok_or_else(|| ApiError::unavailable("perception state unavailable"))
+        })
+        .await??;
+    Ok(json_response(
+        200,
+        serde_json::to_value(resp).expect("UiTreeResponse serializes"),
+    ))
+}
+
+async fn handle_ui_tree_crop(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    let epoch = request
+        .query
+        .get("epoch")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("query parameter epoch is required"))?;
+    let rev = query_u32(request, "rev")?
+        .map(u64::from)
+        .ok_or_else(|| ApiError::bad_request("query parameter rev is required"))?;
+    let ids: Vec<String> = request
+        .query
+        .get("ids")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let pad = query_u32(request, "pad")?.unwrap_or(32);
+    let max_edge = query_u32(request, "max_edge")?.unwrap_or(1024);
+    let annotate = !matches!(
+        request.query.get("annotate").map(String::as_str),
+        Some("0" | "false" | "no")
+    );
+    let neutral_labels = !matches!(
+        request.query.get("neutral_labels").map(String::as_str),
+        Some("0" | "false" | "no")
+    );
+    let format = request
+        .query
+        .get("format")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "jpeg".to_string());
+    let is_jpeg = match format.as_str() {
+        "jpeg" | "jpg" => true,
+        "png" => false,
+        _ => return Err(ApiError::bad_request("format must be jpeg or png")),
+    };
+    let quality = query_u32(request, "quality")?.unwrap_or(80);
+    if !(1..=100).contains(&quality) {
+        return Err(ApiError::bad_request("quality must be between 1 and 100"));
+    }
+
+    let epoch_owned = epoch.to_string();
+    let eng = Arc::clone(&state.perception).lock_owned().await;
+    let t_enc = Instant::now();
+    let content_type = if is_jpeg { "image/jpeg" } else { "image/png" };
+    let (crop, body) = state
+        .run_cpu_job(move || {
+            let crop = eng
+                .render_annotated_crop(
+                    &epoch_owned,
+                    rev,
+                    &ids,
+                    pad,
+                    max_edge,
+                    annotate,
+                    neutral_labels,
+                )
+                .map_err(|e| {
+                    let status = if e.contains("matched") || e.contains("not found") {
+                        404
+                    } else {
+                        409
+                    };
+                    ApiError { status, message: e }
+                })?;
+            let body = if is_jpeg {
+                encode_rgb_jpeg(crop.width, crop.height, &crop.rgb, quality as u8)
+                    .map_err(ApiError::bad_request)?
+            } else {
+                encode_rgb_png(crop.width, crop.height, &crop.rgb).map_err(ApiError::bad_request)?
+            };
+            Ok::<_, ApiError>((crop, body))
+        })
+        .await??;
+    let encode_ms = u64::try_from(t_enc.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let label_map_json = serde_json::to_string(&crop.label_map).unwrap_or_else(|_| "[]".into());
+    Ok(HttpResponse {
+        status: 200,
+        content_type,
+        body,
+        extra_headers: vec![
+            ("X-Epoch".to_string(), crop.epoch),
+            ("X-Rev".to_string(), crop.rev.to_string()),
+            ("X-Frame-Width".to_string(), crop.width.to_string()),
+            ("X-Frame-Height".to_string(), crop.height.to_string()),
+            (
+                "X-Crop-Rect".to_string(),
+                format!(
+                    "{},{},{},{}",
+                    crop.crop_rect.x, crop.crop_rect.y, crop.crop_rect.w, crop.crop_rect.h
+                ),
+            ),
+            ("X-Label-Map".to_string(), label_map_json),
+            ("X-Encode-Ms".to_string(), encode_ms.to_string()),
+        ],
+    })
+}
+
+async fn handle_register_template(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    let req: RegisterTemplateRequest = request.json()?;
+    let (w, h, bgra): (u32, u32, Arc<[u8]>) = if let Some([x, y, w, h]) = req.rect {
+        if w == 0 || h == 0 || w > MAX_TEMPLATE_DIM || h > MAX_TEMPLATE_DIM {
+            return Err(ApiError::bad_request(format!(
+                "template dimensions must be 1..={MAX_TEMPLATE_DIM}"
+            )));
+        }
+        state.hub.request_refresh(Duration::from_millis(500)).await;
+        let snap = state
+            .hub
+            .snapshot_region(Some((x, y, w, h)))
+            .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
+        (snap.width, snap.height, snap.pixels)
+    } else if let (Some(w), Some(h), Some(b64)) = (req.width, req.height, req.bgra_base64) {
+        if w == 0 || h == 0 || w > MAX_TEMPLATE_DIM || h > MAX_TEMPLATE_DIM {
+            return Err(ApiError::bad_request(format!(
+                "template dimensions must be 1..={MAX_TEMPLATE_DIM}"
+            )));
+        }
+        let bytes = base64_decode(&b64).map_err(ApiError::bad_request)?;
+        (w, h, Arc::from(bytes))
+    } else {
+        return Err(ApiError::bad_request(
+            "provide either rect:[x,y,w,h] or width+height+bgra_base64",
+        ));
+    };
+    let mut reg = state.templates.lock().await;
+    reg.register_bgra(&req.id, w, h, &bgra)
+        .map_err(ApiError::bad_request)?;
+    Ok(json_response(
+        200,
+        json!({
+            "ok": true,
+            "id": req.id,
+            "width": w,
+            "height": h,
+            "count": reg.len(),
+        }),
+    ))
+}
+
+async fn handle_find_template(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    let req: FindTemplateRequest = request.json()?;
+    state.hub.request_refresh(Duration::from_millis(500)).await;
+    let snap = state
+        .hub
+        .snapshot_region(None)
+        .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
+    let frame_seq = snap.frame_seq;
+    let t0 = Instant::now();
+    let reg = Arc::clone(&state.templates).lock_owned().await;
+    let id = req.id;
+    let region = req.region.map(|[x, y, w, h]| Rect::new(x, y, w, h));
+    let threshold = req.threshold.unwrap_or(0.85);
+    let max_matches = req.max_matches.unwrap_or(5);
+    let matches = state
+        .run_cpu_job(move || {
+            reg.find_template(
+                snap.width,
+                snap.height,
+                &snap.pixels,
+                &id,
+                region,
+                threshold,
+                max_matches,
+            )
+        })
+        .await?
+        .map_err(ApiError::bad_request)?;
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(json_response(
+        200,
+        json!({
+            "ok": true,
+            "frame_seq": frame_seq,
+            "elapsed_ms": elapsed_ms,
+            "matches": matches,
+        }),
+    ))
+}
+
+impl AutomationHost for ServerState {
+    fn acquire_console_lock<'a>(
+        &'a self,
+        console_idx: u32,
+    ) -> BoxFuture<'a, Result<OwnedMutexGuard<()>, HostError>> {
+        Box::pin(async move {
+            let lock = self
+                .console_lock(console_idx)
+                .map_err(|e| HostError::new("bad_request", e.message))?;
+            Ok(lock.lock_owned().await)
+        })
+    }
+
+    fn ui_tree<'a>(
+        &'a self,
+        console_idx: u32,
+        since_rev: Option<u64>,
+        scope: &'a str,
+    ) -> BoxFuture<'a, Result<HostUiTree, HostError>> {
+        Box::pin(async move {
+            if console_idx != 0 {
+                return Err(HostError::new(
+                    "bad_request",
+                    "ui_tree only supports primary console_idx=0",
+                ));
+            }
+            let parsed_scope = parse_ui_scope(Some(scope))
+                .map_err(|e| HostError::new("bad_request", e.message))?;
+            self.hub.request_refresh(Duration::from_millis(500)).await;
+            let snap = self
+                .hub
+                .snapshot_region(None)
+                .ok_or_else(|| HostError::new("unavailable", "no framebuffer captured yet"))?;
+            let mut eng = Arc::clone(&self.perception).lock_owned().await;
+            let (ckpt, full, diff_tree) = self
+                .run_cpu_job(move || {
+                    let ckpt = eng
+                        .observe_snapshot(&snap)
+                        .map_err(|e| HostError::new("perception_error", e))?;
+                    let full = eng.build_ui_tree(None, parsed_scope, 512).ok_or_else(|| {
+                        HostError::new("unavailable", "perception state unavailable")
+                    })?;
+                    let diff_tree =
+                        eng.build_ui_tree(since_rev, parsed_scope, 512)
+                            .ok_or_else(|| {
+                                HostError::new("unavailable", "perception state unavailable")
+                            })?;
+                    Ok::<_, HostError>((ckpt, full, diff_tree))
+                })
+                .await
+                .map_err(|e| HostError::new("internal_error", e.message))??;
+            let elements = full
+                .upsert
+                .into_iter()
+                .map(|row| HostUiElement {
+                    id: row.0,
+                    role: row.1,
+                    text: row.2,
+                    box_rect: [
+                        row.3[0] as i32,
+                        row.3[1] as i32,
+                        row.3[2] as i32,
+                        row.3[3] as i32,
+                    ],
+                    flags: u32::from(row.4),
+                    known_flags: u32::from(row.5),
+                    ocr_conf: row.6,
+                    vis_conf: row.7,
+                    track_conf: row.8,
+                    parent: row.9,
+                })
+                .collect();
+            let diff = serde_json::to_value(&diff_tree).unwrap_or(Value::Null);
+            Ok(HostUiTree {
+                epoch: ckpt.epoch,
+                rev: ckpt.rev,
+                screen_hash: ckpt.screen_hash,
+                state_hash: ckpt.state_hash,
+                elements,
+                diff,
+            })
+        })
+    }
+
+    fn click<'a>(
+        &'a self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+        button: &'a str,
+        count: u8,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let mut cursor = self.input.cursor.lock().await;
+            self.input
+                .execute(
+                    &mut cursor,
+                    &self.hub,
+                    Action::Click(MouseClickRequest {
+                        console_idx,
+                        x: Some(x.max(0) as u32),
+                        y: Some(y.max(0) as u32),
+                        button: Some(button.to_string()),
+                        count: Some(u32::from(count)),
+                        hold_ms: Some(20),
+                    }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| HostError::new("input_error", e.message))
+        })
+    }
+
+    fn move_mouse<'a>(
+        &'a self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let mut cursor = self.input.cursor.lock().await;
+            self.input
+                .execute(
+                    &mut cursor,
+                    &self.hub,
+                    Action::Move(MouseMoveRequest {
+                        console_idx,
+                        x: x.max(0) as u32,
+                        y: y.max(0) as u32,
+                        steps: 1,
+                        duration_ms: 0,
+                    }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| HostError::new("input_error", e.message))
+        })
+    }
+
+    fn drag<'a>(
+        &'a self,
+        console_idx: u32,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: &'a str,
+        steps: u16,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let mut cursor = self.input.cursor.lock().await;
+            self.input
+                .execute(
+                    &mut cursor,
+                    &self.hub,
+                    Action::Drag(MouseDragRequest {
+                        console_idx,
+                        from: [from_x.max(0) as u32, from_y.max(0) as u32],
+                        to: [to_x.max(0) as u32, to_y.max(0) as u32],
+                        button: Some(button.to_string()),
+                        steps: u32::from(steps.clamp(1, 256)),
+                        duration_ms: 80,
+                    }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| HostError::new("input_error", e.message))
+        })
+    }
+
+    fn scroll<'a>(
+        &'a self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let mut cursor = self.input.cursor.lock().await;
+            self.input
+                .execute(
+                    &mut cursor,
+                    &self.hub,
+                    Action::Scroll(MouseScrollRequest {
+                        console_idx,
+                        x: Some(x.max(0) as u32),
+                        y: Some(y.max(0) as u32),
+                        dx: Some(dx),
+                        dy: Some(dy),
+                    }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| HostError::new("input_error", e.message))
+        })
+    }
+
+    fn key<'a>(
+        &'a self,
+        console_idx: u32,
+        key: &'a str,
+        action: &'a str,
+        modifiers: &'a [String],
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let mut cursor = self.input.cursor.lock().await;
+            self.input
+                .execute(
+                    &mut cursor,
+                    &self.hub,
+                    Action::Key(KeyboardKeyRequest {
+                        console_idx,
+                        key: key.to_string(),
+                        action: action.to_string(),
+                        modifiers: modifiers.to_vec(),
+                        hold_ms: 20,
+                    }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| HostError::new("input_error", e.message))
+        })
+    }
+
+    fn type_text<'a>(
+        &'a self,
+        console_idx: u32,
+        text: &'a str,
+        paste: bool,
+        key_delay_ms: u64,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let mut cursor = self.input.cursor.lock().await;
+            self.input
+                .execute(
+                    &mut cursor,
+                    &self.hub,
+                    Action::Type(KeyboardTypeRequest {
+                        console_idx,
+                        text: text.to_string(),
+                        key_delay_ms,
+                        paste,
+                        paste_shortcut: None,
+                    }),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| HostError::new("input_error", e.message))
+        })
+    }
+
+    fn clipboard_set<'a>(
+        &'a self,
+        text: Option<&'a str>,
+        image_png: Option<&'a [u8]>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let ev = match (text, image_png) {
+                (Some(t), None) => ClipboardEvent::Grab {
+                    selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                    text: t.to_string(),
+                },
+                (None, Some(png)) => ClipboardEvent::GrabPng {
+                    selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                    png: png.to_vec(),
+                },
+                _ => {
+                    return Err(HostError::new(
+                        "bad_request",
+                        "provide exactly one of text or image_png",
+                    ));
+                }
+            };
+            validate_clipboard_event(&ev).map_err(|e| HostError::new("bad_request", e))?;
+            self.hub
+                .send_clipboard(ev)
+                .await
+                .map(|_| ())
+                .map_err(|e| HostError::new("clipboard_unavailable", e))
+        })
+    }
+
+    fn clipboard_get<'a>(&'a self) -> BoxFuture<'a, Result<HostClipboard, HostError>> {
+        Box::pin(async move {
+            let snap = self.hub.clipboard_snapshot();
+            let mime = if snap.png.is_some() {
+                Some("image/png".to_string())
+            } else if snap.text.is_some() {
+                Some("text/plain;charset=utf-8".to_string())
+            } else {
+                None
+            };
+            Ok(HostClipboard {
+                text: snap.text,
+                image_png_base64: snap.png.as_deref().map(base64_encode),
+                mime,
+            })
+        })
+    }
+
+    fn upload_file<'a>(
+        &'a self,
+        filename: &'a str,
+        bytes: &'a [u8],
+    ) -> BoxFuture<'a, Result<HostUploadResult, HostError>> {
+        Box::pin(async move {
+            let dir = self
+                .config
+                .upload_dir
+                .as_deref()
+                .ok_or_else(|| HostError::new("upload_disabled", "file upload is disabled"))?;
+            let clean = sanitize_upload_filename(filename)
+                .map_err(|e| HostError::new("invalid_filename", e))?;
+            if bytes.len() > MAX_UPLOAD_BODY_BYTES {
+                return Err(HostError::new(
+                    "payload_too_large",
+                    "upload exceeds 8 MiB limit",
+                ));
+            }
+            let dir_owned = dir.to_path_buf();
+            let clean_owned = clean.clone();
+            let data_owned = bytes.to_vec();
+            let len = data_owned.len();
+            let digest = self
+                .run_cpu_job(move || {
+                    atomic_write_upload(&dir_owned, &clean_owned, &data_owned)?;
+                    Ok::<_, String>(sha256_hex(&data_owned))
+                })
+                .await
+                .map_err(|e| HostError::new("upload_failed", e.message))?
+                .map_err(|e| HostError::new("upload_failed", e))?;
+            Ok(HostUploadResult {
+                filename: clean,
+                bytes: len,
+                sha256: Some(digest),
+            })
+        })
+    }
+
+    fn wait_change<'a>(
+        &'a self,
+        _console_idx: u32,
+        _since_seq: Option<u64>,
+        timeout_ms: u64,
+        threshold_pixels: u32,
+    ) -> BoxFuture<'a, Result<HostWaitChange, HostError>> {
+        Box::pin(async move {
+            let res = self
+                .hub
+                .wait_change(None, timeout_ms, threshold_pixels.max(1), 1)
+                .await
+                .map_err(|e| HostError::new("wait_change_failed", e))?;
+            Ok(HostWaitChange {
+                changed: res.changed,
+                frame_seq: res.frame_seq,
+                changed_pixels: res.changed_pixels,
+                elapsed_ms: res.elapsed_ms,
+            })
+        })
+    }
+
+    fn wait_stable<'a>(
+        &'a self,
+        _console_idx: u32,
+        quiet_ms: u64,
+        timeout_ms: u64,
+        max_changed_ratio: f32,
+    ) -> BoxFuture<'a, Result<HostWaitStable, HostError>> {
+        Box::pin(async move {
+            wait_stable_impl(&self.hub, quiet_ms, timeout_ms, max_changed_ratio, 6, None)
+                .await
+                .map_err(|e| HostError::new("wait_stable_failed", e.message))
+        })
+    }
+
+    fn find_template<'a>(
+        &'a self,
+        _console_idx: u32,
+        name: &'a str,
+        threshold_milli: u16,
+        max_matches: usize,
+        region: Option<[i32; 4]>,
+    ) -> BoxFuture<'a, Result<Vec<HostTemplateMatch>, HostError>> {
+        Box::pin(async move {
+            self.hub.request_refresh(Duration::from_millis(500)).await;
+            let snap = self
+                .hub
+                .snapshot_region(None)
+                .ok_or_else(|| HostError::new("unavailable", "no framebuffer captured yet"))?;
+            let reg = Arc::clone(&self.templates).lock_owned().await;
+            let rect = region.map(|[x, y, w, h]| {
+                Rect::new(
+                    x.max(0) as u32,
+                    y.max(0) as u32,
+                    w.max(0) as u32,
+                    h.max(0) as u32,
+                )
+            });
+            let name_owned = name.to_string();
+            let matches = self
+                .run_cpu_job(move || {
+                    reg.find_template(
+                        snap.width,
+                        snap.height,
+                        &snap.pixels,
+                        &name_owned,
+                        rect,
+                        f32::from(threshold_milli) / 1000.0,
+                        max_matches,
+                    )
+                })
+                .await
+                .map_err(|e| HostError::new("internal_error", e.message))?
+                .map_err(|e| HostError::new("template_error", e))?;
+            Ok(matches
+                .into_iter()
+                .map(|m| HostTemplateMatch {
+                    x: m.x as i32,
+                    y: m.y as i32,
+                    w: m.w as i32,
+                    h: m.h as i32,
+                    score_milli: m.score_milli,
+                })
+                .collect())
+        })
+    }
+
+    fn release_all<'a>(&'a self, _console_idx: u32) -> BoxFuture<'a, Result<(), HostError>> {
+        Box::pin(async move {
+            let mut cursor = self.input.cursor.lock().await;
+            self.input
+                .execute(&mut cursor, &self.hub, Action::ReleaseAll)
+                .await
+                .map(|_| ())
+                .map_err(|e| HostError::new("input_error", e.message))
+        })
+    }
 }
 
 fn query_u32(request: &Request, key: &str) -> Result<Option<u32>, ApiError> {
@@ -2458,7 +4418,12 @@ mod tests {
                         u32::from_be_bytes(png[data_start + 4..data_start + 8].try_into().unwrap()),
                     ));
                 }
-                b"IDAT" => idat = Some(decode_zlib_stored(&png[data_start..data_end])),
+                b"IDAT" => {
+                    idat = Some(
+                        miniz_oxide::inflate::decompress_to_vec_zlib(&png[data_start..data_end])
+                            .expect("valid zlib IDAT"),
+                    )
+                }
                 b"IEND" => assert_eq!(len, 0),
                 other => panic!("unexpected PNG chunk {:?}", String::from_utf8_lossy(other)),
             }
@@ -2549,7 +4514,7 @@ mod tests {
         hub.update_rect_bgra(1, 0, 1, 2, 4, &[20, 21, 22, 0, 23, 24, 25, 0])
             .unwrap();
         let roi = hub.snapshot_region(Some((1, 0, 1, 2))).unwrap();
-        assert_eq!(roi.pixels, [20, 21, 22, 0, 23, 24, 25, 0]);
+        assert_eq!(&*roi.pixels, &[20, 21, 22, 0, 23, 24, 25, 0]);
         assert_eq!(roi.frame_seq, 2);
         assert!(hub.update_rect_bgra(2, 0, 1, 1, 4, &[0; 4]).is_err());
         assert!(hub.update_full_bgra(2, 2, 8, &[0; 4]).is_err());
@@ -2570,7 +4535,7 @@ mod tests {
         let hub = FrameSnapshotHub::new();
         hub.update_from_scanout_map(&file.as_fd(), 2, 1, 8, 64)
             .unwrap();
-        assert_eq!(hub.snapshot().unwrap().pixels, [1, 2, 3, 0, 4, 5, 6, 0]);
+        assert_eq!(&*hub.snapshot().unwrap().pixels, &[1, 2, 3, 0, 4, 5, 6, 0]);
     }
 
     #[test]
@@ -2606,7 +4571,10 @@ mod tests {
             width: 1,
             height: 1,
         });
-        assert_eq!(hub.snapshot().unwrap().pixels, [1, 2, 3, 0, 9, 10, 11, 0]);
+        assert_eq!(
+            &*hub.snapshot().unwrap().pixels,
+            &[1, 2, 3, 0, 9, 10, 11, 0]
+        );
         assert_eq!(hub.frame_seq(), 2);
 
         tap.observe(&DisplayEvent::ScanoutInline {
@@ -2627,7 +4595,7 @@ mod tests {
             pixman_format: crate::types::PIXMAN_X8R8G8B8,
             data: vec![30, 31, 32, 0],
         });
-        assert_eq!(hub.snapshot().unwrap().pixels, [30, 31, 32, 0]);
+        assert_eq!(&*hub.snapshot().unwrap().pixels, &[30, 31, 32, 0]);
         assert_eq!(hub.frame_seq(), 4);
     }
 
@@ -2820,10 +4788,13 @@ mod tests {
             socket,
             listen: None,
             token: token.map(str::to_string),
+            allow_remote: false,
             backend: Backend::DBus,
             default_input_transport: "qemu-dbus",
             display_width: 4,
             display_height: 4,
+            upload_dir: None,
+            ocr_model_dir: None,
         }
     }
 
@@ -2833,17 +4804,7 @@ mod tests {
     ) -> (Arc<ServerState>, mpsc::Receiver<InputEvent>) {
         let (input_tx, input_rx) = mpsc::channel(256);
         (
-            Arc::new(ServerState {
-                input: InputController {
-                    tx: input_tx,
-                    cursor: Mutex::new(CursorState { x: 0.0, y: 0.0 }),
-                    fallback_width: config.display_width,
-                    fallback_height: config.display_height,
-                },
-                config,
-                hub,
-                usb_input: None,
-            }),
+            Arc::new(ServerState::new(config, hub, input_tx, None)),
             input_rx,
         )
     }
@@ -3170,6 +5131,7 @@ mod tests {
             query: HashMap::new(),
             headers: HashMap::new(),
             body: Vec::new(),
+            keep_alive: false,
         };
         let info_resp = route_request(info_req, &state).await;
         assert_eq!(info_resp.status, 200);
@@ -3183,6 +5145,7 @@ mod tests {
             query: HashMap::new(),
             headers: HashMap::new(),
             body: Vec::new(),
+            keep_alive: false,
         };
         let shot_resp = route_request(shot_req, &state).await;
         assert_eq!(shot_resp.status, 200);
@@ -3206,5 +5169,390 @@ mod tests {
         let started = Instant::now();
         hub.request_refresh(Duration::from_millis(500)).await;
         assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn keep_alive_reuses_single_tcp_connection_and_honors_close() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        hub.update_full_bgra(8, 8, 32, &[0x40u8; 256]).unwrap();
+        let (state, _rx) = test_state(test_config(None, Some("tok123")), hub);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let server = tokio::spawn(run_tcp_listener(listener, state, sd_rx));
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        // Send two pipelined/sequential requests on the SAME TCP connection.
+        let req1 = "GET /api/v1/info HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nConnection: keep-alive\r\n\r\n";
+        let req2 = "GET /api/v1/info HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nConnection: close\r\n\r\n";
+        stream.write_all(req1.as_bytes()).await.unwrap();
+        stream.write_all(req2.as_bytes()).await.unwrap();
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 2);
+        assert!(text.contains("Connection: keep-alive"));
+        assert!(text.contains("Connection: close"));
+
+        sd_tx.send(true).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn jpeg_and_compressed_png_screenshots_and_headers() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let bgra = vec![0x7Au8; 64 * 64 * 4];
+        hub.update_full_bgra(64, 64, 256, &bgra).unwrap();
+        let (state, _rx) = test_state(test_config(None, None), hub);
+
+        let png_req = Request {
+            method: "GET".to_string(),
+            path: "/api/v1/screenshot".to_string(),
+            query: HashMap::from([("format".to_string(), "png".to_string())]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            keep_alive: false,
+        };
+        let png_resp = route_request(png_req, &state).await;
+        assert_eq!(png_resp.status, 200);
+        assert_eq!(png_resp.content_type, "image/png");
+        // Zlib-compressed solid 64x64 PNG must be tiny (<512 B vs >12 KB raw).
+        assert!(png_resp.body.len() < 512);
+        assert!(
+            png_resp
+                .extra_headers
+                .iter()
+                .any(|(k, _)| k == "X-Encode-Ms")
+        );
+
+        let jpg_req = Request {
+            method: "GET".to_string(),
+            path: "/api/v1/screenshot".to_string(),
+            query: HashMap::from([
+                ("format".to_string(), "jpeg".to_string()),
+                ("quality".to_string(), "80".to_string()),
+            ]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            keep_alive: false,
+        };
+        let jpg_resp = route_request(jpg_req, &state).await;
+        assert_eq!(jpg_resp.status, 200);
+        assert_eq!(jpg_resp.content_type, "image/jpeg");
+        assert_eq!(&jpg_resp.body[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpg_resp.body[jpg_resp.body.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[tokio::test]
+    async fn clipboard_upload_and_paste_type_into_endpoints() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        hub.update_full_bgra(16, 16, 64, &[0x11u8; 1024]).unwrap();
+        let (clip_tx, mut clip_rx) = mpsc::channel(8);
+        hub.set_clipboard_tx(Some(clip_tx));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("selkies-auto-upload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut cfg = test_config(None, None);
+        cfg.upload_dir = Some(tmp_dir.clone());
+        let (state, mut input_rx) = test_state(cfg, Arc::clone(&hub));
+
+        // POST /api/v1/clipboard + GET /api/v1/clipboard
+        let set_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/clipboard".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: br#"{"text":"hello-v16"}"#.to_vec(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(set_resp.status, 200);
+        assert!(matches!(
+            clip_rx.try_recv(),
+            Ok(ClipboardEvent::Grab { text, .. }) if text == "hello-v16"
+        ));
+        let get_resp = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/clipboard".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        let get_json: Value = serde_json::from_slice(&get_resp.body).unwrap();
+        assert_eq!(get_json["available"], true);
+        assert_eq!(get_json["text"], "hello-v16");
+
+        // type_into with paste=true uses clipboard + Ctrl+V
+        let paste_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: br#"{"text":"fast-paste","paste":true}"#.to_vec(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(paste_resp.status, 200);
+        let paste_json: Value = serde_json::from_slice(&paste_resp.body).unwrap();
+        assert_eq!(paste_json["method"], "clipboard_paste");
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(InputEvent::Key {
+                evdev_code: 29,
+                pressed: true
+            })
+        ));
+
+        // POST /api/v1/upload atomic write + traversal rejection
+        let payload = b"atomic-upload-payload";
+        let up_body = json!({
+            "filename": "report.txt",
+            "content_base64": base64_encode(payload),
+        });
+        let up_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/upload".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&up_body).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(up_resp.status, 200);
+        assert_eq!(std::fs::read(tmp_dir.join("report.txt")).unwrap(), payload);
+
+        let bad_up = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/upload".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: br#"{"filename":"../escape.txt","content_base64":"AA=="}"#.to_vec(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(bad_up.status, 400);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn wait_stable_ui_tree_crop_templates_and_plan_e2e() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut bgra = vec![24u8; 128 * 96 * 4];
+        // Draw a bright 32x24 box at (20, 20) so geometry & template matching find it.
+        for y in 20..44u32 {
+            for x in 20..52u32 {
+                let i = (y * 128 + x) as usize * 4;
+                bgra[i..i + 4].copy_from_slice(&[240, 240, 240, 255]);
+            }
+        }
+        hub.update_full_bgra(128, 96, 128 * 4, &bgra).unwrap();
+        let (state, mut input_rx) = test_state(test_config(None, None), hub);
+
+        // 1. wait-stable
+        let ws = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/wait-stable".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: br#"{"quiet_ms":20,"timeout_ms":500}"#.to_vec(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(ws.status, 200);
+        let ws_json: Value = serde_json::from_slice(&ws.body).unwrap();
+        assert_eq!(ws_json["stable"], true);
+
+        // 2. ui-tree + revision-bound annotated crop
+        let ut = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/ui-tree".to_string(),
+                query: HashMap::from([("format".to_string(), "compact".to_string())]),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(ut.status, 200);
+        let ut_json: Value = serde_json::from_slice(&ut.body).unwrap();
+        assert_eq!(ut_json["schema"], "ui.1");
+        let epoch = ut_json["epoch"].as_str().unwrap().to_string();
+        let rev = ut_json["rev"].as_u64().unwrap().to_string();
+
+        let crop = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/ui-tree/crop".to_string(),
+                query: HashMap::from([
+                    ("epoch".to_string(), epoch),
+                    ("rev".to_string(), rev),
+                    ("format".to_string(), "jpeg".to_string()),
+                ]),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(crop.status, 200);
+        assert_eq!(crop.content_type, "image/jpeg");
+        assert_eq!(&crop.body[..2], &[0xFF, 0xD8]);
+
+        // 3. register template from rect + find-template
+        let reg = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/templates".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: br#"{"id":"box","rect":[16,16,40,32]}"#.to_vec(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(reg.status, 200);
+        let found = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/find-template".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: br#"{"id":"box","threshold":0.9}"#.to_vec(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(found.status, 200);
+        let found_json: Value = serde_json::from_slice(&found.body).unwrap();
+        assert!(!found_json["matches"].as_array().unwrap().is_empty());
+
+        // 4. POST /api/v1/plan with console_idx routing
+        let plan = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/plan".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: br#"{"steps":[{"op":"click","x":30,"y":30,"console_idx":1}]}"#.to_vec(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(plan.status, 200);
+        let plan_json: Value = serde_json::from_slice(&plan.body).unwrap();
+        assert_eq!(plan_json["status"], "completed");
+        assert!(matches!(
+            input_rx.try_recv(),
+            Ok(InputEvent::PointerMotionAbs { console_idx: 1, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn phase2_hardening_http_upload_clipboard_and_damage_gen() {
+        // P1-1: loopback Host & Origin validation
+        assert!(is_loopback_host_header("127.0.0.1:9090"));
+        assert!(is_loopback_host_header("localhost:9090"));
+        assert!(is_loopback_host_header("[::1]:9090"));
+        assert!(!is_loopback_host_header("evil.example.com:9090"));
+        assert!(!is_loopback_host_header("203.0.113.5:9090"));
+        assert!(is_loopback_origin_header("http://127.0.0.1:9090"));
+        assert!(!is_loopback_origin_header("https://evil.example.com"));
+
+        // P1-1: reject non-digit Content-Length (+5) and duplicate Host
+        let raw_plus = b"POST /api/v1/info HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nContent-Length: +5\r\n\r\nhello";
+        let mut cursor = std::io::Cursor::new(raw_plus.as_slice());
+        let mut buf = Vec::new();
+        assert!(
+            read_request_inner(&mut cursor, &mut buf, None, true)
+                .await
+                .is_err()
+        );
+
+        let raw_rebind = b"GET /api/v1/info HTTP/1.1\r\nHost: attacker.example:9090\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(raw_rebind.as_slice());
+        let mut buf = Vec::new();
+        let err = read_request_inner(&mut cursor, &mut buf, None, true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+
+        // P1-2: control characters rejected in upload filename & no internal "path" leaked
+        assert!(sanitize_upload_filename("bad\x07name.txt").is_err());
+        assert!(sanitize_upload_filename("bad\x7fname.txt").is_err());
+        assert_eq!(sanitize_upload_filename("good.txt").unwrap(), "good.txt");
+
+        // P1-3: centralized clipboard validation rejects invalid PNG magic & oversized text
+        let hub = Arc::new(FrameSnapshotHub::new());
+        hub.record_guest_clipboard(&ClipboardEvent::GrabPng {
+            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+            png: b"not-a-png".to_vec(),
+        });
+        assert!(hub.clipboard_snapshot().png.is_none());
+
+        // P2-1: atomic (damage_gen, captured_gen) short-circuits idle on-demand refresh
+        // and preserves mid-capture damage.
+        let notify = Arc::new(Notify::new());
+        let dmabuf_hub = FrameSnapshotHub::with_on_demand_refresh(Arc::clone(&notify));
+        assert!(dmabuf_hub.has_pending_damage());
+        let start_gen = dmabuf_hub.damage_gen();
+        dmabuf_hub
+            .update_full_bgra_owned(2, 2, vec![10u8; 16])
+            .unwrap();
+        // Zero-copy Arc<[u8]> snapshot (P2-2)
+        let s1 = dmabuf_hub.snapshot().unwrap();
+        let s2 = dmabuf_hub.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&s1.pixels, &s2.pixels));
+        dmabuf_hub.mark_captured(start_gen);
+        assert!(dmabuf_hub.is_on_demand_fresh());
+        let t0 = Instant::now();
+        dmabuf_hub.request_refresh(Duration::from_millis(200)).await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "fresh on-demand hub must short-circuit request_refresh without waiting"
+        );
+        // Mid-capture damage: start_gen = 2, concurrent damage -> 3, mark_captured(2) stays dirty!
+        let g2 = dmabuf_hub.mark_damage();
+        assert!(dmabuf_hub.has_pending_damage());
+        let _g3 = dmabuf_hub.mark_damage();
+        dmabuf_hub.mark_captured(g2);
+        assert!(
+            dmabuf_hub.has_pending_damage(),
+            "mid-capture damage must not be cleared by older start_gen"
+        );
+
+        // P2-3: native BGRA JPEG fast path & fused single-buffer PNG
+        let jpeg = encode_jpeg(2, 2, &s1.pixels, None, 1, 80).unwrap();
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
+        let png = encode_png(2, 2, &s1.pixels, None, 1).unwrap();
+        assert_eq!(&png[..8], PNG_MAGIC);
     }
 }

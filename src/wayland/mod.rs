@@ -392,7 +392,9 @@ async fn run_session(
         };
         let timer_deadline = state.next_timer_deadline();
         if automation_refresh.is_some()
-            && automation_hub.is_some_and(|h| h.active_waiters() > 0 && h.is_on_demand_active())
+            && automation_hub.is_some_and(|h| {
+                h.active_waiters() > 0 && h.is_on_demand_active() && h.has_pending_damage()
+            })
         {
             automation_poll_deadline
                 .get_or_insert_with(|| Instant::now() + Duration::from_millis(100));

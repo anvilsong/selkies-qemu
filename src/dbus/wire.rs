@@ -563,6 +563,10 @@ fn encode_error(out: &mut Vec<u8>, serial: u32, reply_to: u32, err_name: &str, e
     finish_body(out, body_start, BodySrc::Args(&[DBusVal::Str(err_msg)]));
 }
 
+const MAX_QUEUED_FDS: usize = 256;
+const WIRE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+const WIRE_INCREMENTAL_RESERVE: usize = 64 * 1024;
+
 async fn read_message_parts(
     stream: &UnixStream,
     buf: &mut Vec<u8>,
@@ -585,9 +589,13 @@ async fn read_message_parts(
                 let raw = &buf[*read_off..*read_off + total];
                 let mut msg = parse_message(raw)?;
                 *read_off += total;
-                if *read_off == buf.len() {
+                let buf_drained = *read_off == buf.len();
+                if buf_drained {
                     buf.clear();
                     *read_off = 0;
+                    if buf.capacity() > WIRE_BUF_SHRINK_THRESHOLD {
+                        buf.shrink_to(WIRE_BUF_SHRINK_THRESHOLD);
+                    }
                 } else if *read_off >= 256 * 1024 {
                     buf.drain(..*read_off);
                     *read_off = 0;
@@ -600,12 +608,18 @@ async fn read_message_parts(
                         break;
                     }
                 }
+                // Only drop leftover surplus FDs when the byte buffer is fully
+                // drained (`avail == total`); when `avail > total`, remaining
+                // FDs may belong to pipelined D-Bus messages still in `buf`.
+                if buf_drained && !fds.is_empty() {
+                    fds.clear();
+                }
                 return Ok(msg);
             }
-            // Header known but body incomplete (e.g. 8 MiB inline `Scanout`):
-            // reserve the exact remainder once instead of repeated doubling
-            // reallocations (each copying the partial frame) while it streams in.
-            buf.reserve(total - avail);
+            // Reserve incrementally in bounded chunks so a crafted 16-byte
+            // header claiming 128 MiB cannot force a giant upfront allocation.
+            let needed = (total - avail).min(WIRE_INCREMENTAL_RESERVE);
+            buf.reserve(needed);
         }
 
         stream
@@ -635,6 +649,9 @@ async fn read_message_parts(
         match res {
             Ok((0, _)) => return Err("dbus read: EOF".to_string()),
             Ok((n, got_fds)) => {
+                if fds.len().saturating_add(got_fds.len()) > MAX_QUEUED_FDS {
+                    return Err("dbus queued FD limit exceeded".to_string());
+                }
                 fds.extend(got_fds);
                 buf.extend_from_slice(&rbuf[..n]);
             }
@@ -1720,5 +1737,27 @@ mod tests {
             .unwrap();
         assert!(writer.scratch.capacity() <= WRITER_SCRATCH_RETAIN_CAP);
         assert_eq!(recv.await.unwrap().body.len(), big.len());
+    }
+
+    #[tokio::test]
+    async fn read_message_parts_shrinks_large_buf_and_drops_surplus_fds_only_when_drained() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut sender = DBusConn::from_authenticated_stream(a);
+        let mut receiver = DBusConn::from_authenticated_stream(b);
+
+        // Send a 256 KiB message with no FDs; after draining, receiver buf shrinks to <= 64 KiB.
+        let big = vec![0xABu8; 256 * 1024];
+        let send_task = tokio::spawn(async move {
+            sender
+                .call_no_reply_raw("/o", "org.test.I", "Big", "", &big)
+                .await
+                .unwrap();
+            sender
+        });
+        let msg = receiver.read_message().await.unwrap();
+        assert_eq!(msg.body.len(), 256 * 1024);
+        assert!(receiver.buf.is_empty());
+        assert!(receiver.buf.capacity() <= WIRE_BUF_SHRINK_THRESHOLD);
+        let _sender = send_task.await.unwrap();
     }
 }

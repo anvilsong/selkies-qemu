@@ -453,8 +453,9 @@ const DS4_FEATURE_REPORTS: &[(u8, usize)] = &[
     (0xA3, 49),
 ];
 
-/// Locally administered MAC reported by the virtual DS4 (`02:53:4B:00:00:01`).
-const DS4_MAC: [u8; 6] = [0x02, 0x53, 0x4B, 0x00, 0x00, 0x01];
+/// Neutral locally administered unicast MAC reported by the virtual DS4
+/// (free of any project/brand ASCII signature).
+const DS4_MAC: [u8; 6] = [0x02, 0x9C, 0x4E, 0x7A, 0x2B, 0x15];
 
 /// 5-button, 16-bit relative mouse with wheel + AC Pan (7-byte report, no ID).
 pub const MOUSE_REPORT_DESCRIPTOR: &[u8] = &[
@@ -5397,7 +5398,7 @@ mod tests {
         assert_eq!(le16(&calib, 9) as i16, -8800);
         assert_eq!(le16(&calib, 23) as i16, 8192);
         let (_, mac) = control(&mut s, 14, 0xA1, 0x01, 0x0312, 0, 16, &[], now);
-        assert_eq!(&mac[1..7], &[0x01, 0x00, 0x00, 0x4B, 0x53, 0x02]);
+        assert_eq!(&mac[1..7], &[0x15, 0x2B, 0x7A, 0x4E, 0x9C, 0x02]);
         let (_, fw) = control(&mut s, 15, 0xA1, 0x01, 0x03A3, 0, 49, &[], now);
         assert_eq!(&fw[1..12], b"Sep 21 2018");
         let (st, _) = control(&mut s, 16, 0xA1, 0x01, 0x0377, 0, 64, &[], now);
@@ -7568,5 +7569,13 @@ mod tests {
             .is_ok(),
             "keyboard event must wake keyboard waiter"
         );
+    }
+
+    #[test]
+    fn ds4_mac_is_neutral_locally_administered_unicast() {
+        // Bit 0 = 0 (unicast), bit 1 = 1 (locally administered).
+        assert_eq!(DS4_MAC[0] & 0x03, 0x02);
+        // Must not embed ASCII "SK" or "SQ" brand markers.
+        assert!(!DS4_MAC.windows(2).any(|w| w == b"SK" || w == b"SQ"));
     }
 }
