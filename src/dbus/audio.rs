@@ -308,9 +308,9 @@ mod asrc {
             // Bit-exact unity fast path when phase is aligned and ratio is 1.0.
             if step == 1.0 && self.phase == 0.0 {
                 let last_off = (in_frames - 1) * frame_bytes;
-                for ch in 0..channels {
+                for (ch, slot) in self.prev_frame.iter_mut().enumerate().take(channels) {
                     let off = last_off + ch * 2;
-                    self.prev_frame[ch] = i16::from_le_bytes([input[off], input[off + 1]]);
+                    *slot = i16::from_le_bytes([input[off], input[off + 1]]);
                 }
                 self.has_prev = true;
                 return input[..in_frames * frame_bytes].to_vec();
@@ -364,8 +364,8 @@ mod asrc {
                 self.phase += step;
             }
 
-            for ch in 0..channels {
-                self.prev_frame[ch] = read_sample(in_frames - 1, ch);
+            for (ch, slot) in self.prev_frame.iter_mut().enumerate().take(channels) {
+                *slot = read_sample(in_frames - 1, ch);
             }
             self.has_prev = true;
             self.phase -= in_frames as f64;
@@ -2651,7 +2651,7 @@ mod tests {
 
             // Collect first 5 seconds of output waveform for click/discontinuity audit.
             if host_time_s < 5.0 {
-                for frame in resampled.chunks_exact(PCM_FRAME_BYTES) {
+                for frame in resampled.as_chunks::<PCM_FRAME_BYTES>().0 {
                     out_samples_l.push(i16::from_le_bytes([frame[0], frame[1]]));
                     out_samples_r.push(i16::from_le_bytes([frame[2], frame[3]]));
                 }

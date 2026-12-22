@@ -1445,7 +1445,7 @@ fn find_template_luma(
 }
 
 fn nms_template_matches(mut scored: Vec<TemplateMatch>, max_matches: usize) -> Vec<TemplateMatch> {
-    scored.sort_by(|a, b| b.score_milli.cmp(&a.score_milli));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.score_milli));
     let mut kept: Vec<TemplateMatch> = Vec::with_capacity(max_matches);
     for m in scored {
         if kept.len() >= max_matches {
