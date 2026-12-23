@@ -970,25 +970,54 @@ namespace SelkiesQemu.WinCapture
     }
 
     // =============================================================================================
-    // SQSH v1 shared-memory frame publisher (must match src/fastframe.rs byte-for-byte)
+    // SQSH v1/v2 shared-memory frame publisher (must match src/fastframe.rs byte-for-byte)
     // =============================================================================================
     internal struct SqshLayout
     {
         public uint Stride;
         public uint Slot0Offset;
         public uint Slot1Offset;
+        public uint Slot2Offset;
         public uint SlotSize;
         public long RequiredBytes;
+        public long RequiredBytesV2;
+
+        public bool FitsV2(long capacity)
+        {
+            return RequiredBytesV2 > 0 &&
+                   RequiredBytesV2 <= capacity &&
+                   Slot2Offset >= SqshPublisher.HeaderLength &&
+                   (ulong)Slot2Offset + (ulong)SlotSize <= (ulong)int.MaxValue;
+        }
     }
 
     internal sealed unsafe class SqshPublisher : IDisposable
     {
         public const uint Magic = 0x48535153;
         public const uint Version = 1;
+        public const uint VersionV2 = 2;
         public const uint PixmanX8R8G8B8 = 0x20020888;
         public const int HeaderLength = 4096;
         public const int HeaderFieldsLength = 64;
+        public const int HeaderV2FieldsLength = 128;
         public const int SeqOffset = 8;
+
+        // SQSH v2 header extension offsets (must match src/fastframe.rs:1476-1484 byte-for-byte)
+        public const int Slot2OffsetField = 64;
+        public const int GenerationOffset = 68;
+        public const int PubTsLoOffset = 72;
+        public const int PubTsHiOffset = 76;
+        public const int SlotState0Offset = 80;
+        public const int SlotState1Offset = 84;
+        public const int SlotState2Offset = 88;
+        public const int ReleaseCountOffset = 92;
+        public const int HostCapsOffset = 96;
+
+        public const uint SlotFree = 0;
+        public const uint SlotWriting = 1;
+        public const uint SlotReady = 2;
+        public const uint SlotInUse = 3;
+        public const uint HostCapV2 = 1;
 
         readonly long capacity;
         readonly uint consoleIdx;
@@ -996,11 +1025,29 @@ namespace SelkiesQemu.WinCapture
         SqshLayout layout;
         int currentWidth, currentHeight;
         bool geometryReady;
+        bool usingV2;
+        bool modeLogged;
         uint activeSlot;
+        uint nextSlotHint;
+        uint generation;
         uint sequence;
+        long staleInUseStartTicks;
 
         public long LastCopyTicks;
         public long LastCopiedBytes;
+        public long DroppedReadySlots;
+        public long SlotBusySkips;
+        public long StaleInUseResets;
+
+        public bool UsingV2
+        {
+            get { return usingV2; }
+        }
+
+        public uint Generation
+        {
+            get { return generation; }
+        }
 
         public SqshPublisher(byte* memory, long capacity, uint consoleIdx)
         {
@@ -1009,8 +1056,28 @@ namespace SelkiesQemu.WinCapture
             this.memory = memory;
             this.capacity = capacity;
             this.consoleIdx = consoleIdx;
-            for (int i = 0; i < HeaderLength; i++) memory[i] = 0;
+            // Clear guest-owned header bytes while preserving host-owned release_count (92..96)
+            // and host_caps (96..100) which the sidecar writes when mapping ivshmem.
+            for (int i = 0; i < ReleaseCountOffset; i++) memory[i] = 0;
+            for (int i = HostCapsOffset + 4; i < HeaderLength; i++) memory[i] = 0;
             Thread.MemoryBarrier();
+        }
+
+        public uint ReadHostCaps()
+        {
+            if (memory == null) return 0;
+            return (uint)Interlocked.CompareExchange(ref *((int*)(memory + HostCapsOffset)), 0, 0);
+        }
+
+        public bool WillUseV2(int width, int height)
+        {
+            if (memory == null) return false;
+            if ((ReadHostCaps() & HostCapV2) == 0) return false;
+            if (geometryReady && width == currentWidth && height == currentHeight)
+                return layout.FitsV2(capacity);
+            if (width <= 0 || height <= 0 || width > Sqff.MaxDim || height > Sqff.MaxDim)
+                return false;
+            return GetLayout(width, height).FitsV2(capacity);
         }
 
         public static SqshLayout GetLayout(int width, int height)
@@ -1023,16 +1090,125 @@ namespace SelkiesQemu.WinCapture
             ulong slot1 = (ulong)HeaderLength + slot;
             ulong required = slot1 + slot;
             if (required > uint.MaxValue) throw new InvalidOperationException("SQSH frame geometry exceeds 32-bit offsets");
+            ulong slot2 = required;
+            ulong requiredV2 = slot2 + slot;
             SqshLayout result = new SqshLayout();
             result.Stride = (uint)stride;
             result.Slot0Offset = HeaderLength;
             result.Slot1Offset = (uint)slot1;
+            result.Slot2Offset = slot2 <= uint.MaxValue ? (uint)slot2 : 0u;
             result.SlotSize = (uint)slot;
             result.RequiredBytes = (long)required;
+            result.RequiredBytesV2 = requiredV2 <= (ulong)long.MaxValue ? (long)requiredV2 : long.MaxValue;
             return result;
         }
 
-        public void Publish(CapturedFrame frame, byte* surface, int pitch)
+        int* SlotStatePtr(uint slot)
+        {
+            return (int*)(memory + SlotState0Offset + (int)(slot * 4u));
+        }
+
+        void ResetV2SlotStates()
+        {
+            Thread.MemoryBarrier();
+            for (uint s = 0; s < 3; s++)
+                Interlocked.Exchange(ref *SlotStatePtr(s), (int)SlotFree);
+        }
+
+        void BumpGenerationAndResetSlots()
+        {
+            generation = unchecked(generation + 1);
+            if (generation == 0) generation = 1;
+            Thread.MemoryBarrier();
+            Interlocked.Exchange(ref *((int*)(memory + GenerationOffset)), (int)generation);
+            ResetV2SlotStates();
+            nextSlotHint = 0;
+            staleInUseStartTicks = 0;
+        }
+
+        bool TryAcquireV2SlotOnce(out uint acquiredSlot)
+        {
+            uint start = nextSlotHint % 3u;
+            // Pass 1: prefer a FREE slot so we never overwrite an unread frame.
+            for (uint k = 0; k < 3; k++)
+            {
+                uint s = (start + k) % 3u;
+                if ((uint)Interlocked.CompareExchange(ref *SlotStatePtr(s), (int)SlotWriting, (int)SlotFree) == SlotFree)
+                {
+                    nextSlotHint = (s + 1u) % 3u;
+                    acquiredSlot = s;
+                    return true;
+                }
+            }
+            // Pass 2: if all slots are occupied and host lagged, recycle an unconsumed READY slot
+            // without ever touching a host-leased IN_USE slot.
+            for (uint k = 0; k < 3; k++)
+            {
+                uint s = (start + k) % 3u;
+                if ((uint)Interlocked.CompareExchange(ref *SlotStatePtr(s), (int)SlotWriting, (int)SlotReady) == SlotReady)
+                {
+                    DroppedReadySlots++;
+                    nextSlotHint = (s + 1u) % 3u;
+                    acquiredSlot = s;
+                    return true;
+                }
+            }
+            acquiredSlot = 0;
+            return false;
+        }
+
+        bool AcquireV2Slot(out uint acquiredSlot)
+        {
+            if (TryAcquireV2SlotOnce(out acquiredSlot))
+            {
+                staleInUseStartTicks = 0;
+                return true;
+            }
+            // All 3 slots are currently IN_USE by the host; wait briefly for wl_buffer.release.
+            long now = Stopwatch.GetTimestamp();
+            long freq = Stopwatch.Frequency;
+            long waitDeadline = now + freq * 4 / 1000;   // up to 4 ms bounded wait
+            long spinDeadline = now + freq / 5000;       // first ~200 us spin, then yield
+            while (Stopwatch.GetTimestamp() < waitDeadline)
+            {
+                if (Stopwatch.GetTimestamp() < spinDeadline)
+                    Thread.SpinWait(64);
+                else
+                    Thread.Sleep(0);
+                if (TryAcquireV2SlotOnce(out acquiredSlot))
+                {
+                    staleInUseStartTicks = 0;
+                    return true;
+                }
+            }
+            // Guard against a dead/restarted host leaving all 3 slots permanently IN_USE.
+            long after = Stopwatch.GetTimestamp();
+            if (staleInUseStartTicks == 0)
+            {
+                staleInUseStartTicks = after;
+            }
+            else if (after - staleInUseStartTicks >= freq / 4)   // > 250 ms continuously wedged
+            {
+                StaleInUseResets++;
+                Log.Info("SQSH v2: all 3 slots stayed IN_USE >250 ms; bumping generation and resetting slots");
+                BumpGenerationAndResetSlots();
+                if (TryAcquireV2SlotOnce(out acquiredSlot)) return true;
+            }
+            SlotBusySkips++;
+            acquiredSlot = 0;
+            return false;
+        }
+
+        static ulong NowMonotonicNs()
+        {
+            ulong ticks = (ulong)Stopwatch.GetTimestamp();
+            ulong freq = (ulong)Stopwatch.Frequency;
+            ulong sec = ticks / freq;
+            ulong rem = ticks % freq;
+            return sec * 1000000000UL + (rem * 1000000000UL) / freq;
+        }
+
+        public bool Publish(CapturedFrame frame, byte* surface, int pitch)
         {
             if (memory == null) throw new ObjectDisposedException("SqshPublisher");
             if (surface == null) throw new ArgumentNullException("surface");
@@ -1043,15 +1219,124 @@ namespace SelkiesQemu.WinCapture
             if (next.RequiredBytes > capacity)
                 throw new InvalidOperationException("SQSH mapping is too small: need " + next.RequiredBytes +
                     " bytes for two " + frame.Width + "x" + frame.Height + " slots, have " + capacity);
-            if (geometryChange) activeSlot = geometryReady ? 1u - activeSlot : 0u;
-            byte* slot = memory + (activeSlot == 0 ? next.Slot0Offset : next.Slot1Offset);
 
-            int dirtyX = 0, dirtyY = 0, dirtyW = frame.Width, dirtyH = frame.Height;
-            long copied = 0;
-            long t0 = Stopwatch.GetTimestamp();
-            if (frame.Full)
+            uint hostCaps = ReadHostCaps();
+            bool wantV2 = (hostCaps & HostCapV2) != 0 && next.FitsV2(capacity);
+
+            if (wantV2)
             {
-                copied = CopyRows(surface, pitch, slot, next.Stride, 0, 0, frame.Width, frame.Height);
+                bool reinitV2 = !usingV2 || geometryChange;
+                if (reinitV2)
+                    BumpGenerationAndResetSlots();
+                if (!modeLogged || !usingV2 || geometryChange)
+                {
+                    Log.Info("SQSH mode: v2 3-slot lease rotation ({0}x{1}, BAR {2:F1} MiB >= {3:F1} MiB, gen={4})",
+                        frame.Width, frame.Height, capacity / 1048576.0, next.RequiredBytesV2 / 1048576.0, generation);
+                    modeLogged = true;
+                }
+
+                uint slotIdx;
+                if (!AcquireV2Slot(out slotIdx))
+                {
+                    LastCopyTicks = 0;
+                    LastCopiedBytes = 0;
+                    return false;
+                }
+
+                int dirtyX = 0, dirtyY = 0, dirtyW = frame.Width, dirtyH = frame.Height;
+                if (!frame.Full && !reinitV2)
+                {
+                    if (frame.TileCount == 0)
+                    {
+                        Interlocked.Exchange(ref *SlotStatePtr(slotIdx), (int)SlotFree);
+                        throw new InvalidOperationException("SQSH delta has no dirty rectangles");
+                    }
+                    int x0 = int.MaxValue, y0 = int.MaxValue, x1 = 0, y1 = 0;
+                    for (int i = 0; i < frame.TileCount; i++)
+                    {
+                        int x = frame.TX[i], y = frame.TY[i], w = frame.TW[i], h = frame.TH[i];
+                        if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > frame.Width || y + h > frame.Height)
+                        {
+                            Interlocked.Exchange(ref *SlotStatePtr(slotIdx), (int)SlotFree);
+                            throw new InvalidOperationException("SQSH dirty rectangle is outside the frame");
+                        }
+                        if (x < x0) x0 = x;
+                        if (y < y0) y0 = y;
+                        if (x + w > x1) x1 = x + w;
+                        if (y + h > y1) y1 = y + h;
+                    }
+                    dirtyX = x0;
+                    dirtyY = y0;
+                    dirtyW = x1 - x0;
+                    dirtyH = y1 - y0;
+                }
+
+                uint slotOff = slotIdx == 0 ? next.Slot0Offset : (slotIdx == 1 ? next.Slot1Offset : next.Slot2Offset);
+                byte* slot = memory + slotOff;
+                long t0 = Stopwatch.GetTimestamp();
+                // SQSH v2 always writes a complete frame into the acquired slot so rotating slots
+                // never expose stale pixels from earlier frames, while preserving dirty rect metadata.
+                long copied = CopyRows(surface, pitch, slot, next.Stride, 0, 0, frame.Width, frame.Height);
+                LastCopyTicks = Stopwatch.GetTimestamp() - t0;
+                LastCopiedBytes = copied;
+
+                activeSlot = slotIdx;
+                layout = next;
+                currentWidth = frame.Width;
+                currentHeight = frame.Height;
+                geometryReady = true;
+                usingV2 = true;
+
+                ulong pubTs = NowMonotonicNs();
+                Sqff.PutU32(memory + 12, activeSlot);
+                Sqff.PutU32(memory + 16, consoleIdx);
+                Sqff.PutU32(memory + 20, (uint)frame.Width);
+                Sqff.PutU32(memory + 24, (uint)frame.Height);
+                Sqff.PutU32(memory + 28, next.Stride);
+                Sqff.PutU32(memory + 32, PixmanX8R8G8B8);
+                Sqff.PutU32(memory + 36, next.Slot0Offset);
+                Sqff.PutU32(memory + 40, next.Slot1Offset);
+                Sqff.PutU32(memory + 44, next.SlotSize);
+                Sqff.PutU32(memory + 48, (uint)dirtyX);
+                Sqff.PutU32(memory + 52, (uint)dirtyY);
+                Sqff.PutU32(memory + 56, (uint)dirtyW);
+                Sqff.PutU32(memory + 60, (uint)dirtyH);
+                Sqff.PutU32(memory + Slot2OffsetField, next.Slot2Offset);
+                Sqff.PutU32(memory + GenerationOffset, generation);
+                Sqff.PutU32(memory + PubTsLoOffset, (uint)(pubTs & 0xFFFFFFFFUL));
+                Sqff.PutU32(memory + PubTsHiOffset, (uint)(pubTs >> 32));
+                Sqff.PutU32(memory + 4, VersionV2);
+                Sqff.PutU32(memory, Magic);
+                // Release-store READY(2) before Release-incrementing seq.
+                Thread.MemoryBarrier();
+                Interlocked.Exchange(ref *SlotStatePtr(slotIdx), (int)SlotReady);
+                PublishSequence();
+                return true;
+            }
+
+            // SQSH v1 fallback (2-slot; used when host does not advertise v2 or BAR2 < 3 slots)
+            bool downgradedFromV2 = usingV2;
+            if (downgradedFromV2)
+            {
+                BumpGenerationAndResetSlots();
+                usingV2 = false;
+            }
+            if (!modeLogged || downgradedFromV2 || geometryChange)
+            {
+                Log.Info("SQSH mode: v1 2-slot fallback ({0}x{1}, host_caps=0x{2:X}, BAR {3:F1} MiB, v2 needs {4:F1} MiB)",
+                    frame.Width, frame.Height, hostCaps, capacity / 1048576.0, next.RequiredBytesV2 / 1048576.0);
+                modeLogged = true;
+            }
+            if (geometryChange || downgradedFromV2)
+                activeSlot = (geometryReady && activeSlot == 0u) ? 1u : 0u;
+            byte* v1Slot = memory + (activeSlot == 0 ? next.Slot0Offset : next.Slot1Offset);
+
+            int v1DirtyX = 0, v1DirtyY = 0, v1DirtyW = frame.Width, v1DirtyH = frame.Height;
+            long v1Copied = 0;
+            long v1T0 = Stopwatch.GetTimestamp();
+            if (frame.Full || geometryChange || downgradedFromV2)
+            {
+                v1Copied = CopyRows(surface, pitch, v1Slot, next.Stride, 0, 0, frame.Width, frame.Height);
             }
             else
             {
@@ -1062,19 +1347,19 @@ namespace SelkiesQemu.WinCapture
                     int x = frame.TX[i], y = frame.TY[i], w = frame.TW[i], h = frame.TH[i];
                     if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > frame.Width || y + h > frame.Height)
                         throw new InvalidOperationException("SQSH dirty rectangle is outside the frame");
-                    copied += CopyRows(surface, pitch, slot, next.Stride, x, y, w, h);
+                    v1Copied += CopyRows(surface, pitch, v1Slot, next.Stride, x, y, w, h);
                     if (x < x0) x0 = x;
                     if (y < y0) y0 = y;
                     if (x + w > x1) x1 = x + w;
                     if (y + h > y1) y1 = y + h;
                 }
-                dirtyX = x0;
-                dirtyY = y0;
-                dirtyW = x1 - x0;
-                dirtyH = y1 - y0;
+                v1DirtyX = x0;
+                v1DirtyY = y0;
+                v1DirtyW = x1 - x0;
+                v1DirtyH = y1 - y0;
             }
-            LastCopyTicks = Stopwatch.GetTimestamp() - t0;
-            LastCopiedBytes = copied;
+            LastCopyTicks = Stopwatch.GetTimestamp() - v1T0;
+            LastCopiedBytes = v1Copied;
 
             layout = next;
             currentWidth = frame.Width;
@@ -1089,19 +1374,22 @@ namespace SelkiesQemu.WinCapture
             Sqff.PutU32(memory + 36, next.Slot0Offset);
             Sqff.PutU32(memory + 40, next.Slot1Offset);
             Sqff.PutU32(memory + 44, next.SlotSize);
-            Sqff.PutU32(memory + 48, (uint)dirtyX);
-            Sqff.PutU32(memory + 52, (uint)dirtyY);
-            Sqff.PutU32(memory + 56, (uint)dirtyW);
-            Sqff.PutU32(memory + 60, (uint)dirtyH);
+            Sqff.PutU32(memory + 48, (uint)v1DirtyX);
+            Sqff.PutU32(memory + 52, (uint)v1DirtyY);
+            Sqff.PutU32(memory + 56, (uint)v1DirtyW);
+            Sqff.PutU32(memory + 60, (uint)v1DirtyH);
             Sqff.PutU32(memory + 4, Version);
             Sqff.PutU32(memory, Magic);
             PublishSequence();
+            return true;
         }
 
         public void Invalidate()
         {
             if (memory == null) return;
             Sqff.PutU32(memory, 0);
+            if (usingV2)
+                BumpGenerationAndResetSlots();
             geometryReady = false;
             PublishSequence();
         }
@@ -1112,10 +1400,12 @@ namespace SelkiesQemu.WinCapture
             if (!geometryReady) return false;
             if (memory[0] != 0x53 || memory[1] != 0x51 || memory[2] != 0x53 || memory[3] != 0x48)
                 throw new InvalidOperationException("SQSH header magic was lost");
+            // Keep active_slot and v2 slot_state[*] untouched; write 0x0 zero-damage rect
+            // so host refreshes liveness without emitting a bogus commit that poisons follows_source.
             Sqff.PutU32(memory + 48, 0);
             Sqff.PutU32(memory + 52, 0);
-            Sqff.PutU32(memory + 56, 1);
-            Sqff.PutU32(memory + 60, 1);
+            Sqff.PutU32(memory + 56, 0);
+            Sqff.PutU32(memory + 60, 0);
             LastCopyTicks = 0;
             LastCopiedBytes = 0;
             PublishSequence();
@@ -1147,6 +1437,7 @@ namespace SelkiesQemu.WinCapture
         void PublishSequence()
         {
             uint next = unchecked(sequence + 1);
+            if (next == 0) next = 1;
             Thread.MemoryBarrier();
             Interlocked.Exchange(ref *((int*)(memory + SeqOffset)), (int)next);
             sequence = next;
@@ -1156,6 +1447,8 @@ namespace SelkiesQemu.WinCapture
         {
             if (memory == null) return;
             Sqff.PutU32(memory, 0);
+            if (usingV2)
+                BumpGenerationAndResetSlots();
             PublishSequence();
             memory = null;
         }
@@ -2163,6 +2456,12 @@ namespace SelkiesQemu.WinCapture
         [DllImport("setupapi.dll", ExactSpelling = true)]
         public static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
 
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        public static extern uint timeBeginPeriod(uint uPeriod);
+
+        [DllImport("winmm.dll", ExactSpelling = true)]
+        public static extern uint timeEndPeriod(uint uPeriod);
+
         public static bool IsWindows
         {
             get { return Environment.OSVersion.Platform == PlatformID.Win32NT; }
@@ -2488,7 +2787,12 @@ namespace SelkiesQemu.WinCapture
 
     internal sealed unsafe class Duplicator : IDisposable
     {
-        IntPtr device, context, dupl, staging;
+        const int StagingRingSize = 2;
+
+        IntPtr device, context, dupl;
+        readonly IntPtr[] stagingRing = new IntPtr[StagingRingSize];
+        int stagingIdx;
+        int lastValidStagingIdx = -1;
         uint stagingW, stagingH, stagingFormat;
         bool stagingValid;
 
@@ -2510,6 +2814,7 @@ namespace SelkiesQemu.WinCapture
         public uint Rotation;
         public int LastHr;
         public string LastOp;
+        public long LastAcquireTicks;
         public SqshPublisher ShmPublisher;
 
         public bool IsReady
@@ -2612,25 +2917,33 @@ namespace SelkiesQemu.WinCapture
             int hr = acquire(dupl, timeoutMs, &info, out resource);
             if (hr == HResults.DXGI_ERROR_WAIT_TIMEOUT) return CaptureStatus.Timeout;
             if (hr < 0) return Fail(hr, "AcquireNextFrame");
+            LastAcquireTicks = Stopwatch.GetTimestamp();
+            bool frameReleased = false;
             CaptureStatus status;
             try
             {
-                status = ProcessFrame(ref info, resource, forceFull, frame);
+                status = ProcessFrame(ref info, ref resource, ref frameReleased, forceFull, frame);
             }
             finally
             {
                 Com.Release(ref resource);
-                int rh = releaseFrame(dupl);
-                if (rh < 0) status = Fail(rh, "ReleaseFrame");
+                if (!frameReleased)
+                {
+                    int rh = releaseFrame(dupl);
+                    if (rh < 0) status = Fail(rh, "ReleaseFrame");
+                }
             }
             return status;
         }
 
-        CaptureStatus ProcessFrame(ref DXGI_OUTDUPL_FRAME_INFO info, IntPtr resource, bool forceFull, CapturedFrame frame)
+        CaptureStatus ProcessFrame(ref DXGI_OUTDUPL_FRAME_INFO info, ref IntPtr resource, ref bool frameReleased,
+            bool forceFull, CapturedFrame frame)
         {
             bool full = forceFull || !stagingValid;
             if (!full && info.LastPresentTime == 0) return CaptureStatus.NoChange;   // pointer-only update
 
+            int targetIdx;
+            IntPtr targetStaging;
             IntPtr tex;
             int hr = Com.QueryInterface(resource, Guids.ID3D11Texture2D, out tex);
             if (hr < 0) return Fail(hr, "QueryInterface(ID3D11Texture2D)");
@@ -2663,14 +2976,25 @@ namespace SelkiesQemu.WinCapture
                     }
                 }
 
-                if (full)
+                // SQSH v2 rotates 3 shared-memory slots and copies a complete frame into each slot,
+                // so ping-ponging a 2-slot DXGI staging ring with CopyResource keeps every staging
+                // slot self-contained and avoids single-staging driver hazards on back-to-back frames.
+                bool useFullRingCopy = full || (ShmPublisher != null && ShmPublisher.WillUseV2(w, h));
+                if (useFullRingCopy)
                 {
-                    rects.Clear();
-                    rects.Add(0, 0, w, h);
-                    copyResource(context, staging, tex);
+                    targetIdx = (stagingIdx + 1) % StagingRingSize;
+                    targetStaging = stagingRing[targetIdx];
+                    if (full)
+                    {
+                        rects.Clear();
+                        rects.Add(0, 0, w, h);
+                    }
+                    copyResource(context, targetStaging, tex);
                 }
                 else
                 {
+                    targetIdx = lastValidStagingIdx >= 0 ? lastValidStagingIdx : 0;
+                    targetStaging = stagingRing[targetIdx];
                     D3D11_BOX box;
                     box.Front = 0;
                     box.Back = 1;
@@ -2680,7 +3004,7 @@ namespace SelkiesQemu.WinCapture
                         box.Top = (uint)rects.Y0[i];
                         box.Right = (uint)rects.X1[i];
                         box.Bottom = (uint)rects.Y1[i];
-                        copyRegion(context, staging, 0, box.Left, box.Top, 0, tex, 0, &box);
+                        copyRegion(context, targetStaging, 0, box.Left, box.Top, 0, tex, 0, &box);
                     }
                 }
             }
@@ -2690,55 +3014,78 @@ namespace SelkiesQemu.WinCapture
             }
 
             if (ShmPublisher == null)
-            {
                 frame.BuildTiles(rects, (int)stagingW, (int)stagingH, full);
-                hr = MapAndPack(frame);
-            }
             else
-            {
                 frame.BuildTilesForPublish(rects, (int)stagingW, (int)stagingH, full);
-                hr = MapAndPublish(frame);
-            }
+
+            D3D11_MAPPED_SUBRESOURCE m;
+            hr = map(context, targetStaging, 0, Native.D3D11_MAP_READ, 0, &m);
             if (hr < 0)
             {
                 stagingValid = false;
+                lastValidStagingIdx = -1;
                 return Fail(hr, "Map(staging)");
             }
+            bool published = true;
+            try
+            {
+                // GPU copy into targetStaging is now complete; release the DXGI desktop surface
+                // before the CPU copy into BAR2 / TCP packing so DWM can advance immediately.
+                Com.Release(ref resource);
+                frameReleased = true;
+                int rh = releaseFrame(dupl);
+                if (rh < 0) return Fail(rh, "ReleaseFrame");
+
+                if (ShmPublisher == null)
+                    frame.PackFrom((byte*)m.pData, (int)m.RowPitch);
+                else
+                    published = ShmPublisher.Publish(frame, (byte*)m.pData, (int)m.RowPitch);
+            }
+            finally
+            {
+                unmap(context, targetStaging, 0);
+            }
+            stagingIdx = targetIdx;
+            lastValidStagingIdx = targetIdx;
             stagingValid = true;
-            return CaptureStatus.Frame;
+            return published ? CaptureStatus.Frame : CaptureStatus.NoChange;
         }
 
-        /// <summary>Re-send the current image without a new DXGI frame (the staging texture mirrors the
-        /// desktop exactly because every dirty region is copied into it).</summary>
+        /// <summary>Re-send the current image without a new DXGI frame (the latest staging slot mirrors
+        /// the complete desktop image).</summary>
         public bool CaptureFromStaging(CapturedFrame frame)
         {
-            if (!stagingValid) return false;
+            int idx = lastValidStagingIdx;
+            if (!stagingValid || idx < 0 || idx >= StagingRingSize || stagingRing[idx] == IntPtr.Zero) return false;
+            IntPtr srcStaging = stagingRing[idx];
             rects.Clear();
             rects.Add(0, 0, (int)stagingW, (int)stagingH);
             int hr;
+            bool published = true;
             if (ShmPublisher == null)
             {
                 frame.BuildTiles(rects, (int)stagingW, (int)stagingH, true);
-                hr = MapAndPack(frame);
+                hr = MapAndPack(srcStaging, frame);
             }
             else
             {
                 frame.BuildTilesForPublish(rects, (int)stagingW, (int)stagingH, true);
-                hr = MapAndPublish(frame);
+                hr = MapAndPublish(srcStaging, frame, out published);
             }
             if (hr < 0)
             {
                 Fail(hr, "Map(staging)");
                 stagingValid = false;
+                lastValidStagingIdx = -1;
                 return false;
             }
-            return true;
+            return published;
         }
 
-        int MapAndPack(CapturedFrame frame)
+        int MapAndPack(IntPtr srcStaging, CapturedFrame frame)
         {
             D3D11_MAPPED_SUBRESOURCE m;
-            int hr = map(context, staging, 0, Native.D3D11_MAP_READ, 0, &m);
+            int hr = map(context, srcStaging, 0, Native.D3D11_MAP_READ, 0, &m);
             if (hr < 0) return hr;
             try
             {
@@ -2746,23 +3093,24 @@ namespace SelkiesQemu.WinCapture
             }
             finally
             {
-                unmap(context, staging, 0);
+                unmap(context, srcStaging, 0);
             }
             return HResults.S_OK;
         }
 
-        int MapAndPublish(CapturedFrame frame)
+        int MapAndPublish(IntPtr srcStaging, CapturedFrame frame, out bool published)
         {
+            published = false;
             D3D11_MAPPED_SUBRESOURCE m;
-            int hr = map(context, staging, 0, Native.D3D11_MAP_READ, 0, &m);
+            int hr = map(context, srcStaging, 0, Native.D3D11_MAP_READ, 0, &m);
             if (hr < 0) return hr;
             try
             {
-                ShmPublisher.Publish(frame, (byte*)m.pData, (int)m.RowPitch);
+                published = ShmPublisher.Publish(frame, (byte*)m.pData, (int)m.RowPitch);
             }
             finally
             {
-                unmap(context, staging, 0);
+                unmap(context, srcStaging, 0);
             }
             return HResults.S_OK;
         }
@@ -2808,13 +3156,22 @@ namespace SelkiesQemu.WinCapture
             metaCap = cap;
         }
 
+        void ReleaseStagingRing()
+        {
+            for (int i = 0; i < StagingRingSize; i++)
+                Com.Release(ref stagingRing[i]);
+            stagingValid = false;
+            lastValidStagingIdx = -1;
+            stagingIdx = 0;
+        }
+
         int EnsureStaging(ref D3D11_TEXTURE2D_DESC src, out bool recreated)
         {
             recreated = false;
-            if (staging != IntPtr.Zero && stagingW == src.Width && stagingH == src.Height && stagingFormat == src.Format)
+            if (stagingRing[0] != IntPtr.Zero && stagingRing[1] != IntPtr.Zero &&
+                stagingW == src.Width && stagingH == src.Height && stagingFormat == src.Format)
                 return HResults.S_OK;
-            Com.Release(ref staging);
-            stagingValid = false;
+            ReleaseStagingRing();
             D3D11_TEXTURE2D_DESC d = new D3D11_TEXTURE2D_DESC();
             d.Width = src.Width;
             d.Height = src.Height;
@@ -2827,11 +3184,17 @@ namespace SelkiesQemu.WinCapture
             d.BindFlags = 0;
             d.CPUAccessFlags = Native.D3D11_CPU_ACCESS_READ;
             d.MiscFlags = 0;
-            int hr = Com.Fn<CreateTexture2DFn>(device, Slots.ID3D11Device_CreateTexture2D)(device, &d, IntPtr.Zero, out staging);
-            if (hr < 0)
+            CreateTexture2DFn createTex = Com.Fn<CreateTexture2DFn>(device, Slots.ID3D11Device_CreateTexture2D);
+            for (int i = 0; i < StagingRingSize; i++)
             {
-                staging = IntPtr.Zero;
-                return hr;
+                IntPtr tex;
+                int hr = createTex(device, &d, IntPtr.Zero, out tex);
+                if (hr < 0)
+                {
+                    ReleaseStagingRing();
+                    return hr;
+                }
+                stagingRing[i] = tex;
             }
             stagingW = src.Width;
             stagingH = src.Height;
@@ -2850,14 +3213,13 @@ namespace SelkiesQemu.WinCapture
             return CaptureStatus.Lost;
         }
 
-        /// <summary>Release duplication, staging texture, context and device (called on any loss).</summary>
+        /// <summary>Release duplication, staging ring, context and device (called on any loss).</summary>
         public void Reset()
         {
-            Com.Release(ref staging);
+            ReleaseStagingRing();
             Com.Release(ref dupl);
             Com.Release(ref context);
             Com.Release(ref device);
-            stagingValid = false;
             stagingW = stagingH = stagingFormat = 0;
             acquire = null;
             getDirty = null;
@@ -3084,8 +3446,45 @@ namespace SelkiesQemu.WinCapture
     }
 
     // =============================================================================================
-    // Frame pacing (high-resolution waitable timer, no busy spinning)
+    // Frame pacing (high-resolution waitable timer + 1 ms system timer resolution)
     // =============================================================================================
+    internal sealed class TimerResolution : IDisposable
+    {
+        readonly uint periodMs;
+        bool active;
+
+        public TimerResolution(uint periodMs)
+        {
+            this.periodMs = periodMs;
+            if (Native.IsWindows && periodMs > 0)
+            {
+                try
+                {
+                    active = Native.timeBeginPeriod(periodMs) == 0;
+                }
+                catch
+                {
+                    active = false;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (active)
+            {
+                active = false;
+                try
+                {
+                    Native.timeEndPeriod(periodMs);
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
     internal sealed class Pacer : IDisposable
     {
         IntPtr timer;
@@ -3156,16 +3555,21 @@ namespace SelkiesQemu.WinCapture
             encodeTicks += publisher.LastCopyTicks;
         }
 
-        public void MaybePrintSqsh(int intervalSec, Duplicator d)
+        public void MaybePrintSqsh(int intervalSec, Duplicator d, SqshPublisher publisher)
         {
             if (intervalSec <= 0) return;
             long now = Stopwatch.GetTimestamp();
             double secs = (double)(now - windowStart) / Stopwatch.Frequency;
             if (secs < intervalSec) return;
             double tickMs = 1000.0 / Stopwatch.Frequency;
-            Log.Info("ivshmem stats: {0:F1} fps | dirty {1:F1}% | {2:F1} MB/s copied | " +
-                     "avg copy {3:F3} ms/frame | {4} key | {5} {6}x{7}",
+            string mode = publisher != null && publisher.UsingV2
+                ? string.Format("v2 gen={0} drop={1} busy={2}",
+                    publisher.Generation, publisher.DroppedReadySlots, publisher.SlotBusySkips)
+                : "v1";
+            Log.Info("ivshmem stats: {0:F1} fps | sqsh {1} | dirty {2:F1}% | {3:F1} MB/s copied | " +
+                     "avg copy {4:F3} ms/frame | {5} key | {6} {7}x{8}",
                 frames / secs,
+                mode,
                 screenPixels > 0 ? 100.0 * dirtyPixels / screenPixels : 0.0,
                 bytes / secs / 1e6,
                 frames > 0 ? encodeTicks * tickMs / frames : 0.0,
@@ -3250,47 +3654,50 @@ namespace SelkiesQemu.WinCapture
             Console.CancelKeyPress += OnCancel;
             Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
             GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
-            if (opts.Ivshmem) return RunIvshmem();
-            Log.Info("SelkiesWinCapture: target {0} fps, {1}, output={2}, console={3}, sidecar {4}:{5}",
-                opts.Fps, opts.Lz4 ? "lz4 dirty tiles" : "raw", opts.Output, opts.ConsoleIdx, opts.Host, opts.Port);
-
-            using (Pacer pacer = new Pacer())
+            using (new TimerResolution(1))
             {
-                int failures = 0;
-                while (!stop)
+                if (opts.Ivshmem) return RunIvshmem();
+                Log.Info("SelkiesWinCapture: target {0} fps, {1}, output={2}, console={3}, sidecar {4}:{5}",
+                    opts.Fps, opts.Lz4 ? "lz4 dirty tiles" : "raw", opts.Output, opts.ConsoleIdx, opts.Host, opts.Port);
+
+                using (Pacer pacer = new Pacer())
                 {
-                    string err;
-                    Session s = Session.Connect(opts, HandleResize, out err);
-                    if (s == null)
+                    int failures = 0;
+                    while (!stop)
                     {
-                        if (failures++ % 20 == 0) Log.Info("connect {0}:{1} failed ({2}); retrying every 500 ms",
-                            opts.Host, opts.Port, err);
-                        Thread.Sleep(500);
-                        continue;
-                    }
-                    failures = 0;
-                    Log.Info("connected to sidecar {0}:{1}", opts.Host, opts.Port);
-                    session = s;
-                    try
-                    {
-                        RunSession(s, pacer);
-                    }
-                    finally
-                    {
-                        session = null;
-                        s.Dispose();
-                    }
-                    if (!stop)
-                    {
-                        Log.Info("disconnected; reconnecting in 500 ms");
-                        Thread.Sleep(500);
+                        string err;
+                        Session s = Session.Connect(opts, HandleResize, out err);
+                        if (s == null)
+                        {
+                            if (failures++ % 20 == 0) Log.Info("connect {0}:{1} failed ({2}); retrying every 500 ms",
+                                opts.Host, opts.Port, err);
+                            Thread.Sleep(500);
+                            continue;
+                        }
+                        failures = 0;
+                        Log.Info("connected to sidecar {0}:{1}", opts.Host, opts.Port);
+                        session = s;
+                        try
+                        {
+                            RunSession(s, pacer);
+                        }
+                        finally
+                        {
+                            session = null;
+                            s.Dispose();
+                        }
+                        if (!stop)
+                        {
+                            Log.Info("disconnected; reconnecting in 500 ms");
+                            Thread.Sleep(500);
+                        }
                     }
                 }
+                dup.Dispose();
+                frame.Dispose();
+                encoder.Dispose();
+                return 0;
             }
-            dup.Dispose();
-            frame.Dispose();
-            encoder.Dispose();
-            return 0;
         }
 
         int RunIvshmem()
@@ -3319,9 +3726,9 @@ namespace SelkiesQemu.WinCapture
                     if (mapping.PeerId >= 0) Log.Info("ivshmem peer id {0}", mapping.PeerId);
 
                     long freq = Stopwatch.Frequency;
-                    long interval = freq / opts.Fps;
-                    long slack = Math.Min(freq * 15 / 10000, interval / 4);
-                    long nextDue = 0, nextInit = 0, nextConnect = 0, lastPublish = 0;
+                    double exactPeriod = (double)freq / opts.Fps;
+                    double nextDue = 0.0;
+                    long nextInit = 0, nextConnect = 0, lastPublish = 0;
                     int initFailures = 0, keyTimeouts = 0, controlFailures = 0;
                     bool keyframePending = true;
                     Session control = null;
@@ -3380,23 +3787,31 @@ namespace SelkiesQemu.WinCapture
                                 sticky = dup.DeviceName;
                                 keyframePending = true;
                                 keyTimeouts = 0;
+                                nextDue = 0.0;
                                 Log.Info("{0}", msg);
                             }
 
-                            pacer.WaitUntil(nextDue);
+                            // When the output refresh rate is at or below opts.Fps (e.g. 120 Hz @ --fps 120),
+                            // let DXGI AcquireNextFrame pace capture directly with zero pre-acquire timer ratchet.
+                            // When down-pacing below display Hz, use an absolute phase-locked deadline anchored
+                            // to AcquireNextFrame completion (never post-publish copy completion).
+                            bool sourceDriven = dup.RefreshHz > 0 && dup.RefreshHz <= opts.Fps;
+                            if (!sourceDriven && nextDue > 0.0)
+                                pacer.WaitUntil((long)nextDue);
                             CaptureStatus st = dup.Capture(AcquireTimeoutMs, keyframePending, frame);
-                            long acquired = Stopwatch.GetTimestamp();
+                            long afterCapture = Stopwatch.GetTimestamp();
 
                             if ((st == CaptureStatus.Timeout || st == CaptureStatus.NoChange) &&
-                                !keyframePending && acquired - lastPublish >= freq)
+                                !keyframePending && afterCapture - lastPublish >= freq)
                             {
                                 publisher.Keepalive();
-                                lastPublish = acquired;
-                                stats.MaybePrintSqsh(opts.StatsInterval, dup);
+                                lastPublish = afterCapture;
+                                stats.MaybePrintSqsh(opts.StatsInterval, dup, publisher);
                             }
 
                             if (st == CaptureStatus.Timeout)
                             {
+                                nextDue = 0.0;
                                 if (!keyframePending) continue;
                                 if (!dup.CaptureFromStaging(frame))
                                 {
@@ -3411,6 +3826,7 @@ namespace SelkiesQemu.WinCapture
                             }
                             else if (st == CaptureStatus.NoChange)
                             {
+                                nextDue = 0.0;
                                 continue;
                             }
                             else if (st == CaptureStatus.Lost)
@@ -3420,17 +3836,29 @@ namespace SelkiesQemu.WinCapture
                                 if (dup.LastHr == HResults.DXGI_ERROR_ACCESS_LOST) SuspendForAccessLost(control);
                                 dup.Reset();
                                 keyframePending = true;
-                                nextInit = acquired + freq * 30 / 1000;
+                                nextDue = 0.0;
+                                nextInit = afterCapture + freq * 30 / 1000;
                                 continue;
                             }
 
                             keyframePending = false;
                             ResumeAfterAccessLost(control);
                             keyTimeouts = 0;
-                            lastPublish = acquired;
+                            lastPublish = afterCapture;
                             stats.AddSqsh(frame, publisher);
-                            stats.MaybePrintSqsh(opts.StatsInterval, dup);
-                            nextDue = acquired + interval - slack;
+                            stats.MaybePrintSqsh(opts.StatsInterval, dup, publisher);
+                            if (sourceDriven)
+                            {
+                                nextDue = 0.0;
+                            }
+                            else
+                            {
+                                long anchor = dup.LastAcquireTicks > 0 ? dup.LastAcquireTicks : afterCapture;
+                                if (nextDue <= 0.0 || afterCapture - nextDue > exactPeriod * 2.0)
+                                    nextDue = anchor + exactPeriod;
+                                else
+                                    nextDue += exactPeriod;
+                            }
                         }
                         return 0;
                     }
@@ -3480,10 +3908,10 @@ namespace SelkiesQemu.WinCapture
         {
             RestoreSuspendedSession(s);
             long freq = Stopwatch.Frequency;
-            long interval = freq / opts.Fps;
-            long slack = Math.Min(freq * 15 / 10000, interval / 4);   // wake 1.5 ms (or 1/4 frame) early
+            double exactPeriod = (double)freq / opts.Fps;
             long heartbeatEvery = freq;                                // 1 s idle heartbeat
-            long nextDue = 0, nextInit = 0;
+            double nextDue = 0.0;
+            long nextInit = 0;
             int initFailures = 0;
             int keyTimeouts = 0;
             bool keyframePending = true;
@@ -3512,15 +3940,19 @@ namespace SelkiesQemu.WinCapture
                     sticky = dup.DeviceName;
                     keyframePending = true;
                     keyTimeouts = 0;
+                    nextDue = 0.0;
                     Log.Info("{0}", msg);
                 }
 
-                pacer.WaitUntil(nextDue);
+                bool sourceDriven = dup.RefreshHz > 0 && dup.RefreshHz <= opts.Fps;
+                if (!sourceDriven && nextDue > 0.0)
+                    pacer.WaitUntil((long)nextDue);
                 CaptureStatus st = dup.Capture(AcquireTimeoutMs, keyframePending, frame);
-                long acquired = Stopwatch.GetTimestamp();
+                long afterCapture = Stopwatch.GetTimestamp();
 
                 if (st == CaptureStatus.Timeout)
                 {
+                    nextDue = 0.0;
                     if (!keyframePending) continue;
                     if (!dup.CaptureFromStaging(frame))
                     {
@@ -3535,6 +3967,7 @@ namespace SelkiesQemu.WinCapture
                 }
                 else if (st == CaptureStatus.NoChange)
                 {
+                    nextDue = 0.0;
                     continue;
                 }
                 else if (st == CaptureStatus.Lost)
@@ -3543,7 +3976,8 @@ namespace SelkiesQemu.WinCapture
                     if (dup.LastHr == HResults.DXGI_ERROR_ACCESS_LOST) SuspendForAccessLost(s);
                     dup.Reset();
                     keyframePending = true;
-                    nextInit = acquired + freq * 30 / 1000;   // let a mode switch settle for 30 ms
+                    nextDue = 0.0;
+                    nextInit = afterCapture + freq * 30 / 1000;   // let a mode switch settle for 30 ms
                     continue;
                 }
 
@@ -3571,7 +4005,18 @@ namespace SelkiesQemu.WinCapture
                 keyTimeouts = 0;
                 stats.Add(frame, len, encoder);
                 stats.MaybePrint(opts.StatsInterval, dup);
-                nextDue = acquired + interval - slack;
+                if (sourceDriven)
+                {
+                    nextDue = 0.0;
+                }
+                else
+                {
+                    long anchor = dup.LastAcquireTicks > 0 ? dup.LastAcquireTicks : afterCapture;
+                    if (nextDue <= 0.0 || afterCapture - nextDue > exactPeriod * 2.0)
+                        nextDue = anchor + exactPeriod;
+                    else
+                        nextDue += exactPeriod;
+                }
             }
         }
     }
@@ -3586,7 +4031,7 @@ namespace SelkiesQemu.WinCapture
         public static int Run(Options o)
         {
             failures = 0;
-            Log.Info("PRE-FLIGHT SelkiesWinCapture 1.1.0");
+            Log.Info("PRE-FLIGHT SelkiesWinCapture 1.2.0");
             bool windows = Native.IsWindows;
             Report(windows, "OS: " + Environment.OSVersion.VersionString);
             Report(IntPtr.Size == 8, "64-bit process: " + (IntPtr.Size == 8 ? "yes" : "no"));
@@ -4344,9 +4789,9 @@ namespace SelkiesQemu.WinCapture
                 Check(publisher.Keepalive(), "idle keepalive after the first published frame");
                 Check(Sqff.GetU32(shm, 0) == SqshPublisher.Magic && Sqff.GetU32(shm, 8) == 4 &&
                       Sqff.GetU32(shm, 12) == 1 && Sqff.GetU32(shm, 48) == 0 &&
-                      Sqff.GetU32(shm, 52) == 0 && Sqff.GetU32(shm, 56) == 1 &&
-                      Sqff.GetU32(shm, 60) == 1,
-                    "idle keepalive preserves SQSH and advances seq with 1x1 dirty damage");
+                      Sqff.GetU32(shm, 52) == 0 && Sqff.GetU32(shm, 56) == 0 &&
+                      Sqff.GetU32(shm, 60) == 0,
+                    "idle keepalive preserves SQSH and advances seq with 0x0 zero-damage rect");
                 Check(PixelsEqual(shm, 2 * SqshPublisher.HeaderLength, resizedExpected) &&
                       publisher.LastCopiedBytes == 0 && publisher.LastCopyTicks == 0,
                     "idle keepalive does not copy or modify pixels");
@@ -4361,6 +4806,134 @@ namespace SelkiesQemu.WinCapture
                       Sqff.GetU32(shm, 8) == 6 && Sqff.GetU32(shm, 20) == W2 && Sqff.GetU32(shm, 24) == H2 &&
                       Sqff.GetU32(shm, 12) == 0 && PixelsEqual(shm, SqshPublisher.HeaderLength, resizedExpected),
                     "recovery keyframe re-arms SQSH before advancing seq");
+            }
+
+            // SQSH v2 layout, BAR2 sizing, host_caps preservation, 3-slot complete-frame rotation,
+            // lease state machine, drop-oldest READY, 0x0 keepalive, and resize generation bump.
+            Check(SqshPublisher.VersionV2 == 2 && SqshPublisher.HeaderV2FieldsLength == 128 &&
+                  SqshPublisher.Slot2OffsetField == 64 && SqshPublisher.GenerationOffset == 68 &&
+                  SqshPublisher.PubTsLoOffset == 72 && SqshPublisher.PubTsHiOffset == 76 &&
+                  SqshPublisher.SlotState0Offset == 80 && SqshPublisher.SlotState1Offset == 84 &&
+                  SqshPublisher.SlotState2Offset == 88 && SqshPublisher.ReleaseCountOffset == 92 &&
+                  SqshPublisher.HostCapsOffset == 96 && SqshPublisher.SlotFree == 0 &&
+                  SqshPublisher.SlotWriting == 1 && SqshPublisher.SlotReady == 2 &&
+                  SqshPublisher.SlotInUse == 3 && SqshPublisher.HostCapV2 == 1,
+                "SQSH v2 constants match src/fastframe.rs byte-for-byte");
+            Check(hd.Slot2Offset == 16592896 && hd.RequiredBytesV2 == 24887296 &&
+                  !hd.FitsV2(16L * 1024 * 1024) && hd.FitsV2(32L * 1024 * 1024),
+                "1080p SQSH v2 requires >= 32 MiB BAR2 and falls back on 16 MiB");
+            SqshLayout uhd = SqshPublisher.GetLayout(3840, 2160);
+            Check(uhd.RequiredBytesV2 == 99536896 &&
+                  !uhd.FitsV2(64L * 1024 * 1024) && uhd.FitsV2(128L * 1024 * 1024),
+                "4K SQSH v2 requires >= 128 MiB BAR2 and falls back on 64 MiB");
+
+            byte[] shmV2 = new byte[4 * SqshPublisher.HeaderLength];
+            fixed (byte* pCaps = shmV2)
+            {
+                Sqff.PutU32(pCaps + SqshPublisher.ReleaseCountOffset, 7);
+                Sqff.PutU32(pCaps + SqshPublisher.HostCapsOffset, SqshPublisher.HostCapV2);
+            }
+            using (CapturedFrame frame = new CapturedFrame())
+            fixed (byte* shmPtr = shmV2)
+            fixed (byte* sourcePtr = source)
+            using (SqshPublisher publisher = new SqshPublisher(shmPtr, shmV2.Length, 2))
+            {
+                Check(Sqff.GetU32(shmV2, SqshPublisher.HostCapsOffset) == SqshPublisher.HostCapV2 &&
+                      Sqff.GetU32(shmV2, SqshPublisher.ReleaseCountOffset) == 7,
+                    "SQSH constructor preserves host_caps and release_count");
+
+                RectList full = new RectList(1);
+                full.Add(0, 0, W, H);
+                frame.BuildTilesForPublish(full, W, H, true);
+                Check(publisher.Publish(frame, sourcePtr, Pitch) && publisher.UsingV2,
+                    "SQSH v2 negotiated when host_caps=1 and 3 slots fit");
+                Check(Sqff.GetU32(shmV2, 4) == 2 && Sqff.GetU32(shmV2, 8) == 1 &&
+                      Sqff.GetU32(shmV2, 12) == 0 && Sqff.GetU32(shmV2, 64) == 3 * SqshPublisher.HeaderLength &&
+                      Sqff.GetU32(shmV2, 68) == 1 &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState0Offset) == SqshPublisher.SlotReady &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState1Offset) == SqshPublisher.SlotFree &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState2Offset) == SqshPublisher.SlotFree,
+                    "SQSH v2 first frame publishes slot 0 READY with gen=1");
+                Check(PixelsEqual(shmV2, SqshPublisher.HeaderLength, expected),
+                    "SQSH v2 slot 0 holds complete frame");
+
+                // Simulate host claiming slot 0 (READY -> IN_USE) and guest publishing a delta into slot 1.
+                Sqff.PutU32(shmPtr + SqshPublisher.SlotState0Offset, SqshPublisher.SlotInUse);
+                source[0] ^= 0x55;
+                expected[0] ^= 0x55;
+                RectList delta = new RectList(1);
+                delta.Add(0, 0, 1, 1);
+                frame.BuildTilesForPublish(delta, W, H, false);
+                Check(publisher.Publish(frame, sourcePtr, Pitch), "SQSH v2 delta rotates to slot 1");
+                Check(Sqff.GetU32(shmV2, 8) == 2 && Sqff.GetU32(shmV2, 12) == 1 &&
+                      Sqff.GetU32(shmV2, 48) == 0 && Sqff.GetU32(shmV2, 52) == 0 &&
+                      Sqff.GetU32(shmV2, 56) == 1 && Sqff.GetU32(shmV2, 60) == 1 &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState0Offset) == SqshPublisher.SlotInUse &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState1Offset) == SqshPublisher.SlotReady,
+                    "SQSH v2 preserves IN_USE slot 0, sets slot 1 READY, and preserves 1x1 dirty rect");
+                Check(PixelsEqual(shmV2, 2 * SqshPublisher.HeaderLength, expected),
+                    "SQSH v2 delta writes complete frame into rotated slot 1");
+
+                // Third frame rotates to slot 2 while slot 0 is IN_USE and slot 1 is READY.
+                Check(publisher.Publish(frame, sourcePtr, Pitch), "SQSH v2 rotates to slot 2");
+                Check(Sqff.GetU32(shmV2, 8) == 3 && Sqff.GetU32(shmV2, 12) == 2 &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState2Offset) == SqshPublisher.SlotReady,
+                    "SQSH v2 publishes slot 2 READY");
+
+                // Fourth frame with slot 0 still IN_USE and slots 1 & 2 READY recycles oldest READY (slot 1).
+                Check(publisher.Publish(frame, sourcePtr, Pitch), "SQSH v2 recycles unconsumed READY slot");
+                Check(Sqff.GetU32(shmV2, 12) == 1 &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState0Offset) == SqshPublisher.SlotInUse &&
+                      publisher.DroppedReadySlots == 1,
+                    "SQSH v2 drop-oldest never touches host IN_USE slot 0");
+
+                // Keepalive in v2 leaves active_slot and slot_state[*] untouched and writes 0x0 damage.
+                Check(publisher.Keepalive(), "SQSH v2 keepalive succeeds");
+                Check(Sqff.GetU32(shmV2, 8) == 5 && Sqff.GetU32(shmV2, 12) == 1 &&
+                      Sqff.GetU32(shmV2, 56) == 0 && Sqff.GetU32(shmV2, 60) == 0 &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState0Offset) == SqshPublisher.SlotInUse &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState1Offset) == SqshPublisher.SlotReady &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState2Offset) == SqshPublisher.SlotReady,
+                    "SQSH v2 keepalive preserves active_slot and slot states with 0x0 dirty rect");
+
+                // All 3 slots IN_USE -> guest skips without corrupting any host-leased slot.
+                Sqff.PutU32(shmPtr + SqshPublisher.SlotState0Offset, SqshPublisher.SlotInUse);
+                Sqff.PutU32(shmPtr + SqshPublisher.SlotState1Offset, SqshPublisher.SlotInUse);
+                Sqff.PutU32(shmPtr + SqshPublisher.SlotState2Offset, SqshPublisher.SlotInUse);
+                Check(!publisher.Publish(frame, sourcePtr, Pitch) && publisher.SlotBusySkips == 1 &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState0Offset) == SqshPublisher.SlotInUse &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState1Offset) == SqshPublisher.SlotInUse &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState2Offset) == SqshPublisher.SlotInUse,
+                    "SQSH v2 skips cleanly without overwriting any IN_USE slot when all 3 are leased");
+
+                // Resize bumps generation and resets all slot states to FREE before publishing slot 0.
+                const int W3 = 4, H3 = 4, Pitch3 = 16;
+                byte[] smallSrc = new byte[Pitch3 * H3];
+                RectList r3 = new RectList(1);
+                r3.Add(0, 0, W3, H3);
+                frame.BuildTilesForPublish(r3, W3, H3, true);
+                fixed (byte* sp3 = smallSrc) Check(publisher.Publish(frame, sp3, Pitch3), "SQSH v2 resize publishes");
+                Check(Sqff.GetU32(shmV2, 68) == 2 && Sqff.GetU32(shmV2, 12) == 0 &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState0Offset) == SqshPublisher.SlotReady &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState1Offset) == SqshPublisher.SlotFree &&
+                      Sqff.GetU32(shmV2, SqshPublisher.SlotState2Offset) == SqshPublisher.SlotFree,
+                    "SQSH v2 resize bumps generation and resets stale slot states");
+            }
+
+            // Host advertises v2, but BAR2 only fits 2 slots -> graceful SQSH v1 fallback.
+            byte[] shmSmall = new byte[3 * SqshPublisher.HeaderLength];
+            fixed (byte* pCaps = shmSmall) Sqff.PutU32(pCaps + SqshPublisher.HostCapsOffset, SqshPublisher.HostCapV2);
+            using (CapturedFrame frame = new CapturedFrame())
+            fixed (byte* shmPtr = shmSmall)
+            fixed (byte* sourcePtr = source)
+            using (SqshPublisher publisher = new SqshPublisher(shmPtr, shmSmall.Length, 0))
+            {
+                RectList full = new RectList(1);
+                full.Add(0, 0, W, H);
+                frame.BuildTilesForPublish(full, W, H, true);
+                Check(publisher.Publish(frame, sourcePtr, Pitch) && !publisher.UsingV2 &&
+                      Sqff.GetU32(shmSmall, 4) == 1,
+                    "SQSH gracefully falls back to v1 when BAR2 cannot fit 3 slots");
             }
         }
 
@@ -4455,7 +5028,7 @@ namespace SelkiesQemu.WinCapture
     // =============================================================================================
     internal static class Program
     {
-        const string VersionString = "SelkiesWinCapture 1.1.0 (C# 5, DXGI Desktop Duplication, SQFF v1 + SQSH v1)";
+        const string VersionString = "SelkiesWinCapture 1.2.0 (C# 5, DXGI Desktop Duplication, SQFF v1 + SQSH v1/v2)";
 
         static int Main(string[] args)
         {
