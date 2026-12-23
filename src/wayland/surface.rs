@@ -83,7 +83,7 @@ use crate::types::{
     CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD,
     CLIPBOARD_SELECTION_PRIMARY, ClipboardEvent, DisplayEvent, InputEvent, MAX_CLIPBOARD_PNG_BYTES,
     PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
-    PIXMAN_X8R8G8B8, is_native_xrgb_pixman,
+    PIXMAN_X8R8G8B8, ScanoutLease, is_native_xrgb_pixman,
 };
 use crate::wayland::seat::{InputOutbox, SeatInputState};
 
@@ -649,16 +649,18 @@ impl ScanoutMapPool {
         key: ScanoutBufferKey,
         pool_size: i32,
         qh: &QueueHandle<WaylandState>,
-    ) -> WlBuffer {
+    ) -> (WlBuffer, Vec<ObjectId>) {
         if let Some(cached) = self.buffers.iter().find(|cached| cached.key == key) {
-            return cached.buffer.clone();
+            return (cached.buffer.clone(), Vec::new());
         }
         if pool_size > self.pool_size {
             self.pool.resize(pool_size);
             self.pool_size = pool_size;
         }
+        let mut destroyed = Vec::new();
         if self.buffers.len() >= 3 {
             for cached in self.buffers.drain(..) {
+                destroyed.push(cached.buffer.id());
                 cached.buffer.destroy();
             }
         }
@@ -679,14 +681,17 @@ impl ScanoutMapPool {
         {
             self.buffers_created += 1;
         }
-        buffer
+        (buffer, destroyed)
     }
 
-    fn destroy(self) {
+    fn destroy(self) -> Vec<ObjectId> {
+        let mut destroyed = Vec::with_capacity(self.buffers.len());
         for cached in self.buffers {
+            destroyed.push(cached.buffer.id());
             cached.buffer.destroy();
         }
         self.pool.destroy();
+        destroyed
     }
 }
 
@@ -695,6 +700,7 @@ enum ActiveBuffer {
         buffer: WlBuffer,
         width: u32,
         height: u32,
+        uncommitted_lease: Option<ScanoutLease>,
     },
     Inline(InlineShmRing),
     Dmabuf {
@@ -844,23 +850,41 @@ impl DisplaySurface {
         (self.surface_width, self.surface_height)
     }
 
-    fn commit_active_buffer(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        self.commit_active_buffer_rects(&[(x, y, width, height)]);
+    fn commit_active_buffer(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Option<(ObjectId, ScanoutLease)> {
+        self.commit_active_buffer_rects(&[(x, y, width, height)])
     }
 
-    fn commit_active_buffer_rects(&mut self, rects: &[(i32, i32, i32, i32)]) {
+    fn commit_active_buffer_rects(
+        &mut self,
+        rects: &[(i32, i32, i32, i32)],
+    ) -> Option<(ObjectId, ScanoutLease)> {
         if rects.is_empty() {
-            return;
+            return None;
         }
         if !self.configured {
             self.needs_commit_on_configure = true;
-            return;
+            return None;
         }
-        let Some(ref mut active) = self.active_buffer else {
-            return;
-        };
-        if let ActiveBuffer::Inline(ring) = active {
-            ring.mark_active_in_use();
+        let active = self.active_buffer.as_mut()?;
+        let mut committed_lease = None;
+        match active {
+            ActiveBuffer::Inline(ring) => ring.mark_active_in_use(),
+            ActiveBuffer::ScanoutMap {
+                buffer,
+                uncommitted_lease,
+                ..
+            } => {
+                if let Some(lease) = uncommitted_lease.take() {
+                    committed_lease = Some((buffer.id(), lease));
+                }
+            }
+            ActiveBuffer::Dmabuf { .. } => {}
         }
         self.surface.attach(Some(active.wl_buffer()), 0, 0);
         for &(x, y, width, height) in rects {
@@ -871,6 +895,7 @@ impl DisplaySurface {
         {
             self.commit_count += 1;
         }
+        committed_lease
     }
 
     fn destroy(mut self) {
@@ -1062,6 +1087,9 @@ pub(crate) struct WaylandState {
     secondary_output_name: Option<u32>,
     pending_secondary_buffer: Option<ActiveBuffer>,
     scanout_pools: [Option<ScanoutMapPool>; 2],
+    /// Committed SQSH v2 slot leases held until Smithay emits `wl_buffer.release`
+    /// (or until buffer destruction / surface disable / disconnect).
+    committed_scanout_leases: Vec<(ObjectId, ScanoutLease)>,
     #[cfg(test)]
     scanout_pools_created: usize,
     deferred_damage: [Vec<(i32, i32, i32, i32)>; 2],
@@ -1161,6 +1189,7 @@ impl WaylandState {
             secondary_output_name: None,
             pending_secondary_buffer: None,
             scanout_pools: [None, None],
+            committed_scanout_leases: Vec::new(),
             #[cfg(test)]
             scanout_pools_created: 0,
             deferred_damage: [Vec::new(), Vec::new()],
@@ -1804,8 +1833,11 @@ impl WaylandState {
                 continue;
             }
             self.maybe_attach_presentation_feedback(console_idx, None);
-            if let Some(ds) = self.surface_mut(console_idx) {
-                ds.commit_active_buffer_rects(&rects);
+            let committed_lease = self
+                .surface_mut(console_idx)
+                .and_then(|ds| ds.commit_active_buffer_rects(&rects));
+            if let Some(entry) = committed_lease {
+                self.committed_scanout_leases.push(entry);
             }
         }
     }
@@ -1830,6 +1862,7 @@ impl WaylandState {
                 stride,
                 pixman_format,
                 damage,
+                lease,
             } => {
                 // Pending updates were never committed; full damage preserves them
                 // when their shared backing slot is no longer the one being attached.
@@ -1853,6 +1886,7 @@ impl WaylandState {
                     stride,
                     pixman_format,
                     damage,
+                    lease,
                     qh,
                 );
             }
@@ -2028,13 +2062,22 @@ impl WaylandState {
         }
     }
 
+    fn release_destroyed_buffer_leases(&mut self, destroyed: &[ObjectId]) {
+        if destroyed.is_empty() {
+            return;
+        }
+        self.committed_scanout_leases
+            .retain(|(buf_id, _)| !destroyed.iter().any(|d| d == buf_id));
+    }
+
     fn destroy_scanout_pool(&mut self, console_idx: u32) {
         if let Some(cached) = usize::try_from(console_idx)
             .ok()
             .and_then(|slot| self.scanout_pools.get_mut(slot))
             .and_then(Option::take)
         {
-            cached.destroy();
+            let destroyed = cached.destroy();
+            self.release_destroyed_buffer_leases(&destroyed);
         }
     }
 
@@ -2064,6 +2107,7 @@ impl WaylandState {
         let mut replays: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut primary_transitioned = false;
 
+        let mut committed_lease = None;
         if let Some(ds) = self.surface_mut(console_idx) {
             let transform = buf.buffer_transform();
             let damage = install_buffer_damage(
@@ -2090,7 +2134,7 @@ impl WaylandState {
                 ds.needs_commit_on_configure = true;
                 ds.surface.commit();
             } else {
-                ds.commit_active_buffer(mapped.0, mapped.1, mapped.2, mapped.3);
+                committed_lease = ds.commit_active_buffer(mapped.0, mapped.1, mapped.2, mapped.3);
             }
             let (changed, maybe_replay) =
                 ds.resize_replay
@@ -2108,6 +2152,9 @@ impl WaylandState {
             }
         } else {
             buf.destroy();
+        }
+        if let Some(entry) = committed_lease {
+            self.committed_scanout_leases.push(entry);
         }
 
         // If `Console_0` transitioned scanout resolution (e.g. UEFI 640x480 ->
@@ -2154,6 +2201,7 @@ impl WaylandState {
         stride: u32,
         pixman_format: u32,
         damage: Option<(i32, i32, i32, i32)>,
+        lease: Option<ScanoutLease>,
         qh: &QueueHandle<Self>,
     ) {
         if console_idx == 0 {
@@ -2217,13 +2265,15 @@ impl WaylandState {
             .as_mut()
             .filter(|cached| cached.backing_id == backing_id)
         {
-            let buffer = cached.buffer_for(key, pool_size, qh);
+            let (buffer, destroyed) = cached.buffer_for(key, pool_size, qh);
+            self.release_destroyed_buffer_leases(&destroyed);
             self.install_buffer(
                 console_idx,
                 ActiveBuffer::ScanoutMap {
                     buffer,
                     width,
                     height,
+                    uncommitted_lease: lease,
                 },
                 width,
                 height,
@@ -2249,7 +2299,7 @@ impl WaylandState {
             backing_id,
             pool,
             pool_size,
-            buffers: Vec::with_capacity(2),
+            buffers: Vec::with_capacity(3),
             #[cfg(test)]
             buffers_created: 0,
         };
@@ -2257,13 +2307,14 @@ impl WaylandState {
         {
             self.scanout_pools_created += 1;
         }
-        let buffer = cached.buffer_for(key, pool_size, qh);
+        let (buffer, _) = cached.buffer_for(key, pool_size, qh);
         self.install_buffer(
             console_idx,
             ActiveBuffer::ScanoutMap {
                 buffer,
                 width,
                 height,
+                uncommitted_lease: lease,
             },
             width,
             height,
@@ -2322,8 +2373,11 @@ impl WaylandState {
             self.push_deferred_damage(console_idx, rect);
         } else {
             self.maybe_attach_presentation_feedback(console_idx, presentation_qh);
-            if let Some(ds) = self.surface_mut(console_idx) {
-                ds.commit_active_buffer(rect.0, rect.1, rect.2, rect.3);
+            let committed_lease = self
+                .surface_mut(console_idx)
+                .and_then(|ds| ds.commit_active_buffer(rect.0, rect.1, rect.2, rect.3));
+            if let Some(entry) = committed_lease {
+                self.committed_scanout_leases.push(entry);
             }
         }
         true
@@ -2553,6 +2607,7 @@ impl WaylandState {
         if console_idx == 0 {
             self.last_scanout_was_dmabuf = true;
             if let Some(hub) = self.automation_hub.as_ref() {
+                hub.clear_mapped_source();
                 hub.set_on_demand_active(true);
                 hub.mark_damage();
             }
@@ -3361,6 +3416,7 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
             let compositor = state.compositor.clone();
             let mut scheduled = None;
 
+            let mut committed_lease = None;
             if let Some(ds) = state.surface_mut(console_idx) {
                 let was_configured = ds.configured;
                 let request = (ds.pending_width, ds.pending_height, ds.scale_120);
@@ -3385,11 +3441,14 @@ impl Dispatch<XdgSurface, u32> for WaylandState {
                     })
                 {
                     ds.needs_commit_on_configure = false;
-                    ds.commit_active_buffer(rect.0, rect.1, rect.2, rect.3);
+                    committed_lease = ds.commit_active_buffer(rect.0, rect.1, rect.2, rect.3);
                 } else if was_configured && geometry_changed && ds.active_buffer.is_some() {
                     // Live-scale the existing guest buffer while the trailing resize timer runs.
                     ds.surface.commit();
                 }
+            }
+            if let Some(entry) = committed_lease {
+                state.committed_scanout_leases.push(entry);
             }
 
             if let Some((request, first_configure)) = scheduled {
@@ -3493,6 +3552,12 @@ impl Dispatch<WlShm, ()> for WaylandState {
 
 impl WaylandState {
     pub(crate) fn release_wl_buffer(&mut self, id: &ObjectId) -> bool {
+        let before = self.committed_scanout_leases.len();
+        self.committed_scanout_leases
+            .retain(|(buf_id, _)| buf_id != id);
+        if self.committed_scanout_leases.len() != before {
+            return true;
+        }
         for ds in [self.primary.as_mut(), self.secondary.as_mut()]
             .into_iter()
             .flatten()
@@ -4433,6 +4498,7 @@ mod tests {
                 256,
                 PIXMAN_X8R8G8B8,
                 Some((0, 0, 1, 1)),
+                None,
                 &qh,
             );
             let cached = st.scanout_pools[0].as_ref().unwrap();
@@ -4469,6 +4535,7 @@ mod tests {
             256,
             PIXMAN_X8R8G8B8,
             None,
+            None,
             &qh,
         );
         let cached = st.scanout_pools[0].as_ref().unwrap();
@@ -4488,6 +4555,7 @@ mod tests {
             32,
             256,
             PIXMAN_X8R8G8B8,
+            None,
             None,
             &qh,
         );
@@ -4509,6 +4577,7 @@ mod tests {
             32,
             256,
             PIXMAN_X8R8G8B8,
+            None,
             None,
             &qh,
         );
@@ -5160,6 +5229,7 @@ mod tests {
             buffer: WlBuffer::inert(weak),
             width: 1280,
             height: 720,
+            uncommitted_lease: None,
         });
         st.handle_display_event_batched(
             DisplayEvent::UpdateMap {
@@ -5174,5 +5244,110 @@ mod tests {
         st.flush_deferred_commits();
         assert!(!st.presentation_feedback_inflight);
         assert_eq!(st.presentation_feedback_requests, 2);
+    }
+
+    #[test]
+    fn sqsh_v2_scanout_lease_holds_until_wl_buffer_release_and_releases_on_teardown() {
+        let (a, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let eq = conn.new_event_queue::<WaylandState>();
+        let qh = eq.handle();
+        let (tx, _rx) = mpsc::channel(8);
+        let mut st = WaylandState::new(1280, 720, tx, None, WaylandOptions::default());
+        let weak = conn.backend().downgrade();
+
+        let primary_surface = WlSurface::inert(weak.clone());
+        let xdg_surface = XdgSurface::inert(weak.clone());
+        let xdg_toplevel = XdgToplevel::inert(weak.clone());
+        st.primary = Some(DisplaySurface {
+            surface: primary_surface,
+            xdg_surface,
+            xdg_toplevel,
+            fractional_scale: None,
+            viewport: None,
+            configured: true,
+            configured_request: Some((1280, 720, 120)),
+            surface_width: 1280,
+            surface_height: 720,
+            pending_width: 1280,
+            pending_height: 720,
+            scale_120: 120,
+            last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
+            needs_commit_on_configure: false,
+            needs_remap: false,
+            last_opaque_size: None,
+            active_buffer: None,
+            commit_count: 0,
+        });
+
+        let released_a = Arc::new(AtomicBool::new(false));
+        let released_b = Arc::new(AtomicBool::new(false));
+        let buf_a = WlBuffer::inert(weak.clone());
+        let buf_b = WlBuffer::inert(weak);
+        let id_a = buf_a.id();
+        let id_b = buf_b.id();
+
+        let flag_a = Arc::clone(&released_a);
+        st.install_buffer(
+            0,
+            ActiveBuffer::ScanoutMap {
+                buffer: buf_a,
+                width: 1280,
+                height: 720,
+                uncommitted_lease: Some(ScanoutLease::new(move || {
+                    flag_a.store(true, Ordering::Release);
+                })),
+            },
+            1280,
+            720,
+            None,
+            None,
+            &qh,
+        );
+        // After commit, lease A stays held until Smithay emits wl_buffer.release!
+        assert!(!released_a.load(Ordering::Acquire));
+        assert_eq!(st.committed_scanout_leases.len(), 1);
+
+        // Installing and committing buffer B must NOT prematurely release lease A.
+        let flag_b = Arc::clone(&released_b);
+        st.install_buffer(
+            0,
+            ActiveBuffer::ScanoutMap {
+                buffer: buf_b,
+                width: 1280,
+                height: 720,
+                uncommitted_lease: Some(ScanoutLease::new(move || {
+                    flag_b.store(true, Ordering::Release);
+                })),
+            },
+            1280,
+            720,
+            None,
+            None,
+            &qh,
+        );
+        assert!(!released_a.load(Ordering::Acquire));
+        assert!(!released_b.load(Ordering::Acquire));
+        assert_eq!(st.committed_scanout_leases.len(), 2);
+
+        // Smithay emits wl_buffer.release for buffer A -> lease A releases!
+        assert!(st.release_wl_buffer(&id_a));
+        assert!(released_a.load(Ordering::Acquire));
+        // Note: inert WlBuffers share the same ObjectId::null() so both match
+        // in inert mode; verify teardown guarantee explicitly with a fresh lease.
+        let released_c = Arc::new(AtomicBool::new(false));
+        let flag_c = Arc::clone(&released_c);
+        st.committed_scanout_leases.push((
+            id_b,
+            ScanoutLease::new(move || {
+                flag_c.store(true, Ordering::Release);
+            }),
+        ));
+        assert!(!released_c.load(Ordering::Acquire));
+        // Dropping WaylandState (disconnect/teardown) guarantees release!
+        drop(st);
+        assert!(released_c.load(Ordering::Acquire));
     }
 }

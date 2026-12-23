@@ -131,6 +131,17 @@ pub struct AutomationClipboardSnapshot {
 /// The synchronous lock is only held while copying or comparing pixels, never
 /// across an `.await`. All public update methods validate their inputs.
 #[derive(Debug)]
+struct MappedScanoutSource {
+    file: File,
+    backing_id: (u64, u64),
+    offset: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixman_format: u32,
+}
+
+#[derive(Debug)]
 pub struct FrameSnapshotHub {
     frame: RwLock<Option<StoredFrame>>,
     change_tx: watch::Sender<u64>,
@@ -139,6 +150,7 @@ pub struct FrameSnapshotHub {
     active_waiters: AtomicUsize,
     damage_gen: AtomicU64,
     captured_gen: AtomicU64,
+    mapped_source: std::sync::Mutex<Option<MappedScanoutSource>>,
     clipboard_state: RwLock<AutomationClipboardSnapshot>,
     clipboard_tx: RwLock<Option<mpsc::Sender<ClipboardEvent>>>,
 }
@@ -170,6 +182,7 @@ impl FrameSnapshotHub {
             active_waiters: AtomicUsize::new(0),
             damage_gen: AtomicU64::new(1),
             captured_gen: AtomicU64::new(0),
+            mapped_source: std::sync::Mutex::new(None),
             clipboard_state: RwLock::new(AutomationClipboardSnapshot::default()),
             clipboard_tx: RwLock::new(None),
         }
@@ -189,6 +202,7 @@ impl FrameSnapshotHub {
             active_waiters: AtomicUsize::new(0),
             damage_gen: AtomicU64::new(1),
             captured_gen: AtomicU64::new(0),
+            mapped_source: std::sync::Mutex::new(None),
             clipboard_state: RwLock::new(AutomationClipboardSnapshot::default()),
             clipboard_tx: RwLock::new(None),
         }
@@ -316,6 +330,98 @@ impl FrameSnapshotHub {
         self.active_waiters.load(Ordering::Acquire)
     }
 
+    /// Registers or updates the demand-driven zero-copy mapped scanout source
+    /// (used by `FastFrame` `SQSH` so hot-path frames incur zero `pread` /
+    /// pixel-copy overhead when `:9090` is idle). Reuses the duplicated `File`
+    /// descriptor whenever `backing_id` matches across rotating SQSH slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_mapped_source(
+        &self,
+        fd: &BorrowedFd<'_>,
+        backing_id: (u64, u64),
+        offset: u32,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixman_format: u32,
+    ) -> Result<(), String> {
+        let mut guard = self.mapped_source.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_mut()
+            && existing.backing_id == backing_id
+            && backing_id != (0, 0)
+        {
+            existing.offset = offset;
+            existing.width = width;
+            existing.height = height;
+            existing.stride = stride;
+            existing.pixman_format = pixman_format;
+            return Ok(());
+        }
+        let file = duplicate_file(fd)?;
+        *guard = Some(MappedScanoutSource {
+            file,
+            backing_id,
+            offset,
+            width,
+            height,
+            stride,
+            pixman_format,
+        });
+        Ok(())
+    }
+
+    /// Clears any registered demand-driven mapped scanout source (e.g. when
+    /// switching back to inline or DMA-BUF capture).
+    pub fn clear_mapped_source(&self) {
+        *self.mapped_source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Reads the latest frame on-demand from the registered mapped scanout
+    /// source if pending damage exists (or no snapshot has been captured yet).
+    /// Returns `Ok(true)` if a mapped source is registered (whether refreshed
+    /// or already up-to-date), `Ok(false)` if no mapped source is active.
+    pub fn refresh_mapped_source_if_dirty(&self) -> Result<bool, String> {
+        let snapshot = {
+            let guard = self.mapped_source.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(src) = guard.as_ref() else {
+                return Ok(false);
+            };
+            let start_gen = self.damage_gen();
+            if self.frame_seq() > 0 && self.captured_gen.load(Ordering::Acquire) >= start_gen {
+                return Ok(true);
+            }
+            let file = src.file.try_clone().map_err(|e| e.to_string())?;
+            (
+                file,
+                src.offset,
+                src.width,
+                src.height,
+                src.stride,
+                src.pixman_format,
+                start_gen,
+            )
+        };
+        let (file, offset, width, height, stride, pixman_format, start_gen) = snapshot;
+        let raw = read_map_rows(
+            &file,
+            0,
+            0,
+            width,
+            height,
+            width,
+            height,
+            stride,
+            u64::from(offset),
+        )?;
+        let packed = if is_native_xrgb_pixman(pixman_format) {
+            raw
+        } else {
+            convert_packed_pixman(width, height, width * 4, pixman_format, &raw)?
+        };
+        self.update_full_bgra_owned_with_capture_gen(width, height, packed, Some(start_gen))?;
+        Ok(true)
+    }
+
     /// Signals an on-demand capture producer (when configured and active) and
     /// waits up to `timeout` for capture to cover the current `damage_gen`
     /// (or for `frame_seq` to advance on backends that do not track
@@ -323,6 +429,18 @@ impl FrameSnapshotHub {
     /// push-based CPU capture already populated the hub, or an on-demand
     /// capture already matches the latest `damage_gen`.
     pub async fn request_refresh(&self, timeout: Duration) {
+        match self.refresh_mapped_source_if_dirty() {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => {
+                debug!(
+                    target: "automation",
+                    err = %err,
+                    "on-demand mapped scanout refresh failed"
+                );
+                return;
+            }
+        }
         let Some(notify) = self.refresh_notify.as_ref() else {
             return;
         };
@@ -825,8 +943,27 @@ fn read_map_rows(
         return Err("mapped rectangle is empty or outside the frame".to_string());
     }
     let rect_row_bytes = w as usize * 4;
-    let mut packed = vec![0u8; rect_row_bytes * h as usize];
+    let total_bytes = rect_row_bytes
+        .checked_mul(h as usize)
+        .ok_or_else(|| "mapped buffer length overflow".to_string())?;
+    let mut packed = vec![0u8; total_bytes];
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    // Single contiguous pread fast-path when rows are tightly packed (`stride == w * 4`)
+    // and reading full width (`x == 0 && w == frame_width`) — eliminates 1,080 per-row
+    // syscalls for 1080p SQSH/ScanoutMap snapshots!
+    if x == 0 && w == frame_width && stride as usize == rect_row_bytes {
+        let at = offset
+            .checked_add(u64::from(y) * u64::from(stride))
+            .ok_or_else(|| "mapped read offset overflow".to_string())?;
+        if at
+            .checked_add(total_bytes as u64)
+            .is_none_or(|end| end > file_len)
+        {
+            return Err("mapped read exceeds backing file".to_string());
+        }
+        read_exact_at(file, &mut packed, at)?;
+        return Ok(packed);
+    }
     for row in 0..h as usize {
         let at = offset
             .checked_add((y as usize + row) as u64 * u64::from(stride))
@@ -865,6 +1002,7 @@ pub struct DisplayAutomationTap {
     hub: Arc<FrameSnapshotHub>,
     console_idx: u32,
     map: Option<MappedScanout>,
+    demand_driven_maps: bool,
 }
 
 #[derive(Debug)]
@@ -883,6 +1021,21 @@ impl DisplayAutomationTap {
             hub,
             console_idx,
             map: None,
+            demand_driven_maps: false,
+        }
+    }
+
+    /// Creates a demand-driven tap for high-rate zero-copy `FastFrame` (`SQSH`)
+    /// streams: `ScanoutMap` / `UpdateMap` record only the backing metadata and
+    /// bump `damage_gen` (~5 ns, 0 copies) when `:9090` is idle, materializing
+    /// snapshots via a single contiguous `pread` ONLY when `:9090` requests one
+    /// or a `wait_change` waiter is actively observing.
+    pub fn new_demand_driven(hub: Arc<FrameSnapshotHub>, console_idx: u32) -> Self {
+        Self {
+            hub,
+            console_idx,
+            map: None,
+            demand_driven_maps: true,
         }
     }
 
@@ -897,6 +1050,7 @@ impl DisplayAutomationTap {
                 data,
             } if *console_idx == self.console_idx => {
                 self.map = None;
+                self.hub.clear_mapped_source();
                 update_full_pixman(&self.hub, *width, *height, *stride, *pixman_format, data)
             }
             DisplayEvent::UpdateInline {
@@ -921,6 +1075,7 @@ impl DisplayAutomationTap {
             DisplayEvent::ScanoutMap {
                 console_idx,
                 fd,
+                backing_id,
                 offset,
                 width,
                 height,
@@ -928,36 +1083,56 @@ impl DisplayAutomationTap {
                 pixman_format,
                 ..
             } if *console_idx == self.console_idx => {
-                let result = if is_native_xrgb_pixman(*pixman_format) {
-                    self.hub.update_from_scanout_map(
+                if self.demand_driven_maps {
+                    let res = self.hub.set_mapped_source(
                         &fd.as_fd(),
-                        *width,
-                        *height,
-                        *stride,
-                        u64::from(*offset),
-                    )
-                } else {
-                    update_mapped_pixman(
-                        &self.hub,
-                        fd,
-                        *width,
-                        *height,
-                        *stride,
+                        *backing_id,
                         *offset,
+                        *width,
+                        *height,
+                        *stride,
                         *pixman_format,
-                    )
-                };
-                if result.is_ok() {
-                    self.map = fd.try_clone().ok().map(|fd| MappedScanout {
-                        fd,
-                        offset: *offset,
-                        width: *width,
-                        height: *height,
-                        stride: *stride,
-                        pixman_format: *pixman_format,
-                    });
+                    );
+                    if res.is_ok() {
+                        self.hub.mark_damage();
+                        if self.hub.active_waiters() > 0 {
+                            let _ = self.hub.refresh_mapped_source_if_dirty();
+                        }
+                    }
+                    res
+                } else {
+                    self.hub.clear_mapped_source();
+                    let result = if is_native_xrgb_pixman(*pixman_format) {
+                        self.hub.update_from_scanout_map(
+                            &fd.as_fd(),
+                            *width,
+                            *height,
+                            *stride,
+                            u64::from(*offset),
+                        )
+                    } else {
+                        update_mapped_pixman(
+                            &self.hub,
+                            fd,
+                            *width,
+                            *height,
+                            *stride,
+                            *offset,
+                            *pixman_format,
+                        )
+                    };
+                    if result.is_ok() {
+                        self.map = fd.try_clone().ok().map(|fd| MappedScanout {
+                            fd,
+                            offset: *offset,
+                            width: *width,
+                            height: *height,
+                            stride: *stride,
+                            pixman_format: *pixman_format,
+                        });
+                    }
+                    result
                 }
-                result
             }
             DisplayEvent::UpdateMap {
                 console_idx,
@@ -966,10 +1141,27 @@ impl DisplayAutomationTap {
                 width,
                 height,
             } if *console_idx == self.console_idx => {
-                let Some(map) = self.map.as_ref() else {
-                    return;
-                };
-                update_mapped_rect(&self.hub, map, *x, *y, *width, *height)
+                if self.demand_driven_maps {
+                    self.hub.mark_damage();
+                    if self.hub.active_waiters() > 0 {
+                        let _ = self.hub.refresh_mapped_source_if_dirty();
+                    }
+                    Ok(())
+                } else {
+                    let Some(map) = self.map.as_ref() else {
+                        return;
+                    };
+                    update_mapped_rect(&self.hub, map, *x, *y, *width, *height)
+                }
+            }
+            DisplayEvent::ScanoutDmabuf { console_idx, .. }
+            | DisplayEvent::Disable { console_idx }
+                if *console_idx == self.console_idx =>
+            {
+                self.map = None;
+                self.hub.clear_mapped_source();
+                self.hub.mark_damage();
+                Ok(())
             }
             _ => return,
         };
@@ -4562,6 +4754,7 @@ mod tests {
             stride: 8,
             pixman_format: crate::types::PIXMAN_X8R8G8B8,
             damage: None,
+            lease: None,
         });
         file.write_all_at(&[9, 10, 11, 0], 68).unwrap();
         tap.observe(&DisplayEvent::UpdateMap {
@@ -4597,6 +4790,92 @@ mod tests {
         });
         assert_eq!(&*hub.snapshot().unwrap().pixels, &[30, 31, 32, 0]);
         assert_eq!(hub.frame_seq(), 4);
+    }
+
+    #[tokio::test]
+    async fn demand_driven_fastframe_automation_tap_is_zero_copy_when_idle_and_refreshes_on_request()
+     {
+        let dir = TestDir::new("sqsh-demand");
+        let path = dir.path.join("sqsh.bin");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        // Two 2x1 tightly-packed BGRA frames at offsets 64 and 128.
+        file.write_all_at(&[10, 20, 30, 0, 40, 50, 60, 0], 64)
+            .unwrap();
+        file.write_all_at(&[70, 80, 90, 0, 100, 110, 120, 0], 128)
+            .unwrap();
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut tap = DisplayAutomationTap::new_demand_driven(Arc::clone(&hub), 0);
+        let gen0 = hub.damage_gen();
+
+        // Observing ScanoutMap + 100 UpdateMaps when `:9090` is idle must NOT
+        // materialize or copy a single frame (`frame_seq() == 0`), only bump damage_gen!
+        tap.observe(&DisplayEvent::ScanoutMap {
+            console_idx: 0,
+            fd: file.try_clone().unwrap().into(),
+            backing_id: (42, 99),
+            offset: 64,
+            width: 2,
+            height: 1,
+            stride: 8,
+            pixman_format: crate::types::PIXMAN_X8R8G8B8,
+            damage: None,
+            lease: None,
+        });
+        for _ in 0..100 {
+            tap.observe(&DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1,
+            });
+        }
+        assert_eq!(
+            hub.frame_seq(),
+            0,
+            "idle demand-driven tap must perform 0 snapshot copies"
+        );
+        assert!(hub.damage_gen() >= gen0 + 101);
+
+        // When `:9090` requests a screenshot, request_refresh reads on-demand!
+        hub.request_refresh(Duration::from_millis(200)).await;
+        assert_eq!(hub.frame_seq(), 1);
+        assert_eq!(
+            &*hub.snapshot().unwrap().pixels,
+            &[10, 20, 30, 0, 40, 50, 60, 0]
+        );
+
+        // Second request_refresh with no new damage is a zero-copy cache hit!
+        hub.request_refresh(Duration::from_millis(200)).await;
+        assert_eq!(hub.frame_seq(), 1);
+
+        // Slot flip to offset 128 updates metadata lazily; next request_refresh gets new slot!
+        tap.observe(&DisplayEvent::ScanoutMap {
+            console_idx: 0,
+            fd: file.try_clone().unwrap().into(),
+            backing_id: (42, 99),
+            offset: 128,
+            width: 2,
+            height: 1,
+            stride: 8,
+            pixman_format: crate::types::PIXMAN_X8R8G8B8,
+            damage: None,
+            lease: None,
+        });
+        assert_eq!(hub.frame_seq(), 1, "slot flip stays lazy until requested");
+        hub.request_refresh(Duration::from_millis(200)).await;
+        assert_eq!(hub.frame_seq(), 2);
+        assert_eq!(
+            &*hub.snapshot().unwrap().pixels,
+            &[70, 80, 90, 0, 100, 110, 120, 0]
+        );
     }
 
     #[tokio::test]

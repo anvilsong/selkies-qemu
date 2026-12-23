@@ -534,6 +534,7 @@ mod tests {
             stride: 256,
             pixman_format: crate::types::PIXMAN_X8R8G8B8,
             damage,
+            lease: None,
         }
     }
 

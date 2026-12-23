@@ -1916,9 +1916,9 @@ mod tests {
             defaults.qemu_input_pacing,
             crate::dbus::display::InputPacing::UsbHid
         );
-        assert_eq!(defaults.qemu_audio_latency_msec, 6);
+        assert_eq!(defaults.qemu_audio_latency_msec, 4);
         assert_eq!(defaults.qemu_audio_process_time_msec, 2);
-        assert_eq!(defaults.pulse_audio_tuning().latency_msec, 6);
+        assert_eq!(defaults.pulse_audio_tuning().latency_msec, 4);
         assert_eq!(defaults.pulse_audio_tuning().process_time_msec, 2);
         assert_eq!(
             load(&[qmp, ("QEMU_INPUT_PACING", "virtio")])

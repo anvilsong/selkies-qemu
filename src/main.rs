@@ -16,7 +16,7 @@ use selkies_qemu::config::{Backend, Config, DbusDisplayServer, QemuAudioMode, Rd
 use selkies_qemu::dbus::audio::{
     FrameAligner, MIC_RING_CAPACITY, MicRingBuffer, PCM_QUEUE_CAPACITY, PcmDropOldestQueue,
     PulseAudioTuning, run_audio_telemetry, run_pacat_sink_with_tuning,
-    run_parec_mic_source_with_tuning, run_socket_audio_feeder,
+    run_parec_mic_source_with_tuning, run_socket_audio_feeder_gated,
 };
 use selkies_qemu::dbus::display::{
     DbusClipboardChannels, FastFrameActivity, FastFrameLink, run_dbus_display_loop,
@@ -474,8 +474,9 @@ async fn run_dbus_backend(
             let sock = cfg.audio_socket.clone();
             let sock_q = Arc::clone(q);
             let sock_sd = shutdown_rx.clone();
+            let gate_on_dbus = cfg.qemu_audio_mode == QemuAudioMode::Auto;
             handles.push(tokio::spawn(async move {
-                run_socket_audio_feeder(sock, sock_q, sock_sd).await;
+                run_socket_audio_feeder_gated(sock, sock_q, gate_on_dbus, sock_sd).await;
             }));
         }
     }

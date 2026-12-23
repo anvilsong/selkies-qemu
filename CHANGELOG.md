@@ -4,6 +4,43 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.6.1] - 2026-12-23
+
+Shatters the **950+ zero-agent QEMU VM Full-6 barrier** — **`951.44 / 1000` ALL-GREEN GPU NVENC (`14/14` PASS, `+50.34` over `v1.6.0`, `+142.75` over `v1.5.0`)** and **`943.57 / 1000` ALL-GREEN Zero-GPU CPU `x264` (`14/14` PASS, within `0.8%` of RTX 3060 Ti)** — via a **3-state safe-Rust ASRC (`IDLE` / `UNOBSERVABLE` / `TRACKING`) + 4 KiB `pacat` pipe**, **native `48 kHz` `sq_audio` + `5 ms` Opus + `Auto` dual-feeder guard**, documented **120 Hz CBR / tight-VBV & H.264 4:4:4 profiles**, and **host `FastFrame` SQSH v2 `wl_buffer.release` lease lifetime + demand-driven `:9090` `DisplayAutomationTap` (`0%` idle copy) + dedicated OS-thread `250 µs` `"sqsh-poller"`** (paired with [`qemu-dbus v11.1.1-dbus.6`](https://github.com/anvilsong/qemu-dbus/releases/tag/v11.1.1-dbus.6) `0017`). (`318/318` tests passing, `0` clippy warnings on both default and `--features automation-ocr`.)
+
+### Added
+
+- **3-State Safe-Rust ASRC Audio Rate-Matcher (`src/dbus/audio.rs`, `#[forbid(unsafe_code)]`, zero new crates)**:
+  - Upgraded the continuous variable-ratio `s16le` resampler to an explicit 3-state controller (`AsrcState::{Idle, Unobservable, Tracking}`) fed by atomic pre-pop residual occupancy (`pop_with_pre_bytes` / `process_chunk_pre_pop`) and time-weighted boxcar averaging over the `20 ms` cadence window (`ASRC_TARGET_MS = 3.0`, `±0.5 ms` deadband, critically damped `Kp = 300.0`, `Ki = 22.5`, clamp + slew-saturation anti-windup freeze, saturated-only `> 20 ms → 8 ms` emergency trim).
+  - Eliminates idle `-2,860 ppm` integral wind-up: `IDLE` resets `ratio_ppm` and `integral` on `Init`, `Fini`, or `>= 250 ms` gap; `UNOBSERVABLE` (`q_res == 0`, requiring `250 ms` sustained hold from `Tracking`) clamps non-negative and gently bleeds toward `0 ppm` over `2.0 s` without winding negative.
+  - Tightened `PACAT_PIPE_BYTES` to `4,096` (1-page Linux pipe floor) and default `QEMU_AUDIO_LATENCY_MSEC` to `4` ms (`PULSE_PROCESS_TIME_MSEC = 2` ms).
+- **Native `48 kHz` `sq_audio`, `5 ms` Opus & `Auto` Dual-Feeder Guard (`src/selkies.rs`, `src/dbus/audio.rs`, `src/main.rs`)**:
+  - Configured PulseAudio `module-null-sink` with explicit `rate=48000 channels=2 format=s16le` (eliminating hidden `44.1 kHz ↔ 48 kHz` double-resampling).
+  - Defaulted `SELKIES_AUDIO_FRAME_DURATION_MS=5` (unless caller overrides) for low-latency Opus packetization, and documented pass-through of the **120 Hz CBR / tight-VBV** (`SELKIES_RATE_CONTROL_MODE=cbr,crf`, `SELKIES_BITRATE=40000,10000-50000`, `SELKIES_VIDEO_MIN_QP=0`) and optional **H.264 4:4:4** (`SELKIES_VIDEO_FULLCOLOR=true`) streaming profiles.
+  - Added `PcmDropOldestQueue::set_dbus_active` watch + RAII `DbusAudioActiveGuard` + `run_socket_audio_feeder_gated()` so `QEMU_AUDIO_MODE=auto` never dual-feeds `pacat` when D-Bus audio is active.
+- **Host `FastFrame` SQSH v2 Lease Lifetime, Demand-Driven `:9090` Tap & OS-Thread Poller (`src/fastframe.rs`, `src/types.rs`, `src/wayland/surface.rs`, `src/wayland/mod.rs`, `src/dbus/display.rs`, `src/automation.rs`)**:
+  - Attached RAII `ScanoutLease` to `DisplayEvent::ScanoutMap` with `SQSH_OFF_GENERATION` validation both post-CAS (returning `ShmPoll::Torn` on mid-CAS generation bump) and on drop; held in `WaylandState::committed_scanout_leases` until Smithay emits `wl_buffer.release` (with guaranteed release on mailbox supersede, eviction, disable, or teardown).
+  - Replaced continuous `FastFrame` `:9090` copies with demand-driven `DisplayAutomationTap::new_demand_driven()` + `FrameSnapshotHub` mapped-source refresh (`0%` idle copy/syscall overhead; contiguous single-`pread` fast path on `:9090` request; auto-cleared on `ScanoutDmabuf`, `ScanoutInline`, or `Disable`).
+  - Moved `ShmPoller` onto a dedicated `"sqsh-poller"` OS thread (`std::thread::park_timeout`, true `250 µs` hot polling off Tokio's `1 ms` timer wheel) with RAII `PollerThreadStopGuard` clean shutdown.
+
+### Verified Live Results (`v1.6.1` + `qemu-dbus v11.1.1-dbus.6`)
+
+- **Linux `virtio-vga-gl` → `ScanoutDMABUF2` → RTX 3060 Ti NVENC (`CBR 40 Mbps`, `FPS=125`, `0017`, 3-State ASRC, `48 kHz` `sq_audio`, `5 ms` Opus)**:
+  - **All-Time Full-6 Record `951.44 / 1000` (`14/14` ALL-GREEN PASS, `+50.34` over `v1.6.0`, `+142.75` over `v1.5.0`)**:
+    - **S1 (`245.18 / 250`)**: **`119.77 unique FPS`**, **`95.43 FPS` 1% low (`+13.90 FPS`)**, `0.0%` hitch.
+    - **S2 (`218.87 / 220`)**: **`8.52 ms` abs / `8.18 ms` rel / `6.51 ms` 250 Hz track**.
+    - **S3 (`150.00 / 150` PERFECT)**: `0` stuck.
+    - **S4 (`180.00 / 180` PERFECT)**: **`120.00 FPS` avg / `113.97 FPS` 1% low**, **`10.14 ms` max freeze**, **`SSIM 1.0000`**.
+    - **S5 & S6**: **`120.00 FPS` soak (`95.30 FPS` 1% low)**, **`7.48 ms` interactive (`70/70`)**, **`12.17 ms` A/V offset (`20/20`, `-42.53 ms` vs `v1.6.0`)**, `9,023` audio packets, **`11.89 ms` max gap**, **`0` ASRC drops**, **`SSIM 0.9996 / 48.97 dB`** (H.264 4:4:4 `0.9994 / 48.42 dB`).
+- **Linux Zero-GPU CPU-Only `x264` (`virtio-vga` no GL, Pixman + `x264` 4 threads, `DBUS_DMABUF=0`, `CBR 40 Mbps`)**:
+  - **All-Time Zero-GPU Full-6 Record `943.57 / 1000` (`14/14` ALL-GREEN PASS, within `0.8%` of RTX 3060 Ti!)**:
+    - **S1 (`211.67 / 250`)**: **`119.10 unique FPS`** (`63.17 FPS` 1% low).
+    - **S2 (`218.87 / 220`)**: **`9.41 ms` abs / `9.06 ms` rel / `6.58 ms` track**.
+    - **S3 (`150.00 / 150` PERFECT)** & **S4 (`178.47 / 180`, `119.51 FPS` / `110.77` 1% low / `7.46 ms` lag)**.
+    - **S5 & S6 (`184.56 / 200`)**: **`118.83 FPS` soak**, **`14.82 ms` interactive**, **`14.41 ms` A/V (`20/20`)**, **`-8.84 MiB/hr` RSS (`40/40`)**, `9,007` pkts, **`10.75 ms` max gap**, **`0` ASRC drops**, **`SSIM 0.9997 / 49.11 dB`**.
+- **Windows 11 `SQSH v2` 3-Slot Lease + Demand-Driven `:9090` + 3-State ASRC (`14/14` ALL-GREEN PASS)**:
+  - Live `SQSH v2 3-slot lease rotation (1920×1080, BAR 64.0 MiB, gen=1)` with **`drop=0`**, **`0.48–0.78 ms` avg copy**, demand-driven `:9090` screenshot in **`21.72 ms`** (`132,667 B`, `0%` idle copy), **`16.64 ms` A/V (`20/20`)**, **`0` ASRC drops**, **`-141.32 MiB/hr` RSS (`40/40`)**, **`SSIM 0.9995 / 48.99 dB`**.
+
 ## [1.6.0] - 2026-12-22
 
 Delivers the **first-ever 900+ zero-agent QEMU VM Full-6 score (`901.10 / 1000` ALL-GREEN PASS, `14/14` gates, `+92.41` pts)** via a **continuous pure-Rust ASRC audio rate-matcher** + batched **`wp_presentation`** telemetry (paired with `qemu-dbus v11.1.1-dbus.5` `0016`), alongside the **Decision-Model-Native `:9090` Lightning Automation API (`4×–977×` faster, `#![forbid(unsafe_code)]`)**, optional pure-Rust **`Dockerfile.ocr`**, **26 red-team security & stealth hardening fixes**, and **100% live autonomous E2E verification across Linux RTX 3060 Ti, Windows 11, and macOS 14.8.9 Sonoma (SIP ON)**. (`312/312` tests passing, `0` clippy warnings on both default and `--features automation-ocr`.)

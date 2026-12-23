@@ -1652,6 +1652,7 @@ impl FrameReplayCache {
                 stride: *stride,
                 pixman_format: *pixman_format,
                 damage: None,
+                lease: None,
             },
             CachedScanout::Inline {
                 width,
@@ -1961,7 +1962,7 @@ pub async fn run_fastframe_display_forwarder(
     automation_hub: Option<Arc<FrameSnapshotHub>>,
 ) {
     let mut caches = [FrameReplayCache::new(0), FrameReplayCache::new(1)];
-    let mut automation = automation_hub.map(|hub| DisplayAutomationTap::new(hub, 0));
+    let mut automation = automation_hub.map(|hub| DisplayAutomationTap::new_demand_driven(hub, 0));
     while let Some(ev) = from_fastframe.recv().await {
         if let Some(console_idx) = frame_event_console(&ev)
             && let Some(cache) = usize::try_from(console_idx)
@@ -3489,6 +3490,7 @@ pub fn parse_and_validate_scanout_map(
         stride,
         pixman_format,
         damage: None,
+        lease: None,
     })
 }
 
@@ -5225,6 +5227,7 @@ mod tests {
             stride: 256,
             pixman_format: crate::types::PIXMAN_X8R8G8B8,
             damage: Some((1, 2, 3, 4)),
+            lease: None,
         });
         assert!(matches!(
             cache.replay(),
@@ -5335,6 +5338,7 @@ mod tests {
                 stride: 16,
                 pixman_format: crate::types::PIXMAN_X8R8G8B8,
                 damage: None,
+                lease: None,
             },
             Instant::now(),
         );

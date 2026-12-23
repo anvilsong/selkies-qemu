@@ -1,7 +1,7 @@
 # selkies-qemu
 
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.6.0-2EA043)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v1.6.1-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.0](https://img.shields.io/badge/Selkies-2.3.0-6E56CF)](https://github.com/selkies-project/selkies)
@@ -71,10 +71,10 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
 
 ## Quick Start
 
-Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.6.0` release notes:
+Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.6.1` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.6.0   # or :latest
+docker pull ghcr.io/anvilsong/selkies-qemu:1.6.1   # or :latest
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
@@ -107,13 +107,14 @@ docker pull ghcr.io/anvilsong/selkies-qemu:1.6.0   # or :latest
 
 > **macOS guests (`dockurr/macos`):** Pin `-device usb-tablet,bus=xhci.0,port=4,id=mac-tab0` (so `AUDIO=Y`'s `usb-audio` never shifts the HID tablet off USB2 port 4), mount a shared named IPC volume at **both** `/run/vmshare` and `/run/shm` on both containers, set `G_DBUS_COOKIE_SHA1_KEYRING_DIR=/run/vmshare/dbus-keyrings` on both containers (GLib >= 2.84 cross-container auth), and set `SELKIES_MAC_CMD_AS_CTRL=false|locked` so Command shortcuts reach macOS cleanly. `QEMU_HW_CURSOR=auto` (default) hides the Wayland cursor until QEMU supplies a non-empty sprite; set `QEMU_HW_CURSOR=off` for macOS EFI GOP guests whose composited cursor is baked into scanout and must never be duplicated.
 
-> **Optional [`qemu-dbus`](https://github.com/anvilsong/qemu-dbus) Drop-In (`v11.1.1-dbus.5`, Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus smoothness (bundled `virglrenderer 1.2.0` with `VIRGL_RENDERER_ASYNC_FENCE_CB` plus `0016` `dbus_buffer_get_free` `-9.0 ms` audio buffer cap — **`901.10 / 1000` ALL-GREEN Full-6**, **`120.00 unique FPS` / `81.53` 1% low / `0.0%` dup & drop / `8.51 ms` mouse / `7.73 ms` key / `179.7/180` drag** on Linux `virtio-vga-gl` → `ScanoutDMABUF2` → NVENC), zero-copy EFI GOP `ScanoutMap`, and sub-10 ms ASRC audio residence, drop in the companion `qemu-dbus` binary and pass:
+> **Optional [`qemu-dbus`](https://github.com/anvilsong/qemu-dbus) Drop-In (`v11.1.1-dbus.6`, Zero Patches Required for `selkies-qemu`):** Stock QEMU works out of the box. For maximum D-Bus smoothness (bundled `virglrenderer 1.2.0` with `VIRGL_RENDERER_ASYNC_FENCE_CB` plus `0016`/`0017` low-latency audio — **`951.44 / 1000` ALL-GREEN Full-6 GPU NVENC** and **`943.57 / 1000` ALL-GREEN Zero-GPU CPU `x264`**, **`119.8–120.0 FPS` / `95.4` 1% low / `8.52 ms` mouse / `150/150` S3 / `180/180` PERFECT S4 / `12.17 ms` A/V with `0` ASRC drops**), zero-copy EFI GOP `ScanoutMap`, and 3-state ASRC audio residence, drop in the companion `qemu-dbus` binary and pass:
 > ```bash
 > -display dbus,p2p=yes,refresh-rate=120 \
 > -global vmware-svga.force-shadow=on \
 > -device usb-kbd,poll-interval-ms=1 \
 > -audiodev dbus,id=snd0,timer-period=5000,nsamples=720
 > ```
+> For **120 Hz CBR / tight-VBV** streaming (eliminating CRF burst hitches on both NVENC and CPU `x264`), pass `FPS=125`, `SELKIES_RATE_CONTROL_MODE=cbr,crf`, `SELKIES_BITRATE=40000,10000-50000`, and `SELKIES_VIDEO_MIN_QP=0` (add `SELKIES_VIDEO_FULLCOLOR=true` for optional H.264 4:4:4 chroma).
 > For **macOS 12–15 (SIP ON) zero-kext in-box Apple drivers**:
 > - **Audio (`AppleVirtIOSound.driver`)**: attach `-device virtio-sound-pci,audiodev=snd0,streams=2` alongside `-audiodev dbus,id=snd0,timer-period=5000,nsamples=720` (native 2ch out + 2ch in @ `48 kHz`, zero custom HAL).
 > - **Display (`AppleBochVGAFB` vs `vmware-svga`)**: `-vga vmware -global vmware-svga.force-shadow=on` gives peak fixed-1080p software FPS (`29.1 FPS`), whereas `-device VGA,vgamem_mb=64,edid=on,xres=1920,yres=1080 -global VGA.force-shadow=on` natively binds Apple's signed `AppleVirtualGraphics.kext` (`AppleBochVGAFB`, clearing `IOFB0Hz` and unlocking **10 native live display modes up to 5K `5120×2880 @ 85 Hz` + 2× Retina HiDPI** with zero kext!).
@@ -176,8 +177,8 @@ All configuration is environment-first for container deployments.
 | `BACKEND` | `dbus` | No | Capture/render backend: `dbus` (QEMU D-Bus + QMP) or `rdp` (FreeRDP 3.x). |
 | `DBUS_DISPLAY_SERVER` | `wayland` | No | Display server for `BACKEND=dbus`: `wayland` (embedded Smithay 0-copy, 0 `Xvfb`, default) or `x11`. |
 | `QMP_SOCKET` | _(empty)_ | When `BACKEND=dbus` | Path to QEMU's QMP Unix socket (e.g. `/run/vmshare/qmp.sock`). |
-| `QEMU_AUDIO_MODE` | `auto` | No | Guest audio mode for `BACKEND=dbus`: `auto` (probes `org.qemu.Display1.Audio` asynchronously with 500 ms timeout, falls back to `AUDIO_SOCKET`), `socket`, or `dbus`. |
-| `QEMU_AUDIO_LATENCY_MSEC` | `6` | No | PulseAudio target stream latency in milliseconds (`4`–`200`, clamped). |
+| `QEMU_AUDIO_MODE` | `auto` | No | Guest audio mode for `BACKEND=dbus`: `auto` (probes `org.qemu.Display1.Audio` asynchronously with 500 ms timeout, falls back to `AUDIO_SOCKET` with RAII dual-feeder guard so socket audio never collides with active D-Bus audio), `socket`, or `dbus`. |
+| `QEMU_AUDIO_LATENCY_MSEC` | `4` | No | PulseAudio target stream latency in milliseconds (`4`–`200`, clamped; paired with native `48 kHz` `sq_audio` and `4 KiB` `pacat` pipe). |
 | `QEMU_AUDIO_PROCESS_TIME_MSEC` | `2` | No | PulseAudio request/fragment period in milliseconds (`2`–`50`, clamped). |
 | `AUDIO_SOCKET` | _(empty)_ | No | Optional Unix socket streaming raw 48 kHz s16le stereo PCM audio from QEMU (e.g. `/run/shm/audio.sock`). |
 | `QEMU_HEAL_XHCI_TABLET` | `0` | No | Set `1` to hot-add `usb-tablet` on `xhci.0` (`port=4`) via QMP if missing (detects existing named `/machine/peripheral/*` tablets like `mac-tab0`). |
@@ -194,7 +195,7 @@ All configuration is environment-first for container deployments.
 | `AUTOMATION_ALLOW_REMOTE` | `0` | No | Set `1` to explicitly permit a non-loopback automation TCP bind; use a trusted network or authenticated TLS tunnel. |
 | `AUTOMATION_OCR_MODEL_DIR` | _(empty)_ | No | Optional absolute path to SHA-256-verified `ocrs` ONNX weights (`SHA256SUMS`) for opt-in `--features automation-ocr` / `Dockerfile.ocr` builds (lazy-loaded, zero runtime downloads). |
 | `FASTFRAME_LISTEN` | _(empty)_ | No | Opt-in `SQFF` v1 TCP listen address (`host:port`) for 120 Hz guest capture agents ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
-| `FASTFRAME_SHM_PATH` | _(empty)_ | No | Opt-in `SQSH` v1 `ivshmem-plain` backing file (e.g. `/run/vmshare/fastframe.shm`) for zero-copy guest-to-`wl_shm` 120 Hz video ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
+| `FASTFRAME_SHM_PATH` | _(empty)_ | No | Opt-in `SQSH` v1/v2 `ivshmem-plain` backing file (e.g. `/run/vmshare/fastframe.shm`) for zero-copy guest-to-`wl_shm` 120 Hz video with SQSH v2 `wl_buffer.release` lease lifetime, demand-driven `:9090` capture (`0%` idle copy), and dedicated `250 µs` `"sqsh-poller"` OS thread ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
 | `FASTFRAME_SHM_POLL_MS` | `1` | No | Active `SQSH` poll cadence in milliseconds (`1`–`100`, clamped; backs off `4×` when idle). |
 | `FASTFRAME_MAX_FRAME_BYTES` | `67108864` | No | Maximum accepted `SQFF` frame payload in bytes (`1048576`–`67108864`). |
 | `USBREDIR_SOCKET` | _(empty)_ | No | Opt-in QEMU `usb-redir` chardev Unix socket(s) (`path` or comma-separated `gamepad=/path,mouse=/path,webcam=/path`) for zero-driver virtual USB devices on xHCI ([`docs/usbredir.md`](docs/usbredir.md)). |
@@ -248,34 +249,38 @@ All configuration is environment-first for container deployments.
 | `SELKIES_AUTH_PASSWORD` | _(empty)_ | Paired with user | Basic auth password for Selkies. Forces `SELKIES_MASTER_TOKEN=""` to prevent WS auth bypass. |
 | `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD` | _(empty)_ | No | Optional second Basic-auth password granting view-only access (also supports `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE`; fail-closed empty by default). |
 | `SELKIES_ENCODER` | `h264enc,h265enc,vp8enc,vp9enc,av1enc,jpeg` | No | Comma-separated video encoders unlocked in the Selkies sidebar (first entry is the initial default; legacy `x264enc` tokens normalize to `h264enc`). |
-| `SELKIES_RATE_CONTROL_MODE` | `crf,cbr` | No | Rate-control modes offered in the sidebar (`crf,cbr` starts in CRF Constant Quality, unlocking Video CRF and Use Paint-Overs while still allowing CBR; single value locks). |
+| `SELKIES_RATE_CONTROL_MODE` | `crf,cbr` | No | Rate-control modes offered in the sidebar (`crf,cbr` starts in CRF Constant Quality; set `cbr,crf` with `SELKIES_BITRATE=40000,10000-50000` and `SELKIES_VIDEO_MIN_QP=0` for the 120 Hz CBR / tight-VBV profile; single value locks). |
 | `SELKIES_FRAMERATE` | _(auto from `FPS`)_ | No | Optional Selkies framerate slider range override (default emits `FPS`, keeping `[8, 240]` unlocked with `default = FPS`; e.g. `60,8-120` or `60-60` to lock). |
-| `SELKIES_BITRATE` | _(empty)_ | No | Optional CBR encoder bitrate cap in kbps (`SELKIES_VIDEO_BITRATE`; omitted by default so CRF/CBR sliders stay unlocked). |
+| `SELKIES_BITRATE` | _(empty)_ | No | Optional CBR encoder bitrate cap/range in kbps (`SELKIES_VIDEO_BITRATE`; e.g. `40000,10000-50000` for 120 Hz CBR; omitted by default so sliders stay unlocked). |
+| `SELKIES_VIDEO_MIN_QP` | _(empty)_ | No | Optional encoder minimum QP override passed through to Selkies (e.g. `0` for crisp CBR text/motion). |
+| `SELKIES_VIDEO_FULLCOLOR` | _(empty)_ | No | Optional H.264 4:4:4 chroma override (`true` enables full-color chroma when supported by the encoder). |
+| `SELKIES_AUDIO_FRAME_DURATION_MS` | `5` | No | Opus audio packet duration in milliseconds passed to Selkies (`5` ms default for sub-15 ms A/V sync; caller env overrides). |
 | `LOG_LEVEL` | `info` | No | Log verbosity: `debug`, `info`, `warn`, or `error`. |
 
 ---
 
 ## Benchmarks & Stock Linux Selkies Parity
 
-Measured end-to-end on Linux x86_64 KVM hosts (both CPU-only `x264` and **RTX 3060 Ti NVENC**) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu` `v1.6.0`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
+Measured end-to-end on Linux x86_64 KVM hosts (both Zero-GPU CPU-only `x264` and **RTX 3060 Ti NVENC**) comparing **Stock Linux Selkies 2.3.0**, **Stock QEMU VNC**, and **`selkies-qemu` `v1.6.1`** (pure Rust, zero-copy Wayland Smithay + FreeRDP 3.15):
 
-- **Linux GPU `virtio-vga-gl` → `ScanoutDMABUF2` → RTX 3060 Ti NVENC (`v1.6.0` + `qemu-dbus v11.1.1-dbus.5` with `virglrenderer 1.2.0` + `0016` + Pure-Rust ASRC):** First-ever **900+ zero-agent QEMU VM Full-6 record — `901.10 / 1000` (`14/14` ALL-GREEN PASS, `+92.4` over baseline)** — delivering **`120.00 unique FPS`** (`0.0%` dup/drop/hitch, **`81.53 FPS` 1% low**, `231.5/250`), **`8.51 ms` abs / `8.11 ms` rel / `6.54 ms` 250 Hz track mouse** (`218.9/220` — **2.2× faster than Stock Linux X11's `18.5 ms`**!), **`7.73 ms` keydown / `9.29 ms` keyup** (`150.0/150` PERFECT S3), **`119.87 FPS` drag (`104.49 FPS` 1% low, `7.52 ms` lag, `179.7/180` S4)**, **`54.70 ms` A/V offset (`-12.4 ms` via `0016` + ASRC converging queue age to `12.88 ms` with `0` evictions, `24.53 ms` audio max gap)**, **`20.9%` sidecar CPU**, and **`SSIM 0.9999` / `51.17 dB` PSNR**.
-- **Decision-Model-Native `:9090` Automation (`v1.6.0`, [`docs/automation-api.md`](docs/automation-api.md)):** **`4×–977×` faster** via HTTP/1.1 keep-alive + `TCP_NODELAY`, fast JPEG Q80 & compressed PNG, `ui.1` columnar diffs, annotated multimodal crops, icon NCC templates, bounded micro-plans (`NEEDS_DECISION → RESUME`, atomic `state_hash`, `irreversible` safety), bidirectional clipboard (`com.redhat.spice.0` + `org.qemu.Display1.Clipboard`), atomic `/api/v1/upload`, optional `Dockerfile.ocr`, and **26 red-team security/stealth fixes** — live autonomous E2E verified on **Linux RTX 3060 Ti**, **Windows 11**, and **macOS 14.8.9 Sonoma (SIP ON, zero agent)**.
-- **Windows 11 Zero-Copy 120 Hz `SQSH` (`win-dbus`, `ivshmem-plain` + DXGI VDD):** Reached **`583.2 / 1000` PASS** on RTX 3060 Ti NVENC (**`93.5 unique FPS`**, `66.25 FPS` 1% low, **`14.41 ms` rel / `15.09 ms` track mouse**, **`1.32 ms` A/V offset**, **`70.30 dB` PSNR**, `16.2%` sidecar CPU) and **`572.9 / 1000` PASS** on CPU `x264` (`54.4 FPS` = `98.5%` of Stock Linux Selkies' `55.2 FPS` CPU floor, `0 KiB` RSS leak).
+- **Linux GPU `virtio-vga-gl` → `ScanoutDMABUF2` → RTX 3060 Ti NVENC (`v1.6.1` + `qemu-dbus v11.1.1-dbus.6` `0017` + 3-State ASRC + `48 kHz` `sq_audio` + `5 ms` Opus + `CBR 40 Mbps`):** **New All-Time World Record — `951.44 / 1000` (`14/14` ALL-GREEN PASS, `+50.34` over `v1.6.0`, `+142.75` over `v1.5.0`)** — delivering **`119.77 unique FPS`** (**`95.43 FPS` 1% low**, `0.0%` hitch, `245.18/250`), **`8.52 ms` abs / `8.18 ms` rel / `6.51 ms` 250 Hz track mouse** (`218.87/220` — **2.2× faster than Stock Linux X11's `18.5 ms`**!), **`150.00/150` PERFECT S3 keyboard**, **`180.00/180` PERFECT S4 drag** (`120.00 FPS` avg / **`113.97 FPS` 1% low** / **`10.14 ms` max freeze** / **`SSIM 1.0000`**), **`120.00 FPS` soak (`95.30` 1% low, `7.48 ms` interactive `70/70`)**, **`12.17 ms` A/V offset (`20/20`, `-42.53 ms` vs `v1.6.0`, `11.89 ms` audio max gap, `0` ASRC drops across 9,023 pkts)**, and **`SSIM 0.9996 / 48.97 dB`** (H.264 4:4:4 `0.9994 / 48.42 dB`).
+- **Linux Zero-GPU CPU-Only `x264` (`virtio-vga` no GL, Pixman + `x264` 4 threads, `DBUS_DMABUF=0`, `CBR 40 Mbps`):** **New All-Time Zero-GPU World Record — `943.57 / 1000` (`14/14` ALL-GREEN PASS, within `0.8%` of RTX 3060 Ti!)** — delivering **`119.10 unique FPS`** (`63.17 FPS` 1% low), **`9.41 ms` abs / `9.06 ms` rel / `6.58 ms` track mouse (`218.87/220`)**, **`150.00/150` PERFECT S3**, **`178.47/180` S4 (`119.51 FPS` / `110.77` 1% low / `7.46 ms` lag)**, **`184.56/200` S5 (`118.83 FPS` soak, `14.82 ms` interactive, `14.41 ms` A/V `20/20`, `-8.84 MiB/hr` RSS `40/40`, `10.75 ms` audio max gap, `0` ASRC drops)**, and **`SSIM 0.9997 / 49.11 dB`**.
+- **Windows 11 Zero-Copy 120 Hz `SQSH v2` (`win-dbus`, `ivshmem-plain` + 3-Slot Lease + Demand-Driven `:9090`):** Live-verified `SQSH v2` 3-slot `wl_buffer.release` lease rotation (`drop=0`, `0.48–0.78 ms` avg copy), demand-driven `:9090` screenshot (`21.72 ms`, `0%` idle copy), **`16.64 ms` A/V (`20/20`, `0` ASRC drops)**, **`-141.32 MiB/hr` RSS (`40/40`)**, and **`SSIM 0.9995 / 48.99 dB`** (`14/14` PASS), alongside peak **`583.2 / 1000` PASS** on 120 Hz DXGI VDD → NVENC (**`93.5 unique FPS`**, `66.25 FPS` 1% low, **`14.41 ms` rel / `15.09 ms` track**, **`1.32 ms` A/V**, **`70.30 dB` PSNR**, `16.2%` sidecar CPU) and **`572.9 / 1000` PASS** on CPU `x264`.
+- **Decision-Model-Native `:9090` Automation ([`docs/automation-api.md`](docs/automation-api.md)):** **`4×–977×` faster** via HTTP/1.1 keep-alive + `TCP_NODELAY`, fast JPEG Q80 & compressed PNG, `ui.1` columnar diffs, annotated multimodal crops, icon NCC templates, bounded micro-plans (`NEEDS_DECISION → RESUME`, atomic `state_hash`, `irreversible` safety), bidirectional clipboard (`com.redhat.spice.0` + `org.qemu.Display1.Clipboard`), atomic `/api/v1/upload`, demand-driven zero-idle-copy `FastFrame` capture, optional `Dockerfile.ocr`, and **26 red-team security/stealth fixes** — live autonomous E2E verified on **Linux RTX 3060 Ti**, **Windows 11**, and **macOS 14.8.9 Sonoma (SIP ON, zero agent)**.
 - **30-Minute Endurance Soak (`sq-relmouse` 58× Audio-Gap Fix):** Eliminating non-retryable QEMU `/dev/input/event*` QMP retry storms cut 30-minute soak `audio_max_gap` by **58×** (`2388.7 ms → 40.8 ms`).
 - **macOS 14 (`mac-dbus`, SIP ON):** **`535.1 / 1000` PASS** (`65.53 dB` PSNR, `0` drops, `29.1 FPS` on `vmware-svga`), plus **zero-kext in-box Apple drivers** verified on macOS 14.8.9 SIP ON: `virtio-sound-pci,streams=2` (`AppleVirtIOSound.driver`, 2ch out + 2ch in @ `48 kHz`) and `VGA=std` (`AppleBochVGAFB`, clearing `IOFB0Hz` and unlocking **10 native live modes up to 5K `5120×2880 @ 85 Hz` + 2× Retina HiDPI**).
 - **Windows 11 FreeRDP 3.15 (`win-rdp`):** **`372.5 / 1000`** (**16/16 PASS**) on `xfreerdp3` + XLibre `Xvfb` + pure-Rust X11 RANDR HiDPI resize watcher (`51.5 FPS` sustained `rfx`).
 - **Full Codec & Streaming Mode Parity:** **48/48** live matrix combinations verified with zero crashes across `H.264`/`H.265`/`VP8`/`VP9`/`AV1`/`JPEG`, `CRF`/`CBR`, true `4:4:4` (`I444`), `10-bit`, `Turbo`, `Paint-Overs`, `Multithreaded CPU` (`2.28×` faster encode), `FPS [8–240]`, Dual-Mode WebRTC, and all 7 Webcam Encoders.
 
-![RSI Wave Progression: Baseline through v1.6.0 (901.1/1000 Smoothness Ceiling, ASRC & RTX 3060 Ti NVENC)](docs/benchmarks/07_rsi_wave_progression.png)
+![RSI Wave Progression: Baseline through v1.6.1 (951.4 GPU NVENC & 943.6 Zero-GPU CPU x264 World Records)](docs/benchmarks/07_rsi_wave_progression.png)
 
-![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.6.0 Stacks](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
+![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.6.1 Stacks (GPU NVENC & Zero-GPU CPU x264)](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
 
-![Endurance Audio, ASRC, Static IQ (70.3 dB) & RTX 3060 Ti 120.0 FPS Roofline (v1.6.0)](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
+![Endurance Audio, 3-State ASRC (12.2 ms A/V, 0 Drops), Static IQ & 120.0 FPS Roofline (v1.6.1)](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
 
 ![Stock Linux Selkies vs. selkies-qemu Performance Scorecard](docs/benchmarks/05_stock_linux_vs_selkies_qemu_perf.png)
 
-![Stock Linux Selkies 2.3.0 vs. selkies-qemu v1.6.0 Feature and Codec Parity Matrix](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
+![Stock Linux Selkies 2.3.0 vs. selkies-qemu v1.6.1 Feature and Codec Parity Matrix](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
 
 <details>
 <summary>Detailed latency, FPS/TTFF/bandwidth, audio &amp; memory charts</summary>
@@ -294,7 +299,7 @@ Measured end-to-end on Linux x86_64 KVM hosts (both CPU-only `x264` and **RTX 30
 
 ## 120 Hz FastFrame & Universal USB Redirection
 
-- **FastFrame 120 Hz Capture ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)):** Direct guest-agent capture (`SQFF` v1 over TCP and zero-copy `SQSH` v1 over `ivshmem-plain`) with automatic QEMU `-display dbus` fallback for BIOS, boot, login, and UAC screens.
+- **FastFrame 120 Hz Capture ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)):** Direct guest-agent capture (`SQFF` v1 over TCP and zero-copy `SQSH` v1/v2 over `ivshmem-plain` with `wl_buffer.release` lease lifetime, demand-driven `:9090` snapshots, and dedicated `250 µs` `"sqsh-poller"` OS thread) with automatic QEMU `-display dbus` fallback for BIOS, boot, login, and UAC screens.
   - **Guest agents (WIP on [`wip/guest-agents`](https://github.com/anvilsong/selkies-qemu/tree/wip/guest-agents/guests)):** Optional Windows 10/11 DXGI VDD capture agent (`guests/windows/selkies-win-capture/`) and macOS 14/15 `CGVirtualDisplay` + ScreenCaptureKit + pure-C CoreAudio `AudioServerPlugIn` (`guests/macos/`) are being developed on the `wip/guest-agents` branch until finalized; `main` stays strictly host-side pure Rust.
 - **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust (zero `unsafe`) SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) attaching directly onto QEMU's `xhci.0` controller across macOS (SIP ON), Windows, and Linux with zero guest drivers or QEMU patches:
   - **1000 Hz Composite HID (`USBREDIR_INPUT_SOCKET`, default `0x413c:0x2113` Dell `hid-generic`):** Single-chardev High-Speed (`1 ms`) Boot Keyboard + Absolute 5-Button Tablet + Relative Mouse with automatic pre-boot QEMU D-Bus fallback and full `USBREDIR_*` / `USBREDIR_PROFILE_FILE` customization.
@@ -348,7 +353,7 @@ Continuous blind 60 Hz QMP `screendump /dev/null` calls can contend on QEMU's Bi
 
 - **Synchronous in-flight=1 + BQL breathing gap + activity gate:** Each `screendump /dev/null` waits synchronously for its QMP JSON response, sleeps a `>= 60 ms` BQL breathing gap afterward, and runs only during a `400 ms` activity window armed by input events or initial `Scanout*` mode switches (never self-re-arming on dirty rects) — yielding **0% BQL overhead** during idle/audio playback and **>75% free BQL headroom** during active mouse motion (verified lossless `peak=6412` / `peak=6137` PCM during simultaneous WebSocket streaming + macOS `afplay`).
 - **Dual audio ingestion (`QEMU_AUDIO_MODE=auto`):** Asynchronously probes QEMU's native `org.qemu.Display1.Audio` (`-audiodev dbus`, 500 ms timeout with 0 ms startup delay when absent) and seamlessly falls back to `/run/shm/audio.sock` (4-byte frame-aligned 48 kHz s16le stereo PCM through a bounded drop-oldest ring into `pacat` → `sq_audio.monitor`).
-- **Continuous Pure-Rust ASRC Audio Rate-Matcher & Sub-10 ms Buffering:** Use `-audiodev dbus,id=snd0,timer-period=5000,nsamples=720` alongside `qemu-dbus v11.1.1-dbus.5` (`0016` `dbus_buffer_get_free`). `src/dbus/audio.rs` runs a zero-`unsafe` continuous variable-ratio linear resampler (`f64` phase accumulator with carried boundary frame) driven by a critically damped PI controller (`7 ms` target, `20 ms` cadence, `250 ms` EMA, `±3,000 ppm` clamp, `<= 500 ppm/s` slew, anti-windup, and saturated-only `>20 ms → 8 ms` emergency fallback) into `pacat` (`--latency-msec=6 --process-time-msec=2`, overridable via `QEMU_AUDIO_LATENCY_MSEC` / `QEMU_AUDIO_PROCESS_TIME_MSEC`).
+- **3-State Pure-Rust ASRC Audio Rate-Matcher & Native `48 kHz` / `5 ms` Opus Pipeline:** Use `-audiodev dbus,id=snd0,timer-period=5000,nsamples=720` alongside `qemu-dbus v11.1.1-dbus.6` (`0016`/`0017`). `src/dbus/audio.rs` runs a zero-`unsafe` 3-state (`IDLE` / `UNOBSERVABLE` / `TRACKING`) continuous variable-ratio linear resampler (`f64` phase accumulator with carried boundary frame, pre-pop residual occupancy, `3 ms` target, `±0.5 ms` deadband, critically damped `Kp=300 / Ki=22.5`, clamp + slew anti-windup freeze, and saturated-only `>20 ms → 8 ms` emergency fallback) into a `4 KiB` `pacat` pipe (`--latency-msec=4 --process-time-msec=2`), native `48 kHz` `sq_audio`, and `5 ms` Opus (`SELKIES_AUDIO_FRAME_DURATION_MS=5`) — achieving **`12.17 ms` GPU / `14.41 ms` CPU / `16.64 ms` Win11 A/V** with **`0` drops**.
 
 ### 3. `DBUS_COOKIE_SHA1` Cross-PID-Namespace Handshake
 

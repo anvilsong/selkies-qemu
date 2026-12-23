@@ -51,17 +51,17 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::automation::{DisplayAutomationTap, FrameSnapshotHub};
 use crate::types::{
-    CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, PIXMAN_X8R8G8B8,
+    CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, PIXMAN_X8R8G8B8, ScanoutLease,
     is_native_xrgb_pixman,
 };
 
@@ -1555,10 +1555,11 @@ struct ShmHeaderMap {
     writable: bool,
 }
 
-// SAFETY: the mapping is a plain shared-memory page owned exclusively by this
-// struct; all accesses go through atomic loads/stores, so moving it across
-// threads is sound.
+// SAFETY: the mapping is a plain shared-memory page whose lifetime is tied to
+// `Arc<ShmHeaderMap>`; all accesses go through 4-byte-aligned `AtomicU32`
+// loads/stores/CAS/fetch_add, so sending and sharing across threads is sound.
 unsafe impl Send for ShmHeaderMap {}
+unsafe impl Sync for ShmHeaderMap {}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SqshV2Meta {
@@ -1659,6 +1660,13 @@ impl ShmHeaderMap {
         }
     }
 
+    fn release_v2_slot_for_generation(&self, slot: u32, generation: u32) {
+        if self.load(SQSH_OFF_GENERATION, Ordering::Acquire) != generation {
+            return;
+        }
+        self.release_v2_slot(slot);
+    }
+
     fn snapshot_with_v2(&self) -> (SqshHeader, SqshV2Meta) {
         let ld = |off| self.load(off, Ordering::Relaxed);
         let hdr = SqshHeader {
@@ -1742,21 +1750,12 @@ pub struct ShmPoller {
     file: File,
     file_len: u64,
     backing_id: (u64, u64),
-    map: ShmHeaderMap,
+    map: Arc<ShmHeaderMap>,
     last_seq: Option<u32>,
     last_seq_advance: Option<Instant>,
     last_key: Option<ScanKey>,
-    held_v2_slot: Option<u32>,
     last_generation: u32,
     last_pub_ts: Option<u64>,
-}
-
-impl Drop for ShmPoller {
-    fn drop(&mut self) {
-        if let Some(slot) = self.held_v2_slot.take() {
-            self.map.release_v2_slot(slot);
-        }
-    }
 }
 
 impl fmt::Debug for ShmPoller {
@@ -1791,7 +1790,7 @@ impl ShmPoller {
                 "file is {file_len} bytes, smaller than the {SQSH_HEADER_LEN}-byte header page"
             )));
         }
-        let map = ShmHeaderMap::map(&file, writable)?;
+        let map = Arc::new(ShmHeaderMap::map(&file, writable)?);
         Ok(Self {
             file,
             file_len,
@@ -1800,17 +1799,13 @@ impl ShmPoller {
             last_seq: None,
             last_seq_advance: None,
             last_key: None,
-            held_v2_slot: None,
             last_generation: 0,
             last_pub_ts: None,
         })
     }
 
-    /// Forces the next valid frame to emit `ScanoutMap` and releases any held v2 slot.
+    /// Forces the next valid frame to emit `ScanoutMap`.
     pub fn reset(&mut self) {
-        if let Some(slot) = self.held_v2_slot.take() {
-            self.map.release_v2_slot(slot);
-        }
         self.last_seq = None;
         self.last_seq_advance = None;
         self.last_key = None;
@@ -1882,46 +1877,67 @@ impl ShmPoller {
                 return Ok(ShmPoll::NotReady);
             }
         };
-        if hdr.version == SQSH_VERSION_V2 {
-            // Negotiated SQSH v2: require strict READY -> IN_USE CAS on a new
-            // slot (never claim FREE, WRITING, foreign IN_USE, or unknown).
+        let seq_gap = prev_seq.is_some_and(|prev| seq != prev.wrapping_add(1));
+
+        // Check idle keepalive BEFORE SQSH v2 slot CAS: a consecutive same-slot
+        // `0x0` keepalive refreshes liveness without touching slot ownership or
+        // resetting Selkies's lossless static paint-over / `follows_source` EMA.
+        if self.last_key == Some(key) && !seq_gap && hdr.dirty_w == 0 && hdr.dirty_h == 0 {
+            self.last_seq_advance = Some(now);
+            return Ok(ShmPoll::Idle);
+        }
+
+        let lease = if hdr.version == SQSH_VERSION_V2 {
+            // Negotiated SQSH v2: require strict READY -> IN_USE CAS on the
+            // published slot and bind a generation-guarded RAII lease released
+            // ONLY on Smithay `wl_buffer.release` (or mailbox supersede / teardown).
             let Some(off) = sqsh_slot_state_off(hdr.active_slot) else {
                 return Ok(ShmPoll::NotReady);
             };
-            if self.held_v2_slot != Some(hdr.active_slot) {
-                if self
-                    .map
-                    .compare_exchange(
-                        off,
-                        SQSH_SLOT_READY,
-                        SQSH_SLOT_IN_USE,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_err()
-                {
-                    self.last_seq = prev_seq;
-                    return Ok(ShmPoll::Torn);
-                }
-                if let Some(prev_slot) = self.held_v2_slot.replace(hdr.active_slot) {
-                    self.map.release_v2_slot(prev_slot);
-                }
+            if self
+                .map
+                .compare_exchange(
+                    off,
+                    SQSH_SLOT_READY,
+                    SQSH_SLOT_IN_USE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                self.last_seq = prev_seq;
+                return Ok(ShmPoll::Torn);
+            }
+            if self.map.load(SQSH_OFF_GENERATION, Ordering::Acquire) != meta.generation {
+                // Guest bumped generation mid-CAS; release the slot back to FREE
+                // immediately so the new generation is never stranded in IN_USE.
+                self.map.release_v2_slot(hdr.active_slot);
+                self.last_seq = prev_seq;
+                return Ok(ShmPoll::Torn);
             }
             self.last_generation = meta.generation;
             self.last_pub_ts = Some(meta.pub_ts);
-        }
+            let map = Arc::clone(&self.map);
+            let slot = hdr.active_slot;
+            let generation = meta.generation;
+            Some(ScanoutLease::new(move || {
+                map.release_v2_slot_for_generation(slot, generation);
+            }))
+        } else {
+            None
+        };
         self.last_seq_advance = Some(now);
-        let seq_gap = prev_seq.is_some_and(|prev| seq != prev.wrapping_add(1));
 
-        if self.last_key != Some(key) {
+        if self.last_key != Some(key) || lease.is_some() {
             // Re-check the file length in case the backing file was resized.
             self.file_len = self.file.metadata()?.len();
             if self.validate(&hdr, meta.slot2_offset).is_err() {
+                // Dropping `lease` here returns the claimed v2 slot to FREE.
                 return Ok(ShmPoll::NotReady);
             }
             let fd = OwnedFd::from(self.file.try_clone()?);
             let damage = self.last_key.and_then(|previous| {
-                (!seq_gap && previous.offset != key.offset && previous.geometry() == key.geometry())
+                (!seq_gap && previous.geometry() == key.geometry())
                     .then(|| dirty_rect(&hdr, key.width, key.height))
             });
             self.last_key = Some(key);
@@ -1937,15 +1953,8 @@ impl ShmPoller {
                 stride: key.stride,
                 pixman_format: key.pixman_format,
                 damage,
+                lease,
             }));
-        }
-
-        if !seq_gap && hdr.dirty_w == 0 && hdr.dirty_h == 0 {
-            // Same slot & geometry with a consecutive seq and an empty dirty
-            // rect is a guest idle keepalive (`last_seq_advance` was already
-            // refreshed above); skip `UpdateMap` so Selkies's lossless static
-            // paint-over is not reset.
-            return Ok(ShmPoll::Idle);
         }
 
         let (x, y, w, h) = if seq_gap {
@@ -2138,7 +2147,31 @@ pub async fn run_ivshmem_poller_with_hooks(
     .await
 }
 
-/// SQSH poller with an optional safe host-side framebuffer snapshot tap.
+fn send_display_from_os_thread(
+    tx: &mpsc::Sender<DisplayEvent>,
+    mut ev: DisplayEvent,
+    stop: &AtomicBool,
+) -> Result<(), FastFrameError> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match tx.try_send(ev) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(FastFrameError::ChannelClosed("display"));
+            }
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                ev = returned;
+                std::thread::park_timeout(SHM_HOT_POLL_INTERVAL);
+            }
+        }
+    }
+}
+
+/// SQSH poller with an optional demand-driven host-side framebuffer snapshot tap,
+/// executed on a dedicated `"sqsh-poller"` OS thread (`park_timeout(250 µs)` off
+/// Tokio's 1 ms timer wheel) with atomic stop + clean join on shutdown.
 pub async fn run_ivshmem_poller_with_hooks_and_automation(
     shm_path: PathBuf,
     display_tx: mpsc::Sender<DisplayEvent>,
@@ -2147,68 +2180,114 @@ pub async fn run_ivshmem_poller_with_hooks_and_automation(
     automation_hub: Option<Arc<FrameSnapshotHub>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), FastFrameError> {
-    let mut automation = automation_hub.map(|hub| DisplayAutomationTap::new(hub, 0));
     let mut poller = ShmPoller::open(&shm_path)?;
-    info!(target: "fastframe", path = %shm_path.display(), file_len = poller.file_len, "SQSH ivshmem poller started");
-    let mut last_activity = Instant::now();
-    let mut last_keepalive = None;
-    let mut active_console = None;
-    let result = loop {
-        if *shutdown.borrow() {
-            break Ok(());
-        }
-        let now = Instant::now();
-        let delay = match poller.poll() {
-            Ok(ShmPoll::Event(ev)) => {
-                last_activity = now;
-                last_keepalive = Some(now);
-                let console_idx = match &ev {
-                    DisplayEvent::ScanoutMap { console_idx, .. }
-                    | DisplayEvent::UpdateMap { console_idx, .. } => Some(*console_idx),
-                    _ => None,
+    info!(
+        target: "fastframe",
+        path = %shm_path.display(),
+        file_len = poller.file_len,
+        "SQSH ivshmem poller started (dedicated OS thread)"
+    );
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let (done_tx, mut done_rx) = oneshot::channel::<Result<(), FastFrameError>>();
+    let join_handle = std::thread::Builder::new()
+        .name("sqsh-poller".to_string())
+        .spawn(move || {
+            let mut automation =
+                automation_hub.map(|hub| DisplayAutomationTap::new_demand_driven(hub, 0));
+            let mut last_activity = Instant::now();
+            let mut last_keepalive = None;
+            let mut active_console = None;
+            let result = loop {
+                if thread_stop.load(Ordering::Acquire) {
+                    break Ok(());
+                }
+                let now = Instant::now();
+                let delay = match poller.poll() {
+                    Ok(ShmPoll::Event(ev)) => {
+                        last_activity = now;
+                        last_keepalive = Some(now);
+                        let console_idx = match &ev {
+                            DisplayEvent::ScanoutMap { console_idx, .. }
+                            | DisplayEvent::UpdateMap { console_idx, .. } => Some(*console_idx),
+                            _ => None,
+                        };
+                        if let Some(console_idx) = console_idx {
+                            pin_shm_console(&hooks, &mut active_console, console_idx);
+                        }
+                        if let Some(tap) = automation.as_mut() {
+                            tap.observe(&ev);
+                        }
+                        if let Err(err) = send_display_from_os_thread(&display_tx, ev, &thread_stop)
+                        {
+                            break Err(err);
+                        }
+                        shm_poll_delay(poll_interval, Duration::ZERO)
+                    }
+                    Ok(ShmPoll::Torn) => {
+                        last_activity = now;
+                        shm_poll_delay(poll_interval, Duration::ZERO)
+                    }
+                    Ok(ShmPoll::Idle) => {
+                        handle_shm_idle(
+                            &mut poller,
+                            &hooks,
+                            &mut active_console,
+                            &mut last_keepalive,
+                            now,
+                            SHM_STALE_SEQ_DEADLINE,
+                        );
+                        shm_poll_delay(poll_interval, now.saturating_duration_since(last_activity))
+                    }
+                    Ok(ShmPoll::NotReady) => {
+                        handle_shm_not_ready(&mut poller, &hooks, &mut active_console);
+                        SHM_NOT_READY_INTERVAL
+                    }
+                    Err(e) => {
+                        handle_shm_not_ready(&mut poller, &hooks, &mut active_console);
+                        warn!(target: "fastframe", err = %e, "SQSH poll failed");
+                        SHM_NOT_READY_INTERVAL
+                    }
                 };
-                if let Some(console_idx) = console_idx {
-                    pin_shm_console(&hooks, &mut active_console, console_idx);
+                if thread_stop.load(Ordering::Acquire) {
+                    break Ok(());
                 }
-                if let Some(tap) = automation.as_mut() {
-                    tap.observe(&ev);
-                }
-                if let Err(err) = send_display(&display_tx, ev).await {
-                    break Err(err);
-                }
-                shm_poll_delay(poll_interval, Duration::ZERO)
-            }
-            Ok(ShmPoll::Torn) => {
-                last_activity = now;
-                shm_poll_delay(poll_interval, Duration::ZERO)
-            }
-            Ok(ShmPoll::Idle) => {
-                handle_shm_idle(
-                    &mut poller,
-                    &hooks,
-                    &mut active_console,
-                    &mut last_keepalive,
-                    now,
-                    SHM_STALE_SEQ_DEADLINE,
-                );
-                shm_poll_delay(poll_interval, now.saturating_duration_since(last_activity))
-            }
-            Ok(ShmPoll::NotReady) => {
-                handle_shm_not_ready(&mut poller, &hooks, &mut active_console);
-                SHM_NOT_READY_INTERVAL
-            }
-            Err(e) => {
-                handle_shm_not_ready(&mut poller, &hooks, &mut active_console);
-                warn!(target: "fastframe", err = %e, "SQSH poll failed");
-                SHM_NOT_READY_INTERVAL
-            }
-        };
-        tokio::select! {
-            () = tokio::time::sleep(delay) => {}
-            () = shutdown_signal(&mut shutdown) => break Ok(()),
+                std::thread::park_timeout(delay);
+            };
+            release_shm_console(&hooks, &mut active_console);
+            let _ = done_tx.send(result);
+        })
+        .map_err(|e| FastFrameError::Shm(format!("spawn sqsh-poller thread: {e}")))?;
+
+    struct PollerThreadStopGuard {
+        stop: Arc<AtomicBool>,
+        thread: std::thread::Thread,
+    }
+
+    impl Drop for PollerThreadStopGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            self.thread.unpark();
         }
+    }
+
+    let _stop_guard = PollerThreadStopGuard {
+        stop: Arc::clone(&stop),
+        thread: join_handle.thread().clone(),
     };
-    release_shm_console(&hooks, &mut active_console);
+    let result = tokio::select! {
+        res = &mut done_rx => res.unwrap_or(Ok(())),
+        () = shutdown_signal(&mut shutdown) => Ok(()),
+    };
+    drop(_stop_guard);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = join_handle.join();
+    })
+    .await;
     result
 }
 
@@ -3479,6 +3558,10 @@ mod tests {
                 ..
             }
         ));
+        // Demand-driven tap performs 0 copies while `:9090` is idle, then
+        // materializes cleanly on `request_refresh`.
+        assert_eq!(automation.frame_seq(), 0);
+        automation.request_refresh(Duration::from_millis(200)).await;
         assert_eq!(automation.dimensions(), Some((8, 4)));
         assert_eq!(automation.frame_seq(), 1);
         let mut next = sqsh(2, 0, w, h);
@@ -3493,6 +3576,8 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(automation.frame_seq(), 1);
+        automation.request_refresh(Duration::from_millis(200)).await;
         assert_eq!(automation.frame_seq(), 2);
         sd_tx.send(true).expect("shutdown");
         timeout(task).await.expect("join").expect("ok");
@@ -3679,12 +3764,15 @@ mod tests {
         // Slot in WRITING state returns Torn (never reads half-written slot).
         assert!(matches!(poller.poll().unwrap(), ShmPoll::Torn));
 
-        // Transition slot 2 -> READY: poller acquires READY -> IN_USE.
+        // Transition slot 2 -> READY: poller acquires READY -> IN_USE and attaches lease.
         write_u32(&shm.path, SQSH_OFF_SLOT_STATE_2, SQSH_SLOT_READY);
-        assert!(matches!(
-            poller.poll().unwrap(),
-            ShmPoll::Event(DisplayEvent::ScanoutMap { offset, .. }) if offset == slot2
-        ));
+        let ev1 = poller.poll().unwrap();
+        let lease_slot2 = match ev1 {
+            ShmPoll::Event(DisplayEvent::ScanoutMap { offset, lease, .. }) if offset == slot2 => {
+                lease.expect("SQSH v2 ScanoutMap must carry ownership lease")
+            }
+            other => panic!("expected ScanoutMap for slot 2, got {other:?}"),
+        };
         assert_eq!(
             poller.map.load(SQSH_OFF_SLOT_STATE_2, Ordering::Acquire),
             SQSH_SLOT_IN_USE
@@ -3693,32 +3781,63 @@ mod tests {
         assert_eq!(poller.last_pub_timestamp(), Some(pub_ts));
         assert_eq!(poller.release_count(), 0);
 
-        // Publish next frame on slot 0 -> slot 0 becomes IN_USE, slot 2 is released to FREE.
+        // Consecutive 0x0 idle keepalive on slot 2 MUST return Idle without
+        // disturbing slot 2's IN_USE ownership state.
         hdr.seq = 2;
+        hdr.dirty_w = 0;
+        hdr.dirty_h = 0;
+        shm.write_header(&hdr);
+        assert!(matches!(poller.poll().unwrap(), ShmPoll::Idle));
+        assert_eq!(
+            poller.map.load(SQSH_OFF_SLOT_STATE_2, Ordering::Acquire),
+            SQSH_SLOT_IN_USE
+        );
+        assert_eq!(poller.release_count(), 0);
+
+        // Publish next frame on slot 0 -> slot 0 becomes IN_USE, and slot 2 MUST
+        // STAY IN_USE (NOT released prematurely!) until Smithay releases `lease_slot2`.
+        hdr.seq = 3;
         hdr.active_slot = 0;
+        hdr.dirty_w = w;
+        hdr.dirty_h = h;
         write_u32(&shm.path, SQSH_OFF_SLOT_STATE_0, SQSH_SLOT_READY);
         shm.write_header(&hdr);
-        assert!(matches!(
-            poller.poll().unwrap(),
-            ShmPoll::Event(DisplayEvent::ScanoutMap { offset, .. }) if offset == slot0
-        ));
+        let ev2 = poller.poll().unwrap();
+        let lease_slot0 = match ev2 {
+            ShmPoll::Event(DisplayEvent::ScanoutMap { offset, lease, .. }) if offset == slot0 => {
+                lease.expect("SQSH v2 ScanoutMap must carry ownership lease")
+            }
+            other => panic!("expected ScanoutMap for slot 0, got {other:?}"),
+        };
         assert_eq!(
             poller.map.load(SQSH_OFF_SLOT_STATE_0, Ordering::Acquire),
             SQSH_SLOT_IN_USE
         );
         assert_eq!(
             poller.map.load(SQSH_OFF_SLOT_STATE_2, Ordering::Acquire),
+            SQSH_SLOT_IN_USE,
+            "slot 2 must stay IN_USE until wl_buffer.release drops its lease"
+        );
+        assert_eq!(poller.release_count(), 0);
+
+        // Dropping lease_slot2 (simulating Smithay wl_buffer.release) transitions
+        // slot 2 IN_USE -> FREE and increments release_count.
+        drop(lease_slot2);
+        assert_eq!(
+            poller.map.load(SQSH_OFF_SLOT_STATE_2, Ordering::Acquire),
             SQSH_SLOT_FREE
         );
         assert_eq!(poller.release_count(), 1);
 
-        // Dropping poller releases the final held slot cleanly.
-        drop(poller);
-        let check = ShmPoller::open(&shm.path).unwrap();
+        // If guest bumps generation on resize, a stale lease drop MUST NOT clobber
+        // the new generation's IN_USE state!
+        write_u32(&shm.path, SQSH_OFF_GENERATION, 8);
+        drop(lease_slot0);
         assert_eq!(
-            check.map.load(SQSH_OFF_SLOT_STATE_0, Ordering::Acquire),
-            SQSH_SLOT_FREE
+            poller.map.load(SQSH_OFF_SLOT_STATE_0, Ordering::Acquire),
+            SQSH_SLOT_IN_USE,
+            "stale generation lease must no-op without releasing new generation slot"
         );
-        assert_eq!(check.release_count(), 2);
+        assert_eq!(poller.release_count(), 1);
     }
 }

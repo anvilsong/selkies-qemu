@@ -22,6 +22,10 @@ pub const DEFAULT_SELKIES_BIN: &str = "/usr/local/bin/selkies";
 /// Default `SELKIES_RATE_CONTROL_MODE` matching `bp-linux-webtop`: starts in
 /// CRF (unlocking Video CRF & Paint-Overs immediately) while allowing CBR too.
 pub const DEFAULT_SELKIES_RATE_CONTROL_MODE: &str = "crf,cbr";
+/// Default `SELKIES_AUDIO_FRAME_DURATION_MS` (`5` ms Opus frames — halves
+/// packetization latency from `10 ms` while preserving clean integer WebRTC
+/// `a=ptime:5` and avoiding `2.5 ms`'s integer truncation).
+pub const DEFAULT_SELKIES_AUDIO_FRAME_DURATION_MS: &str = "5";
 pub const PULSE_SOCK: &str = "/tmp/pulse-native";
 pub const PULSE_SINK_NAME: &str = "sq_audio";
 pub const PULSE_MIC_SINK_NAME: &str = "input";
@@ -344,6 +348,14 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
         ));
     }
 
+    // Default to 5 ms Opus frames unless caller overrides explicitly.
+    if !has_non_empty_env(base, "SELKIES_AUDIO_FRAME_DURATION_MS") {
+        set.push((
+            "SELKIES_AUDIO_FRAME_DURATION_MS".into(),
+            DEFAULT_SELKIES_AUDIO_FRAME_DURATION_MS.into(),
+        ));
+    }
+
     // Pass bare initial framerate (`"60"`) when caller hasn't supplied a custom
     // `SELKIES_FRAMERATE` range (e.g. `"60,8-120"`), keeping Selkies 2.3.0's full
     // `[8, 240]` FPS slider unlocked with `default = cfg.fps`.
@@ -614,7 +626,7 @@ pub(crate) fn pulse_args_for_uid(euid: u32, enable_mic: bool) -> Vec<String> {
         "--log-target=stderr".to_string(),
         "-L".to_string(),
         format!(
-            "module-null-sink sink_name={PULSE_SINK_NAME} sink_properties=device.description={PULSE_SINK_NAME}"
+            "module-null-sink sink_name={PULSE_SINK_NAME} rate=48000 channels=2 format=s16le sink_properties=device.description={PULSE_SINK_NAME}"
         ),
         "-L".to_string(),
         format!("module-native-protocol-unix socket={PULSE_SOCK} auth-anonymous=1"),
@@ -1781,6 +1793,9 @@ mod tests {
         let root_no_mic = pulse_args_for_uid(0, false);
         assert_eq!(root_no_mic.first().map(String::as_str), Some("--system"));
         assert!(!root_no_mic.iter().any(|a| a.contains("SelkiesVirtualMic")));
+        assert!(root_no_mic.iter().any(|a| {
+            a.contains("module-null-sink sink_name=sq_audio rate=48000 channels=2 format=s16le")
+        }));
 
         let root_mic = pulse_args_for_uid(0, true);
         assert_eq!(root_mic.first().map(String::as_str), Some("--system"));
@@ -1796,6 +1811,55 @@ mod tests {
         let user_mic = pulse_args_for_uid(1000, true);
         assert_ne!(user_mic.first().map(String::as_str), Some("--system"));
         assert!(user_mic.iter().any(|a| a.contains("SelkiesVirtualMic")));
+    }
+
+    #[test]
+    fn audio_frame_duration_and_rate_control_passthrough_work_cleanly() {
+        let cfg = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("SELKIES_BITRATE", "40000,10000-50000"),
+        ]);
+        let defaults = env_map(&selkies_env(&cfg, &[]));
+        assert_eq!(
+            defaults
+                .get("SELKIES_AUDIO_FRAME_DURATION_MS")
+                .map(String::as_str),
+            Some("5")
+        );
+        assert_eq!(
+            defaults.get("SELKIES_VIDEO_BITRATE").map(String::as_str),
+            Some("40000,10000-50000")
+        );
+
+        let base = vec![
+            ("SELKIES_AUDIO_FRAME_DURATION_MS".into(), "10".into()),
+            ("SELKIES_RATE_CONTROL_MODE".into(), "cbr,crf".into()),
+            ("SELKIES_VIDEO_MIN_QP".into(), "0".into()),
+            ("SELKIES_VIDEO_FULLCOLOR".into(), "true".into()),
+        ];
+        let custom = env_map(&selkies_env(&cfg, &base));
+        assert_eq!(
+            custom
+                .get("SELKIES_AUDIO_FRAME_DURATION_MS")
+                .map(String::as_str),
+            Some("10")
+        );
+        assert_eq!(
+            custom.get("SELKIES_RATE_CONTROL_MODE").map(String::as_str),
+            Some("cbr,crf")
+        );
+        assert_eq!(
+            custom.get("SELKIES_VIDEO_MIN_QP").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            custom.get("SELKIES_VIDEO_FULLCOLOR").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            custom.get("SELKIES_VIDEO_BITRATE").map(String::as_str),
+            Some("40000,10000-50000")
+        );
     }
 
     #[test]

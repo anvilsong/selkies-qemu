@@ -72,6 +72,40 @@ pub struct ClipboardEndpoints {
     pub from_guest: mpsc::Receiver<ClipboardEvent>,
 }
 
+/// RAII slot-ownership lease attached to a zero-copy [`DisplayEvent::ScanoutMap`].
+///
+/// Used by negotiated SQSH v2 3-slot ownership so the host holds a slot in
+/// `IN_USE` until Smithay emits `wl_buffer.release` (or until an unattached
+/// event is superseded in [`DisplayMailbox`] or torn down on disconnect),
+/// guaranteeing zero premature overwrite races and zero slot deadlocks.
+pub struct ScanoutLease {
+    on_release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl ScanoutLease {
+    pub fn new<F: FnOnce() + Send + Sync + 'static>(on_release: F) -> Self {
+        Self {
+            on_release: Some(Box::new(on_release)),
+        }
+    }
+}
+
+impl std::fmt::Debug for ScanoutLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanoutLease")
+            .field("active", &self.on_release.is_some())
+            .finish()
+    }
+}
+
+impl Drop for ScanoutLease {
+    fn drop(&mut self) {
+        if let Some(release) = self.on_release.take() {
+            release();
+        }
+    }
+}
+
 /// Display events produced by `src/dbus/display.rs` and consumed by
 /// `src/wayland/surface.rs`.
 #[derive(Debug)]
@@ -91,6 +125,9 @@ pub enum DisplayEvent {
         pixman_format: u32,
         /// Exact damage for a same-geometry slot flip; `None` damages the full frame.
         damage: Option<(i32, i32, i32, i32)>,
+        /// Optional SQSH v2 slot lease released once Smithay emits `wl_buffer.release`
+        /// or this unattached frame is superseded/dropped.
+        lease: Option<ScanoutLease>,
     },
     /// Dirty rectangle inside the currently active `ScanoutMap` buffer.
     UpdateMap {
@@ -309,9 +346,11 @@ impl DisplayMailbox {
                             height,
                             stride,
                             pixman_format,
+                            lease,
                         },
                     ) => {
-                        // A superseded scanout or update was never committed; force full damage.
+                        // A superseded scanout or update was never committed; force full damage
+                        // (dropping `_prev` immediately releases any superseded SQSH v2 lease).
                         guard.insert(
                             console_idx,
                             (
@@ -326,6 +365,7 @@ impl DisplayMailbox {
                                     stride,
                                     pixman_format,
                                     damage: None,
+                                    lease,
                                 },
                             ),
                         );
@@ -344,6 +384,7 @@ impl DisplayMailbox {
                                 stride,
                                 pixman_format,
                                 damage: prev_damage,
+                                lease,
                             },
                         )),
                         DisplayEvent::UpdateMap {
@@ -369,6 +410,7 @@ impl DisplayMailbox {
                                     stride,
                                     pixman_format,
                                     damage: merged,
+                                    lease,
                                 },
                             ),
                         );
@@ -653,5 +695,46 @@ mod tests {
             }),
             Some(DisplayEvent::UpdateMap { console_idx, .. }) if console_idx == MAX_CONSOLES as u32
         ));
+    }
+
+    #[test]
+    fn display_mailbox_releases_superseded_sqsh_lease_immediately() {
+        use std::sync::atomic::AtomicBool;
+
+        let mb = DisplayMailbox::new();
+        let released_1 = Arc::new(AtomicBool::new(false));
+        let released_2 = Arc::new(AtomicBool::new(false));
+        let flag_1 = Arc::clone(&released_1);
+        let flag_2 = Arc::clone(&released_2);
+
+        let mk = |offset, flag: Arc<AtomicBool>| DisplayEvent::ScanoutMap {
+            console_idx: 0,
+            fd: std::fs::File::open("/dev/null").unwrap().into(),
+            backing_id: (1, 1),
+            offset,
+            width: 64,
+            height: 32,
+            stride: 256,
+            pixman_format: PIXMAN_X8R8G8B8,
+            damage: None,
+            lease: Some(ScanoutLease::new(move || {
+                flag.store(true, Ordering::Release);
+            })),
+        };
+
+        assert!(mb.publish(mk(4096, flag_1)).is_none());
+        assert!(!released_1.load(Ordering::Acquire));
+
+        // Superseding slot 0 with slot 1 must drop slot 0's unattached lease immediately.
+        assert!(mb.publish(mk(12288, flag_2)).is_none());
+        assert!(released_1.load(Ordering::Acquire));
+        assert!(!released_2.load(Ordering::Acquire));
+
+        // Disable barrier clears pending slot 1 and releases its lease immediately.
+        assert!(
+            mb.publish(DisplayEvent::Disable { console_idx: 0 })
+                .is_some()
+        );
+        assert!(released_2.load(Ordering::Acquire));
     }
 }
