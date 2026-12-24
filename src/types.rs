@@ -2,7 +2,7 @@
 //! Wayland Smithay frontend (`src/wayland/*`), and the supervisor layer.
 
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -62,6 +62,89 @@ pub enum ClipboardEvent {
     Release { selection: u32 },
 }
 
+/// Lock-free synchronization gate shared between Wayland (`src/wayland/*`) and
+/// the QEMU clipboard bridge (`src/dbus/{clipboard,vdagent,display}.rs`).
+///
+/// Tracks in-flight Wayland clipboard pipe reads and queued host->guest `Grab`
+/// flushes so `Ctrl+V` / `Cmd+V` can wait briefly (`<= 80 ms` cap on the
+/// Wayland side) for the freshly copied host clipboard selection to flush into
+/// QEMU before delivering `KEY_V` to the guest.
+#[derive(Default)]
+pub struct ClipboardSyncGate {
+    reads_in_flight: AtomicU32,
+    pending_gen: AtomicU64,
+    flushed_gen: AtomicU64,
+    notify: Notify,
+}
+
+impl ClipboardSyncGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Marks one Wayland host clipboard read as in-flight and returns an RAII
+    /// guard that decrements the counter and notifies waiters on drop.
+    pub fn begin_read(self: &Arc<Self>) -> ClipboardReadGuard {
+        self.reads_in_flight.fetch_add(1, Ordering::AcqRel);
+        ClipboardReadGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    /// Marks a host->guest clipboard `Grab` as enqueued toward QEMU. Call this
+    /// *before* dropping [`ClipboardReadGuard`] so there is zero race window
+    /// between pipe-read completion and QEMU dispatch.
+    pub fn note_grab_queued(&self) -> u64 {
+        self.pending_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Marks all queued host->guest grabs up to the current generation as
+    /// flushed onto QEMU and immediately wakes any deferred `Ctrl+V` waiter.
+    pub fn note_grab_flushed(&self) {
+        let cur = self.pending_gen.load(Ordering::Acquire);
+        self.flushed_gen.fetch_max(cur, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    /// Returns `true` while a Wayland host clipboard read is in flight or a
+    /// host->guest `Grab` has not yet flushed onto QEMU.
+    pub fn is_busy(&self) -> bool {
+        self.reads_in_flight.load(Ordering::Acquire) > 0
+            || self.flushed_gen.load(Ordering::Acquire) < self.pending_gen.load(Ordering::Acquire)
+    }
+
+    /// Notification future woken whenever a read finishes or a grab flushes.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
+/// RAII guard for an in-flight Wayland host clipboard read tracked by
+/// [`ClipboardSyncGate`].
+pub struct ClipboardReadGuard {
+    gate: Arc<ClipboardSyncGate>,
+}
+
+impl Drop for ClipboardReadGuard {
+    fn drop(&mut self) {
+        let mut cur = self.gate.reads_in_flight.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.gate.reads_in_flight.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        if !self.gate.is_busy() {
+            self.gate.notify.notify_waiters();
+        }
+    }
+}
+
 /// Bidirectional clipboard channel pair handed to the Wayland client when
 /// `QEMU_DBUS_CLIPBOARD=1` is active.
 pub struct ClipboardEndpoints {
@@ -69,6 +152,9 @@ pub struct ClipboardEndpoints {
     pub to_guest: mpsc::Sender<ClipboardEvent>,
     /// Incoming clipboard updates from QEMU D-Bus guest -> Wayland.
     pub from_guest: mpsc::Receiver<ClipboardEvent>,
+    /// Optional paste-ordering synchronization gate shared with the QEMU D-Bus
+    /// clipboard bridge (`Some` when `QEMU_DBUS_CLIPBOARD=1`).
+    pub sync_gate: Option<Arc<ClipboardSyncGate>>,
 }
 
 /// RAII slot-ownership lease attached to a zero-copy [`DisplayEvent::ScanoutMap`].

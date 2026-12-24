@@ -26,7 +26,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use crate::types::{ClipboardEvent, MAX_CLIPBOARD_PNG_BYTES};
+use crate::types::{ClipboardEvent, ClipboardSyncGate, MAX_CLIPBOARD_PNG_BYTES};
 
 /// QEMU D-Bus chardev `Name` property for the SPICE `vdagent` virtio-serial port.
 pub const DBUS_SPICE_VDAGENT_NAME: &str = "com.redhat.spice.0";
@@ -140,10 +140,16 @@ impl VdAgentMonitorConfig {
     };
 }
 
+/// Interval between repeated `VD_AGENT_ANNOUNCE_CAPABILITIES(req=true)` frames
+/// while guest capabilities are still unknown (handles guests booting after
+/// the sidecar attaches to `com.redhat.spice.0`).
+pub const CAPS_REANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Optional clipboard bridge endpoints for [`run_vdagent_session`].
 pub struct VdAgentClipboardChannels {
     pub from_wayland: mpsc::Receiver<ClipboardEvent>,
     pub to_wayland: mpsc::Sender<ClipboardEvent>,
+    pub sync_gate: Option<std::sync::Arc<ClipboardSyncGate>>,
 }
 
 /// Configuration bundle for [`run_vdagent_session`].
@@ -191,16 +197,6 @@ pub struct VdAgentMessage {
     pub msg_type: u32,
     pub opaque: u64,
     pub body: Vec<u8>,
-}
-
-/// Fast, non-cryptographic 64-bit FNV-1a hash used for clipboard echo/loop suppression.
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
 }
 
 /// Sanitizes a host filename into a safe single-component basename suitable for
@@ -607,13 +603,10 @@ enum ClipboardOwner {
 }
 
 #[derive(Debug, Default)]
-struct VdAgentClipboardState {
+pub struct VdAgentClipboardState {
     owners: HashMap<u8, ClipboardOwner>,
     local_text: HashMap<u8, String>,
     local_pngs: HashMap<u8, Vec<u8>>,
-    /// Hash of the latest guest payload forwarded to Wayland per selection,
-    /// used to suppress the immediate Wayland `ext_data_control` confirmation echo.
-    last_from_guest_hash: HashMap<u8, u64>,
 }
 
 impl VdAgentClipboardState {
@@ -629,15 +622,13 @@ impl VdAgentClipboardState {
                 if sel > VD_AGENT_CLIPBOARD_SELECTION_SECONDARY {
                     return None;
                 }
-                let hash = fnv1a64(text.as_bytes());
-                if self.owners.get(&sel).copied() == Some(ClipboardOwner::Guest)
-                    && self.last_from_guest_hash.get(&sel).copied() == Some(hash)
-                {
-                    debug!(selection = sel, "suppressed vdagent text clipboard echo");
-                    return None;
-                }
+                debug!(
+                    selection = sel,
+                    bytes = text.len(),
+                    emit_to_guest,
+                    "vdagent host->guest text Grab"
+                );
                 self.owners.insert(sel, ClipboardOwner::Host);
-                self.last_from_guest_hash.remove(&sel);
                 self.local_pngs.remove(&sel);
                 self.local_text.insert(sel, text);
                 if !emit_to_guest {
@@ -654,15 +645,13 @@ impl VdAgentClipboardState {
                 if sel > VD_AGENT_CLIPBOARD_SELECTION_SECONDARY {
                     return None;
                 }
-                let hash = fnv1a64(&png);
-                if self.owners.get(&sel).copied() == Some(ClipboardOwner::Guest)
-                    && self.last_from_guest_hash.get(&sel).copied() == Some(hash)
-                {
-                    debug!(selection = sel, "suppressed vdagent PNG clipboard echo");
-                    return None;
-                }
+                debug!(
+                    selection = sel,
+                    bytes = png.len(),
+                    emit_to_guest,
+                    "vdagent host->guest PNG Grab"
+                );
                 self.owners.insert(sel, ClipboardOwner::Host);
-                self.last_from_guest_hash.remove(&sel);
                 self.local_text.remove(&sel);
                 self.local_pngs.insert(sel, png);
                 if !emit_to_guest {
@@ -676,6 +665,10 @@ impl VdAgentClipboardState {
                 if self.owners.get(&sel).copied() != Some(ClipboardOwner::Host) {
                     return None;
                 }
+                debug!(
+                    selection = sel,
+                    emit_to_guest, "vdagent host->guest Release"
+                );
                 self.owners.insert(sel, ClipboardOwner::None);
                 self.local_text.remove(&sel);
                 self.local_pngs.remove(&sel);
@@ -693,7 +686,6 @@ impl VdAgentClipboardState {
     fn reannounce_host_grabs(&mut self, has_selection: bool) -> Vec<(u32, Vec<u8>)> {
         self.owners
             .retain(|_, owner| *owner == ClipboardOwner::Host);
-        self.last_from_guest_hash.clear();
         let mut out = Vec::new();
         for &sel in self.owners.keys() {
             let ty = if self.local_text.contains_key(&sel) {
@@ -801,8 +793,11 @@ impl VdAgentClipboardState {
                     return None;
                 }
                 let text = String::from_utf8_lossy(trimmed).into_owned();
-                self.last_from_guest_hash
-                    .insert(sel, fnv1a64(text.as_bytes()));
+                debug!(
+                    selection = sel,
+                    bytes = text.len(),
+                    "vdagent guest->host text clipboard data"
+                );
                 Some(ClipboardEvent::Grab {
                     selection: u32::from(sel),
                     text,
@@ -811,7 +806,11 @@ impl VdAgentClipboardState {
             VD_AGENT_CLIPBOARD_IMAGE_PNG
                 if payload.len() >= PNG_MAGIC.len() && payload.starts_with(&PNG_MAGIC) =>
             {
-                self.last_from_guest_hash.insert(sel, fnv1a64(payload));
+                debug!(
+                    selection = sel,
+                    bytes = payload.len(),
+                    "vdagent guest->host PNG clipboard data"
+                );
                 Some(ClipboardEvent::GrabPng {
                     selection: u32::from(sel),
                     png: payload.to_vec(),
@@ -826,8 +825,8 @@ impl VdAgentClipboardState {
         if self.owners.get(&sel).copied() != Some(ClipboardOwner::Guest) {
             return None;
         }
+        debug!(selection = sel, "vdagent guest->host Release");
         self.owners.insert(sel, ClipboardOwner::None);
-        self.last_from_guest_hash.remove(&sel);
         Some(ClipboardEvent::Release {
             selection: u32::from(sel),
         })
@@ -1004,9 +1003,31 @@ fn record_delivered(
 /// `MONITORS_CONFIG` dynamic resize) over a handed-over
 /// `org.qemu.Display1.Chardev` Unix stream until `shutdown` or peer EOF.
 pub async fn run_vdagent_session(
-    mut stream: UnixStream,
+    stream: UnixStream,
     mut cfg: VdAgentSessionConfig,
     mut shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let mut clip_state = VdAgentClipboardState::default();
+    run_vdagent_session_reusable(
+        stream,
+        &mut cfg,
+        &mut clip_state,
+        CAPS_REANNOUNCE_INTERVAL,
+        &mut shutdown,
+    )
+    .await
+}
+
+/// Reusable variant of [`run_vdagent_session`] that borrows `cfg` and
+/// `clip_state` across `com.redhat.spice.0` stream reconnects so host
+/// clipboard channels and cached host-owned selections survive guest reboots
+/// and `vdagent-win` restarts seamlessly.
+pub async fn run_vdagent_session_reusable(
+    mut stream: UnixStream,
+    cfg: &mut VdAgentSessionConfig,
+    clip_state: &mut VdAgentClipboardState,
+    caps_reannounce_interval: Duration,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
     info!(
         file_xfer = cfg.upload_dir.is_some(),
@@ -1023,7 +1044,6 @@ pub async fn run_vdagent_session(
     let mut rx_buf = [0u8; 4096];
     let mut guest_caps: u32 = 0;
     let mut guest_caps_known = false;
-    let mut clip_state = VdAgentClipboardState::default();
     let mut delivered: HashMap<String, FileStamp> = HashMap::new();
     let mut delivered_order: VecDeque<String> = VecDeque::new();
     let mut active: HashMap<u32, ActiveTransfer> = HashMap::new();
@@ -1034,6 +1054,11 @@ pub async fn run_vdagent_session(
 
     let mut poll_tick = tokio::time::interval(WATCH_POLL_INTERVAL);
     poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut caps_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + caps_reannounce_interval,
+        caps_reannounce_interval,
+    );
+    caps_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let now = Instant::now();
@@ -1272,18 +1297,28 @@ pub async fn run_vdagent_session(
             maybe_ev = recv_wayland_clipboard(&mut cfg.clipboard) => {
                 match maybe_ev {
                     Some(ev) => {
-                        if let Some((mt, body)) = clip_state.handle_wayland_event(
+                        let send_res = if let Some((mt, body)) = clip_state.handle_wayland_event(
                             ev,
                             has_selection,
                             guest_caps_known,
                         ) {
-                            send_vdi_msg(&mut stream, mt, &body).await?;
+                            send_vdi_msg(&mut stream, mt, &body).await
+                        } else {
+                            Ok(())
+                        };
+                        if let Some(gate) = cfg.clipboard.as_ref().and_then(|c| c.sync_gate.as_ref()) {
+                            gate.note_grab_flushed();
                         }
+                        send_res?;
                     }
                     None => {
                         cfg.clipboard = None;
                     }
                 }
+            }
+            _ = caps_tick.tick(), if !guest_caps_known => {
+                debug!("vdagent guest capabilities not yet received — re-announcing host caps");
+                send_vdi_msg(&mut stream, VD_AGENT_ANNOUNCE_CAPABILITIES, &caps_body).await?;
             }
             _ = wait_monitors_changed(&mut cfg.monitors_rx) => {
                 if let Some(ref rx) = cfg.monitors_rx {
@@ -1562,18 +1597,21 @@ mod tests {
             })
         );
 
-        // Immediate Wayland echo of the same text must be suppressed!
-        assert_eq!(
-            st.handle_wayland_event(
+        // Host re-copying the exact same text previously received from guest
+        // (`A -> B -> A` / `A -> A`) must succeed (echo filtering lives on the
+        // Wayland `ext_data_control` own-source side, never content-equality).
+        let (mt_re, grab_re) = st
+            .handle_wayland_event(
                 ClipboardEvent::Grab {
                     selection: 0,
                     text: "hello".into(),
                 },
                 true,
                 true,
-            ),
-            None
-        );
+            )
+            .unwrap();
+        assert_eq!(mt_re, VD_AGENT_CLIPBOARD_GRAB);
+        assert_eq!(grab_re, vec![0, 0, 0, 0, 1, 0, 0, 0]);
 
         // New host text takes ownership and emits GRAB.
         let (mt2, grab2) = st
@@ -1631,6 +1669,7 @@ mod tests {
                     clipboard: Some(VdAgentClipboardChannels {
                         from_wayland: from_wl_rx,
                         to_wayland: to_wl_tx,
+                        sync_gate: None,
                     }),
                     monitors_rx: Some(mon_rx),
                     automation_hub: None,
@@ -1937,5 +1976,135 @@ mod tests {
         assert_eq!(delivered.len(), MAX_DELIVERED_ENTRIES);
         assert!(!delivered.contains_key("f0.bin"));
         assert!(delivered.contains_key(&format!("f{}.bin", MAX_DELIVERED_ENTRIES + 49)));
+    }
+
+    #[tokio::test]
+    async fn vdagent_reannounces_caps_until_guest_replies_and_resumes_after_reconnect() {
+        let (host_stream1, mut guest_stream1) = UnixStream::pair().unwrap();
+        let (from_wl_tx, from_wl_rx) = mpsc::channel(16);
+        let (to_wl_tx, _to_wl_rx) = mpsc::channel(16);
+        let sync_gate = ClipboardSyncGate::new();
+        let (sd_tx, mut sd_rx) = watch::channel(false);
+
+        let mut vd_cfg = VdAgentSessionConfig {
+            upload_dir: None,
+            clipboard: Some(VdAgentClipboardChannels {
+                from_wayland: from_wl_rx,
+                to_wayland: to_wl_tx,
+                sync_gate: Some(std::sync::Arc::clone(&sync_gate)),
+            }),
+            monitors_rx: None,
+            automation_hub: None,
+        };
+        let mut clip_state = VdAgentClipboardState::default();
+
+        // Run session 1 with fast 25 ms cap re-announce interval.
+        let gate_ref = std::sync::Arc::clone(&sync_gate);
+        let session_task = tokio::spawn(async move {
+            run_vdagent_session_reusable(
+                host_stream1,
+                &mut vd_cfg,
+                &mut clip_state,
+                Duration::from_millis(25),
+                &mut sd_rx,
+            )
+            .await
+            .unwrap();
+            (vd_cfg, clip_state, sd_rx)
+        });
+
+        async fn read_next_msg(stream: &mut UnixStream) -> VdAgentMessage {
+            let mut reasm = VdiMessageReassembler::default();
+            loop {
+                let (port, seg) =
+                    tokio::time::timeout(Duration::from_secs(1), read_vdi_chunk_for_test(stream))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(port, VDP_CLIENT_PORT);
+                let msgs = reasm.push_chunk(&seg).unwrap();
+                if let Some(m) = msgs.into_iter().next() {
+                    return m;
+                }
+            }
+        }
+
+        // 1. Host sends initial ANNOUNCE_CAPABILITIES(req=true), then re-announces
+        //    automatically while guest capabilities are still unknown.
+        let m1 = read_next_msg(&mut guest_stream1).await;
+        assert_eq!(m1.msg_type, VD_AGENT_ANNOUNCE_CAPABILITIES);
+        assert!(decode_announce_capabilities(&m1.body).unwrap().0);
+
+        let m2 = read_next_msg(&mut guest_stream1).await;
+        assert_eq!(m2.msg_type, VD_AGENT_ANNOUNCE_CAPABILITIES);
+        assert!(decode_announce_capabilities(&m2.body).unwrap().0);
+
+        // 2. Guest replies with capabilities -> host forwards Grab and clears sync_gate.
+        let guest_caps = encode_announce_capabilities(false, VD_AGENT_CAP_CLIPBOARD_SELECTION);
+        send_vdi_msg(
+            &mut guest_stream1,
+            VD_AGENT_ANNOUNCE_CAPABILITIES,
+            &guest_caps,
+        )
+        .await
+        .unwrap();
+        gate_ref.note_grab_queued();
+        assert!(gate_ref.is_busy());
+        from_wl_tx
+            .send(ClipboardEvent::Grab {
+                selection: 0,
+                text: "alpha".into(),
+            })
+            .await
+            .unwrap();
+        let m_grab = read_next_msg(&mut guest_stream1).await;
+        assert_eq!(m_grab.msg_type, VD_AGENT_CLIPBOARD_GRAB);
+        assert!(!gate_ref.is_busy());
+
+        // 3. Simulate guest reboot / vdagent-win restart (stream EOF).
+        drop(guest_stream1);
+        let (mut vd_cfg, mut clip_state, mut sd_rx) = session_task.await.unwrap();
+
+        // 4. Reconnect on a fresh stream preserving vd_cfg + clip_state:
+        //    host re-announces cached "alpha" Grab once reconnected guest announces caps.
+        let (host_stream2, mut guest_stream2) = UnixStream::pair().unwrap();
+        let session_task2 = tokio::spawn(async move {
+            run_vdagent_session_reusable(
+                host_stream2,
+                &mut vd_cfg,
+                &mut clip_state,
+                Duration::from_millis(25),
+                &mut sd_rx,
+            )
+            .await
+            .unwrap();
+        });
+        let m_re1 = read_next_msg(&mut guest_stream2).await;
+        assert_eq!(m_re1.msg_type, VD_AGENT_ANNOUNCE_CAPABILITIES);
+
+        let guest_caps2 = encode_announce_capabilities(true, VD_AGENT_CAP_CLIPBOARD_SELECTION);
+        send_vdi_msg(
+            &mut guest_stream2,
+            VD_AGENT_ANNOUNCE_CAPABILITIES,
+            &guest_caps2,
+        )
+        .await
+        .unwrap();
+
+        let mut saw_reannounced_grab = false;
+        for _ in 0..4 {
+            let m = read_next_msg(&mut guest_stream2).await;
+            if m.msg_type == VD_AGENT_CLIPBOARD_GRAB {
+                saw_reannounced_grab = true;
+                break;
+            }
+        }
+        assert!(
+            saw_reannounced_grab,
+            "reconnected vdagent must re-announce cached host Grab"
+        );
+
+        let _ = sd_tx.send(true);
+        session_task2.await.unwrap();
     }
 }

@@ -28,7 +28,9 @@ use wayland_client::backend::WaylandError;
 use crate::automation::FrameSnapshotHub;
 use crate::config::Config;
 use crate::selkies::{sleep_or_shutdown, wayland_socket_path};
-use crate::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, DisplayMailbox, InputEvent};
+use crate::types::{
+    ClipboardEndpoints, ClipboardEvent, ClipboardSyncGate, DisplayEvent, DisplayMailbox, InputEvent,
+};
 use crate::wayland::surface::{WaylandOptions, WaylandState};
 
 /// Connects to Selkies' embedded Smithay Wayland socket and runs the
@@ -173,6 +175,20 @@ async fn recv_guest_clipboard(
     }
 }
 
+async fn wait_for_clipboard_sync(gate: Option<&ClipboardSyncGate>) {
+    let Some(gate) = gate else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let notified = gate.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !gate.is_busy() {
+        return;
+    }
+    notified.await;
+}
+
 fn is_blocking_dmabuf_update(ev: &DisplayEvent) -> bool {
     matches!(ev, DisplayEvent::UpdateDmabuf { ack: Some(_), .. })
 }
@@ -307,6 +323,7 @@ async fn run_session(
     let qh = event_queue.handle();
 
     let clip_tx = clipboard.as_ref().map(|ep| ep.to_guest.clone());
+    let clipboard_sync_gate = clipboard.as_ref().and_then(|ep| ep.sync_gate.clone());
     let mut state = WaylandState::new(
         cfg.display_width,
         cfg.display_height,
@@ -314,6 +331,7 @@ async fn run_session(
         clip_tx,
         options,
     );
+    state.set_clipboard_sync_gate(clipboard_sync_gate.clone());
 
     let display = conn.display();
     let _registry = display.get_registry(&qh, ());
@@ -385,6 +403,9 @@ async fn run_session(
         }
 
         state.sync_fastframe_cursor();
+        let now_tick = Instant::now();
+        state.flush_deferred_paste_if_ready(now_tick);
+        state.flush_due_clipboard_releases(now_tick);
         if dispatched > 0 || needs_flush {
             conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
             state.notify_frames_flushed();
@@ -508,12 +529,20 @@ async fn run_session(
                     state.notify_frames_flushed();
                 }
             }
+            _ = wait_for_clipboard_sync(clipboard_sync_gate.as_deref()), if state.has_deferred_paste_keys() => {
+                drop(read_guard);
+                readable_streak = 0;
+                state.flush_deferred_paste_if_ready(Instant::now());
+                state.flush_input();
+            }
             _ = wait_for_timer(timer_deadline) => {
                 drop(read_guard);
                 readable_streak = 0;
                 let now = Instant::now();
                 state.flush_due_resizes(now);
                 state.flush_expired_disable(now);
+                state.flush_deferred_paste_if_ready(now);
+                state.flush_due_clipboard_releases(now);
                 state.flush_input();
                 needs_flush = true;
             }

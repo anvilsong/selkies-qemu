@@ -29,8 +29,8 @@ use selkies_qemu::fastframe::{
 use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
 use selkies_qemu::types::{
-    ClipboardEndpoints, ClipboardEvent, DisplayEvent, DisplayMailbox, DisplaySender, InputEvent,
-    ViewerCountFn,
+    ClipboardEndpoints, ClipboardEvent, ClipboardSyncGate, DisplayEvent, DisplayMailbox,
+    DisplaySender, InputEvent, ViewerCountFn,
 };
 use selkies_qemu::usbredir::{
     UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime, spawn_from_config,
@@ -524,6 +524,7 @@ async fn run_dbus_backend(
                 }
             }
         };
+        let sync_gate = cfg.qemu_dbus_clipboard.then(ClipboardSyncGate::new);
         (
             cfg.qemu_dbus_clipboard
                 .then_some(dbus_from_wl)
@@ -531,10 +532,12 @@ async fn run_dbus_backend(
                 .map(|from_wayland| DbusClipboardChannels {
                     from_wayland,
                     to_wayland: to_wl_tx,
+                    sync_gate: sync_gate.clone(),
                 }),
             Some(ClipboardEndpoints {
                 to_guest: to_guest_tx,
                 from_guest: from_guest_rx,
+                sync_gate,
             }),
         )
     } else {

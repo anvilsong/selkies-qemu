@@ -531,13 +531,10 @@ impl Dispatch<WlKeyboard, ()> for WaylandState {
                     wl_keyboard::KeyState::Released => false,
                     _ => return,
                 };
-                state.emit_input(InputEvent::Key {
-                    evdev_code: key,
-                    pressed,
-                });
+                state.handle_keyboard_key(key, pressed, std::time::Instant::now());
             }
             wl_keyboard::Event::Leave { .. } => {
-                state.emit_input(InputEvent::ReleaseAll);
+                state.handle_keyboard_leave();
             }
             wl_keyboard::Event::Keymap { fd, .. } => {
                 // Explicitly drop keymap fd so we never leak descriptors.

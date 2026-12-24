@@ -4,6 +4,20 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.6.4] - 2026-12-24
+
+**Seamless Bidirectional Clipboard Release** — eliminates the `Ctrl+V` / `Cmd+V` 6-hop paste-ordering race (first paste is always fresh), self-read echo loops, `A → B → A` repeat-copy swallowing, `PrimarySelection` double-grabs, silent `DBUS_TYPE_ERROR` drops, and permanent `vdagent` EOF death across guest reboots. Live-verified **`44/44` PASS** across both Linux KVM clipboard transports (`com.redhat.spice.0` `vdagent.rs` `22/22` + `qemu-vdagent` `22/22`, `3–4 ms` G→H push, `1 ms` `Ctrl+V` paste-ordering PASS) and live in-guest Windows 11 E2E (`5/5` Host→Win11 `Get-Clipboard -Raw` exact UTF-8 bytes, live `1 ms` `Ctrl+V` paste-ordering PASS, `440 Hz` D-Bus mic WAV RMS `0.3453`, and `19 KB` WinRT UVC webcam JPEG capture). (`343/343` Rust tests + `13/13` MCP tests passing, `0` clippy warnings on both default and `--features automation-ocr`.)
+
+### Fixed
+
+- **`Ctrl+V` / `Cmd+V` Paste-Ordering Gate (`src/types.rs`, `src/main.rs`, `src/wayland/{mod,seat,surface}.rs`, `src/dbus/{display,vdagent}.rs`)**: Added lock-free `ClipboardSyncGate` + RAII `ClipboardReadGuard` deferring `Ctrl+V`/`Cmd+V` (and trailing keys in FIFO order) while an in-flight Wayland clipboard read or QEMU `Grab` flush completes (waking immediately on `Notify`, hard-capped at `80 ms`, zero overhead on normal typing).
+- **Immutable `ExtDataControlSourceV1` Payloads, Own-Source Echo Tracking, `std::io::pipe()` & Release Debounce (`src/wayland/surface.rs`)**:
+  - Attached immutable `Arc<OwnedClipboardPayload>` directly to `ExtDataControlSourceV1` (with bounded `retiring_sources` until `Cancelled`) so rapid overwrites/releases never race `Send`.
+  - Replaced content-equality `suppress_text`/`suppress_png` with own-source echo tracking, eliminating self-read echo loops and fixing `A → B → A` repeat copies.
+  - Switched `ExtDataControlOfferV1::receive` to `std::io::pipe()` + retained `active_offers`, ignored/destroyed `PrimarySelection` offers (eliminating `Grab(sel=1)` double-grab pollution), and added `50 ms` `CLIPBOARD_RELEASE_DEBOUNCE` for transient selection swaps.
+- **`DBusClipboard` Error Tracking & Structured Observability (`src/dbus/clipboard.rs`, `src/dbus/display.rs`)**: Tracked `Register` reply serials (dropping `clip_state` on `Register` failure), switched `Grab`/`Release` to reply-expected calls, logged `warn!` with decoded error body on every `DBUS_TYPE_ERROR`, and added `info!`/`debug!` clipboard tracing.
+- **`vdagent.rs` Reboot Reconnect, Periodic Capability Re-Announce & `A → B → A` (`src/dbus/vdagent.rs`, `src/dbus/display.rs`)**: Removed `last_from_guest_hash` content-equality swallowing, added `1 s` periodic `VD_AGENT_ANNOUNCE_CAPABILITIES` retries while `!guest_caps_known`, and added bounded-backoff `com.redhat.spice.0` reconnect (`250 ms → 5 s`) across guest reboots/`vdagent-win` restarts with automatic `DBusClipboard` fallback. *(Pair with [`qemu-dbus v11.1.1-dbus.7`](https://github.com/anvilsong/qemu-dbus/releases/tag/v11.1.1-dbus.7) Patch `0018` for Windows `vdagent-win 0.10.0.0` Guest → Host grabs over `-chardev qemu-vdagent`.)*
+
 ## [1.6.3] - 2026-12-24
 
 Ships **native multi-arch `linux/amd64` + `linux/arm64` GHCR container manifests** (for both weight-free `:1.6.3`/`:latest` and pure-Rust OCR `:1.6.3-ocr`/`:ocr`), **refreshed `v1.6.2` publication benchmark charts (`docs/benchmarks/06..10.png`)**, and **6 QEMU D-Bus / Wayland / clipboard / audio hardening fixes** backported from upstream `selkies-project/selkies#753` testing against QEMU 10.0.13 & 10.2.1. (`339/339` Rust tests + `13/13` MCP tests passing, `0` clippy warnings on both default and `--features automation-ocr`.)

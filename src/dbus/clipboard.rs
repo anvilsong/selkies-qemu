@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::{Mutex, mpsc};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::automation::FrameSnapshotHub;
 use crate::dbus::wire::{
@@ -66,6 +66,15 @@ pub struct DBusClipboard {
     local_pngs: HashMap<u32, Vec<u8>>,
     /// Maps outgoing `Request` D-Bus call serial -> `(selection, generation)`.
     pending_requests: HashMap<u32, (u32, u64)>,
+    /// D-Bus serial of the in-flight `Register` call, cleared on reply/error.
+    register_serial: Option<u32>,
+    /// `true` once QEMU returns `METHOD_RETURN` for `Register`.
+    registered: bool,
+    /// `true` if QEMU returns `DBUS_TYPE_ERROR` for `Register`.
+    registration_failed: bool,
+    /// Bounded map of reply-expected outgoing call serials -> method name
+    /// (`Grab`, `Release`) so any QEMU `DBUS_TYPE_ERROR` is logged with context.
+    pending_calls: HashMap<u32, &'static str>,
 }
 
 impl DBusClipboard {
@@ -81,7 +90,21 @@ impl DBusClipboard {
             local_text: HashMap::new(),
             local_pngs: HashMap::new(),
             pending_requests: HashMap::new(),
+            register_serial: None,
+            registered: false,
+            registration_failed: false,
+            pending_calls: HashMap::new(),
         }
+    }
+
+    /// Returns `true` once QEMU acknowledged `Register` with `METHOD_RETURN`.
+    pub fn is_registered(&self) -> bool {
+        self.registered
+    }
+
+    /// Returns `true` if QEMU rejected `Register` with `DBUS_TYPE_ERROR`.
+    pub fn registration_failed(&self) -> bool {
+        self.registration_failed
     }
 
     /// Attaches an optional `:9090` [`FrameSnapshotHub`] so guest clipboard
@@ -123,30 +146,56 @@ impl DBusClipboard {
             .insert(req_serial, (selection, generation));
     }
 
+    fn track_pending_call(&mut self, call_serial: u32, method: &'static str) {
+        while self.pending_calls.len() >= MAX_PENDING_CLIPBOARD_REQUESTS {
+            let Some(oldest) = self
+                .pending_calls
+                .keys()
+                .copied()
+                .max_by_key(|&s| call_serial.wrapping_sub(s))
+            else {
+                break;
+            };
+            self.pending_calls.remove(&oldest);
+        }
+        self.pending_calls.insert(call_serial, method);
+    }
+
     /// Registers this client on `/org/qemu/Display1/Clipboard` and resets next serials to 0.
     pub async fn register(&mut self) -> Result<(), String> {
         self.next_serials.clear();
         self.selection_gen.clear();
         self.owners.clear();
         self.pending_requests.clear();
-        let mut w = self.writer.lock().await;
-        w.call(
-            DBUS_CLIPBOARD_OBJ,
-            DBUS_CLIPBOARD_IFACE,
-            "Register",
-            "",
-            &[],
-            None,
-        )
-        .await?;
+        self.pending_calls.clear();
+        self.registered = false;
+        self.registration_failed = false;
+        let serial = {
+            let mut w = self.writer.lock().await;
+            w.call(
+                DBUS_CLIPBOARD_OBJ,
+                DBUS_CLIPBOARD_IFACE,
+                "Register",
+                "",
+                &[],
+                None,
+            )
+            .await?
+        };
+        self.register_serial = Some(serial);
+        debug!(serial, "qemu dbus clipboard Register sent");
         Ok(())
     }
 
     /// Handles an outgoing clipboard event from Wayland (`ext_data_control` /
     /// `zwlr_data_control`) and forwards `Grab`/`Release` to QEMU.
     pub async fn handle_wayland_event(&mut self, ev: ClipboardEvent) -> Result<(), String> {
+        if self.registration_failed {
+            return Ok(());
+        }
         match ev {
             ClipboardEvent::Grab { selection, text } => {
+                let bytes = text.len();
                 let serial = self.take_next_serial(selection);
                 self.bump_generation(selection);
                 self.owners.insert(selection, ClipboardOwner::Client);
@@ -158,15 +207,28 @@ impl DBusClipboard {
                 enc_basic(&mut body, &DBusVal::Uint32(serial), 0);
                 enc_string_array(&mut body, &[CLIPBOARD_MIME_UTF8], 0);
 
-                let mut w = self.writer.lock().await;
-                w.call_no_reply_raw(
-                    DBUS_CLIPBOARD_OBJ,
-                    DBUS_CLIPBOARD_IFACE,
-                    "Grab",
-                    "uuas",
-                    &body,
-                )
-                .await
+                let call_serial = {
+                    let mut w = self.writer.lock().await;
+                    w.call_raw(
+                        DBUS_CLIPBOARD_OBJ,
+                        DBUS_CLIPBOARD_IFACE,
+                        "Grab",
+                        "uuas",
+                        &body,
+                        None,
+                    )
+                    .await?
+                };
+                self.track_pending_call(call_serial, "Grab");
+                debug!(
+                    call_serial,
+                    selection,
+                    grab_serial = serial,
+                    mime = CLIPBOARD_MIME_UTF8,
+                    bytes,
+                    "qemu dbus clipboard host->guest Grab sent"
+                );
+                Ok(())
             }
             ClipboardEvent::GrabPng { selection, png } => {
                 if png.len() > MAX_CLIPBOARD_PNG_BYTES {
@@ -174,6 +236,7 @@ impl DBusClipboard {
                         "PNG clipboard payload exceeds {MAX_CLIPBOARD_PNG_BYTES} bytes"
                     ));
                 }
+                let bytes = png.len();
                 let serial = self.take_next_serial(selection);
                 self.bump_generation(selection);
                 self.owners.insert(selection, ClipboardOwner::Client);
@@ -185,15 +248,28 @@ impl DBusClipboard {
                 enc_basic(&mut body, &DBusVal::Uint32(serial), 0);
                 enc_string_array(&mut body, &[CLIPBOARD_MIME_PNG], 0);
 
-                let mut w = self.writer.lock().await;
-                w.call_no_reply_raw(
-                    DBUS_CLIPBOARD_OBJ,
-                    DBUS_CLIPBOARD_IFACE,
-                    "Grab",
-                    "uuas",
-                    &body,
-                )
-                .await
+                let call_serial = {
+                    let mut w = self.writer.lock().await;
+                    w.call_raw(
+                        DBUS_CLIPBOARD_OBJ,
+                        DBUS_CLIPBOARD_IFACE,
+                        "Grab",
+                        "uuas",
+                        &body,
+                        None,
+                    )
+                    .await?
+                };
+                self.track_pending_call(call_serial, "Grab");
+                debug!(
+                    call_serial,
+                    selection,
+                    grab_serial = serial,
+                    mime = CLIPBOARD_MIME_PNG,
+                    bytes,
+                    "qemu dbus clipboard host->guest Grab sent"
+                );
+                Ok(())
             }
             ClipboardEvent::Release { selection } => {
                 if self.owners.get(&selection).copied() != Some(ClipboardOwner::Client) {
@@ -203,15 +279,24 @@ impl DBusClipboard {
                 self.owners.insert(selection, ClipboardOwner::None);
                 self.local_text.remove(&selection);
                 self.local_pngs.remove(&selection);
-                let mut w = self.writer.lock().await;
-                w.call_no_reply(
-                    DBUS_CLIPBOARD_OBJ,
-                    DBUS_CLIPBOARD_IFACE,
-                    "Release",
-                    "u",
-                    &[DBusVal::Uint32(selection)],
-                )
-                .await
+                let call_serial = {
+                    let mut w = self.writer.lock().await;
+                    w.call(
+                        DBUS_CLIPBOARD_OBJ,
+                        DBUS_CLIPBOARD_IFACE,
+                        "Release",
+                        "u",
+                        &[DBusVal::Uint32(selection)],
+                        None,
+                    )
+                    .await?
+                };
+                self.track_pending_call(call_serial, "Release");
+                debug!(
+                    call_serial,
+                    selection, "qemu dbus clipboard host->guest Release sent"
+                );
+                Ok(())
             }
         }
     }
@@ -220,6 +305,15 @@ impl DBusClipboard {
     pub async fn handle_dbus_message(&mut self, msg: DBusMessage) -> Result<(), String> {
         match msg.msg_type {
             DBUS_TYPE_METHOD_RETURN => {
+                if self.register_serial == Some(msg.reply_serial) {
+                    self.register_serial = None;
+                    self.registered = true;
+                    info!(
+                        reply_serial = msg.reply_serial,
+                        "qemu dbus clipboard registered"
+                    );
+                    return Ok(());
+                }
                 if let Some((selection, generation)) =
                     self.pending_requests.remove(&msg.reply_serial)
                     && self.owners.get(&selection).copied() == Some(ClipboardOwner::Guest)
@@ -236,6 +330,12 @@ impl DBusClipboard {
                                 "discarding oversized QEMU UTF-8 clipboard reply"
                             );
                         } else if let Ok(text) = String::from_utf8(trimmed.to_vec()) {
+                            debug!(
+                                selection,
+                                mime = %mime,
+                                bytes = text.len(),
+                                "qemu dbus clipboard guest->host Request reply"
+                            );
                             let ev = ClipboardEvent::Grab { selection, text };
                             if let Some(hub) = self.automation_hub.as_ref() {
                                 hub.record_guest_clipboard(&ev);
@@ -249,6 +349,12 @@ impl DBusClipboard {
                                 "discarding oversized QEMU PNG clipboard reply"
                             );
                         } else if data.len() >= PNG_MAGIC.len() && data.starts_with(&PNG_MAGIC) {
+                            debug!(
+                                selection,
+                                mime = %mime,
+                                bytes = data.len(),
+                                "qemu dbus clipboard guest->host Request reply"
+                            );
                             let ev = ClipboardEvent::GrabPng {
                                 selection,
                                 png: data.to_vec(),
@@ -264,13 +370,50 @@ impl DBusClipboard {
                             );
                         }
                     }
+                } else if let Some(call) = self.pending_calls.remove(&msg.reply_serial) {
+                    debug!(
+                        reply_serial = msg.reply_serial,
+                        call, "qemu dbus clipboard call acknowledged"
+                    );
                 }
             }
             DBUS_TYPE_ERROR => {
-                if self.pending_requests.remove(&msg.reply_serial).is_some() {
-                    debug!(
+                let err_detail = parse_dbus_string(&msg.body, 0)
+                    .map(|(s, _)| s)
+                    .unwrap_or_default();
+                if self.register_serial == Some(msg.reply_serial) {
+                    self.register_serial = None;
+                    self.registered = false;
+                    self.registration_failed = true;
+                    warn!(
+                        reply_serial = msg.reply_serial,
                         error_name = %msg.error_name,
-                        "qemu clipboard request returned error"
+                        message = %err_detail,
+                        "qemu dbus clipboard Register rejected"
+                    );
+                } else if let Some((selection, _)) = self.pending_requests.remove(&msg.reply_serial)
+                {
+                    warn!(
+                        reply_serial = msg.reply_serial,
+                        selection,
+                        error_name = %msg.error_name,
+                        message = %err_detail,
+                        "qemu dbus clipboard Request returned error"
+                    );
+                } else if let Some(call) = self.pending_calls.remove(&msg.reply_serial) {
+                    warn!(
+                        reply_serial = msg.reply_serial,
+                        call,
+                        error_name = %msg.error_name,
+                        message = %err_detail,
+                        "qemu dbus clipboard call returned error"
+                    );
+                } else {
+                    warn!(
+                        reply_serial = msg.reply_serial,
+                        error_name = %msg.error_name,
+                        message = %err_detail,
+                        "qemu dbus client received error reply"
                     );
                 }
             }
@@ -371,6 +514,12 @@ impl DBusClipboard {
                             // - any guest grab with `serial >= expected_next` wins and
                             //   advances `next_serial` past it.
                             if serial >= expected_next {
+                                debug!(
+                                    selection,
+                                    guest_serial = serial,
+                                    ?mimes,
+                                    "qemu dbus clipboard guest->host Grab received"
+                                );
                                 self.next_serials.insert(selection, serial.wrapping_add(1));
                                 let generation = self.bump_generation(selection);
                                 self.owners.insert(selection, ClipboardOwner::Guest);
@@ -418,11 +567,21 @@ impl DBusClipboard {
                                 .await?
                             };
                             self.track_pending_request(req_serial, selection, generation);
+                            debug!(
+                                req_serial,
+                                selection,
+                                mime = %mime,
+                                "qemu dbus clipboard guest->host Request sent"
+                            );
                         }
                     }
                     "Release" => {
                         if msg.body.len() >= 4 {
                             let selection = u32::from_le_bytes(msg.body[0..4].try_into().unwrap());
+                            debug!(
+                                selection,
+                                "qemu dbus clipboard guest->host Release received"
+                            );
                             if self.owners.get(&selection).copied() == Some(ClipboardOwner::Guest) {
                                 self.bump_generation(selection);
                                 self.owners.insert(selection, ClipboardOwner::None);
@@ -441,7 +600,12 @@ impl DBusClipboard {
                     "Request" => {
                         // QEMU calls Request synchronously (`call_request_sync`) when
                         // guest requests client clipboard text.
-                        let reply = parse_request_call(&msg.body).and_then(|(selection, mimes)| {
+                        let parsed = parse_request_call(&msg.body);
+                        debug!(
+                            request = ?parsed,
+                            "qemu dbus clipboard host->guest Request received"
+                        );
+                        let reply = parsed.and_then(|(selection, mimes)| {
                             if self.owners.get(&selection).copied() != Some(ClipboardOwner::Client)
                             {
                                 return None;
@@ -1306,5 +1470,114 @@ mod tests {
             rx.try_recv(),
             Ok(ClipboardEvent::Release { selection: 0 })
         ));
+    }
+
+    #[tokio::test]
+    async fn register_reply_and_error_tracking_and_reply_expected_calls() {
+        let (peer_stream, client_stream) = tokio::net::UnixStream::pair().unwrap();
+        let mut peer = DBusConn::from_authenticated_stream(peer_stream);
+        let client = DBusConn::from_authenticated_stream(client_stream);
+        let (_client_reader, client_writer) = client.into_split();
+        let writer = Arc::new(Mutex::new(client_writer));
+        let (tx, _rx) = mpsc::channel(8);
+
+        let mut clip = DBusClipboard::new(Arc::clone(&writer), tx);
+        clip.register().await.unwrap();
+        let reg_msg = peer.read_message().await.unwrap();
+        assert_eq!(reg_msg.member, "Register");
+        assert_eq!(reg_msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED, 0);
+        assert!(!clip.is_registered());
+        assert!(!clip.registration_failed());
+
+        // METHOD_RETURN marks registration active.
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_RETURN,
+            flags: 0,
+            serial: 50,
+            reply_serial: reg_msg.serial,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: String::new(),
+            signature: String::new(),
+            body: Vec::new(),
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(clip.is_registered());
+        assert!(!clip.registration_failed());
+
+        // Grab and Release are reply-expected so QEMU errors are surfaced.
+        clip.handle_wayland_event(ClipboardEvent::Grab {
+            selection: 0,
+            text: "hello".into(),
+        })
+        .await
+        .unwrap();
+        let grab_msg = peer.read_message().await.unwrap();
+        assert_eq!(grab_msg.member, "Grab");
+        assert_eq!(grab_msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED, 0);
+        assert_eq!(clip.pending_calls.get(&grab_msg.serial), Some(&"Grab"));
+
+        clip.handle_wayland_event(ClipboardEvent::Release { selection: 0 })
+            .await
+            .unwrap();
+        let rel_msg = peer.read_message().await.unwrap();
+        assert_eq!(rel_msg.member, "Release");
+        assert_eq!(rel_msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED, 0);
+        assert_eq!(clip.pending_calls.get(&rel_msg.serial), Some(&"Release"));
+
+        // Error reply on Grab clears its pending call entry cleanly.
+        let mut err_body = Vec::new();
+        enc_basic(&mut err_body, &DBusVal::Str("Unregistered caller"), 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_ERROR,
+            flags: 0,
+            serial: 51,
+            reply_serial: grab_msg.serial,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: "org.qemu.Display1.Error.Failed".to_string(),
+            signature: "s".to_string(),
+            body: err_body.clone(),
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(!clip.pending_calls.contains_key(&grab_msg.serial));
+        assert!(!clip.registration_failed());
+
+        // Register error sets registration_failed() and silences further sends.
+        clip.register().await.unwrap();
+        let reg_msg2 = peer.read_message().await.unwrap();
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_ERROR,
+            flags: 0,
+            serial: 52,
+            reply_serial: reg_msg2.serial,
+            path: String::new(),
+            iface: String::new(),
+            member: String::new(),
+            error_name: "org.freedesktop.DBus.Error.UnknownObject".to_string(),
+            signature: "s".to_string(),
+            body: err_body,
+            unix_fds: 0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        assert!(clip.registration_failed());
+        assert!(!clip.is_registered());
+        clip.handle_wayland_event(ClipboardEvent::Grab {
+            selection: 0,
+            text: "ignored-after-reject".into(),
+        })
+        .await
+        .unwrap();
+        assert!(clip.pending_calls.is_empty());
     }
 }

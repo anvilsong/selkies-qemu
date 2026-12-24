@@ -9,7 +9,7 @@
 //! - `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2` (`ScanoutDMABUF2` zero-copy DMA-BUF)
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
@@ -26,13 +26,14 @@ use crate::dbus::audio::{
     MicRingBuffer, PcmDropOldestQueue, try_register_dbus_audio, try_register_dbus_audio_in,
 };
 use crate::dbus::chardev::{
-    attach_usbredir_chardevs_into, discover_managed_chardevs, infer_usbredir_device,
-    is_usbredir_chardev, register_chardev_stream,
+    DBUS_CHARDEV_IFACE, attach_usbredir_chardevs_into, discover_managed_chardevs,
+    infer_usbredir_device, is_usbredir_chardev, register_chardev_stream,
 };
 use crate::dbus::clipboard::DBusClipboard;
 use crate::dbus::vdagent::{
-    DBUS_SPICE_VDAGENT_NAME, VdAgentClipboardChannels, VdAgentMonitorConfig, VdAgentSessionConfig,
-    run_vdagent_session,
+    CAPS_REANNOUNCE_INTERVAL, DBUS_SPICE_VDAGENT_NAME, VdAgentClipboardChannels,
+    VdAgentClipboardState, VdAgentMonitorConfig, VdAgentSessionConfig,
+    run_vdagent_session_reusable,
 };
 use crate::dbus::wire::{
     DBUS_FLAG_NO_REPLY_EXPECTED, DBUS_TYPE_ERROR, DBUS_TYPE_METHOD_CALL, DBUS_TYPE_METHOD_RETURN,
@@ -48,8 +49,8 @@ use crate::qmp::{
     DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP, QmpClient, RefreshPumpGate, run_audio_safe_pump,
 };
 use crate::types::{
-    ClipboardEvent, DisplayEvent, DisplaySender, InputEvent, MAX_CONSOLES, TouchKind,
-    ViewerCountFn, is_native_xrgb_pixman,
+    ClipboardEvent, ClipboardSyncGate, DisplayEvent, DisplaySender, InputEvent, MAX_CONSOLES,
+    TouchKind, ViewerCountFn, is_native_xrgb_pixman,
 };
 use crate::usbredir::{
     UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime, parse_socket_specs,
@@ -115,6 +116,7 @@ pub fn parse_dbus_variant_bool(body: &[u8]) -> Option<bool> {
 pub struct DbusClipboardChannels {
     pub from_wayland: mpsc::Receiver<ClipboardEvent>,
     pub to_wayland: mpsc::Sender<ClipboardEvent>,
+    pub sync_gate: Option<Arc<ClipboardSyncGate>>,
 }
 
 /// Sustained minimum spacing between HID keyboard events to avoid overflowing
@@ -2409,6 +2411,22 @@ async fn run_dbus_session(
                 .any(|s| s.device.has_hid_input() && s.device.has_mouse()),
         ..UsbRedirRuntime::default()
     };
+    // Channel for post-split `org.qemu.Display1.Chardev.Register(h)` reconnects
+    // (used when `com.redhat.spice.0` hits EOF during guest reboot / vdagent restart).
+    type ChardevRegReq = (
+        String,
+        oneshot::Sender<Result<tokio::net::UnixStream, String>>,
+    );
+    let (chardev_reg_tx, mut chardev_reg_rx) = mpsc::channel::<ChardevRegReq>(4);
+    let mut pending_chardev_regs: HashMap<
+        u32,
+        (
+            tokio::net::UnixStream,
+            oneshot::Sender<Result<tokio::net::UnixStream, String>>,
+        ),
+    > = HashMap::new();
+    let mut vdagent_fallback_rx: Option<oneshot::Receiver<()>> = None;
+
     let mut dbus_usb_attached = 0usize;
     let mut vdagent_clip_tx: Option<mpsc::Sender<ClipboardEvent>> = None;
     let mut vdagent_mon_tx: Option<watch::Sender<Vec<VdAgentMonitorConfig>>> = None;
@@ -2470,13 +2488,14 @@ async fn run_dbus_session(
                                 hub.set_clipboard_tx(Some(tx.clone()));
                             }
                             vdagent_clip_tx = Some(tx);
-                            let to_wayland = match clipboard.as_ref() {
-                                Some(ch) => ch.to_wayland.clone(),
-                                None => mpsc::channel(1).0,
+                            let (to_wayland, sync_gate) = match clipboard.as_ref() {
+                                Some(ch) => (ch.to_wayland.clone(), ch.sync_gate.clone()),
+                                None => (mpsc::channel(1).0, None),
                             };
                             Some(VdAgentClipboardChannels {
                                 from_wayland: rx,
                                 to_wayland,
+                                sync_gate,
                             })
                         } else {
                             None
@@ -2488,7 +2507,7 @@ async fn run_dbus_session(
                         } else {
                             None
                         };
-                        let vd_cfg = VdAgentSessionConfig {
+                        let mut vd_cfg = VdAgentSessionConfig {
                             upload_dir: cfg
                                 .vdagent_file_xfer_dir
                                 .as_ref()
@@ -2497,11 +2516,107 @@ async fn run_dbus_session(
                             monitors_rx: vd_mon_rx,
                             automation_hub: automation_hub.clone(),
                         };
-                        let sd = session_stop_rx.clone();
+                        let mut sd = session_stop_rx.clone();
                         let clear_hub = automation_hub.clone();
+                        let spice_obj_path = spice_info.object_path.clone();
+                        let reg_tx = chardev_reg_tx.clone();
+                        let (fb_tx, fb_rx) = oneshot::channel::<()>();
+                        vdagent_fallback_rx = Some(fb_rx);
                         dbus_usb_rt.tasks.push(tokio::spawn(async move {
-                            if let Err(err) = run_vdagent_session(stream, vd_cfg, sd).await {
-                                debug!(err = %err, "unified vdagent session ended");
+                            let mut cur_stream = Some(stream);
+                            let mut clip_state = VdAgentClipboardState::default();
+                            let mut backoff = Duration::from_millis(250);
+                            while let Some(active_stream) = cur_stream.take() {
+                                let res = run_vdagent_session_reusable(
+                                    active_stream,
+                                    &mut vd_cfg,
+                                    &mut clip_state,
+                                    CAPS_REANNOUNCE_INTERVAL,
+                                    &mut sd,
+                                )
+                                .await;
+                                if *sd.borrow() {
+                                    break;
+                                }
+                                warn!(
+                                    object_path = %spice_obj_path,
+                                    result = ?res,
+                                    backoff_ms = backoff.as_millis(),
+                                    "com.redhat.spice.0 vdagent stream closed — reconnecting"
+                                );
+                                loop {
+                                    tokio::select! {
+                                        _ = sleep(backoff) => {}
+                                        _ = sd.changed() => {
+                                            if *sd.borrow() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if *sd.borrow() {
+                                        break;
+                                    }
+                                    let (reply_tx, reply_rx) = oneshot::channel();
+                                    if reg_tx.send((spice_obj_path.clone(), reply_tx)).await.is_err()
+                                    {
+                                        let _ = fb_tx.send(());
+                                        if let Some(hub) = clear_hub {
+                                            hub.set_clipboard_tx(None);
+                                        }
+                                        return;
+                                    }
+                                    let reg_res = tokio::select! {
+                                        r = timeout(Duration::from_secs(5), reply_rx) => match r {
+                                            Ok(Ok(inner)) => inner,
+                                            Ok(Err(_)) => Err("chardev register responder dropped".into()),
+                                            Err(_) => Err("chardev register timed out".into()),
+                                        },
+                                        _ = sd.changed() => {
+                                            if *sd.borrow() {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    match reg_res {
+                                        Ok(next_stream) => {
+                                            info!(
+                                                object_path = %spice_obj_path,
+                                                "com.redhat.spice.0 vdagent stream reconnected"
+                                            );
+                                            cur_stream = Some(next_stream);
+                                            backoff = Duration::from_millis(250);
+                                            break;
+                                        }
+                                        Err(err)
+                                            if err.contains("UnknownObject")
+                                                || err.contains("UnknownMethod") =>
+                                        {
+                                            warn!(
+                                                object_path = %spice_obj_path,
+                                                err = %err,
+                                                "com.redhat.spice.0 chardev disappeared — signaling DBusClipboard fallback"
+                                            );
+                                            let _ = fb_tx.send(());
+                                            if let Some(hub) = clear_hub {
+                                                hub.set_clipboard_tx(None);
+                                            }
+                                            return;
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                object_path = %spice_obj_path,
+                                                err = %err,
+                                                backoff_ms = backoff.as_millis(),
+                                                "com.redhat.spice.0 reconnect failed — retrying"
+                                            );
+                                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                                        }
+                                    }
+                                }
+                                if *sd.borrow() {
+                                    break;
+                                }
                             }
                             if let Some(hub) = clear_hub {
                                 hub.set_clipboard_tx(None);
@@ -2691,12 +2806,13 @@ async fn run_dbus_session(
                     auto_clip_rx = Some(rx);
                     dbus_registered_auto_clip = true;
                 }
+                Some(st)
             }
             Err(err) => {
-                debug!(err = %err, "qemu dbus clipboard register failed");
+                warn!(err = %err, "qemu dbus clipboard register failed");
+                None
             }
         }
-        Some(st)
     } else {
         None
     };
@@ -2897,19 +3013,117 @@ async fn run_dbus_session(
             client_msg = client_reader.read_message() => {
                 match client_msg {
                     Ok(msg) => {
+                        if matches!(msg.msg_type, DBUS_TYPE_METHOD_RETURN | DBUS_TYPE_ERROR)
+                            && let Some((local_stream, reply_tx)) =
+                                pending_chardev_regs.remove(&msg.reply_serial)
+                        {
+                            if msg.msg_type == DBUS_TYPE_METHOD_RETURN {
+                                let _ = reply_tx.send(Ok(local_stream));
+                            } else {
+                                let detail = parse_dbus_string(&msg.body, 0)
+                                    .map(|(s, _)| s)
+                                    .unwrap_or_default();
+                                warn!(
+                                    reply_serial = msg.reply_serial,
+                                    error_name = %msg.error_name,
+                                    message = %detail,
+                                    "qemu dbus chardev reconnect Register rejected"
+                                );
+                                let _ = reply_tx
+                                    .send(Err(format!("{}: {}", msg.error_name, detail)));
+                            }
+                            continue;
+                        }
                         if let Some(ref mut st) = clip_state {
                             if let Err(err) = st.handle_dbus_message(msg).await {
-                                debug!(err = %err, "dbus clipboard dispatch failed");
+                                warn!(err = %err, "dbus clipboard dispatch failed");
+                            } else if st.registration_failed() {
+                                warn!("dropping dbus clipboard bridge after Register rejection");
+                                clip_state = None;
+                                if dbus_registered_auto_clip
+                                    && let Some(hub) = automation_hub.as_ref()
+                                {
+                                    hub.set_clipboard_tx(None);
+                                    auto_clip_rx = None;
+                                    dbus_registered_auto_clip = false;
+                                }
                             }
                         } else if msg.msg_type == DBUS_TYPE_ERROR {
-                            debug!(
+                            let detail = parse_dbus_string(&msg.body, 0)
+                                .map(|(s, _)| s)
+                                .unwrap_or_default();
+                            warn!(
                                 error_name = %msg.error_name,
                                 reply_serial = msg.reply_serial,
-                                "dbus client reply error"
+                                message = %detail,
+                                "qemu dbus client received error reply"
                             );
                         }
                     }
                     Err(err) => break Err(format!("dbus client read: {err}")),
+                }
+            }
+            Some((obj_path, reply_tx)) = chardev_reg_rx.recv() => {
+                match unix_socketpair_handover() {
+                    Ok((local_stream, peer_fd)) => {
+                        let call_res = {
+                            let mut w = client.lock().await;
+                            w.call(
+                                &obj_path,
+                                DBUS_CHARDEV_IFACE,
+                                "Register",
+                                "h",
+                                &[DBusVal::UnixFd(0)],
+                                Some(peer_fd.as_fd()),
+                            )
+                            .await
+                        };
+                        drop(peer_fd);
+                        match call_res {
+                            Ok(serial) => {
+                                pending_chardev_regs.insert(serial, (local_stream, reply_tx));
+                            }
+                            Err(err) => {
+                                let _ = reply_tx.send(Err(err));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(Err(err));
+                    }
+                }
+            }
+            _ = async {
+                match vdagent_fallback_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if vdagent_fallback_rx.is_some() => {
+                vdagent_fallback_rx = None;
+                vdagent_clip_tx = None;
+                if cfg.qemu_dbus_clipboard
+                    && clip_state.is_none()
+                    && let Some(ch) = clipboard.as_ref()
+                {
+                    let mut st = DBusClipboard::new(Arc::clone(&client), ch.to_wayland.clone())
+                        .with_automation_hub(automation_hub.clone());
+                    match st.register().await {
+                        Ok(()) => {
+                            info!("falling back from com.redhat.spice.0 to org.qemu.Display1.Clipboard");
+                            if let Some(hub) = automation_hub.as_ref() {
+                                let (tx, rx) = mpsc::channel::<ClipboardEvent>(16);
+                                hub.set_clipboard_tx(Some(tx));
+                                auto_clip_rx = Some(rx);
+                                dbus_registered_auto_clip = true;
+                            }
+                            clip_state = Some(st);
+                        }
+                        Err(err) => {
+                            warn!(err = %err, "fallback dbus clipboard register failed");
+                        }
+                    }
                 }
             }
             wl_clip = async {
@@ -2919,20 +3133,32 @@ async fn run_dbus_session(
                 }
             }, if clip_state.is_some() || vdagent_clip_tx.is_some() => {
                 if let Some(ev) = wl_clip {
+                    let sync_gate = clipboard.as_ref().and_then(|c| c.sync_gate.clone());
                     if let Some(ref mut st) = clip_state {
                         if let Err(err) = st.handle_wayland_event(ev).await {
-                            debug!(err = %err, "dbus clipboard wayland->qemu failed");
+                            warn!(err = %err, "dbus clipboard wayland->qemu failed");
+                        }
+                        if let Some(gate) = sync_gate.as_ref() {
+                            gate.note_grab_flushed();
                         }
                     } else if let Some(ref tx) = vdagent_clip_tx {
                         match tx.try_send(ev) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 debug!("vdagent clipboard queue full; dropping stale event");
+                                if let Some(gate) = sync_gate.as_ref() {
+                                    gate.note_grab_flushed();
+                                }
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => {
                                 vdagent_clip_tx = None;
+                                if let Some(gate) = sync_gate.as_ref() {
+                                    gate.note_grab_flushed();
+                                }
                             }
                         }
+                    } else if let Some(gate) = sync_gate.as_ref() {
+                        gate.note_grab_flushed();
                     }
                 }
             }
