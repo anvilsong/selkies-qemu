@@ -43,12 +43,27 @@ jobs:
         run: python3 -m unittest discover -s tools/automation-mcp -v
 
   image:
-    name: Build and publish container image
-    runs-on: ubuntu-latest
+    name: Build container image (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
     needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Normalize image repository name
+        id: repo
+        run: |
+          echo "name=$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -60,38 +75,62 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve image tags and labels
+      - name: Resolve image labels
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.repo.outputs.name }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
             type=ref,event=branch,enable=${{ github.event_name == 'workflow_dispatch' }}
 
-      - name: Build and push with provenance and SBOM
+      - name: Build and push by digest with provenance and SBOM
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.repo.outputs.name }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
-          cache-from: type=gha,scope=default
-          cache-to: type=gha,mode=max,scope=default
+          cache-from: type=gha,scope=default-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=default-${{ matrix.arch }}
 
-  image-ocr:
-    name: Build and publish OCR container image
+      - name: Export image digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          test -n "${digest}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-default-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-image:
+    name: Publish multi-arch container manifest
     runs-on: ubuntu-latest
-    needs: verify
+    needs: image
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Normalize image repository name
+        id: repo
+        run: |
+          echo "name=$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Download per-arch digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digests-default-*
+          path: /tmp/digests
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -103,11 +142,82 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve OCR image tags and labels
+      - name: Resolve image tags
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.repo.outputs.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+            type=ref,event=branch,enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Create multi-arch manifest list and push
+        env:
+          IMAGE_NAME: ${{ steps.repo.outputs.name }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -eu
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done <<< "$TAGS"
+          DIGEST_ARGS=()
+          for f in /tmp/digests/*; do
+            DIGEST_ARGS+=("${IMAGE_NAME}@sha256:$(basename "$f")")
+          done
+          if [ "${#TAG_ARGS[@]}" -eq 0 ] || [ "${#DIGEST_ARGS[@]}" -ne 2 ]; then
+            echo "Expected 2 arch digests and >=1 tag, got ${#DIGEST_ARGS[@]} digests and ${#TAG_ARGS[@]} tag args" >&2
+            exit 1
+          fi
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_ARGS[@]}"
+
+      - name: Inspect published multi-arch manifest
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          first_tag="$(printf '%s\n' "$TAGS" | head -n 1)"
+          docker buildx imagetools inspect "$first_tag"
+
+  image-ocr:
+    name: Build OCR container image (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Normalize image repository name
+        id: repo
+        run: |
+          echo "name=$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve OCR image labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo.outputs.name }}
           flavor: |
             latest=false
           tags: |
@@ -116,16 +226,98 @@ jobs:
             type=raw,value=ocr,enable=${{ startsWith(github.ref, 'refs/tags/') }}
             type=ref,event=branch,suffix=-ocr,enable=${{ github.event_name == 'workflow_dispatch' }}
 
-      - name: Build and push OCR image with provenance and SBOM
+      - name: Build and push OCR image by digest with provenance and SBOM
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile.ocr
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ steps.repo.outputs.name }},push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
           sbom: true
-          cache-from: type=gha,scope=ocr
-          cache-to: type=gha,mode=max,scope=ocr
+          cache-from: type=gha,scope=ocr-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ocr-${{ matrix.arch }}
+
+      - name: Export OCR image digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          test -n "${digest}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload OCR image digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-ocr-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-image-ocr:
+    name: Publish multi-arch OCR container manifest
+    runs-on: ubuntu-latest
+    needs: image-ocr
+    steps:
+      - name: Normalize image repository name
+        id: repo
+        run: |
+          echo "name=$(printf '%s' "ghcr.io/${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Download per-arch OCR digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digests-ocr-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve OCR image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo.outputs.name }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}-ocr
+            type=semver,pattern={{major}}.{{minor}}-ocr
+            type=raw,value=ocr,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+            type=ref,event=branch,suffix=-ocr,enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Create multi-arch OCR manifest list and push
+        env:
+          IMAGE_NAME: ${{ steps.repo.outputs.name }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -eu
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            [ -n "$tag" ] && TAG_ARGS+=(-t "$tag")
+          done <<< "$TAGS"
+          DIGEST_ARGS=()
+          for f in /tmp/digests/*; do
+            DIGEST_ARGS+=("${IMAGE_NAME}@sha256:$(basename "$f")")
+          done
+          if [ "${#TAG_ARGS[@]}" -eq 0 ] || [ "${#DIGEST_ARGS[@]}" -ne 2 ]; then
+            echo "Expected 2 arch digests and >=1 tag, got ${#DIGEST_ARGS[@]} digests and ${#TAG_ARGS[@]} tag args" >&2
+            exit 1
+          fi
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_ARGS[@]}"
+
+      - name: Inspect published multi-arch OCR manifest
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          first_tag="$(printf '%s\n' "$TAGS" | head -n 1)"
+          docker buildx imagetools inspect "$first_tag"

@@ -138,6 +138,7 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
                 y: ly,
                 surface_w: lw,
                 surface_h: lh,
+                delta: ldelta,
             },
             InputEvent::PointerMotionAbs {
                 console_idx,
@@ -145,12 +146,19 @@ fn merge_motion(last: &mut InputEvent, next: &InputEvent) -> bool {
                 y,
                 surface_w,
                 surface_h,
+                delta,
             },
         ) if *lc == *console_idx => {
             *lx = *x;
             *ly = *y;
             *lw = *surface_w;
             *lh = *surface_h;
+            *ldelta = match (*ldelta, *delta) {
+                (Some((ax, ay)), Some((bx, by))) => Some((ax + bx, ay + by)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             true
         }
         (
@@ -204,10 +212,73 @@ pub(crate) struct SeatInputState {
     frame_cont_v: f64,
     frame_cont_h: f64,
     frame_has_discrete: bool,
+    frame_abs: Option<(u32, f64, f64, u32, u32)>,
+    frame_rel: Option<(f64, f64)>,
+    frame_rel_flushed: bool,
     touch_slots: HashMap<i32, (u32, f64, f64)>,
 }
 
 impl SeatInputState {
+    /// Stages an absolute pointer position until the terminating
+    /// `wl_pointer::Event::Frame` (or a button press inside the same frame) so
+    /// dual abs+rel frames coalesce into a single `InputEvent`.
+    pub(crate) fn on_pointer_abs(
+        &mut self,
+        console_idx: u32,
+        x: f64,
+        y: f64,
+        surface_w: u32,
+        surface_h: u32,
+    ) {
+        self.frame_abs = Some((console_idx, x, y, surface_w, surface_h));
+    }
+
+    /// Accumulates an unaccelerated relative pointer delta for the current
+    /// `wl_pointer` frame.
+    pub(crate) fn on_pointer_rel(&mut self, dx: f64, dy: f64) {
+        self.frame_rel = Some(match self.frame_rel {
+            Some((px, py)) => (px + dx, py + dy),
+            None => (dx, dy),
+        });
+    }
+
+    /// Flushes any staged pointer motion prior to an in-frame button press,
+    /// marking `frame_rel_flushed` if relative motion was sent so trailing
+    /// absolute motion in the same frame cannot double-deliver movement.
+    pub(crate) fn take_pending_motion(&mut self, fallback_console_idx: u32) -> Option<InputEvent> {
+        if let Some((console_idx, x, y, surface_w, surface_h)) = self.frame_abs.take() {
+            let delta = self.frame_rel.take();
+            if self.frame_rel_flushed {
+                return None;
+            }
+            return Some(InputEvent::PointerMotionAbs {
+                console_idx,
+                x,
+                y,
+                surface_w,
+                surface_h,
+                delta,
+            });
+        }
+        let (dx, dy) = self.frame_rel.take()?;
+        self.frame_rel_flushed = true;
+        Some(InputEvent::PointerMotionRel {
+            console_idx: fallback_console_idx,
+            dx,
+            dy,
+        })
+    }
+
+    /// Flushes pointer motion and axis events at `wl_pointer::Event::Frame`.
+    pub(crate) fn finish_pointer_frame(
+        &mut self,
+        console_idx: u32,
+    ) -> (Option<InputEvent>, Option<InputEvent>) {
+        let motion = self.take_pending_motion(console_idx);
+        self.frame_rel_flushed = false;
+        let axis = self.take_frame_axis(console_idx);
+        (motion, axis)
+    }
     /// Records a Wayland `axis_value120` event (120 units = 1 wheel detent).
     /// Wayland vertical axis is negative for wheel-up and positive for wheel-down;
     /// [`InputEvent::PointerAxis`] uses `vertical_steps > 0` = wheel-up.
@@ -382,6 +453,9 @@ impl SeatInputState {
         self.frame_cont_v = 0.0;
         self.frame_cont_h = 0.0;
         self.frame_has_discrete = false;
+        self.frame_abs = None;
+        self.frame_rel = None;
+        self.frame_rel_flushed = false;
     }
 }
 
@@ -495,13 +569,13 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                 state.pointer_enter_serial = Some(serial);
                 state.apply_cursor();
                 let (surface_w, surface_h) = state.active_surface_dimensions_for(console_idx);
-                state.emit_input(InputEvent::PointerMotionAbs {
+                state.seat_state.on_pointer_abs(
                     console_idx,
-                    x: surface_x,
-                    y: surface_y,
+                    surface_x,
+                    surface_y,
                     surface_w,
                     surface_h,
-                });
+                );
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -510,13 +584,13 @@ impl Dispatch<WlPointer, ()> for WaylandState {
             } => {
                 let console_idx = state.focused_pointer_console;
                 let (surface_w, surface_h) = state.active_surface_dimensions_for(console_idx);
-                state.emit_input(InputEvent::PointerMotionAbs {
+                state.seat_state.on_pointer_abs(
                     console_idx,
-                    x: surface_x,
-                    y: surface_y,
+                    surface_x,
+                    surface_y,
                     surface_w,
                     surface_h,
-                });
+                );
             }
             wl_pointer::Event::Button {
                 button,
@@ -528,8 +602,12 @@ impl Dispatch<WlPointer, ()> for WaylandState {
                     wl_pointer::ButtonState::Released => false,
                     _ => return,
                 };
+                let console_idx = state.focused_pointer_console;
+                if let Some(motion) = state.seat_state.take_pending_motion(console_idx) {
+                    state.emit_input(motion);
+                }
                 state.emit_input(InputEvent::PointerButton {
-                    console_idx: state.focused_pointer_console,
+                    console_idx,
                     linux_button: button,
                     pressed,
                 });
@@ -555,7 +633,11 @@ impl Dispatch<WlPointer, ()> for WaylandState {
             }
             wl_pointer::Event::Frame => {
                 let console_idx = state.focused_pointer_console;
-                if let Some(ev) = state.seat_state.take_frame_axis(console_idx) {
+                let (motion, axis) = state.seat_state.finish_pointer_frame(console_idx);
+                if let Some(ev) = motion {
+                    state.emit_input(ev);
+                }
+                if let Some(ev) = axis {
                     state.emit_input(ev);
                 }
             }
@@ -588,11 +670,7 @@ impl Dispatch<ZwpRelativePointerV1, ()> for WaylandState {
         {
             let (rx, ry) = pick_relative_delta(dx, dy, dx_unaccel, dy_unaccel);
             if rx != 0.0 || ry != 0.0 {
-                state.emit_input(InputEvent::PointerMotionRel {
-                    console_idx: state.focused_pointer_console,
-                    dx: rx,
-                    dy: ry,
-                });
+                state.seat_state.on_pointer_rel(rx, ry);
             }
         }
     }
@@ -792,6 +870,7 @@ mod tests {
             y: x,
             surface_w: 1920,
             surface_h: 1080,
+            delta: None,
         }
     }
 
@@ -910,5 +989,109 @@ mod tests {
             outbox.emit(&tx, abs(f64::from(i)));
         }
         assert!(outbox.len() <= INPUT_BACKLOG_MAX);
+    }
+
+    #[test]
+    fn pointer_frame_coalesces_abs_and_rel_into_single_event_and_prevents_double_delivery() {
+        let mut seat = SeatInputState::default();
+
+        // 1. Dual abs + rel in the same frame -> ONE PointerMotionAbs carrying delta.
+        seat.on_pointer_abs(0, 400.0, 300.0, 1920, 1080);
+        seat.on_pointer_rel(12.0, -7.0);
+        let (motion, axis) = seat.finish_pointer_frame(0);
+        assert!(axis.is_none());
+        assert_eq!(
+            motion,
+            Some(InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 400.0,
+                y: 300.0,
+                surface_w: 1920,
+                surface_h: 1080,
+                delta: Some((12.0, -7.0)),
+            })
+        );
+
+        // 2. Relative-only frame (pointer lock) -> ONE PointerMotionRel.
+        seat.on_pointer_rel(-5.0, 9.0);
+        let (motion, _) = seat.finish_pointer_frame(1);
+        assert_eq!(
+            motion,
+            Some(InputEvent::PointerMotionRel {
+                console_idx: 1,
+                dx: -5.0,
+                dy: 9.0,
+            })
+        );
+
+        // 3. Relative -> Button (flushes rel) -> trailing Motion in same frame must NOT double-deliver.
+        seat.on_pointer_rel(6.0, -3.0);
+        assert_eq!(
+            seat.take_pending_motion(0),
+            Some(InputEvent::PointerMotionRel {
+                console_idx: 0,
+                dx: 6.0,
+                dy: -3.0,
+            })
+        );
+        seat.on_pointer_abs(0, 406.0, 297.0, 1920, 1080);
+        let (trailing, _) = seat.finish_pointer_frame(0);
+        assert!(trailing.is_none());
+
+        // 4. Next frame delivers absolute motion normally again.
+        seat.on_pointer_abs(0, 410.0, 295.0, 1920, 1080);
+        let (next, _) = seat.finish_pointer_frame(0);
+        assert_eq!(
+            next,
+            Some(InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 410.0,
+                y: 295.0,
+                surface_w: 1920,
+                surface_h: 1080,
+                delta: None,
+            })
+        );
+
+        // 5. InputOutbox coalescing sums paired relative deltas across staged abs moves.
+        let (tx, mut rx) = mpsc::channel::<InputEvent>(1);
+        let mut outbox = InputOutbox::default();
+        outbox.emit(&tx, key(1, true)); // fill channel
+        outbox.emit(
+            &tx,
+            InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 10.0,
+                y: 20.0,
+                surface_w: 1920,
+                surface_h: 1080,
+                delta: Some((3.0, -1.0)),
+            },
+        );
+        outbox.emit(
+            &tx,
+            InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 15.0,
+                y: 25.0,
+                surface_w: 1920,
+                surface_h: 1080,
+                delta: Some((5.0, 5.0)),
+            },
+        );
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(rx.try_recv().unwrap(), key(1, true));
+        assert_eq!(outbox.flush(&tx), 1);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 15.0,
+                y: 25.0,
+                surface_w: 1920,
+                surface_h: 1080,
+                delta: Some((8.0, 4.0)),
+            }
+        );
     }
 }

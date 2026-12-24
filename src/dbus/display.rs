@@ -201,6 +201,10 @@ impl HidKeyPacer {
 #[derive(Debug, Clone)]
 pub struct ConsoleState {
     pub last_abs: (u32, u32),
+    /// Whether `last_abs` has been anchored by at least one absolute pointer
+    /// sample (used to derive relative deltas for relative-only guests when a
+    /// compositor does not attach `zwp_relative_pointer_v1` deltas).
+    has_abs_anchor: bool,
     /// Last `(gx, gy)` sent via D-Bus `Mouse.SetAbsPosition` so sub-pixel
     /// browser pointer jitter rounding to the same guest pixel does not emit
     /// duplicate D-Bus wakeups.
@@ -218,6 +222,7 @@ impl ConsoleState {
     pub fn new(guest_w: Arc<AtomicU32>, guest_h: Arc<AtomicU32>) -> Self {
         Self {
             last_abs: (0, 0),
+            has_abs_anchor: false,
             last_abs_sent: None,
             rel_accum: (0.0, 0.0),
             guest_w,
@@ -685,12 +690,74 @@ impl DBusInputState {
                 y,
                 surface_w,
                 surface_h,
+                delta,
             } => {
                 let (gx, gy) = self.scale_pointer(console_idx, x, y, surface_w, surface_h);
+                if !tab_usb && !self.mouse_is_absolute {
+                    // Relative-only QEMU guest (no USB/virtio tablet attached):
+                    // QEMU rejects `SetAbsPosition`, so translate paired
+                    // relative delta (or anchor diff fallback) into `RelMotion`.
+                    let maybe_delta = {
+                        let st = self.console_mut(console_idx);
+                        let prev = st.last_abs;
+                        let had_anchor = st.has_abs_anchor;
+                        st.last_abs = (gx, gy);
+                        st.has_abs_anchor = true;
+                        st.last_abs_sent = None;
+                        delta.or_else(|| {
+                            had_anchor.then(|| {
+                                (
+                                    f64::from(gx) - f64::from(prev.0),
+                                    f64::from(gy) - f64::from(prev.1),
+                                )
+                            })
+                        })
+                    };
+                    let Some((dx, dy)) = maybe_delta else {
+                        return Ok(false);
+                    };
+                    let (ix, iy) = {
+                        let st = self.console_mut(console_idx);
+                        st.usb_relative = true;
+                        st.rel_accum.0 += dx;
+                        st.rel_accum.1 += dy;
+                        let ix = st.rel_accum.0.trunc() as i32;
+                        let iy = st.rel_accum.1.trunc() as i32;
+                        st.rel_accum.0 -= f64::from(ix);
+                        st.rel_accum.1 -= f64::from(iy);
+                        (ix, iy)
+                    };
+                    if ix == 0 && iy == 0 {
+                        return Ok(false);
+                    }
+                    if mouse_usb {
+                        if let Some(input) = &self.usb_input {
+                            input.rel_motion(ix, iy);
+                        }
+                        return Ok(true);
+                    }
+                    if let Some(ref usb) = self.usb_mouse
+                        && usb.send_delta(ix, iy)
+                    {
+                        return Ok(true);
+                    }
+                    let obj = dbus_console_path(console_idx);
+                    let mut c = self.client.lock().await;
+                    c.call_no_reply(
+                        &obj,
+                        DBUS_MOUSE_IFACE,
+                        "RelMotion",
+                        "ii",
+                        &[DBusVal::Int32(ix), DBusVal::Int32(iy)],
+                    )
+                    .await?;
+                    return Ok(true);
+                }
                 let (gw, gh, dup_dbus_abs) = {
                     let st = self.console_mut(console_idx);
                     st.usb_relative = false;
                     st.last_abs = (gx, gy);
+                    st.has_abs_anchor = true;
                     let dup = !tab_usb && st.last_abs_sent == Some((gx, gy));
                     if tab_usb {
                         st.last_abs_sent = None;
@@ -1236,6 +1303,7 @@ fn push_coalesced_input(batch: &mut Vec<InputEvent>, ev: InputEvent) {
                 y: py,
                 surface_w: pw,
                 surface_h: ph,
+                delta: pdelta,
             }),
             InputEvent::PointerMotionAbs {
                 console_idx,
@@ -1243,12 +1311,19 @@ fn push_coalesced_input(batch: &mut Vec<InputEvent>, ev: InputEvent) {
                 y,
                 surface_w,
                 surface_h,
+                delta,
             },
         ) if *prev_c == console_idx => {
             *px = x;
             *py = y;
             *pw = surface_w;
             *ph = surface_h;
+            *pdelta = match (*pdelta, delta) {
+                (Some((ax, ay)), Some((bx, by))) => Some((ax + bx, ay + by)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
         }
         (
             Some(InputEvent::PointerMotionRel {
@@ -3618,16 +3693,29 @@ pub fn parse_and_validate_scanout_map(
         return Err("empty scanout map backing file (size=0)".to_string());
     }
 
-    let surface_bytes = u64::from(height)
-        .checked_mul(u64::from(stride))
-        .ok_or_else(|| "scanout map surface size overflow".to_string())?;
-    let end = u64::from(offset)
-        .checked_add(surface_bytes)
+    // A console may occupy part of a wider shared framebuffer (e.g. Xorg placing
+    // two side-by-side screens in one backing buffer, where Console_1 starts at
+    // `offset = left_w * 4` within row 0). Validate that each row stays within
+    // `stride` and that the whole-row backing spans up to the last displayed row;
+    // refusing this causes QEMU 10.x `ddl_scanout` inline fallback to over-read
+    // past the end of the framebuffer and segfault.
+    let left = offset % stride;
+    if !offset.is_multiple_of(4)
+        || (left != 0 && !stride.is_multiple_of(4))
+        || u64::from(left) + u64::from(width) * 4 > u64::from(stride)
+    {
+        return Err(format!(
+            "scanout map row overflow: offset={offset} width={width} stride={stride}"
+        ));
+    }
+    let end = u64::from(offset / stride)
+        .checked_add(u64::from(height))
+        .and_then(|rows| rows.checked_mul(u64::from(stride)))
         .ok_or_else(|| "scanout map offset+size overflow".to_string())?;
     let file_size = st.len();
     if end > file_size || end > i32::MAX as u64 {
         return Err(format!(
-            "scanout map bounds overflow: offset={offset} surface={surface_bytes} file={file_size}"
+            "scanout map bounds overflow: offset={offset} end={end} file={file_size}"
         ));
     }
 
@@ -4422,6 +4510,7 @@ mod tests {
                     y: 1079.0,
                     surface_w: 1920,
                     surface_h: 1080,
+                    delta: None,
                 })
                 .await
                 .unwrap()
@@ -4676,6 +4765,7 @@ mod tests {
                     y: 5.0,
                     surface_w: 100,
                     surface_h: 50,
+                    delta: None,
                 })
                 .await
                 .unwrap();
@@ -4738,6 +4828,7 @@ mod tests {
                 y: 360.0,
                 surface_w: 1280,
                 surface_h: 720,
+                delta: None,
             })
             .await
             .unwrap();
@@ -4954,6 +5045,7 @@ mod tests {
             y: 20.0,
             surface_w: 1920,
             surface_h: 1080,
+            delta: None,
         };
         tx.try_send(InputEvent::PointerMotionAbs {
             console_idx: 0,
@@ -4961,6 +5053,7 @@ mod tests {
             y: 40.0,
             surface_w: 1920,
             surface_h: 1080,
+            delta: None,
         })
         .unwrap();
         tx.try_send(InputEvent::PointerButton {
@@ -5799,6 +5892,7 @@ mod tests {
                 y: 225.0,
                 surface_w: 800,
                 surface_h: 450,
+                delta: None,
             })
             .await
             .unwrap();
@@ -5937,6 +6031,7 @@ mod tests {
                 y: 200.0,
                 surface_w: 1920,
                 surface_h: 1080,
+                delta: None,
             })
             .await
             .unwrap();
@@ -6088,6 +6183,7 @@ mod tests {
                     y: 200.2,
                     surface_w: 1920,
                     surface_h: 1080,
+                    delta: None,
                 })
                 .await
                 .unwrap()
@@ -6100,6 +6196,7 @@ mod tests {
                     y: 199.8,
                     surface_w: 1920,
                     surface_h: 1080,
+                    delta: None,
                 })
                 .await
                 .unwrap(),
@@ -6136,6 +6233,7 @@ mod tests {
                 y: 600.0,
                 surface_w: 1920,
                 surface_h: 1080,
+                delta: None,
             })
             .await
             .unwrap();
@@ -6159,5 +6257,121 @@ mod tests {
 
         let _ = stop_tx.send(true);
         let _ = loop_task.await.unwrap();
+    }
+
+    #[test]
+    fn scanout_map_accepts_right_half_of_shared_dual_screen_framebuffer() {
+        let mk_msg = |offset: u32, width: u32, height: u32, stride: u32, file_len: u64| {
+            let path = std::env::temp_dir().join(format!(
+                "selkies-scanout-shared-{}-{offset}-{width}.bin",
+                std::process::id()
+            ));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            file.set_len(file_len).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let mut body = Vec::new();
+            for v in [0u32, offset, width, height, stride, PIXMAN_X8R8G8B8] {
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            DBusMessage {
+                msg_type: DBUS_TYPE_METHOD_CALL,
+                flags: 0,
+                serial: 1,
+                reply_serial: 0,
+                unix_fds: 1,
+                path: "/org/qemu/Display1/Listener".into(),
+                iface: DBUS_LISTENER_UNIX_MAP_IFACE.into(),
+                member: "ScanoutMap".into(),
+                error_name: "".into(),
+                signature: "huuuuu".into(),
+                body,
+                fds: vec![file.into()],
+            }
+        };
+
+        let fb_len = 2560u64 * 4 * 720;
+        let stride = 2560 * 4;
+        assert!(
+            parse_and_validate_scanout_map(&mut mk_msg(0, 1280, 720, stride, fb_len), 0).is_ok()
+        );
+        assert!(
+            parse_and_validate_scanout_map(&mut mk_msg(1280 * 4, 1280, 720, stride, fb_len), 1)
+                .is_ok(),
+            "right half of shared dual-screen framebuffer must be accepted"
+        );
+        assert!(
+            parse_and_validate_scanout_map(&mut mk_msg(1280 * 4, 1281, 720, stride, fb_len), 1)
+                .is_err(),
+            "rows overflowing stride must be rejected"
+        );
+        assert!(
+            parse_and_validate_scanout_map(&mut mk_msg(stride, 1280, 720, stride, fb_len), 1)
+                .is_err(),
+            "row past end of framebuffer must be rejected"
+        );
+        assert!(
+            parse_and_validate_scanout_map(&mut mk_msg(2, 1280, 720, stride, fb_len), 1).is_err(),
+            "unaligned pixel offset must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn relative_only_guest_routes_pointer_motion_abs_delta_to_rel_motion() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let gw = Arc::new(AtomicU32::new(1920));
+        let gh = Arc::new(AtomicU32::new(1080));
+        let mut state = DBusInputState::new_with_consoles(
+            Arc::new(Mutex::new(writer)),
+            [(0, gw, gh)],
+            false,
+            None,
+        );
+
+        // 1. Paired relative delta in PointerMotionAbs routes directly to Mouse.RelMotion.
+        assert!(
+            state
+                .handle_event(InputEvent::PointerMotionAbs {
+                    console_idx: 0,
+                    x: 400.0,
+                    y: 300.0,
+                    surface_w: 1920,
+                    surface_h: 1080,
+                    delta: Some((14.0, -9.0)),
+                })
+                .await
+                .unwrap()
+        );
+        let m1 = qemu.read_message().await.unwrap();
+        assert_eq!(m1.member, "RelMotion");
+        assert_eq!(m1.signature, "ii");
+        assert_eq!(i32::from_le_bytes(m1.body[0..4].try_into().unwrap()), 14);
+        assert_eq!(i32::from_le_bytes(m1.body[4..8].try_into().unwrap()), -9);
+
+        // 2. Subsequent PointerMotionAbs without delta derives diff from anchored last_abs.
+        assert!(
+            state
+                .handle_event(InputEvent::PointerMotionAbs {
+                    console_idx: 0,
+                    x: 410.0,
+                    y: 295.0,
+                    surface_w: 1920,
+                    surface_h: 1080,
+                    delta: None,
+                })
+                .await
+                .unwrap()
+        );
+        let m2 = qemu.read_message().await.unwrap();
+        assert_eq!(m2.member, "RelMotion");
+        assert_eq!(i32::from_le_bytes(m2.body[0..4].try_into().unwrap()), 10);
+        assert_eq!(i32::from_le_bytes(m2.body[4..8].try_into().unwrap()), -5);
     }
 }

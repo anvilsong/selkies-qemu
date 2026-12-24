@@ -54,8 +54,9 @@ pub struct DBusClipboard {
     writer: Arc<Mutex<DBusWriter>>,
     to_wayland: mpsc::Sender<ClipboardEvent>,
     automation_hub: Option<Arc<FrameSnapshotHub>>,
-    /// Per-selection serial counter (matches QEMU `cbinfo[selection].serial`).
-    serials: HashMap<u32, u32>,
+    /// Per-selection next grab serial (starts at `0` after `Register`, matching
+    /// QEMU `ui/dbus-clipboard.c` and `spice-vdagent`'s `do_client_clipboard`).
+    next_serials: HashMap<u32, u32>,
     /// Monotonic generation counter to reject late `Request` replies from
     /// superseded guest grabs.
     next_gen: u64,
@@ -73,7 +74,7 @@ impl DBusClipboard {
             writer,
             to_wayland,
             automation_hub: None,
-            serials: HashMap::new(),
+            next_serials: HashMap::new(),
             next_gen: 0,
             selection_gen: HashMap::new(),
             owners: HashMap::new(),
@@ -97,10 +98,11 @@ impl DBusClipboard {
         generation
     }
 
-    fn next_selection_serial(&mut self, selection: u32) -> u32 {
-        let entry = self.serials.entry(selection).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
+    fn take_next_serial(&mut self, selection: u32) -> u32 {
+        let entry = self.next_serials.entry(selection).or_insert(0);
+        let serial = *entry;
+        *entry = serial.wrapping_add(1);
+        serial
     }
 
     /// Records an outstanding `Request` call, evicting the oldest entries
@@ -121,9 +123,9 @@ impl DBusClipboard {
             .insert(req_serial, (selection, generation));
     }
 
-    /// Registers this client on `/org/qemu/Display1/Clipboard` and resets serials to 0.
+    /// Registers this client on `/org/qemu/Display1/Clipboard` and resets next serials to 0.
     pub async fn register(&mut self) -> Result<(), String> {
-        self.serials.clear();
+        self.next_serials.clear();
         self.selection_gen.clear();
         self.owners.clear();
         self.pending_requests.clear();
@@ -145,7 +147,7 @@ impl DBusClipboard {
     pub async fn handle_wayland_event(&mut self, ev: ClipboardEvent) -> Result<(), String> {
         match ev {
             ClipboardEvent::Grab { selection, text } => {
-                let serial = self.next_selection_serial(selection);
+                let serial = self.take_next_serial(selection);
                 self.bump_generation(selection);
                 self.owners.insert(selection, ClipboardOwner::Client);
                 self.local_text.insert(selection, text);
@@ -172,7 +174,7 @@ impl DBusClipboard {
                         "PNG clipboard payload exceeds {MAX_CLIPBOARD_PNG_BYTES} bytes"
                     ));
                 }
-                let serial = self.next_selection_serial(selection);
+                let serial = self.take_next_serial(selection);
                 self.bump_generation(selection);
                 self.owners.insert(selection, ClipboardOwner::Client);
                 self.local_text.remove(&selection);
@@ -330,7 +332,7 @@ impl DBusClipboard {
                                 }
                             })
                             .collect();
-                        self.serials.clear();
+                        self.next_serials.clear();
                         self.selection_gen.clear();
                         self.owners.clear();
                         self.pending_requests.clear();
@@ -343,7 +345,7 @@ impl DBusClipboard {
                         }
                     }
                     "Unregister" => {
-                        self.serials.clear();
+                        self.next_serials.clear();
                         self.selection_gen.clear();
                         self.owners.clear();
                         self.local_text.clear();
@@ -359,19 +361,17 @@ impl DBusClipboard {
                         if let Some((selection, serial, mimes)) = parse_grab_body(&msg.body)
                             && selection <= MAX_CLIPBOARD_SELECTION
                         {
-                            let cur_owner = self
-                                .owners
-                                .get(&selection)
-                                .copied()
-                                .unwrap_or(ClipboardOwner::None);
-                            let cur_serial = self.serials.get(&selection).copied().unwrap_or(0);
-                            // Serial tie-break rule (ui/dbus-display1.xml):
-                            // - lower serial is discarded
-                            // - equal serial favors client over guest
-                            let accept = serial > cur_serial
-                                || (serial == cur_serial && cur_owner != ClipboardOwner::Client);
-                            if accept {
-                                self.serials.insert(selection, serial);
+                            let expected_next =
+                                self.next_serials.get(&selection).copied().unwrap_or(0);
+                            // Serial tie-break rule (matching QEMU ui/dbus-clipboard.c &
+                            // spice-vdagent `do_client_clipboard`):
+                            // - first grab after Register is serial 0 (`expected_next == 0`)
+                            // - a guest grab reusing a serial already taken by the client
+                            //   (`serial < expected_next`) lost the race and is discarded
+                            // - any guest grab with `serial >= expected_next` wins and
+                            //   advances `next_serial` past it.
+                            if serial >= expected_next {
+                                self.next_serials.insert(selection, serial.wrapping_add(1));
                                 let generation = self.bump_generation(selection);
                                 self.owners.insert(selection, ClipboardOwner::Guest);
                                 self.local_text.remove(&selection);
@@ -389,7 +389,7 @@ impl DBusClipboard {
                                 debug!(
                                     selection,
                                     guest_serial = serial,
-                                    our_serial = cur_serial,
+                                    expected_next,
                                     "discarded stale/tied qemu clipboard grab"
                                 );
                             }
@@ -554,7 +554,7 @@ mod tests {
         let reg = qemu.read_message().await.unwrap();
         assert_eq!(reg.member, "Register");
 
-        // Wayland user copies UTF-8 text -> client sends Grab(0, serial=1, ["text/plain;charset=utf-8"])
+        // Wayland user copies UTF-8 text -> client sends Grab(0, serial=0, ["text/plain;charset=utf-8"])
         clip.handle_wayland_event(ClipboardEvent::Grab {
             selection: CLIPBOARD_SELECTION_CLIPBOARD,
             text: "HELLO_FROM_HOST".to_string(),
@@ -566,7 +566,7 @@ mod tests {
         assert_eq!(grab.signature, "uuas");
         let (sel, ser, mimes) = parse_grab_body(&grab.body).unwrap();
         assert_eq!(sel, CLIPBOARD_SELECTION_CLIPBOARD);
-        assert_eq!(ser, 1);
+        assert_eq!(ser, 0);
         assert_eq!(mimes, vec![CLIPBOARD_MIME_UTF8]);
 
         // QEMU sends Request(0, ["text/plain;charset=utf-8"]) -> client replies ("text/plain;charset=utf-8", b"HELLO_FROM_HOST")
@@ -618,14 +618,14 @@ mod tests {
         .unwrap();
         let _ = qemu.read_message().await.unwrap();
 
-        // Guest sends tied serial=1 -> MUST be discarded (client wins ties!).
+        // Guest sends tied serial=0 -> MUST be discarded (client already took serial=0!).
         let mut tied_body = Vec::new();
         enc_basic(
             &mut tied_body,
             &DBusVal::Uint32(CLIPBOARD_SELECTION_CLIPBOARD),
             0,
         );
-        enc_basic(&mut tied_body, &DBusVal::Uint32(1), 0);
+        enc_basic(&mut tied_body, &DBusVal::Uint32(0), 0);
         enc_string_array(&mut tied_body, &[CLIPBOARD_MIME_UTF8], 0);
         clip.handle_dbus_message(DBusMessage {
             msg_type: DBUS_TYPE_METHOD_CALL,
@@ -645,7 +645,7 @@ mod tests {
         .unwrap();
         assert!(clip.pending_requests.is_empty());
 
-        // Guest sends newer serial=2 WITH reply expected -> client MUST send Grab's
+        // Guest sends next serial=1 WITH reply expected -> client MUST send Grab's
         // METHOD_RETURN before issuing Request, and strip trailing NUL from Windows vdagent.
         let mut newer_body = Vec::new();
         enc_basic(
@@ -653,7 +653,7 @@ mod tests {
             &DBusVal::Uint32(CLIPBOARD_SELECTION_CLIPBOARD),
             0,
         );
-        enc_basic(&mut newer_body, &DBusVal::Uint32(2), 0);
+        enc_basic(&mut newer_body, &DBusVal::Uint32(1), 0);
         enc_string_array(&mut newer_body, &[CLIPBOARD_MIME_UTF8], 0);
         clip.handle_dbus_message(DBusMessage {
             msg_type: DBUS_TYPE_METHOD_CALL,
@@ -743,7 +743,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Client replies to Register() AND immediately re-announces Grab(sel=0, serial=1).
+        // Client replies to Register() AND immediately re-announces Grab(sel=0, serial=0).
         let reg_reply = qemu.read_message().await.unwrap();
         assert_eq!(reg_reply.msg_type, DBUS_TYPE_METHOD_RETURN);
         assert_eq!(reg_reply.reply_serial, 77);
@@ -752,8 +752,70 @@ mod tests {
         assert_eq!(regrab.member, "Grab");
         let (sel, ser, mimes) = parse_grab_body(&regrab.body).unwrap();
         assert_eq!(sel, CLIPBOARD_SELECTION_CLIPBOARD);
-        assert_eq!(ser, 1);
+        assert_eq!(ser, 0);
         assert_eq!(mimes, vec![CLIPBOARD_MIME_UTF8]);
+    }
+
+    #[tokio::test]
+    async fn clipboard_serial_starts_at_zero_for_guest_first_and_host_next() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let (to_wl_tx, _to_wl_rx) = mpsc::channel(8);
+
+        let mut clip = DBusClipboard::new(Arc::new(Mutex::new(writer)), to_wl_tx);
+        clip.register().await.unwrap();
+        let _ = qemu.read_message().await.unwrap();
+
+        // Guest's very first grab after Register uses serial=0 -> MUST be accepted!
+        let mut guest0 = Vec::new();
+        enc_basic(
+            &mut guest0,
+            &DBusVal::Uint32(CLIPBOARD_SELECTION_CLIPBOARD),
+            0,
+        );
+        enc_basic(&mut guest0, &DBusVal::Uint32(0), 0);
+        enc_string_array(&mut guest0, &[CLIPBOARD_MIME_UTF8], 0);
+        clip.handle_dbus_message(DBusMessage {
+            msg_type: DBUS_TYPE_METHOD_CALL,
+            flags: DBUS_FLAG_NO_REPLY_EXPECTED,
+            serial: 1,
+            reply_serial: 0,
+            unix_fds: 0,
+            path: DBUS_CLIPBOARD_OBJ.to_string(),
+            iface: DBUS_CLIPBOARD_IFACE.to_string(),
+            member: "Grab".to_string(),
+            error_name: String::new(),
+            signature: "uuas".to_string(),
+            body: guest0,
+            fds: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let req = qemu.read_message().await.unwrap();
+        assert_eq!(req.member, "Request");
+
+        // Subsequent host grab advances to serial=1 (matching spice-vdagent's next expected serial).
+        clip.handle_wayland_event(ClipboardEvent::Grab {
+            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+            text: "HOST_AFTER_GUEST_0".to_string(),
+        })
+        .await
+        .unwrap();
+        let host_grab = qemu.read_message().await.unwrap();
+        let (_, serial, _) = parse_grab_body(&host_grab.body).unwrap();
+        assert_eq!(serial, 1);
+
+        // Next host grab uses serial=2.
+        clip.handle_wayland_event(ClipboardEvent::Grab {
+            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+            text: "HOST_2".to_string(),
+        })
+        .await
+        .unwrap();
+        let host_grab2 = qemu.read_message().await.unwrap();
+        let (_, serial2, _) = parse_grab_body(&host_grab2.body).unwrap();
+        assert_eq!(serial2, 2);
     }
 
     #[tokio::test]
@@ -773,7 +835,7 @@ mod tests {
         .unwrap();
         let grab = qemu.read_message().await.unwrap();
         let (_, serial, mimes) = parse_grab_body(&grab.body).unwrap();
-        assert_eq!(serial, 1);
+        assert_eq!(serial, 0);
         assert_eq!(mimes, vec![CLIPBOARD_MIME_PNG]);
 
         let mut request_body = Vec::new();

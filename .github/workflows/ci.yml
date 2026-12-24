@@ -67,9 +67,19 @@ jobs:
         run: python3 -m unittest discover -s tools/automation-mcp -v
 
   docker:
-    name: Docker image build
-    runs-on: ubuntu-latest
+    name: Docker image build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
     needs: [rust, scripts]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -82,9 +92,18 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           push: false
           load: true
-          tags: selkies-qemu:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: selkies-qemu:ci-${{ matrix.arch }}
+          cache-from: type=gha,scope=ci-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ci-${{ matrix.arch }}
+
+      - name: Smoke-test container binaries
+        run: |
+          docker run --rm --entrypoint sh selkies-qemu:ci-${{ matrix.arch }} -c '
+            set -eu
+            uname -m
+            /usr/local/bin/selkies-qemu --version
+            /opt/selkies/bin/selkies --version
+          '

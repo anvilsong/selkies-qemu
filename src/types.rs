@@ -203,13 +203,16 @@ pub enum DisplayEvent {
 pub enum InputEvent {
     /// Keyboard event carrying raw Linux evdev keycode (NO X11 `+8` offset).
     Key { evdev_code: u32, pressed: bool },
-    /// Absolute pointer position within the Wayland surface for `console_idx`.
+    /// Absolute pointer position within the Wayland surface for `console_idx`,
+    /// optionally carrying any unaccelerated relative delta delivered in the
+    /// same `wl_pointer::Event::Frame`.
     PointerMotionAbs {
         console_idx: u32,
         x: f64,
         y: f64,
         surface_w: u32,
         surface_h: u32,
+        delta: Option<(f64, f64)>,
     },
     /// Unaccelerated relative pointer motion (`zwp_relative_pointer_v1`) for
     /// pointer-lock / raw pointer mode on `console_idx`.

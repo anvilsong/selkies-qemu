@@ -10,7 +10,8 @@
 #   - FreeRDP 3.x: Apache-2.0
 #   - Base images: official public Docker Hub Rust & Debian images only (zero Python runtime).
 #
-# Platform note: the sha256-pinned Selkies 2.3.0 glibc bundle targets linux/amd64 (x86_64).
+# Platform note: the sha256-pinned Selkies 2.3.0 glibc bundles target
+# linux/amd64 (x86_64) and linux/arm64 (aarch64).
 
 # ---- Stage 1: build the pure-Rust selkies-qemu binary ------------------------
 # Built on Debian bookworm (glibc 2.36) for full forward compatibility with
@@ -37,8 +38,10 @@ RUN if [ -f Cargo.lock ]; then \
 # the `SELKIES-FRAMEBUFFER` zero-copy memfd extension.
 FROM debian:trixie-slim
 
+ARG TARGETARCH
 ARG SELKIES_VERSION=2.3.0
-ARG SELKIES_BUNDLE_SHA256=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
+ARG SELKIES_BUNDLE_SHA256_AMD64=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
+ARG SELKIES_BUNDLE_SHA256_ARM64=5c27fa6a4d2ebda71fa1ef6dbe1a9bcccd983ca177258ab423eb58463b635751
 
 LABEL org.opencontainers.image.title="selkies-qemu" \
       org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP (Wayland 0-copy) and FreeRDP 3.x sidecar for Selkies 2.3.0" \
@@ -65,15 +68,21 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # Download, SHA-256 verify, and install the official Selkies 2.3.0 glibc bundle.
-RUN curl -fsSL -o /tmp/selkies.tar.gz \
-      "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz" \
- && echo "${SELKIES_BUNDLE_SHA256}  /tmp/selkies.tar.gz" | sha256sum -c - \
- && mkdir -p /opt \
- && tar -xzf /tmp/selkies.tar.gz -C /opt \
- && mv "/opt/selkies-${SELKIES_VERSION}-x86_64-linux-gnu" /opt/selkies \
- && rm -f /tmp/selkies.tar.gz \
- && ln -sf /opt/selkies/bin/selkies /usr/local/bin/selkies \
- && ln -sf /opt/selkies/libexec/selkies/Xvfb /usr/local/bin/Xvfb
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) SELKIES_ARCH="x86_64";  SELKIES_SHA256="${SELKIES_BUNDLE_SHA256_AMD64}" ;; \
+      arm64) SELKIES_ARCH="aarch64"; SELKIES_SHA256="${SELKIES_BUNDLE_SHA256_ARM64}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH:-<unset>}" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 --fail --show-error --location --silent -o /tmp/selkies.tar.gz \
+      "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-${SELKIES_ARCH}-linux-gnu.tar.gz"; \
+    echo "${SELKIES_SHA256}  /tmp/selkies.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt; \
+    tar -xzf /tmp/selkies.tar.gz -C /opt; \
+    mv "/opt/selkies-${SELKIES_VERSION}-${SELKIES_ARCH}-linux-gnu" /opt/selkies; \
+    rm -f /tmp/selkies.tar.gz; \
+    ln -sf /opt/selkies/bin/selkies /usr/local/bin/selkies; \
+    ln -sf /opt/selkies/libexec/selkies/Xvfb /usr/local/bin/Xvfb
 
 # Install the pure-Rust selkies-qemu binary, symlink FreeRDP 3.x wrappers, and
 # create runtime directories (/tmp/selkies-runtime 0700 for Wayland/CUPS/webcam
@@ -107,6 +116,7 @@ ENV BACKEND=dbus \
 # binaries resolve.
 RUN ldconfig \
  && selkies --version \
+ && selkies-qemu --version \
  && test "$(command -v Xvfb)" = "/usr/local/bin/Xvfb" \
  && (Xvfb -help 2>&1 || true) | grep -q -- '-glamor' \
  && test -x /opt/selkies/libexec/selkies/xkbcomp \

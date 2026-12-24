@@ -4,6 +4,28 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.6.3] - 2026-12-24
+
+Ships **native multi-arch `linux/amd64` + `linux/arm64` GHCR container manifests** (for both weight-free `:1.6.3`/`:latest` and pure-Rust OCR `:1.6.3-ocr`/`:ocr`), **refreshed `v1.6.2` publication benchmark charts (`docs/benchmarks/06..10.png`)**, and **6 QEMU D-Bus / Wayland / clipboard / audio hardening fixes** backported from upstream `selkies-project/selkies#753` testing against QEMU 10.0.13 & 10.2.1. (`339/339` Rust tests + `13/13` MCP tests passing, `0` clippy warnings on both default and `--features automation-ocr`.)
+
+### Added
+
+- **Native Multi-Arch `linux/amd64` + `linux/arm64` Images (`Dockerfile`, `Dockerfile.ocr`, `.github/workflows/{ci,release}.yml`)**:
+  - Pinned SHA-256 checksums for both `selkies-2.3.0-x86_64-linux-gnu.tar.gz` and `selkies-2.3.0-aarch64-linux-gnu.tar.gz` with fail-closed `TARGETARCH` dispatch and zero hardcoded `x86_64-linux-gnu` paths.
+  - Added `EXPOSE 8080`, `HEALTHCHECK`, and `ENTRYPOINT` parity plus build-time runtime smoke checks to `Dockerfile.ocr`.
+  - Upgraded CI and Release workflows to build natively on `ubuntu-latest` (`amd64`) and `ubuntu-24.04-arm` (`arm64`), pushing per-arch digests with provenance + SBOM and publishing multi-arch OCI manifests via `docker buildx imagetools create` (preserving `latest=false` on `:ocr`).
+- **Refreshed `v1.6.2` Benchmark Charts (`docs/benchmarks/06..10.png`, `README.md`)**:
+  - Added `docs/benchmarks/10_v162_encoders_and_mega_cook.png` showcasing the 15-cell GPU + Zero-GPU 6-Encoder Matrix (`NVENC H.265 4:4:4 994.4`, `x264 933.3`, `LAN JPEG Q85 953.2`) and `v1.6.2` Mega Cook gains (`15.6×` CPU reduction, up to `140×` `:9090` speedups), and updated `06..09.png` through `v1.6.2`.
+
+### Fixed
+
+- **Shared Dual-Screen `ScanoutMap` Bounds & Viewport Crop (`src/dbus/display.rs`, `src/wayland/surface.rs`)**: Validated row-aligned sub-framebuffer bounds and applied `wp_viewport` source crop + `UpdateMap` `crop_x` damage offset for side-by-side multi-screen framebuffers (preventing QEMU 10.x inline-fallback crashes).
+- **0-Based `org.qemu.Display1.Clipboard` Grab Serials (`src/dbus/clipboard.rs`)**: Switched `next_serials` to 0-based counting matching current `spice-vdagent` / QEMU `vd_agent` bidirectional clipboard sync.
+- **Stale Host Clipboard Read Abort (`src/wayland/surface.rs`)**: Tracked in-flight Wayland selection read tasks with `AbortHandle` so superseded slow reads cannot overwrite newer host or guest selections.
+- **Second Display (`Console_1`) Close/Reopen Preservation (`src/wayland/surface.rs`)**: Preserved `pending_secondary_buffer` and `scanout_pools[1]` across `wl_registry::GlobalRemove` (and updated `pending_secondary_buffer` on inline updates) so reopening `Add Screen +` renders immediately even on non-re-announcing guests.
+- **Pointer Frame Coalescing & Relative-Only Guest Routing (`src/wayland/seat.rs`, `src/dbus/display.rs`, `src/types.rs`)**: Coalesced `wl_pointer` `Enter`/`Motion`/`RelativeMotion` per `wl_pointer::Event::Frame` with paired `delta` and routed relative-only guests (`!mouse_is_absolute`) cleanly to `Mouse.RelMotion` without requiring browser pointer lock.
+- **`pacat` Shutdown Cancellation (`src/dbus/audio.rs`)**: Wrapped `stdin.write_all` in `tokio::select!` against shutdown so `selkies-qemu` exits cleanly even if PulseAudio stalls.
+
 ## [1.6.2] - 2026-12-23
 
 **Mega Cook Hot-Path & `:9090` Optimization Release** — cuts Zero-GPU CPU `selkies-qemu` overhead by **`15.6×`** (`36.12% → 2.32%` active 120 Hz, `32.76% → 1.99%` idle, freeing `0.64` Ryzen core across the VM stack), accelerates `:9090` automation endpoints by up to **`140×`** (`0.15 ms` cached JPEG/PNG & unchanged `ui.1` full/delta, `8.74 ms` cold PNG, `51.48 ms` event-driven `wait-stable(50)` with `+1.48 ms` overshoot), adds **`Dockerfile.ocr` GHCR CI/Release publishing (`:1.6.2-ocr` / `:ocr`)**, ships a zero-dependency **Python `:9090` MCP Server & Decision-Model reference loop (`tools/automation-mcp/`)**, and documents verified **`1440p120` (`959.6`) / `4K60` (`60.01 FPS`)** and **6-encoder GPU + CPU matrix** presets (**`NVENC H.265 4:4:4` `994.4`**, **`x264` `933.3`**, **`LAN JPEG Q85` `953.2`**). (`332/332` Rust tests + `13/13` MCP tests passing, `0` clippy warnings on both default and `--features automation-ocr`.)

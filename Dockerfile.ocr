@@ -1,12 +1,15 @@
 # syntax=docker/dockerfile:1.7
 
-# selkies-qemu:1.6.0-ocr — Opt-in pure-Rust OCR image (`--features automation-ocr`)
+# selkies-qemu:ocr — Opt-in pure-Rust OCR image (`--features automation-ocr`)
 # with pinned, SHA-256-verified immutable OCR weights in a separate Docker layer.
 #
-# Keeps the default `Dockerfile` (`selkies-qemu:1.6.0`) at 0 MB ML weights and
+# Keeps the default `Dockerfile` (`selkies-qemu`) at 0 MB ML weights and
 # 0 native inference runtime dependencies. Models are lazy-loaded on first OCR
 # request from `AUTOMATION_OCR_MODEL_DIR` with fail-closed `SHA256SUMS` checks
 # (zero runtime network downloads).
+#
+# Platform note: the sha256-pinned Selkies 2.3.0 glibc bundles target
+# linux/amd64 (x86_64) and linux/arm64 (aarch64).
 
 # ---- Stage 1: build selkies-qemu with pure-Rust `automation-ocr` feature ----
 FROM rust:1-bookworm AS rust-ocr-builder
@@ -22,7 +25,7 @@ RUN cargo test --locked --features automation-ocr \
  && strip /out/selkies-qemu
 
 # ---- Stage 2: fetch & SHA-256 verify pinned ocrs models ----------------------
-FROM debian:trixie-slim AS ocr-models
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS ocr-models
 
 ARG OCR_DET_URL="https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.onnx"
 ARG OCR_DET_SHA256="a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe"
@@ -44,8 +47,10 @@ RUN apt-get update \
 # ---- Stage 3: runtime (extends default Debian trixie + Selkies 2.3.0 stack) --
 FROM debian:trixie-slim
 
+ARG TARGETARCH
 ARG SELKIES_VERSION=2.3.0
-ARG SELKIES_BUNDLE_SHA256=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
+ARG SELKIES_BUNDLE_SHA256_AMD64=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
+ARG SELKIES_BUNDLE_SHA256_ARM64=5c27fa6a4d2ebda71fa1ef6dbe1a9bcccd983ca177258ab423eb58463b635751
 
 LABEL org.opencontainers.image.title="selkies-qemu-ocr" \
       org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP & FreeRDP sidecar for Selkies 2.3.0 with opt-in pure-Rust ocrs OCR weights" \
@@ -66,15 +71,21 @@ RUN apt-get update \
       procps \
  && rm -rf /var/lib/apt/lists/*
 
-RUN curl --proto '=https' --tlsv1.2 --fail --show-error --location --silent -o /tmp/selkies.tar.gz \
-      "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-x86_64-linux-gnu.tar.gz" \
- && echo "${SELKIES_BUNDLE_SHA256}  /tmp/selkies.tar.gz" | sha256sum -c - \
- && mkdir -p /opt \
- && tar -xzf /tmp/selkies.tar.gz -C /opt \
- && mv "/opt/selkies-${SELKIES_VERSION}-x86_64-linux-gnu" /opt/selkies \
- && rm -f /tmp/selkies.tar.gz \
- && ln -sf /opt/selkies/bin/selkies /usr/local/bin/selkies \
- && ln -sf /opt/selkies/libexec/selkies/Xvfb /usr/local/bin/Xvfb
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) SELKIES_ARCH="x86_64";  SELKIES_SHA256="${SELKIES_BUNDLE_SHA256_AMD64}" ;; \
+      arm64) SELKIES_ARCH="aarch64"; SELKIES_SHA256="${SELKIES_BUNDLE_SHA256_ARM64}" ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH:-<unset>}" >&2; exit 1 ;; \
+    esac; \
+    curl --proto '=https' --tlsv1.2 --fail --show-error --location --silent -o /tmp/selkies.tar.gz \
+      "https://github.com/selkies-project/selkies/releases/download/${SELKIES_VERSION}/selkies-${SELKIES_VERSION}-${SELKIES_ARCH}-linux-gnu.tar.gz"; \
+    echo "${SELKIES_SHA256}  /tmp/selkies.tar.gz" | sha256sum -c -; \
+    mkdir -p /opt; \
+    tar -xzf /tmp/selkies.tar.gz -C /opt; \
+    mv "/opt/selkies-${SELKIES_VERSION}-${SELKIES_ARCH}-linux-gnu" /opt/selkies; \
+    rm -f /tmp/selkies.tar.gz; \
+    ln -sf /opt/selkies/bin/selkies /usr/local/bin/selkies; \
+    ln -sf /opt/selkies/libexec/selkies/Xvfb /usr/local/bin/Xvfb
 
 # Separate immutable model weight layer (cached independently of binary rebuilds).
 COPY --from=ocr-models /opt/selkies/models/ocr /opt/selkies/models/ocr
@@ -104,5 +115,20 @@ ENV BACKEND=dbus \
 
 RUN ldconfig \
  && selkies --version \
+ && selkies-qemu --version \
+ && test "$(command -v Xvfb)" = "/usr/local/bin/Xvfb" \
+ && (Xvfb -help 2>&1 || true) | grep -q -- '-glamor' \
+ && test -x /opt/selkies/libexec/selkies/xkbcomp \
+ && test -f /opt/selkies/share/selkies/xkb/rules/evdev \
+ && test -f /opt/selkies/lib/selkies/preload/selkies_v4l2_interposer.so \
+ && test -x /opt/selkies/libexec/selkies/cups/sbin/cupsd \
  && (cd /opt/selkies/models/ocr && sha256sum -c SHA256SUMS) \
  && test -x /usr/local/bin/selkies-qemu
+
+EXPOSE 8080
+
+# Selkies 2.3.0 serves /api/health without requiring Basic auth.
+HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
+  CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${SELKIES_PORT:-8080}/api/health >/dev/null || exit 1"]
+
+ENTRYPOINT ["/usr/local/bin/selkies-qemu"]

@@ -1960,6 +1960,7 @@ mod tests {
                 y: 360.0,
                 surface_w: 1920,
                 surface_h: 1080,
+                delta: None,
             },
         );
         assert_eq!(abs.len(), 1);

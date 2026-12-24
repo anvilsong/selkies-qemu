@@ -700,6 +700,9 @@ enum ActiveBuffer {
         buffer: WlBuffer,
         width: u32,
         height: u32,
+        /// Horizontal crop offset in pixels when this console occupies a
+        /// right-hand slice of a shared multi-screen framebuffer (`offset % stride != 0`).
+        crop_x: u32,
         uncommitted_lease: Option<ScanoutLease>,
     },
     Inline(InlineShmRing),
@@ -739,6 +742,25 @@ impl ActiveBuffer {
         }
     }
 
+    fn source_rect(&self) -> Option<(u32, u32, u32, u32)> {
+        match *self {
+            Self::ScanoutMap {
+                crop_x,
+                width,
+                height,
+                ..
+            } if crop_x > 0 => Some((crop_x, 0, width, height)),
+            Self::Dmabuf {
+                crop_x,
+                crop_y,
+                width,
+                height,
+                ..
+            } if crop_x > 0 || crop_y > 0 => Some((crop_x, crop_y, width, height)),
+            _ => None,
+        }
+    }
+
     fn map_damage_rect(&self, rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
         match *self {
             Self::Dmabuf {
@@ -748,7 +770,8 @@ impl ActiveBuffer {
                 y0_top,
                 ..
             } => dmabuf_map_damage_rect(rect, crop_x, crop_y, backing_height, y0_top),
-            Self::ScanoutMap { .. } | Self::Inline(_) => rect,
+            Self::ScanoutMap { crop_x, .. } => (rect.0 + crop_x as i32, rect.1, rect.2, rect.3),
+            Self::Inline(_) => rect,
         }
     }
 
@@ -1161,6 +1184,9 @@ pub(crate) struct WaylandState {
     owned_sources: HashMap<u32, ExtDataControlSourceV1>,
     owned_texts: HashMap<u32, String>,
     owned_pngs: HashMap<u32, Vec<u8>>,
+    /// In-flight async host clipboard read task per selection, aborted whenever
+    /// a newer host or guest selection supersedes it.
+    reading_clipboard: HashMap<u32, tokio::task::AbortHandle>,
 }
 
 impl WaylandState {
@@ -1254,6 +1280,7 @@ impl WaylandState {
             owned_sources: HashMap::new(),
             owned_texts: HashMap::new(),
             owned_pngs: HashMap::new(),
+            reading_clipboard: HashMap::new(),
         }
     }
 
@@ -1496,9 +1523,11 @@ impl WaylandState {
             .as_ref()
             .map(ActiveBuffer::dimensions)
             .unwrap_or((self.initial_width, self.initial_height));
+        let pending_transform = pending_buf.as_ref().map(ActiveBuffer::buffer_transform);
+        let pending_source = pending_buf.as_ref().and_then(ActiveBuffer::source_rect);
         let needs_commit = pending_buf.is_some();
 
-        self.secondary = Some(DisplaySurface {
+        let mut sec = DisplaySurface {
             surface,
             xdg_surface,
             xdg_toplevel,
@@ -1524,7 +1553,14 @@ impl WaylandState {
             active_buffer: pending_buf,
             #[cfg(test)]
             commit_count: 0,
-        });
+        };
+        if let Some(transform) = pending_transform {
+            sec.set_buffer_transform_cached(transform);
+        }
+        if pending_source.is_some() {
+            sec.set_source(pending_source);
+        }
+        self.secondary = Some(sec);
         self.secondary_output_name = Some(output_name);
         info!(
             target: "wayland",
@@ -1533,8 +1569,33 @@ impl WaylandState {
         );
     }
 
-    /// Tears down the secondary `xdg_toplevel` cleanly and instructs QEMU to
-    /// disable `Console_1` so guest windows return to the primary monitor.
+    /// Detaches the secondary `xdg_toplevel` when its `wl_output` is retired by
+    /// the compositor (viewer closed 2nd screen), preserving `active_buffer` in
+    /// `pending_secondary_buffer` and keeping `scanout_pools[1]` alive so
+    /// guests that do not re-announce a scanout still render immediately when
+    /// the 2nd screen reopens.
+    pub(crate) fn detach_secondary_output(&mut self) {
+        if let Some(mut sec) = self.secondary.take() {
+            if let Some(buf) = sec.active_buffer.take()
+                && let Some(old) = self.pending_secondary_buffer.replace(buf)
+            {
+                old.destroy();
+            }
+            sec.destroy();
+            info!(
+                target: "wayland",
+                "wayland secondary output toplevel detached (buffer preserved for reopen)"
+            );
+        }
+        self.secondary_output_name = None;
+        if self.focused_pointer_console == 1 {
+            self.focused_pointer_console = 0;
+        }
+        self.emit_input(InputEvent::OutputDisable { console_idx: 1 });
+    }
+
+    /// Tears down the secondary `xdg_toplevel` completely (explicit
+    /// `xdg_toplevel::close`) and instructs QEMU to disable `Console_1`.
     pub(crate) fn teardown_secondary(&mut self) {
         if let Some(sec) = self.secondary.take() {
             sec.destroy();
@@ -1542,6 +1603,9 @@ impl WaylandState {
                 target: "wayland",
                 "wayland secondary output toplevel destroyed (Console_1)"
             );
+        }
+        if let Some(old) = self.pending_secondary_buffer.take() {
+            old.destroy();
         }
         self.destroy_scanout_pool(1);
         self.secondary_output_name = None;
@@ -1648,11 +1712,24 @@ impl WaylandState {
         }
     }
 
+    fn abort_clipboard_read(&mut self, selection: u32) {
+        if let Some(handle) = self.reading_clipboard.remove(&selection) {
+            handle.abort();
+        }
+    }
+
     pub(crate) fn handle_guest_clipboard_event(
         &mut self,
         ev: ClipboardEvent,
         qh: &QueueHandle<Self>,
     ) {
+        match &ev {
+            ClipboardEvent::Grab { selection, .. }
+            | ClipboardEvent::GrabPng { selection, .. }
+            | ClipboardEvent::Release { selection } => {
+                self.abort_clipboard_read(*selection);
+            }
+        }
         let (Some(mgr), Some(dev)) = (
             self.data_control_mgr.as_ref(),
             self.data_control_device.as_ref(),
@@ -1718,6 +1795,9 @@ impl WaylandState {
     }
 
     fn handle_wayland_selection(&mut self, selection: u32, offer: Option<ExtDataControlOfferV1>) {
+        // Drop any slow in-flight read for a superseded host selection so it
+        // cannot overwrite the newer host or guest selection later.
+        self.abort_clipboard_read(selection);
         let Some(ref clip_tx) = self.clipboard_tx else {
             if let Some(o) = offer {
                 o.destroy();
@@ -1761,7 +1841,7 @@ impl WaylandState {
         } else {
             None
         };
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let cap = if is_png {
                 MAX_CLIPBOARD_PNG_BYTES
             } else {
@@ -1788,6 +1868,8 @@ impl WaylandState {
                 let _ = tx.send(ClipboardEvent::Grab { selection, text }).await;
             }
         });
+        self.reading_clipboard
+            .insert(selection, handle.abort_handle());
     }
 
     pub(crate) fn apply_cursor(&self) {
@@ -2264,7 +2346,52 @@ impl WaylandState {
             );
             return;
         };
-        let Some(pool_size) = compute_pool_size(offset, height, stride) else {
+        // A frame starting within a row (`offset % stride != 0`) is part of a
+        // wider shared multi-screen framebuffer (e.g. Xorg side-by-side screens).
+        // Cover whole backing rows in `wl_shm_pool` and crop via `wp_viewport`,
+        // staying 100% zero-copy without over-reading past the backing file.
+        if stride == 0 {
+            return;
+        }
+        let left = offset % stride;
+        if !offset.is_multiple_of(4)
+            || (left != 0 && !stride.is_multiple_of(4))
+            || u64::from(left) + u64::from(width) * 4 > u64::from(stride)
+        {
+            warn!(
+                target: "wayland",
+                console_idx,
+                offset,
+                width,
+                height,
+                stride,
+                "invalid ScanoutMap row alignment or width for shared framebuffer"
+            );
+            return;
+        }
+        let (pool_offset, buf_width, crop_x, source) = if left == 0 {
+            (offset, width, 0u32, None)
+        } else {
+            if self.viewporter.is_none() {
+                warn!(
+                    target: "wayland",
+                    console_idx,
+                    offset,
+                    width,
+                    height,
+                    stride,
+                    "shared multi-screen ScanoutMap requires wp_viewporter"
+                );
+                return;
+            }
+            (
+                offset - left,
+                stride / 4,
+                left / 4,
+                Some((left / 4, 0, width, height)),
+            )
+        };
+        let Some(pool_size) = compute_pool_size(pool_offset, height, stride) else {
             warn!(
                 target: "wayland",
                 console_idx,
@@ -2277,8 +2404,8 @@ impl WaylandState {
             return;
         };
         let (Ok(offset_i32), Ok(width_i32), Ok(height_i32), Ok(stride_i32)) = (
-            i32::try_from(offset),
-            i32::try_from(width),
+            i32::try_from(pool_offset),
+            i32::try_from(buf_width),
             i32::try_from(height),
             i32::try_from(stride),
         ) else {
@@ -2315,12 +2442,13 @@ impl WaylandState {
                     buffer,
                     width,
                     height,
+                    crop_x,
                     uncommitted_lease: lease,
                 },
                 width,
                 height,
                 damage,
-                None,
+                source,
                 qh,
             );
             debug!(
@@ -2330,6 +2458,7 @@ impl WaylandState {
                 height,
                 stride,
                 offset,
+                crop_x,
                 "wayland scanout_map reused cached shm pool"
             );
             return;
@@ -2356,12 +2485,13 @@ impl WaylandState {
                 buffer,
                 width,
                 height,
+                crop_x,
                 uncommitted_lease: lease,
             },
             width,
             height,
             damage,
-            None,
+            source,
             qh,
         );
         if let Some(old) = self.scanout_pools[slot].replace(cached) {
@@ -2581,10 +2711,23 @@ impl WaylandState {
         qh: Option<&QueueHandle<Self>>,
     ) {
         let shm_clone = self.shm.clone();
-        let Some(ds) = self.surface_mut(console_idx) else {
-            return;
+        let has_surface = match console_idx {
+            0 => self.primary.is_some(),
+            1 => self.secondary.is_some(),
+            _ => false,
         };
-        let Some(ActiveBuffer::Inline(ref mut ring)) = ds.active_buffer else {
+        let active_buf = match console_idx {
+            0 => self
+                .primary
+                .as_mut()
+                .and_then(|ds| ds.active_buffer.as_mut()),
+            1 => match self.secondary.as_mut() {
+                Some(ds) => ds.active_buffer.as_mut(),
+                None => self.pending_secondary_buffer.as_mut(),
+            },
+            _ => None,
+        };
+        let Some(ActiveBuffer::Inline(ring)) = active_buf else {
             return;
         };
         let Some((cx, cy, cw, ch)) =
@@ -2621,9 +2764,12 @@ impl WaylandState {
             cw as usize,
             ch as usize,
         );
+        if !has_surface {
+            return;
+        }
         if defer_commit {
             self.push_deferred_damage(console_idx, (cx, cy, cw, ch));
-        } else {
+        } else if let Some(ds) = self.surface_mut(console_idx) {
             ds.commit_active_buffer(cx, cy, cw, ch);
         }
     }
@@ -3311,7 +3457,7 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                         removed_output.release();
                     }
                     if state.secondary_output_name == Some(name) {
-                        state.teardown_secondary();
+                        state.detach_secondary_output();
                         // If another spare output still exists, attach it.
                         state.maybe_init_secondary(qh);
                     }
@@ -3345,6 +3491,9 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 state.handle_wayland_selection(CLIPBOARD_SELECTION_PRIMARY, id);
             }
             ext_data_control_device_v1::Event::Finished => {
+                for (_, handle) in state.reading_clipboard.drain() {
+                    handle.abort();
+                }
                 state.data_control_device = None;
                 state.data_offers.clear();
             }
@@ -5299,6 +5448,7 @@ mod tests {
             buffer: WlBuffer::inert(weak),
             width: 1280,
             height: 720,
+            crop_x: 0,
             uncommitted_lease: None,
         });
         st.handle_display_event_batched(
@@ -5370,6 +5520,7 @@ mod tests {
                 buffer: buf_a,
                 width: 1280,
                 height: 720,
+                crop_x: 0,
                 uncommitted_lease: Some(ScanoutLease::new(move || {
                     flag_a.store(true, Ordering::Release);
                 })),
@@ -5392,6 +5543,7 @@ mod tests {
                 buffer: buf_b,
                 width: 1280,
                 height: 720,
+                crop_x: 0,
                 uncommitted_lease: Some(ScanoutLease::new(move || {
                     flag_b.store(true, Ordering::Release);
                 })),
@@ -5461,6 +5613,7 @@ mod tests {
                 buffer: WlBuffer::inert(weak),
                 width: 1280,
                 height: 720,
+                crop_x: 0,
                 uncommitted_lease: None,
             }),
             commit_count: 0,
@@ -5504,5 +5657,115 @@ mod tests {
         ds.apply_viewport(1280, 720, 120);
         assert_eq!(ds.last_transform, Some(wl_output::Transform::Normal));
         assert_eq!(ds.last_buffer_scale, Some(1));
+    }
+
+    #[test]
+    fn cropped_scanout_map_offsets_damage_and_preserves_buffer_on_secondary_detach() {
+        let (a, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut st = WaylandState::new(
+            1280,
+            720,
+            tx,
+            None,
+            WaylandOptions {
+                enable_second_screen: true,
+                ..WaylandOptions::default()
+            },
+        );
+        let weak = conn.backend().downgrade();
+
+        let cropped = ActiveBuffer::ScanoutMap {
+            buffer: WlBuffer::inert(weak.clone()),
+            width: 1280,
+            height: 720,
+            crop_x: 1280,
+            uncommitted_lease: None,
+        };
+        assert_eq!(cropped.source_rect(), Some((1280, 0, 1280, 720)));
+        assert_eq!(
+            cropped.map_damage_rect((10, 20, 100, 50)),
+            (1290, 20, 100, 50)
+        );
+
+        st.secondary = Some(DisplaySurface {
+            surface: WlSurface::inert(weak.clone()),
+            xdg_surface: XdgSurface::inert(weak.clone()),
+            xdg_toplevel: XdgToplevel::inert(weak),
+            fractional_scale: None,
+            viewport: None,
+            configured: true,
+            configured_request: Some((1280, 720, 120)),
+            surface_width: 1280,
+            surface_height: 720,
+            pending_width: 1280,
+            pending_height: 720,
+            scale_120: 120,
+            last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
+            needs_commit_on_configure: false,
+            needs_remap: false,
+            last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
+            active_buffer: Some(cropped),
+            commit_count: 0,
+        });
+        st.secondary_output_name = Some(42);
+        st.focused_pointer_console = 1;
+
+        // GlobalRemove (viewer closed 2nd screen) detaches toplevel while preserving
+        // active_buffer in pending_secondary_buffer for immediate reopen.
+        st.detach_secondary_output();
+        assert!(st.secondary.is_none());
+        assert!(st.secondary_output_name.is_none());
+        assert_eq!(st.focused_pointer_console, 0);
+        let preserved = st
+            .pending_secondary_buffer
+            .as_ref()
+            .expect("detached secondary must preserve active_buffer for reopen");
+        assert_eq!(preserved.dimensions(), (1280, 720));
+        assert_eq!(preserved.source_rect(), Some((1280, 0, 1280, 720)));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            InputEvent::OutputDisable { console_idx: 1 }
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_clipboard_read_drops_slow_superseded_host_selection() {
+        let (tx, _rx) = mpsc::channel(4);
+        let (clip_tx, mut clip_rx) = mpsc::channel(4);
+        let mut st = WaylandState::new(
+            1280,
+            720,
+            tx,
+            Some(clip_tx.clone()),
+            WaylandOptions::default(),
+        );
+
+        let (mut slow_reader, _slow_writer) = tokio::net::UnixStream::pair().unwrap();
+        let tx_bg = clip_tx.clone();
+        let handle = tokio::spawn(async move {
+            if let Some(buf) = read_clipboard_payload(&mut slow_reader, MAX_CLIPBOARD_BYTES).await {
+                let _ = tx_bg
+                    .send(ClipboardEvent::Grab {
+                        selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                        text: String::from_utf8_lossy(&buf).into_owned(),
+                    })
+                    .await;
+            }
+        });
+        st.reading_clipboard
+            .insert(CLIPBOARD_SELECTION_CLIPBOARD, handle.abort_handle());
+
+        // Superseding selection aborts the slow read task cleanly.
+        st.abort_clipboard_read(CLIPBOARD_SELECTION_CLIPBOARD);
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(clip_rx.try_recv().is_err());
     }
 }

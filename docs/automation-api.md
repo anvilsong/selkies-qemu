@@ -1,4 +1,4 @@
-# Zero-Guest-Agent Automation API (`v1.6.2`)
+# Zero-Guest-Agent Automation API (`v1.6.3`)
 
 `selkies-qemu` exposes a **Decision-Model-Native, pure-Rust (`#![forbid(unsafe_code)]`) HTTP/1.1 automation API** for host-side screenshots, structured UI perception (`ui.1` columnar diffs), annotated multimodal crops, clipboard/file transfer, template matching, bounded conditional micro-plans (`NEEDS_DECISION → RESUME`), and 1000 Hz HID input. It requires **no guest agent** and is **disabled by default**.
 
@@ -25,12 +25,12 @@ Everything works across **Linux**, **Windows 11**, and **macOS (SIP ON, zero gue
 
 ### Opt-in Pure-Rust OCR Image (`Dockerfile.ocr`)
 
-The default `Dockerfile` (`ghcr.io/anvilsong/selkies-qemu:1.6.2`) contains **0 MB of ML weights** and ships pure-Rust geometry perception (`ui-tree` buttons/inputs/dirty tiles) + template matching. For built-in pure-Rust OCR (`ocrs` + `rten`, lazy-loaded on first OCR call with fail-closed `SHA256SUMS` verification and zero runtime downloads), pull the published GHCR OCR tag (`ghcr.io/anvilsong/selkies-qemu:<version>-ocr` / `:ocr`) or build `Dockerfile.ocr` locally:
+The default `Dockerfile` (`ghcr.io/anvilsong/selkies-qemu:1.6.3`) contains **0 MB of ML weights** and ships pure-Rust geometry perception (`ui-tree` buttons/inputs/dirty tiles) + template matching. For built-in pure-Rust OCR (`ocrs` + `rten`, lazy-loaded on first OCR call with fail-closed `SHA256SUMS` verification and zero runtime downloads), pull the published GHCR OCR tag (`ghcr.io/anvilsong/selkies-qemu:<version>-ocr` / `:ocr`) or build `Dockerfile.ocr` locally:
 
 ```bash
 docker pull ghcr.io/anvilsong/selkies-qemu:ocr
 # or build locally:
-docker build --platform linux/amd64 -f Dockerfile.ocr -t selkies-qemu:1.6.2-ocr .
+docker build --platform linux/amd64 -f Dockerfile.ocr -t selkies-qemu:1.6.3-ocr .
 ```
 
 `Dockerfile.ocr` pre-populates `/opt/selkies/models/ocr` in an immutable layer and sets `AUTOMATION_OCR_MODEL_DIR=/opt/selkies/models/ocr`.
@@ -109,7 +109,7 @@ curl -fsS "${AUTH[@]}" "$BASE/info"
   "usbredir_ready": true,
   "frame_seq": 481,
   "frame_age_ms": 7,
-  "version": "1.6.2"
+  "version": "1.6.3"
 }
 ```
 

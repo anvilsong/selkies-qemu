@@ -1,7 +1,7 @@
 # selkies-qemu
 
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.6.2-2EA043)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v1.6.3-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.0](https://img.shields.io/badge/Selkies-2.3.0-6E56CF)](https://github.com/selkies-project/selkies)
@@ -71,11 +71,11 @@ Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)
 
 ## Quick Start
 
-Prebuilt `linux/amd64` container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.6.2` release notes:
+Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.6.3` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.6.2      # weight-free default (or :latest)
-docker pull ghcr.io/anvilsong/selkies-qemu:1.6.2-ocr  # opt-in pure-Rust OCR (or :ocr)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.6.3      # weight-free default (or :latest)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.6.3-ocr  # opt-in pure-Rust OCR (or :ocr)
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
@@ -277,15 +277,17 @@ Measured end-to-end on Linux x86_64 KVM hosts (both Zero-GPU CPU-only `x264` and
 - **Windows 11 FreeRDP 3.15 (`win-rdp`):** **`372.5 / 1000`** (**16/16 PASS**) on `xfreerdp3` + XLibre `Xvfb` + pure-Rust X11 RANDR HiDPI resize watcher (`51.5 FPS` sustained `rfx`).
 - **Full Codec & Streaming Mode Parity:** **48/48** live matrix combinations verified with zero crashes across `H.264`/`H.265`/`VP8`/`VP9`/`AV1`/`JPEG`, `CRF`/`CBR`, true `4:4:4` (`I444`), `10-bit`, `Turbo`, `Paint-Overs`, `Multithreaded CPU` (`2.28×` faster encode), `FPS [8–240]`, Dual-Mode WebRTC, and all 7 Webcam Encoders.
 
-![RSI Wave Progression: Baseline through v1.6.1 (951.4 GPU NVENC & 943.6 Zero-GPU CPU x264 World Records)](docs/benchmarks/07_rsi_wave_progression.png)
+![v1.6.2 6-Encoder Matrix (GPU NVENC & Zero-GPU CPU) and Mega Cook Latency & CPU Reductions](docs/benchmarks/10_v162_encoders_and_mega_cook.png)
 
-![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.6.1 Stacks (GPU NVENC & Zero-GPU CPU x264)](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
+![RSI Wave Progression: Baseline through v1.6.2 (951.4 GPU NVENC, 959.6 1440p120, 994.4 H.265 4:4:4 & 943.6 Zero-GPU CPU x264)](docs/benchmarks/07_rsi_wave_progression.png)
 
-![Endurance Audio, 3-State ASRC (12.2 ms A/V, 0 Drops), Static IQ & 120.0 FPS Roofline (v1.6.1)](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
+![Stock Linux Selkies 2.3.0 Floor vs. selkies-qemu v1.6.2 Stacks (GPU NVENC & Zero-GPU CPU x264)](docs/benchmarks/08_stock_floor_vs_wave6_gaming.png)
+
+![Endurance Audio, 3-State ASRC (12.2 ms A/V, 0 Drops), Static IQ & 120.0 FPS Roofline (v1.6.2)](docs/benchmarks/09_endurance_audio_and_120fps_roofline.png)
 
 ![Stock Linux Selkies vs. selkies-qemu Performance Scorecard](docs/benchmarks/05_stock_linux_vs_selkies_qemu_perf.png)
 
-![Stock Linux Selkies 2.3.0 vs. selkies-qemu v1.6.1 Feature and Codec Parity Matrix](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
+![Stock Linux Selkies 2.3.0 vs. selkies-qemu v1.6.2 Feature and Codec Parity Matrix](docs/benchmarks/06_stock_linux_vs_qemu_feature_heatmap.png)
 
 <details>
 <summary>Detailed latency, FPS/TTFF/bandwidth, audio &amp; memory charts</summary>
@@ -384,7 +386,7 @@ When running in `BACKEND=rdp` mode (`src/rdp.rs`):
 - **Shared memory:** Allocate at least `shm_size: "512m"` in Docker Compose so Smithay/XLibre `Xvfb`, `pixelflux`, and FreeRDP have ample shared memory at 1080p/1440p 60 fps.
 - **Network exposure:** Bind port `8080` to `127.0.0.1` (`127.0.0.1:8080:8080`) and place a TLS reverse proxy in front of `selkies-qemu` for remote access (or configure Selkies' `--https-port` directly). Always set `SELKIES_AUTH_USER` and `SELKIES_AUTH_PASSWORD` on shared networks.
 - **Healthcheck:** The Dockerfile probes `http://127.0.0.1:${SELKIES_PORT:-8080}/api/health`, which Selkies 2.3.0 serves unauthenticated even when Basic auth is enabled.
-- **Platform:** The SHA-256-pinned Selkies 2.3.0 glibc bundle targets `linux/amd64` (`x86_64`).
+- **Platform:** Multi-arch (`linux/amd64` / `x86_64` and `linux/arm64` / `aarch64`) with per-architecture SHA-256-pinned Selkies 2.3.0 glibc bundles (`Dockerfile` and `Dockerfile.ocr`).
 
 ---
 
@@ -397,8 +399,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked --bin selkies-qemu
 
-# Build the container image (linux/amd64)
+# Build the container image (linux/amd64 or linux/arm64)
 docker build --platform linux/amd64 -t selkies-qemu:local .
+docker build --platform linux/arm64 -t selkies-qemu:local-arm64 .
 ```
 
 ---
@@ -422,7 +425,7 @@ Official Rust and Debian base images are used exclusively — no reciprocal-lice
 
 ## Roadmap
 
-- [ ] Multi-arch (`linux/arm64`) Selkies 2.3.0 bundle selection and Docker manifest support
+- [x] Multi-arch (`linux/amd64` + `linux/arm64`) Selkies 2.3.0 bundle selection and Docker manifest support
 - [ ] Graduate optional Windows & macOS guest agents from `wip/guest-agents` into versioned release artifacts
 - [ ] Hardware encoder passthrough verification (`ScanoutDMABUF2` → `zwp_linux_dmabuf_v1` → VA-API / NVENC) on GPU-equipped KVM hosts
 - [ ] Direct `ironrdp-egfx` `AVC420` NALU passthrough exploration for zero-re-encode Windows streaming

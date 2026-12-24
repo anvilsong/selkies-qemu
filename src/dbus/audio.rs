@@ -2007,6 +2007,31 @@ pub fn shrink_pipe_buffer<Fd: AsFd>(fd: &Fd, size_bytes: usize) -> std::io::Resu
 /// `sq_audio` null-sink, respawning `pacat` cleanly on transient exit or when
 /// `AudioOutListener.Init` negotiates a new sample rate / channel format.
 ///
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+/// Writes `buf` to a child pipe, cancelling immediately if `shutdown` fires
+/// while the downstream sound server is stalled with a full pipe buffer.
+async fn write_pipe_or_shutdown<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    buf: &[u8],
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<std::io::Result<()>> {
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown) => None,
+        res = writer.write_all(buf) => Some(res),
+    }
+}
+
 /// Spawns `pacat` eagerly as soon as `PULSE_SOCK` is ready and writes a 10 ms
 /// zero-PCM prime so PulseAudio's `module-null-sink` transitions `IDLE -> RUNNING`
 /// immediately at startup, draining its 2-second idle virtual-clock lookahead and
@@ -2090,15 +2115,25 @@ pub async fn run_pacat_sink_with_tuning(
 
         // Prime sq_audio immediately with 10 ms of silence so module-null-sink
         // leaves IDLE (2,000 ms virtual lookahead) and locks to 4 ms latency.
-        if let Err(err) = stdin.write_all(&prime_silence).await {
-            warn!(err = %err, "pacat prime write failed — retrying");
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            tokio::select! {
-                _ = sleep(Duration::from_millis(500)) => {}
-                _ = shutdown.changed() => return,
+        match write_pipe_or_shutdown(&mut stdin, &prime_silence, &mut shutdown).await {
+            None => {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return;
             }
-            continue;
+            Some(Err(err)) => {
+                warn!(err = %err, "pacat prime write failed — retrying");
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                tokio::select! {
+                    _ = sleep(Duration::from_millis(500)) => {}
+                    _ = wait_for_shutdown(&mut shutdown) => return,
+                }
+                continue;
+            }
+            Some(Ok(())) => {}
         }
 
         let mut rate_matcher = AudioRateMatcher::new(fmt);
@@ -2179,11 +2214,22 @@ pub async fn run_pacat_sink_with_tuning(
                                     rate_matcher.is_saturated(),
                                 );
                             }
-                            if !resampled.is_empty()
-                                && let Err(err) = stdin.write_all(resampled).await
-                            {
-                                warn!(err = %err, "pacat write failed — restarting");
-                                break;
+                            if !resampled.is_empty() {
+                                match write_pipe_or_shutdown(&mut stdin, resampled, &mut shutdown)
+                                    .await
+                                {
+                                    None => {
+                                        drop(stdin);
+                                        let _ = child.kill().await;
+                                        let _ = child.wait().await;
+                                        return;
+                                    }
+                                    Some(Err(err)) => {
+                                        warn!(err = %err, "pacat write failed — restarting");
+                                        break;
+                                    }
+                                    Some(Ok(())) => {}
+                                }
                             }
                         }
                         None => {
@@ -3382,5 +3428,29 @@ mod tests {
             let got = m_opt.process_chunk_pre_pop_into(&pcm, pre_pop, &mut m_buf);
             assert_eq!(got, expected.as_slice());
         }
+    }
+
+    #[tokio::test]
+    async fn write_pipe_or_shutdown_cancels_immediately_on_stalled_pipe() {
+        let (mut writer, _stalled_reader) = tokio::net::UnixStream::pair().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+        // Oversized payload guarantees `write_all` blocks on the full socket buffer.
+        let payload = vec![0x5Au8; 4 * 1024 * 1024];
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx.send(true);
+        });
+        let started = Instant::now();
+        let res = write_pipe_or_shutdown(&mut writer, &payload, &mut rx).await;
+        trigger.await.unwrap();
+        assert!(
+            res.is_none(),
+            "shutdown must cancel blocked pipe write without hanging"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown cancellation took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -2033,6 +2033,7 @@ impl InputController {
             y,
             surface_w: width,
             surface_h: height,
+            delta: None,
         })
         .await?;
         cursor.x = x;
