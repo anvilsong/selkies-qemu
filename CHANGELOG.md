@@ -4,6 +4,29 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.6.2] - 2026-12-23
+
+**Mega Cook Hot-Path & `:9090` Optimization Release** — cuts Zero-GPU CPU `selkies-qemu` overhead by **`15.6×`** (`36.12% → 2.32%` active 120 Hz, `32.76% → 1.99%` idle, freeing `0.64` Ryzen core across the VM stack), accelerates `:9090` automation endpoints by up to **`140×`** (`0.15 ms` cached JPEG/PNG & unchanged `ui.1` full/delta, `8.74 ms` cold PNG, `51.48 ms` event-driven `wait-stable(50)` with `+1.48 ms` overshoot), adds **`Dockerfile.ocr` GHCR CI/Release publishing (`:1.6.2-ocr` / `:ocr`)**, ships a zero-dependency **Python `:9090` MCP Server & Decision-Model reference loop (`tools/automation-mcp/`)**, and documents verified **`1440p120` (`959.6`) / `4K60` (`60.01 FPS`)** and **6-encoder GPU + CPU matrix** presets (**`NVENC H.265 4:4:4` `994.4`**, **`x264` `933.3`**, **`LAN JPEG Q85` `953.2`**). (`332/332` Rust tests + `13/13` MCP tests passing, `0` clippy warnings on both default and `--features automation-ocr`.)
+
+### Performance & Hot-Path Optimizations
+
+- **Zero-Idle-Copy QEMU D-Bus `:9090` Tap (`src/dbus/display.rs`)**: Switched `run_dbus_session` from eager `DisplayAutomationTap::new` to `DisplayAutomationTap::new_demand_driven` (eliminating `1.0 GB/s` synchronous `UpdateMap` `pread` + `memcpy` when `:9090` has no active clients while keeping live on-demand refreshes `fresh=True`). Slashed `selkies-qemu` CPU on Zero-GPU `DBUS_DMABUF=0` from `36.12% → 2.32%` active (`−93.6%`) and `32.76% → 1.99%` idle (`−93.9%`), freeing `64%` host CPU across the full VM stack.
+- **Zero-Hop Display Mailbox (`src/types.rs`, `src/main.rs`, `src/dbus/display.rs`)**: Replaced `Mutex<BTreeMap<u32, ...>>` and the intermediate `router_mailbox` Tokio task with inline `DisplaySender` + fixed `[Option<(u64, DisplayEvent)>; MAX_CONSOLES]`, removing an async task wakeup, channel hop, and heap tree allocation from every frame (including `UpdateDMABUF` under QEMU `gl_block`).
+- **D-Bus Wire, Input Tail & Wayland/SQSH Cleanup (`src/dbus/wire.rs`, `src/dbus/display.rs`, `src/wayland/{mod,surface}.rs`, `src/fastframe.rs`, `src/dbus/audio.rs`)**:
+  - Optimistic non-blocking `try_io(WRITABLE, sendmsg)` before `writable().await`, zero-alloc `read_message_into` reusing header/body/fd buffers on `Console_0`, direct-read inline frames with a 2 s idle shrink window.
+  - Deduplicated no-op `SetAbsPosition` sends, reused input batch `Vec`, decoupled `HID_KEY_GAP` (2 ms) onto a separate timer arm so pointer motion preempts typing bursts, and added `biased;` Wayland `select!` prioritizing input & `wl_buffer.release` (with `readable_streak >= 4` fairness cap) plus single `conn.flush()`, reused `commit_scratch`, cached viewport/transform/scale state, and skipped steady-state `SQSH` `fstat`.
+  - Added zero-alloc `LinearS16leResampler::process_into()` + unity `0 ppm` fast path in `src/dbus/audio.rs`.
+- **`:9090` Lightning Automation Speedups (`Cargo.toml`, `src/automation.rs`, `src/automation_perception.rs`)**:
+  - Enabled `jpeg-encoder` runtime AVX2 `simd` feature (`features = ["simd"]`, safe arm64/non-AVX2 fallback).
+  - Eliminated `18.7 MB`/call copies via zero-copy `Arc<[u8]>` in `PerceptionEngine` & `Arc::get_mut` CoW in `FrameSnapshotHub`, added unchanged `frame_seq` short-circuit (`ui.1` & `since_rev`: `13.37 / 13.08 ms → 0.15 ms`, **`87–89×` faster**), and added a bounded 2-slot `frame_seq`-keyed screenshot cache (`X-Cache: hit|miss`, `21.06 / 16.62 ms → 0.15 / 0.16 ms`, **`104–140×` faster**).
+  - Replaced `20 ms` sleep polling in `wait_stable_impl` with event-driven `watch::Receiver` + `ActiveWaiterGuard` + `run_cpu_job` (`63.67 → 51.48 ms` for `quiet_ms=50`, **`9.2×` tighter overshoot**).
+  - Vectorized `diff_bgra_tiles` (`prev_row == cur_row` AVX2 `memcmp` fast-skip), `bgra_to_luma_into` (`as_chunks::<4>()`), `detect_ui_candidates_luma` (16-byte flat-bg skip), and `encode_png` (`chunks_exact_mut`, cold PNG `16.62 → 8.74 ms`).
+
+### Added
+
+- **GHCR OCR Container CI & Release Pipeline (`.github/workflows/{ci,release}.yml`)**: Builds and publishes `Dockerfile.ocr` as `ghcr.io/anvilsong/selkies-qemu:<version>-ocr` and `:ocr` (`flavor: latest=false` so `:latest` stays strictly weight-free) with SBOM and provenance attestations.
+- **Zero-Dependency `:9090` MCP Server & Decision-Model Reference Client (`tools/automation-mcp/`)**: Python stdlib-only JSON-RPC stdio MCP server + `AA-Symmetry` calibrated Decision-Model reference loop (`13/13` unit tests + live `:9090` stdio smoke verified).
+
 ## [1.6.1] - 2026-12-23
 
 Shatters the **950+ zero-agent QEMU VM Full-6 barrier** — **`951.44 / 1000` ALL-GREEN GPU NVENC (`14/14` PASS, `+50.34` over `v1.6.0`, `+142.75` over `v1.5.0`)** and **`943.57 / 1000` ALL-GREEN Zero-GPU CPU `x264` (`14/14` PASS, within `0.8%` of RTX 3060 Ti)** — via a **3-state safe-Rust ASRC (`IDLE` / `UNOBSERVABLE` / `TRACKING`) + 4 KiB `pacat` pipe**, **native `48 kHz` `sq_audio` + `5 ms` Opus + `Auto` dual-feeder guard**, documented **120 Hz CBR / tight-VBV & H.264 4:4:4 profiles**, and **host `FastFrame` SQSH v2 `wl_buffer.release` lease lifetime + demand-driven `:9090` `DisplayAutomationTap` (`0%` idle copy) + dedicated OS-thread `250 µs` `"sqsh-poller"`** (paired with [`qemu-dbus v11.1.1-dbus.6`](https://github.com/anvilsong/qemu-dbus/releases/tag/v11.1.1-dbus.6) `0017`). (`318/318` tests passing, `0` clippy warnings on both default and `--features automation-ocr`.)

@@ -30,10 +30,16 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (automation-ocr)
+        run: cargo clippy --locked --all-targets --features automation-ocr -- -D warnings
 
       - name: Unit tests
         run: cargo test --locked
+
+      - name: Unit tests (automation-ocr perception)
+        run: cargo test --locked --features automation-ocr --lib automation_perception
 
       - name: Release build
         run: cargo build --release --locked --bin selkies-qemu
@@ -56,6 +62,9 @@ jobs:
           else
             echo "shellcheck not installed on runner; skipping lint"
           fi
+
+      - name: Test zero-dep automation MCP & decision loop
+        run: python3 -m unittest discover -s tools/automation-mcp -v
 
   docker:
     name: Docker image build

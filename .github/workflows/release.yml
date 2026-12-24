@@ -28,10 +28,19 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (automation-ocr)
+        run: cargo clippy --locked --all-targets --features automation-ocr -- -D warnings
 
       - name: Tests
         run: cargo test --locked
+
+      - name: Tests (automation-ocr perception)
+        run: cargo test --locked --features automation-ocr --lib automation_perception
+
+      - name: Test zero-dep automation MCP & decision loop
+        run: python3 -m unittest discover -s tools/automation-mcp -v
 
   image:
     name: Build and publish container image
@@ -73,5 +82,50 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=default
+          cache-to: type=gha,mode=max,scope=default
+
+  image-ocr:
+    name: Build and publish OCR container image
+    runs-on: ubuntu-latest
+    needs: verify
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve OCR image tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
+          tags: |
+            type=semver,pattern={{version}}-ocr
+            type=semver,pattern={{major}}.{{minor}}-ocr
+            type=raw,value=ocr,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+            type=ref,event=branch,suffix=-ocr,enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Build and push OCR image with provenance and SBOM
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.ocr
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=ocr
+          cache-to: type=gha,mode=max,scope=ocr

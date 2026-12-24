@@ -17,7 +17,7 @@
 //! Opt-in host-side screenshots and input automation for the QEMU D-Bus backend.
 //! No guest agent, browser, encoder, or unsafe code is involved in this module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -494,6 +494,12 @@ impl FrameSnapshotHub {
         self.read_frame().as_ref().map(|f| (f.width, f.height))
     }
 
+    pub fn dimensions_and_seq(&self) -> Option<(u32, u32, u64)> {
+        self.read_frame()
+            .as_ref()
+            .map(|f| (f.width, f.height, f.frame_seq))
+    }
+
     pub fn frame_age(&self) -> Option<Duration> {
         self.read_frame().as_ref().map(|f| f.updated_at.elapsed())
     }
@@ -588,6 +594,10 @@ impl FrameSnapshotHub {
     }
 
     /// Replaces the framebuffer from tightly packed or padded BGRA/XRGB rows.
+    ///
+    /// Mutates the existing backing buffer in place via `Arc::get_mut` when no
+    /// concurrent reader holds a snapshot, falling back to Copy-on-Write only
+    /// when shared.
     pub fn update_full_bgra(
         &self,
         width: u32,
@@ -596,11 +606,39 @@ impl FrameSnapshotHub {
         src: &[u8],
     ) -> Result<(), String> {
         let (row_bytes, packed_len) = validate_frame_geometry(width, height, stride, src.len())?;
+        let mut guard = self.write_frame();
+        if let Some(frame) = guard.as_mut()
+            && frame.width == width
+            && frame.height == height
+            && frame.pixels.len() == packed_len
+            && let Some(buf) = Arc::get_mut(&mut frame.pixels)
+        {
+            if stride as usize == row_bytes {
+                buf.copy_from_slice(&src[..packed_len]);
+            } else {
+                for row in 0..height as usize {
+                    let src_start = row * stride as usize;
+                    buf[row * row_bytes..(row + 1) * row_bytes]
+                        .copy_from_slice(&src[src_start..src_start + row_bytes]);
+                }
+            }
+            frame.frame_seq = frame.frame_seq.wrapping_add(1);
+            frame.updated_at = Instant::now();
+            let frame_seq = frame.frame_seq;
+            drop(guard);
+            self.change_tx.send_replace(frame_seq);
+            return Ok(());
+        }
+        drop(guard);
         let mut packed = vec![0u8; packed_len];
-        for row in 0..height as usize {
-            let src_start = row * stride as usize;
-            packed[row * row_bytes..(row + 1) * row_bytes]
-                .copy_from_slice(&src[src_start..src_start + row_bytes]);
+        if stride as usize == row_bytes {
+            packed.copy_from_slice(&src[..packed_len]);
+        } else {
+            for row in 0..height as usize {
+                let src_start = row * stride as usize;
+                packed[row * row_bytes..(row + 1) * row_bytes]
+                    .copy_from_slice(&src[src_start..src_start + row_bytes]);
+            }
         }
         let mut guard = self.write_frame();
         self.publish(&mut guard, width, height, packed);
@@ -608,6 +646,10 @@ impl FrameSnapshotHub {
     }
 
     /// Patches a fully in-bounds dirty rectangle into the existing framebuffer.
+    ///
+    /// Mutates in place via `Arc::get_mut` when sole owner (zero full-frame
+    /// copy on dirty rects) and uses Copy-on-Write when a reader holds a
+    /// concurrent `FrameSnapshot`.
     pub fn update_rect_bgra(
         &self,
         x: u32,
@@ -634,14 +676,24 @@ impl FrameSnapshotHub {
                 frame.width, frame.height
             ));
         }
-        let mut buf = frame.pixels.to_vec();
-        for row in 0..h as usize {
-            let src_start = row * src_stride as usize;
-            let dst_start = (y as usize + row) * frame.width as usize * 4 + x as usize * 4;
-            buf[dst_start..dst_start + row_bytes]
-                .copy_from_slice(&src[src_start..src_start + row_bytes]);
+        let dst_stride = frame.width as usize * 4;
+        if let Some(buf) = Arc::get_mut(&mut frame.pixels) {
+            for row in 0..h as usize {
+                let src_start = row * src_stride as usize;
+                let dst_start = (y as usize + row) * dst_stride + x as usize * 4;
+                buf[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&src[src_start..src_start + row_bytes]);
+            }
+        } else {
+            let mut buf = frame.pixels.to_vec();
+            for row in 0..h as usize {
+                let src_start = row * src_stride as usize;
+                let dst_start = (y as usize + row) * dst_stride + x as usize * 4;
+                buf[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&src[src_start..src_start + row_bytes]);
+            }
+            frame.pixels = Arc::from(buf);
         }
-        frame.pixels = Arc::from(buf);
         frame.frame_seq = frame.frame_seq.wrapping_add(1);
         frame.updated_at = Instant::now();
         let frame_seq = frame.frame_seq;
@@ -1411,28 +1463,33 @@ pub fn encode_png(
     let raw_len = raw_row_bytes
         .checked_mul(out_h as usize)
         .ok_or_else(|| "PNG raw buffer overflow".to_string())?;
-    let mut raw = Vec::with_capacity(raw_len);
+    let mut raw = vec![0u8; raw_len];
     let step = scale as usize;
     let src_stride = width as usize * 4;
-    for oy in 0..out_h as usize {
-        raw.push(0); // PNG filter type 0 (None)
+    for (oy, dst_row) in raw.chunks_exact_mut(raw_row_bytes).enumerate() {
+        dst_row[0] = 0; // PNG filter type 0 (None)
+        let dst_rgb = &mut dst_row[1..];
         let sy = y as usize + oy * step;
         let row_base = sy * src_stride;
         if step == 1 {
             let start = row_base + x as usize * 4;
             let end = start + w as usize * 4;
-            for px in bgra[start..end].as_chunks::<4>().0 {
-                raw.push(px[2]);
-                raw.push(px[1]);
-                raw.push(px[0]);
+            let src_px = bgra[start..end].as_chunks::<4>().0;
+            let dst_px = dst_rgb.as_chunks_mut::<3>().0;
+            for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
             }
         } else {
-            for ox in 0..out_w as usize {
-                let sx = x as usize + ox * step;
-                let idx = row_base + sx * 4;
-                raw.push(bgra[idx + 2]);
-                raw.push(bgra[idx + 1]);
-                raw.push(bgra[idx]);
+            let dst_px = dst_rgb.as_chunks_mut::<3>().0;
+            let mut idx = row_base + x as usize * 4;
+            let step_bytes = step * 4;
+            for dst in dst_px {
+                dst[0] = bgra[idx + 2];
+                dst[1] = bgra[idx + 1];
+                dst[2] = bgra[idx];
+                idx += step_bytes;
             }
         }
     }
@@ -1581,13 +1638,33 @@ fn extract_rgb_scaled(
     }
     let out_w = w.div_ceil(scale);
     let out_h = h.div_ceil(scale);
-    let mut rgb = Vec::with_capacity(out_w as usize * out_h as usize * 3);
-    for dy in 0..out_h {
-        let sy = y + dy * scale;
-        for dx in 0..out_w {
-            let sx = x + dx * scale;
-            let at = (sy * width + sx) as usize * 4;
-            rgb.extend_from_slice(&[bgra[at + 2], bgra[at + 1], bgra[at]]);
+    let dst_row_bytes = out_w as usize * 3;
+    let mut rgb = vec![0u8; dst_row_bytes * out_h as usize];
+    let step = scale as usize;
+    let src_stride = width as usize * 4;
+    for (dy, dst_row) in rgb.chunks_exact_mut(dst_row_bytes).enumerate() {
+        let sy = y as usize + dy * step;
+        let row_base = sy * src_stride;
+        if step == 1 {
+            let start = row_base + x as usize * 4;
+            let end = start + w as usize * 4;
+            let src_px = bgra[start..end].as_chunks::<4>().0;
+            let dst_px = dst_row.as_chunks_mut::<3>().0;
+            for (src, dst) in src_px.iter().zip(dst_px.iter_mut()) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+            }
+        } else {
+            let dst_px = dst_row.as_chunks_mut::<3>().0;
+            let mut idx = row_base + x as usize * 4;
+            let step_bytes = step * 4;
+            for dst in dst_px {
+                dst[0] = bgra[idx + 2];
+                dst[1] = bgra[idx + 1];
+                dst[2] = bgra[idx];
+                idx += step_bytes;
+            }
         }
     }
     Ok((out_w, out_h, rgb))
@@ -1818,6 +1895,7 @@ struct UiTreePostRequest {
     #[serde(default)]
     #[allow(dead_code)]
     console_idx: u32,
+    #[serde(alias = "since_rev")]
     since: Option<u64>,
     scope: Option<String>,
     limit: Option<usize>,
@@ -2490,6 +2568,18 @@ impl AutomationServerConfig {
     }
 }
 
+const SCREENSHOT_CACHE_SLOTS: usize = 2;
+const SCREENSHOT_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ScreenshotCacheKey {
+    frame_seq: u64,
+    crop: (u32, u32, u32, u32),
+    scale: u32,
+    is_jpeg: bool,
+    quality: u8,
+}
+
 struct ServerState {
     config: AutomationServerConfig,
     hub: Arc<FrameSnapshotHub>,
@@ -2501,6 +2591,7 @@ struct ServerState {
     conn_semaphore: Arc<Semaphore>,
     cpu_semaphore: Arc<Semaphore>,
     console_locks: std::sync::Mutex<HashMap<u32, Arc<Mutex<()>>>>,
+    screenshot_cache: std::sync::Mutex<VecDeque<(ScreenshotCacheKey, Arc<[u8]>)>>,
 }
 
 impl ServerState {
@@ -2537,7 +2628,43 @@ impl ServerState {
             conn_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
             cpu_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CPU_JOBS)),
             console_locks: std::sync::Mutex::new(HashMap::new()),
+            screenshot_cache: std::sync::Mutex::new(VecDeque::with_capacity(
+                SCREENSHOT_CACHE_SLOTS,
+            )),
         }
+    }
+
+    fn lookup_screenshot_cache(&self, key: ScreenshotCacheKey) -> Option<Arc<[u8]>> {
+        let mut cache = self
+            .screenshot_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pos = cache.iter().position(|(k, _)| *k == key)?;
+        if pos + 1 < cache.len()
+            && let Some(entry) = cache.remove(pos)
+        {
+            let bytes = Arc::clone(&entry.1);
+            cache.push_back(entry);
+            return Some(bytes);
+        }
+        cache.get(pos).map(|(_, v)| Arc::clone(v))
+    }
+
+    fn store_screenshot_cache(&self, key: ScreenshotCacheKey, body: Arc<[u8]>) {
+        if body.len() > SCREENSHOT_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let mut cache = self
+            .screenshot_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            cache.remove(pos);
+        }
+        while cache.len() >= SCREENSHOT_CACHE_SLOTS {
+            cache.pop_front();
+        }
+        cache.push_back((key, body));
     }
 
     fn console_lock(&self, console_idx: u32) -> Result<Arc<Mutex<()>>, ApiError> {
@@ -3114,10 +3241,33 @@ fn authorized_headers(headers: &HashMap<String, String>, token: Option<&str>) ->
 }
 
 #[derive(Debug)]
+enum ResponseBody {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl ResponseBody {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(v) => v.as_ref(),
+        }
+    }
+}
+
+impl std::ops::Deref for ResponseBody {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+#[derive(Debug)]
 struct HttpResponse {
     status: u16,
     content_type: &'static str,
-    body: Vec<u8>,
+    body: ResponseBody,
     extra_headers: Vec<(String, String)>,
 }
 
@@ -3125,8 +3275,10 @@ fn json_response(status: u16, value: Value) -> HttpResponse {
     HttpResponse {
         status,
         content_type: "application/json",
-        body: serde_json::to_vec(&value)
-            .unwrap_or_else(|_| b"{\"error\":\"serialization\"}".to_vec()),
+        body: ResponseBody::Owned(
+            serde_json::to_vec(&value)
+                .unwrap_or_else(|_| b"{\"error\":\"serialization\"}".to_vec()),
+        ),
         extra_headers: Vec::new(),
     }
 }
@@ -3182,13 +3334,14 @@ where
     }
     head.push_str("\r\n");
     tokio::time::timeout(REQUEST_TIMEOUT, async {
-        if response.body.len() <= 256 * 1024 {
+        let body = response.body.as_slice();
+        if body.len() <= 256 * 1024 {
             let mut combined = head.into_bytes();
-            combined.extend_from_slice(&response.body);
+            combined.extend_from_slice(body);
             stream.write_all(&combined).await?;
         } else {
             stream.write_all(head.as_bytes()).await?;
-            stream.write_all(&response.body).await?;
+            stream.write_all(body).await?;
         }
         stream.flush().await
     })
@@ -3292,6 +3445,7 @@ async fn route_inner(
             };
             let res = wait_stable_impl(
                 &state.hub,
+                Some(state.as_ref()),
                 req.quiet_ms.unwrap_or(80),
                 req.timeout_ms.unwrap_or(5_000),
                 req.max_changed_ratio.unwrap_or(0.002),
@@ -3311,7 +3465,10 @@ async fn route_inner(
             ))
         }
         ("GET", "/api/v1/ui-tree") => {
-            let since = query_u32(request, "since")?.map(u64::from);
+            let since = match query_u32(request, "since")? {
+                Some(v) => Some(u64::from(v)),
+                None => query_u32(request, "since_rev")?.map(u64::from),
+            };
             let scope = parse_ui_scope(request.query.get("scope").map(String::as_str))?;
             let limit = query_u32(request, "limit")?.unwrap_or(256) as usize;
             handle_ui_tree(state, since, scope, limit).await
@@ -3744,21 +3901,68 @@ async fn screenshot(request: &Request, state: &Arc<ServerState>) -> Result<HttpR
         None
     };
     hub.request_refresh(Duration::from_millis(500)).await;
-    let Some((width, height)) = hub.dimensions() else {
+    let Some((width, height, initial_seq)) = hub.dimensions_and_seq() else {
         return Err(ApiError::unavailable(
             "no framebuffer has been captured yet",
         ));
     };
     let crop = validate_crop(width, height, crop).map_err(ApiError::bad_request)?;
+    let content_type = if is_jpeg { "image/jpeg" } else { "image/png" };
+    let cache_quality = if is_jpeg { quality as u8 } else { 0 };
+    let initial_key = ScreenshotCacheKey {
+        frame_seq: initial_seq,
+        crop,
+        scale,
+        is_jpeg,
+        quality: cache_quality,
+    };
+    if let Some(cached) = state.lookup_screenshot_cache(initial_key) {
+        let image_width = crop.2.div_ceil(scale);
+        let image_height = crop.3.div_ceil(scale);
+        return Ok(HttpResponse {
+            status: 200,
+            content_type,
+            body: ResponseBody::Shared(cached),
+            extra_headers: vec![
+                ("X-Frame-Seq".to_string(), initial_seq.to_string()),
+                ("X-Frame-Width".to_string(), image_width.to_string()),
+                ("X-Frame-Height".to_string(), image_height.to_string()),
+                ("X-Encode-Ms".to_string(), "0".to_string()),
+                ("X-Cache".to_string(), "hit".to_string()),
+            ],
+        });
+    }
     let snapshot = hub
         .snapshot_region(Some(crop))
         .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
     let image_width = snapshot.width.div_ceil(scale);
     let image_height = snapshot.height.div_ceil(scale);
     let frame_seq = snapshot.frame_seq;
+    let store_key = ScreenshotCacheKey {
+        frame_seq,
+        crop: (crop.0, crop.1, snapshot.width, snapshot.height),
+        scale,
+        is_jpeg,
+        quality: cache_quality,
+    };
+    if store_key != initial_key
+        && let Some(cached) = state.lookup_screenshot_cache(store_key)
+    {
+        return Ok(HttpResponse {
+            status: 200,
+            content_type,
+            body: ResponseBody::Shared(cached),
+            extra_headers: vec![
+                ("X-Frame-Seq".to_string(), frame_seq.to_string()),
+                ("X-Frame-Width".to_string(), image_width.to_string()),
+                ("X-Frame-Height".to_string(), image_height.to_string()),
+                ("X-Encode-Ms".to_string(), "0".to_string()),
+                ("X-Cache".to_string(), "hit".to_string()),
+            ],
+        });
+    }
     let t_enc = Instant::now();
-    let content_type = if is_jpeg { "image/jpeg" } else { "image/png" };
-    let body = state
+    let encoded = state
         .run_cpu_job(move || {
             if is_jpeg {
                 encode_jpeg(
@@ -3782,15 +3986,18 @@ async fn screenshot(request: &Request, state: &Arc<ServerState>) -> Result<HttpR
         .await?
         .map_err(ApiError::bad_request)?;
     let encode_ms = u64::try_from(t_enc.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let shared: Arc<[u8]> = Arc::from(encoded);
+    state.store_screenshot_cache(store_key, Arc::clone(&shared));
     Ok(HttpResponse {
         status: 200,
         content_type,
-        body,
+        body: ResponseBody::Shared(shared),
         extra_headers: vec![
             ("X-Frame-Seq".to_string(), frame_seq.to_string()),
             ("X-Frame-Width".to_string(), image_width.to_string()),
             ("X-Frame-Height".to_string(), image_height.to_string()),
             ("X-Encode-Ms".to_string(), encode_ms.to_string()),
+            ("X-Cache".to_string(), "miss".to_string()),
         ],
     })
 }
@@ -3807,6 +4014,7 @@ fn parse_ui_scope(raw: Option<&str>) -> Result<UiScope, ApiError> {
 
 async fn wait_stable_impl(
     hub: &FrameSnapshotHub,
+    cpu_state: Option<&ServerState>,
     quiet_ms: u64,
     timeout_ms: u64,
     max_changed_ratio: f32,
@@ -3824,18 +4032,28 @@ async fn wait_stable_impl(
         ));
     }
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(timeout_ms);
+    let deadline = tokio::time::Instant::from_std(started + Duration::from_millis(timeout_ms));
     let quiet = Duration::from_millis(quiet_ms);
+    hub.active_waiters.fetch_add(1, Ordering::AcqRel);
+    let _waiter_guard = ActiveWaiterGuard {
+        counter: &hub.active_waiters,
+    };
+    if let Some(notify) = hub.refresh_notify.as_ref() {
+        notify.notify_one();
+    }
     hub.request_refresh(Duration::from_millis(500)).await;
+    let mut changes = hub.change_tx.subscribe();
+    let _ = changes.borrow_and_update();
     let mut prev = hub
         .snapshot_region(None)
         .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
-    let mut quiet_since = Instant::now();
+    let mut quiet_since = tokio::time::Instant::now();
     let mut last_ratio = 0.0f32;
-    let poll_step = Duration::from_millis(20);
 
     loop {
-        if quiet_since.elapsed() >= quiet {
+        let now = tokio::time::Instant::now();
+        let quiet_deadline = quiet_since + quiet;
+        if now >= quiet_deadline {
             return Ok(HostWaitStable {
                 stable: true,
                 frame_seq: prev.frame_seq,
@@ -3843,7 +4061,6 @@ async fn wait_stable_impl(
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             });
         }
-        let now = Instant::now();
         if now >= deadline {
             return Ok(HostWaitStable {
                 stable: false,
@@ -3852,28 +4069,68 @@ async fn wait_stable_impl(
                 elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             });
         }
-        let wait = poll_step.min(deadline.saturating_duration_since(now));
-        tokio::time::sleep(wait).await;
-        hub.request_refresh(Duration::from_millis(100)).await;
-        if hub.frame_seq() == prev.frame_seq {
+        let wake_at = quiet_deadline.min(deadline);
+        let frame_changed = tokio::select! {
+            biased;
+            res = changes.changed() => {
+                if res.is_err() {
+                    tokio::time::sleep_until(wake_at).await;
+                    false
+                } else {
+                    *changes.borrow_and_update() != prev.frame_seq
+                }
+            }
+            _ = tokio::time::sleep_until(wake_at) => false,
+        };
+        if !frame_changed && hub.frame_seq() == prev.frame_seq {
             continue;
         }
         if let Some(cur) = hub.snapshot_region(None)
             && cur.frame_seq != prev.frame_seq
         {
-            let diff = diff_bgra_tiles(
-                prev.width,
-                prev.height,
-                &prev.pixels,
-                cur.width,
-                cur.height,
-                &cur.pixels,
-                region,
-                channel_tol,
-            );
+            let prev_w = prev.width;
+            let prev_h = prev.height;
+            let prev_px = Arc::clone(&prev.pixels);
+            let cur_w = cur.width;
+            let cur_h = cur.height;
+            let cur_px = Arc::clone(&cur.pixels);
+            let diff = if let Some(state) = cpu_state {
+                state
+                    .run_cpu_job(move || {
+                        diff_bgra_tiles(
+                            prev_w,
+                            prev_h,
+                            &prev_px,
+                            cur_w,
+                            cur_h,
+                            &cur_px,
+                            region,
+                            channel_tol,
+                        )
+                    })
+                    .await?
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    diff_bgra_tiles(
+                        prev_w,
+                        prev_h,
+                        &prev_px,
+                        cur_w,
+                        cur_h,
+                        &cur_px,
+                        region,
+                        channel_tol,
+                    )
+                })
+                .await
+                .map_err(|e| ApiError {
+                    status: 500,
+                    message: format!("automation worker task failed: {e}"),
+                })?
+            };
             last_ratio = diff.changed_ratio;
             if diff.changed_ratio > max_changed_ratio {
-                quiet_since = Instant::now();
+                quiet_since = tokio::time::Instant::now();
             }
             prev = cur;
         }
@@ -3887,11 +4144,25 @@ async fn handle_ui_tree(
     limit: usize,
 ) -> Result<HttpResponse, ApiError> {
     state.hub.request_refresh(Duration::from_millis(500)).await;
+    let Some((width, height, frame_seq)) = state.hub.dimensions_and_seq() else {
+        return Err(ApiError::unavailable(
+            "no framebuffer has been captured yet",
+        ));
+    };
+    let mut eng = Arc::clone(&state.perception).lock_owned().await;
+    if eng.is_current(frame_seq, width, height) {
+        let resp = eng
+            .build_ui_tree(since, scope, limit)
+            .ok_or_else(|| ApiError::unavailable("perception state unavailable"))?;
+        return Ok(json_response(
+            200,
+            serde_json::to_value(resp).expect("UiTreeResponse serializes"),
+        ));
+    }
     let snap = state
         .hub
         .snapshot_region(None)
         .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
-    let mut eng = Arc::clone(&state.perception).lock_owned().await;
     let resp = state
         .run_cpu_job(move || {
             eng.observe_snapshot(&snap).map_err(|e| ApiError {
@@ -3993,7 +4264,7 @@ async fn handle_ui_tree_crop(
     Ok(HttpResponse {
         status: 200,
         content_type,
-        body,
+        body: ResponseBody::Owned(body),
         extra_headers: vec![
             ("X-Epoch".to_string(), crop.epoch),
             ("X-Rev".to_string(), crop.rev.to_string()),
@@ -4470,9 +4741,17 @@ impl AutomationHost for ServerState {
         max_changed_ratio: f32,
     ) -> BoxFuture<'a, Result<HostWaitStable, HostError>> {
         Box::pin(async move {
-            wait_stable_impl(&self.hub, quiet_ms, timeout_ms, max_changed_ratio, 6, None)
-                .await
-                .map_err(|e| HostError::new("wait_stable_failed", e.message))
+            wait_stable_impl(
+                &self.hub,
+                Some(self),
+                quiet_ms,
+                timeout_ms,
+                max_changed_ratio,
+                6,
+                None,
+            )
+            .await
+            .map_err(|e| HostError::new("wait_stable_failed", e.message))
         })
     }
 
@@ -5833,5 +6112,326 @@ mod tests {
         assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9]);
         let png = encode_png(2, 2, &s1.pixels, None, 1).unwrap();
         assert_eq!(&png[..8], PNG_MAGIC);
+    }
+
+    #[test]
+    fn update_rect_and_full_bgra_mutate_in_place_when_sole_owner_and_cow_when_shared() {
+        let hub = FrameSnapshotHub::new();
+        let initial = vec![10u8; 4 * 4 * 4];
+        hub.update_full_bgra(4, 4, 16, &initial).unwrap();
+
+        // Capture pointer address while sole owner, then drop the snapshot so refcount returns to 1.
+        let addr_before = {
+            let s = hub.snapshot().unwrap();
+            s.pixels.as_ptr() as usize
+        };
+
+        // Sole-owner dirty rect must mutate in place (same backing allocation, seq incremented).
+        let patch = [200u8, 100, 50, 255];
+        hub.update_rect_bgra(1, 1, 1, 1, 4, &patch).unwrap();
+        let addr_after_rect = {
+            let s = hub.snapshot().unwrap();
+            assert_eq!(s.frame_seq, 2);
+            let off = (4 + 1) * 4;
+            assert_eq!(&s.pixels[off..off + 4], &patch);
+            s.pixels.as_ptr() as usize
+        };
+        assert_eq!(
+            addr_before, addr_after_rect,
+            "sole-owner update_rect_bgra must mutate Arc<[u8]> in place"
+        );
+
+        // Sole-owner same-size full update must also mutate in place.
+        let next_full = vec![33u8; 4 * 4 * 4];
+        hub.update_full_bgra(4, 4, 16, &next_full).unwrap();
+        let held = hub.snapshot().unwrap();
+        assert_eq!(held.frame_seq, 3);
+        assert_eq!(
+            held.pixels.as_ptr() as usize,
+            addr_before,
+            "sole-owner update_full_bgra must mutate Arc<[u8]> in place"
+        );
+
+        // Holding `held` forces CoW on update_rect_bgra so `held` remains untouched!
+        let patch2 = [9u8, 8, 7, 255];
+        hub.update_rect_bgra(0, 0, 1, 1, 4, &patch2).unwrap();
+        let after_cow = hub.snapshot().unwrap();
+        assert_eq!(after_cow.frame_seq, 4);
+        assert!(!Arc::ptr_eq(&held.pixels, &after_cow.pixels));
+        assert_eq!(&held.pixels[0..4], &[33, 33, 33, 33]);
+        assert_eq!(&after_cow.pixels[0..4], &patch2);
+    }
+
+    #[tokio::test]
+    async fn screenshot_cache_hits_invalidates_evicts_and_normalizes_png_quality() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut bgra = vec![0u8; 32 * 32 * 4];
+        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+            px[0] = (i & 0xFF) as u8;
+            px[1] = ((i >> 3) & 0xFF) as u8;
+            px[2] = 180;
+            px[3] = 255;
+        }
+        hub.update_full_bgra(32, 32, 32 * 4, &bgra).unwrap();
+
+        let (state, _input_rx) = test_state(test_config(None, None), Arc::clone(&hub));
+        let make_req = |method: &str, path: &str, query: &[(&str, &str)]| Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: query
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            keep_alive: false,
+        };
+
+        let header = |resp: &HttpResponse, name: &str| -> Option<String> {
+            resp.extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+
+        // 1. First JPEG request -> cache miss.
+        let r1 = route_request(
+            make_req(
+                "GET",
+                "/api/v1/screenshot",
+                &[("format", "jpeg"), ("quality", "80")],
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(r1.status, 200);
+        assert_eq!(header(&r1, "X-Cache").as_deref(), Some("miss"));
+        assert_eq!(&r1.body[..2], &[0xFF, 0xD8]);
+
+        // 2. Identical JPEG request on unchanged frame_seq -> cache hit with identical bytes & 0 ms.
+        let r2 = route_request(
+            make_req(
+                "GET",
+                "/api/v1/screenshot",
+                &[("format", "jpeg"), ("quality", "80")],
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(r2.status, 200);
+        assert_eq!(header(&r2, "X-Cache").as_deref(), Some("hit"));
+        assert_eq!(header(&r2, "X-Encode-Ms").as_deref(), Some("0"));
+        assert_eq!(r1.body.as_slice(), r2.body.as_slice());
+
+        // 3. PNG request normalizes quality (quality=75 and quality=95 share one slot).
+        let p1 = route_request(
+            make_req(
+                "GET",
+                "/api/v1/screenshot",
+                &[("format", "png"), ("quality", "75")],
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(p1.status, 200);
+        assert_eq!(header(&p1, "X-Cache").as_deref(), Some("miss"));
+        assert_eq!(&p1.body[..8], PNG_MAGIC);
+
+        let p2 = route_request(
+            make_req(
+                "GET",
+                "/api/v1/screenshot",
+                &[("format", "png"), ("quality", "95")],
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(p2.status, 200);
+        assert_eq!(header(&p2, "X-Cache").as_deref(), Some("hit"));
+        assert_eq!(p1.body.as_slice(), p2.body.as_slice());
+
+        // 4. Third distinct variant evicts the oldest slot (2-slot LRU cap).
+        let j2 = route_request(
+            make_req(
+                "GET",
+                "/api/v1/screenshot",
+                &[("format", "jpeg"), ("quality", "50")],
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(j2.status, 200);
+        assert_eq!(header(&j2, "X-Cache").as_deref(), Some("miss"));
+        // Original JPEG q=80 was LRU-evicted, so re-requesting it is a miss.
+        let r3 = route_request(
+            make_req(
+                "GET",
+                "/api/v1/screenshot",
+                &[("format", "jpeg"), ("quality", "80")],
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(header(&r3, "X-Cache").as_deref(), Some("miss"));
+
+        // 5. Updating framebuffer advances frame_seq -> immediate cache invalidation.
+        bgra[0] ^= 0xFF;
+        hub.update_full_bgra(32, 32, 32 * 4, &bgra).unwrap();
+        let r4 = route_request(
+            make_req(
+                "GET",
+                "/api/v1/screenshot",
+                &[("format", "jpeg"), ("quality", "80")],
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(r4.status, 200);
+        assert_eq!(header(&r4, "X-Cache").as_deref(), Some("miss"));
+        assert_eq!(header(&r4, "X-Frame-Seq").as_deref(), Some("2"));
+
+        // 6. Invalid parameters still fail with 400 and never hit or poison the cache.
+        let bad = route_request(
+            make_req(
+                "GET",
+                "/api/v1/screenshot",
+                &[("format", "png"), ("quality", "999")],
+            ),
+            &state,
+        )
+        .await;
+        assert_eq!(bad.status, 400);
+    }
+
+    #[tokio::test]
+    async fn wait_stable_event_driven_resets_on_change_and_wakes_active_waiters() {
+        let notify = Arc::new(Notify::new());
+        let hub = Arc::new(FrameSnapshotHub::with_on_demand_refresh(Arc::clone(
+            &notify,
+        )));
+        let start_gen = hub.damage_gen();
+        hub.update_full_bgra_owned(16, 16, vec![20u8; 16 * 16 * 4])
+            .unwrap();
+        hub.mark_captured(start_gen);
+        assert_eq!(hub.active_waiters(), 0);
+
+        // Push one changed frame 30 ms into a 60 ms quiet window; wait_stable must reset
+        // its quiet timer and report the new frame_seq after ~90 ms total.
+        let hub_bg = Arc::clone(&hub);
+        let saw_waiter = Arc::new(AtomicBool::new(false));
+        let saw_waiter_bg = Arc::clone(&saw_waiter);
+        let updater = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if hub_bg.active_waiters() > 0 {
+                saw_waiter_bg.store(true, Ordering::Release);
+            }
+            hub_bg
+                .update_full_bgra_owned(16, 16, vec![220u8; 16 * 16 * 4])
+                .unwrap();
+        });
+
+        let res = wait_stable_impl(&hub, None, 60, 1_500, 0.002, 6, None)
+            .await
+            .unwrap();
+        updater.await.unwrap();
+
+        assert!(res.stable);
+        assert_eq!(res.frame_seq, 2);
+        assert!(
+            saw_waiter.load(Ordering::Acquire),
+            "wait_stable_impl must register ActiveWaiterGuard while awaiting stability"
+        );
+        assert_eq!(
+            hub.active_waiters(),
+            0,
+            "ActiveWaiterGuard must decrement active_waiters on exit"
+        );
+        assert!(
+            res.elapsed_ms >= 75,
+            "quiet timer must reset after frame change at 25 ms (elapsed={} ms)",
+            res.elapsed_ms
+        );
+    }
+
+    #[tokio::test]
+    async fn ui_tree_unchanged_frame_seq_short_circuits_with_since_and_since_rev() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut bgra = vec![240u8; 160 * 120 * 4];
+        // Draw a visible contrasting button box so UI tree has at least one element.
+        for y in 20..52 {
+            for x in 20..120 {
+                let off = (y * 160 + x) * 4;
+                bgra[off] = 40;
+                bgra[off + 1] = 40;
+                bgra[off + 2] = 40;
+                bgra[off + 3] = 255;
+            }
+        }
+        hub.update_full_bgra(160, 120, 160 * 4, &bgra).unwrap();
+
+        let (state, _input_rx) = test_state(test_config(None, None), Arc::clone(&hub));
+
+        let r1 = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/ui-tree".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r1.status, 200);
+        let j1: Value = serde_json::from_slice(&r1.body).unwrap();
+        let rev = j1["rev"].as_u64().unwrap();
+
+        // Both `?since=` and `?since_rev=` short-circuit to empty delta on unchanged frame_seq.
+        for param in ["since", "since_rev"] {
+            let mut query = HashMap::new();
+            query.insert(param.to_string(), rev.to_string());
+            let r2 = route_request(
+                Request {
+                    method: "GET".to_string(),
+                    path: "/api/v1/ui-tree".to_string(),
+                    query,
+                    headers: HashMap::new(),
+                    body: Vec::new(),
+                    keep_alive: false,
+                },
+                &state,
+            )
+            .await;
+            assert_eq!(r2.status, 200);
+            let j2: Value = serde_json::from_slice(&r2.body).unwrap();
+            assert_eq!(j2["rev"].as_u64(), Some(rev));
+            assert_eq!(j2["base_rev"].as_u64(), Some(rev));
+            assert!(j2["upsert"].as_array().unwrap().is_empty());
+            assert!(j2["remove"].as_array().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn encode_png_and_jpeg_scaled_and_cropped_succeed_for_all_scales() {
+        let mut bgra = vec![0u8; 16 * 12 * 4];
+        for y in 0..12u32 {
+            for x in 0..16u32 {
+                let off = ((y * 16 + x) * 4) as usize;
+                bgra[off] = (x * 15) as u8;
+                bgra[off + 1] = (y * 20) as u8;
+                bgra[off + 2] = ((x + y) * 8) as u8;
+                bgra[off + 3] = 255;
+            }
+        }
+        for scale in [1u32, 2, 4] {
+            for crop in [None, Some((2, 2, 11, 9))] {
+                let png = encode_png(16, 12, &bgra, crop, scale).unwrap();
+                assert_eq!(&png[..8], PNG_MAGIC);
+                let jpg = encode_jpeg(16, 12, &bgra, crop, scale, 82).unwrap();
+                assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+                assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
+            }
+        }
     }
 }

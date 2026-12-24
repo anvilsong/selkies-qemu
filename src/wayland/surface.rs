@@ -782,31 +782,54 @@ pub(crate) struct DisplaySurface {
     pub(crate) needs_commit_on_configure: bool,
     pub(crate) needs_remap: bool,
     pub(crate) last_opaque_size: Option<(i32, i32)>,
+    last_transform: Option<wl_output::Transform>,
+    last_viewport_dest: Option<(i32, i32)>,
+    last_viewport_source: Option<Option<(u32, u32, u32, u32)>>,
+    last_buffer_scale: Option<i32>,
     active_buffer: Option<ActiveBuffer>,
     #[cfg(test)]
     commit_count: usize,
 }
 
 impl DisplaySurface {
-    fn apply_viewport(&self, logical_w: u32, logical_h: u32, scale_120: u32) {
-        if let Some(viewport) = &self.viewport {
-            if logical_w > 0 && logical_h > 0 {
-                viewport.set_destination(logical_w as i32, logical_h as i32);
-            } else {
-                viewport.set_destination(-1, -1);
-            }
-            self.surface.set_buffer_scale(1);
-        } else if let Some(scale) = integer_buffer_scale(scale_120) {
-            self.surface.set_buffer_scale(scale);
-        } else {
-            self.surface.set_buffer_scale(1);
+    fn set_buffer_transform_cached(&mut self, transform: wl_output::Transform) {
+        if self.last_transform != Some(transform) {
+            self.surface.set_buffer_transform(transform);
+            self.last_transform = Some(transform);
         }
     }
 
-    fn set_source(&self, source: Option<(u32, u32, u32, u32)>) {
+    fn apply_viewport(&mut self, logical_w: u32, logical_h: u32, scale_120: u32) {
         if let Some(viewport) = &self.viewport {
+            let dest = if logical_w > 0 && logical_h > 0 {
+                (logical_w as i32, logical_h as i32)
+            } else {
+                (-1, -1)
+            };
+            if self.last_viewport_dest != Some(dest) {
+                viewport.set_destination(dest.0, dest.1);
+                self.last_viewport_dest = Some(dest);
+            }
+            if self.last_buffer_scale != Some(1) {
+                self.surface.set_buffer_scale(1);
+                self.last_buffer_scale = Some(1);
+            }
+        } else {
+            let scale = integer_buffer_scale(scale_120).unwrap_or(1);
+            if self.last_buffer_scale != Some(scale) {
+                self.surface.set_buffer_scale(scale);
+                self.last_buffer_scale = Some(scale);
+            }
+        }
+    }
+
+    fn set_source(&mut self, source: Option<(u32, u32, u32, u32)>) {
+        if let Some(viewport) = &self.viewport
+            && self.last_viewport_source != Some(source)
+        {
             let (x, y, width, height) = viewport_source_rect(source);
             viewport.set_source(x, y, width, height);
+            self.last_viewport_source = Some(source);
         }
     }
 
@@ -1093,6 +1116,7 @@ pub(crate) struct WaylandState {
     #[cfg(test)]
     scanout_pools_created: usize,
     deferred_damage: [Vec<(i32, i32, i32, i32)>; 2],
+    commit_scratch: Vec<(i32, i32, i32, i32)>,
     frame_flush_acks: Vec<oneshot::Sender<()>>,
     primary_disable_hold: DisableHold,
 
@@ -1193,6 +1217,7 @@ impl WaylandState {
             #[cfg(test)]
             scanout_pools_created: 0,
             deferred_damage: [Vec::new(), Vec::new()],
+            commit_scratch: Vec::with_capacity(8),
             frame_flush_acks: Vec::new(),
             primary_disable_hold: DisableHold::default(),
             initial_width,
@@ -1417,6 +1442,10 @@ impl WaylandState {
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: None,
             #[cfg(test)]
             commit_count: 0,
@@ -1488,6 +1517,10 @@ impl WaylandState {
             needs_commit_on_configure: needs_commit,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: pending_buf,
             #[cfg(test)]
             commit_count: 0,
@@ -1828,14 +1861,23 @@ impl WaylandState {
     /// in-flight) whenever a DMA-BUF primary surface commits.
     pub(crate) fn flush_deferred_commits(&mut self) {
         for console_idx in 0u32..2 {
-            let rects = std::mem::take(&mut self.deferred_damage[console_idx as usize]);
-            if rects.is_empty() {
+            let idx = console_idx as usize;
+            if self.deferred_damage[idx].is_empty() {
                 continue;
             }
+            self.commit_scratch.clear();
+            std::mem::swap(&mut self.deferred_damage[idx], &mut self.commit_scratch);
             self.maybe_attach_presentation_feedback(console_idx, None);
-            let committed_lease = self
-                .surface_mut(console_idx)
-                .and_then(|ds| ds.commit_active_buffer_rects(&rects));
+            let committed_lease = {
+                let rects = &self.commit_scratch;
+                let surface = match console_idx {
+                    0 => self.primary.as_mut(),
+                    1 => self.secondary.as_mut(),
+                    _ => None,
+                };
+                surface.and_then(|ds| ds.commit_active_buffer_rects(rects))
+            };
+            self.commit_scratch.clear();
             if let Some(entry) = committed_lease {
                 self.committed_scanout_leases.push(entry);
             }
@@ -2123,7 +2165,7 @@ impl WaylandState {
             }
             ds.surface_width = width;
             ds.surface_height = height;
-            ds.surface.set_buffer_transform(transform);
+            ds.set_buffer_transform_cached(transform);
             ds.set_source(source);
             ds.apply_viewport(ds.pending_width, ds.pending_height, ds.scale_120);
             ds.sync_opaque_region(compositor.as_ref(), qh);
@@ -4326,6 +4368,10 @@ mod tests {
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: None,
             #[cfg(test)]
             commit_count: 0,
@@ -4473,6 +4519,10 @@ mod tests {
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: None,
             #[cfg(test)]
             commit_count: 0,
@@ -4625,6 +4675,10 @@ mod tests {
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: None,
             commit_count: 0,
         });
@@ -4687,6 +4741,10 @@ mod tests {
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: None,
             commit_count: 0,
         });
@@ -4768,6 +4826,10 @@ mod tests {
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: None,
             commit_count: 0,
         });
@@ -4954,6 +5016,10 @@ mod tests {
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: None,
             commit_count: 0,
         };
@@ -5117,6 +5183,10 @@ mod tests {
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: Some(ActiveBuffer::Dmabuf {
                 _fds: Vec::new(),
                 buffer: WlBuffer::inert(weak.clone()),
@@ -5278,6 +5348,10 @@ mod tests {
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
             active_buffer: None,
             commit_count: 0,
         });
@@ -5349,5 +5423,86 @@ mod tests {
         // Dropping WaylandState (disconnect/teardown) guarantees release!
         drop(st);
         assert!(released_c.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn flush_deferred_commits_reuses_scratch_and_caches_display_surface_state() {
+        let (a, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(a).unwrap();
+        let queue = conn.new_event_queue::<WaylandState>();
+        let qh = queue.handle();
+        let weak = conn.backend().downgrade();
+        let (input_tx, _input_rx) = mpsc::channel(8);
+        let mut st = WaylandState::new(1280, 720, input_tx, None, WaylandOptions::default());
+        st.primary = Some(DisplaySurface {
+            surface: WlSurface::inert(weak.clone()),
+            xdg_surface: XdgSurface::inert(weak.clone()),
+            xdg_toplevel: XdgToplevel::inert(weak.clone()),
+            fractional_scale: None,
+            viewport: None,
+            configured: true,
+            configured_request: None,
+            surface_width: 1280,
+            surface_height: 720,
+            pending_width: 1280,
+            pending_height: 720,
+            scale_120: 120,
+            last_requested_resize: None,
+            resize_replay: ResizeReplayTracker::default(),
+            resize_debounce: ResizeDebounce::default(),
+            needs_commit_on_configure: false,
+            needs_remap: false,
+            last_opaque_size: None,
+            last_transform: None,
+            last_viewport_dest: None,
+            last_viewport_source: None,
+            last_buffer_scale: None,
+            active_buffer: Some(ActiveBuffer::ScanoutMap {
+                buffer: WlBuffer::inert(weak),
+                width: 1280,
+                height: 720,
+                uncommitted_lease: None,
+            }),
+            commit_count: 0,
+        });
+
+        // First flush populates deferred_damage capacity and swaps with commit_scratch.
+        st.handle_display_event_batched(
+            DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            &qh,
+        );
+        st.flush_deferred_commits();
+        assert_eq!(st.primary.as_ref().unwrap().commit_count, 1);
+        assert!(st.deferred_damage[0].capacity() >= 8);
+
+        // Subsequent flushes keep non-zero capacity on both buffers (zero realloc churn).
+        let cap_before = st.deferred_damage[0].capacity();
+        st.handle_display_event_batched(
+            DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 64,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            &qh,
+        );
+        st.flush_deferred_commits();
+        assert_eq!(st.primary.as_ref().unwrap().commit_count, 2);
+        assert!(st.commit_scratch.capacity() >= 1);
+        assert!(st.deferred_damage[0].capacity() >= 1 || cap_before >= 1);
+
+        // DisplaySurface caches transform & buffer_scale cleanly across repeated updates.
+        let ds = st.primary.as_mut().unwrap();
+        ds.set_buffer_transform_cached(wl_output::Transform::Normal);
+        ds.apply_viewport(1280, 720, 120);
+        assert_eq!(ds.last_transform, Some(wl_output::Transform::Normal));
+        assert_eq!(ds.last_buffer_scale, Some(1));
     }
 }

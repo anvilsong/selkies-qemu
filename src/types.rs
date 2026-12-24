@@ -1,7 +1,6 @@
 //! Shared event and media types connecting the QEMU D-Bus backend, the
 //! Wayland Smithay frontend (`src/wayland/*`), and the supervisor layer.
 
-use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -291,7 +290,7 @@ pub const MAX_CONSOLES: usize = 8;
 /// bypass the mailbox onto the ordered `mpsc` control channel; mode-switch and
 /// `Disable` barriers clear any pending stale frame for that console first.
 pub struct DisplayMailbox {
-    slots: Mutex<BTreeMap<u32, (u64, DisplayEvent)>>,
+    slots: Mutex<[Option<(u64, DisplayEvent)>; MAX_CONSOLES]>,
     notify: Notify,
     superseded: AtomicU64,
     barrier_gen: AtomicU64,
@@ -301,7 +300,7 @@ pub struct DisplayMailbox {
 impl Default for DisplayMailbox {
     fn default() -> Self {
         Self {
-            slots: Mutex::new(BTreeMap::new()),
+            slots: Mutex::new(std::array::from_fn(|_| None)),
             notify: Notify::new(),
             superseded: AtomicU64::new(0),
             barrier_gen: AtomicU64::new(0),
@@ -326,13 +325,14 @@ impl DisplayMailbox {
             | DisplayEvent::UpdateMap { console_idx, .. }
                 if (console_idx as usize) < MAX_CONSOLES =>
             {
+                let slot_idx = console_idx as usize;
                 let mut guard = self.slots.lock().unwrap();
                 let bgen = self.barrier_gen.load(Ordering::Acquire);
-                let prev = guard.remove(&console_idx);
+                let prev = guard[slot_idx].take();
                 let was_empty = prev.is_none();
                 match (prev, ev) {
                     (None, next) => {
-                        guard.insert(console_idx, (bgen, next));
+                        guard[slot_idx] = Some((bgen, next));
                     }
                     (
                         Some(_prev),
@@ -351,24 +351,21 @@ impl DisplayMailbox {
                     ) => {
                         // A superseded scanout or update was never committed; force full damage
                         // (dropping `_prev` immediately releases any superseded SQSH v2 lease).
-                        guard.insert(
-                            console_idx,
-                            (
-                                bgen,
-                                DisplayEvent::ScanoutMap {
-                                    console_idx,
-                                    fd,
-                                    backing_id,
-                                    offset,
-                                    width,
-                                    height,
-                                    stride,
-                                    pixman_format,
-                                    damage: None,
-                                    lease,
-                                },
-                            ),
-                        );
+                        guard[slot_idx] = Some((
+                            bgen,
+                            DisplayEvent::ScanoutMap {
+                                console_idx,
+                                fd,
+                                backing_id,
+                                offset,
+                                width,
+                                height,
+                                stride,
+                                pixman_format,
+                                damage: None,
+                                lease,
+                            },
+                        ));
                         self.superseded.fetch_add(1, Ordering::Relaxed);
                     }
                     (
@@ -396,24 +393,21 @@ impl DisplayMailbox {
                         },
                     ) => {
                         let merged = prev_damage.map(|d| union_damage_rect(d, (x, y, uw, uh)));
-                        guard.insert(
-                            console_idx,
-                            (
-                                bgen,
-                                DisplayEvent::ScanoutMap {
-                                    console_idx,
-                                    fd,
-                                    backing_id,
-                                    offset,
-                                    width,
-                                    height,
-                                    stride,
-                                    pixman_format,
-                                    damage: merged,
-                                    lease,
-                                },
-                            ),
-                        );
+                        guard[slot_idx] = Some((
+                            bgen,
+                            DisplayEvent::ScanoutMap {
+                                console_idx,
+                                fd,
+                                backing_id,
+                                offset,
+                                width,
+                                height,
+                                stride,
+                                pixman_format,
+                                damage: merged,
+                                lease,
+                            },
+                        ));
                         self.superseded.fetch_add(1, Ordering::Relaxed);
                     }
                     (
@@ -437,23 +431,20 @@ impl DisplayMailbox {
                     ) => {
                         let (x, y, width, height) =
                             union_damage_rect((x1, y1, w1, h1), (x2, y2, w2, h2));
-                        guard.insert(
-                            console_idx,
-                            (
-                                bgen,
-                                DisplayEvent::UpdateMap {
-                                    console_idx,
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                },
-                            ),
-                        );
+                        guard[slot_idx] = Some((
+                            bgen,
+                            DisplayEvent::UpdateMap {
+                                console_idx,
+                                x,
+                                y,
+                                width,
+                                height,
+                            },
+                        ));
                         self.superseded.fetch_add(1, Ordering::Relaxed);
                     }
                     (_, next) => {
-                        guard.insert(console_idx, (bgen, next));
+                        guard[slot_idx] = Some((bgen, next));
                     }
                 }
                 drop(guard);
@@ -466,7 +457,9 @@ impl DisplayMailbox {
             | DisplayEvent::ScanoutInline { console_idx, .. }
             | DisplayEvent::ScanoutDmabuf { console_idx, .. } => {
                 let mut guard = self.slots.lock().unwrap();
-                if guard.remove(&console_idx).is_some() {
+                if let Some(slot) = guard.get_mut(console_idx as usize)
+                    && slot.take().is_some()
+                {
                     self.superseded.fetch_add(1, Ordering::Relaxed);
                 }
                 self.barrier_gen.fetch_add(1, Ordering::AcqRel);
@@ -488,7 +481,8 @@ impl DisplayMailbox {
             .slots
             .lock()
             .unwrap()
-            .values()
+            .iter()
+            .flatten()
             .any(|(bgen, _)| *bgen <= applied);
         if has_ready {
             self.notify.notify_one();
@@ -500,12 +494,10 @@ impl DisplayMailbox {
     pub fn take_ready(&self, out: &mut Vec<DisplayEvent>) {
         let applied = self.applied_barrier_gen.load(Ordering::Acquire);
         let mut guard = self.slots.lock().unwrap();
-        let ready_keys: Vec<u32> = guard
-            .iter()
-            .filter_map(|(&idx, (bgen, _))| (*bgen <= applied).then_some(idx))
-            .collect();
-        for idx in ready_keys {
-            if let Some((_, ev)) = guard.remove(&idx) {
+        for slot in guard.iter_mut() {
+            if slot.as_ref().is_some_and(|(bgen, _)| *bgen <= applied)
+                && let Some((_, ev)) = slot.take()
+            {
                 out.push(ev);
             }
         }
@@ -519,6 +511,76 @@ impl DisplayMailbox {
     /// Total number of stale frames overwritten or coalesced in the mailbox.
     pub fn superseded_count(&self) -> u64 {
         self.superseded.load(Ordering::Relaxed)
+    }
+}
+
+/// Zero-hop display event sender that publishes replaceable `ScanoutMap` /
+/// `UpdateMap` frames inline into [`DisplayMailbox`] and routes ordered
+/// control barriers (`UpdateDmabuf`, `ScanoutDmabuf`, `Cursor*`, `Disable`,
+/// inline frames) directly into the Wayland `mpsc` channel without an
+/// intermediate router task.
+#[derive(Clone)]
+pub struct DisplaySender {
+    ctrl_tx: mpsc::Sender<DisplayEvent>,
+    mailbox: Option<Arc<DisplayMailbox>>,
+}
+
+impl DisplaySender {
+    /// Creates a mailbox-backed zero-hop sender (production Wayland path).
+    pub fn new(ctrl_tx: mpsc::Sender<DisplayEvent>, mailbox: Arc<DisplayMailbox>) -> Self {
+        Self {
+            ctrl_tx,
+            mailbox: Some(mailbox),
+        }
+    }
+
+    /// Creates a direct channel sender with no mailbox (tests / direct sinks).
+    pub fn direct(ctrl_tx: mpsc::Sender<DisplayEvent>) -> Self {
+        Self {
+            ctrl_tx,
+            mailbox: None,
+        }
+    }
+
+    /// Publishes `ev` inline into the mailbox or sends a barrier over `ctrl_tx`.
+    #[allow(clippy::result_large_err)]
+    pub async fn send(&self, ev: DisplayEvent) -> Result<(), mpsc::error::SendError<DisplayEvent>> {
+        if let Some(ref mailbox) = self.mailbox {
+            if self.ctrl_tx.is_closed() {
+                return Err(mpsc::error::SendError(ev));
+            }
+            match mailbox.publish(ev) {
+                None => Ok(()),
+                Some(barrier) => self.ctrl_tx.send(barrier).await,
+            }
+        } else {
+            self.ctrl_tx.send(ev).await
+        }
+    }
+
+    /// Non-blocking variant of [`Self::send`].
+    #[allow(clippy::result_large_err)]
+    pub fn try_send(
+        &self,
+        ev: DisplayEvent,
+    ) -> Result<(), mpsc::error::TrySendError<DisplayEvent>> {
+        if let Some(ref mailbox) = self.mailbox {
+            if self.ctrl_tx.is_closed() {
+                return Err(mpsc::error::TrySendError::Closed(ev));
+            }
+            match mailbox.publish(ev) {
+                None => Ok(()),
+                Some(barrier) => self.ctrl_tx.try_send(barrier),
+            }
+        } else {
+            self.ctrl_tx.try_send(ev)
+        }
+    }
+}
+
+impl From<mpsc::Sender<DisplayEvent>> for DisplaySender {
+    fn from(tx: mpsc::Sender<DisplayEvent>) -> Self {
+        Self::direct(tx)
     }
 }
 
@@ -736,5 +798,74 @@ mod tests {
                 .is_some()
         );
         assert!(released_2.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn display_sender_routes_mailbox_inline_and_barriers_directly_to_ctrl_channel() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel(8);
+        let mb = DisplayMailbox::new();
+        let sender = DisplaySender::new(ctrl_tx, Arc::clone(&mb));
+
+        // UpdateMap coalesces inline inside the mailbox without touching ctrl_rx.
+        sender
+            .send(DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 50,
+            })
+            .await
+            .unwrap();
+        sender
+            .send(DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 100,
+                y: 50,
+                width: 100,
+                height: 50,
+            })
+            .await
+            .unwrap();
+        assert!(ctrl_rx.try_recv().is_err());
+        assert_eq!(mb.superseded_count(), 1);
+
+        let mut drained = Vec::new();
+        mb.take_ready(&mut drained);
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(
+            drained[0],
+            DisplayEvent::UpdateMap {
+                console_idx: 0,
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 100,
+            }
+        ));
+
+        // UpdateDmabuf barrier bypasses the mailbox directly onto ctrl_rx.
+        sender
+            .send(DisplayEvent::UpdateDmabuf {
+                console_idx: 0,
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+                ack: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            ctrl_rx.try_recv(),
+            Ok(DisplayEvent::UpdateDmabuf {
+                console_idx: 0,
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4,
+                ack: None,
+            })
+        ));
     }
 }

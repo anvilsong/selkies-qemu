@@ -9,7 +9,7 @@
 //! - `org.qemu.Display1.Listener.Unix.ScanoutDMABUF2` (`ScanoutDMABUF2` zero-copy DMA-BUF)
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
@@ -48,8 +48,8 @@ use crate::qmp::{
     DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP, QmpClient, RefreshPumpGate, run_audio_safe_pump,
 };
 use crate::types::{
-    ClipboardEvent, DisplayEvent, InputEvent, MAX_CONSOLES, TouchKind, ViewerCountFn,
-    is_native_xrgb_pixman,
+    ClipboardEvent, DisplayEvent, DisplaySender, InputEvent, MAX_CONSOLES, TouchKind,
+    ViewerCountFn, is_native_xrgb_pixman,
 };
 use crate::usbredir::{
     UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime, parse_socket_specs,
@@ -201,6 +201,10 @@ impl HidKeyPacer {
 #[derive(Debug, Clone)]
 pub struct ConsoleState {
     pub last_abs: (u32, u32),
+    /// Last `(gx, gy)` sent via D-Bus `Mouse.SetAbsPosition` so sub-pixel
+    /// browser pointer jitter rounding to the same guest pixel does not emit
+    /// duplicate D-Bus wakeups.
+    last_abs_sent: Option<(u32, u32)>,
     pub rel_accum: (f64, f64),
     pub guest_w: Arc<AtomicU32>,
     pub guest_h: Arc<AtomicU32>,
@@ -214,6 +218,7 @@ impl ConsoleState {
     pub fn new(guest_w: Arc<AtomicU32>, guest_h: Arc<AtomicU32>) -> Self {
         Self {
             last_abs: (0, 0),
+            last_abs_sent: None,
             rel_accum: (0.0, 0.0),
             guest_w,
             guest_h,
@@ -537,6 +542,111 @@ impl DBusInputState {
         });
     }
 
+    /// Sends a single mapped QEMU key event immediately over D-Bus without
+    /// sleeping, updating `pressed_keys`.
+    async fn send_dbus_key_now(&mut self, qemu_key: u32, pressed: bool) -> Result<bool, String> {
+        let member = if pressed { "Press" } else { "Release" };
+        {
+            let mut c = self.client.lock().await;
+            c.call_no_reply(
+                DBUS_CONSOLE_OBJ,
+                DBUS_KEYBOARD_IFACE,
+                member,
+                "u",
+                &[DBusVal::Uint32(qemu_key)],
+            )
+            .await?;
+        }
+        if pressed {
+            self.pressed_keys.insert(qemu_key);
+        } else {
+            self.pressed_keys.remove(&qemu_key);
+        }
+        // Kick pump on key-down, not key-up (matches Go xinput.go:192).
+        Ok(pressed)
+    }
+
+    /// Handles one `InputEvent` without blocking on `HID_KEY_GAP`: when USB HID
+    /// keyboard pacing requires a wait, the key is queued into `pending_keys`
+    /// and `Ok((false, Some(wake_at)))` is returned so pointer motion can always
+    /// preempt typing bursts with zero head-of-line delay.
+    async fn handle_event_nonblocking(
+        &mut self,
+        ev: InputEvent,
+        pending_keys: &mut VecDeque<(u32, bool)>,
+    ) -> Result<(bool, Option<Instant>), String> {
+        const MAX_PENDING_PACED_KEYS: usize = 512;
+        if let InputEvent::Key {
+            evdev_code,
+            pressed,
+        } = ev
+        {
+            let (kb_usb, tab_usb, mouse_usb) = match &self.usb_input {
+                Some(input) => (
+                    input.is_keyboard_ready(),
+                    input.is_tablet_ready(),
+                    input.is_mouse_ready(),
+                ),
+                None => (false, false, false),
+            };
+            self.update_input_paths(kb_usb, tab_usb, mouse_usb).await;
+            if kb_usb {
+                pending_keys.clear();
+                if let Some(input) = &self.usb_input {
+                    input.key_event(evdev_code, pressed);
+                }
+                return Ok((pressed, None));
+            }
+            let Some(qemu_key) = evdev_to_qemu_key_number(evdev_code) else {
+                return Ok((false, None));
+            };
+            if self.input_pacing == InputPacing::UsbHid {
+                if !pending_keys.is_empty() {
+                    if pending_keys.len() < MAX_PENDING_PACED_KEYS {
+                        pending_keys.push_back((qemu_key, pressed));
+                    }
+                    return Ok((false, None));
+                }
+                let now = Instant::now();
+                let wait = self.key_pacer.reserve(now);
+                if !wait.is_zero() {
+                    pending_keys.push_back((qemu_key, pressed));
+                    return Ok((false, Some(now + wait)));
+                }
+            }
+            let kicked = self.send_dbus_key_now(qemu_key, pressed).await?;
+            return Ok((kicked, None));
+        }
+        if matches!(ev, InputEvent::ReleaseAll) {
+            pending_keys.clear();
+        }
+        let kicked = self.handle_event(ev).await?;
+        Ok((kicked, None))
+    }
+
+    /// Sends the front key of `pending_keys` and books the next pacing deadline
+    /// if more keys remain queued.
+    async fn flush_one_pending_key(
+        &mut self,
+        pending_keys: &mut VecDeque<(u32, bool)>,
+    ) -> Result<(bool, Option<Instant>), String> {
+        let mut kicked = false;
+        while let Some((qemu_key, pressed)) = pending_keys.pop_front() {
+            if self.send_dbus_key_now(qemu_key, pressed).await? {
+                kicked = true;
+            }
+            if pending_keys.is_empty() {
+                return Ok((kicked, None));
+            }
+            let now = Instant::now();
+            let wait = self.key_pacer.reserve(now);
+            if !wait.is_zero() {
+                return Ok((kicked, Some(now + wait)));
+            }
+        }
+        Ok((kicked, None))
+    }
+
     pub async fn handle_event(&mut self, ev: InputEvent) -> Result<bool, String> {
         let (kb_usb, tab_usb, mouse_usb) = match &self.usb_input {
             Some(input) => (
@@ -567,25 +677,7 @@ impl DBusInputState {
                         sleep(wait).await;
                     }
                 }
-                let member = if pressed { "Press" } else { "Release" };
-                {
-                    let mut c = self.client.lock().await;
-                    c.call_no_reply(
-                        DBUS_CONSOLE_OBJ,
-                        DBUS_KEYBOARD_IFACE,
-                        member,
-                        "u",
-                        &[DBusVal::Uint32(qemu_key)],
-                    )
-                    .await?;
-                }
-                if pressed {
-                    self.pressed_keys.insert(qemu_key);
-                } else {
-                    self.pressed_keys.remove(&qemu_key);
-                }
-                // Kick pump on key-down, not key-up (matches Go xinput.go:192).
-                Ok(pressed)
+                self.send_dbus_key_now(qemu_key, pressed).await
             }
             InputEvent::PointerMotionAbs {
                 console_idx,
@@ -595,13 +687,18 @@ impl DBusInputState {
                 surface_h,
             } => {
                 let (gx, gy) = self.scale_pointer(console_idx, x, y, surface_w, surface_h);
-                let (gw, gh) = {
+                let (gw, gh, dup_dbus_abs) = {
                     let st = self.console_mut(console_idx);
                     st.usb_relative = false;
                     st.last_abs = (gx, gy);
+                    let dup = !tab_usb && st.last_abs_sent == Some((gx, gy));
+                    if tab_usb {
+                        st.last_abs_sent = None;
+                    }
                     (
                         st.guest_w.load(Ordering::Relaxed),
                         st.guest_h.load(Ordering::Relaxed),
+                        dup,
                     )
                 };
                 if tab_usb {
@@ -615,6 +712,9 @@ impl DBusInputState {
                     }
                     return Ok(true);
                 }
+                if dup_dbus_abs {
+                    return Ok(false);
+                }
                 let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
                 c.call_no_reply(
@@ -625,6 +725,8 @@ impl DBusInputState {
                     &[DBusVal::Uint32(gx), DBusVal::Uint32(gy)],
                 )
                 .await?;
+                drop(c);
+                self.console_mut(console_idx).last_abs_sent = Some((gx, gy));
                 Ok(true)
             }
             InputEvent::PointerMotionRel {
@@ -635,6 +737,7 @@ impl DBusInputState {
                 let (ix, iy) = {
                     let st = self.console_mut(console_idx);
                     st.usb_relative = true;
+                    st.last_abs_sent = None;
                     st.rel_accum.0 += dx;
                     st.rel_accum.1 += dy;
                     let ix = st.rel_accum.0.trunc() as i32;
@@ -879,6 +982,7 @@ impl DBusInputState {
                 {
                     let st = self.console_mut(console_idx);
                     st.disabled = false;
+                    st.last_abs_sent = None;
                     st.requested_w = phys_w;
                     st.requested_ui = Some((width_mm, height_mm, phys_w, phys_h));
                 }
@@ -923,6 +1027,7 @@ impl DBusInputState {
                     .map_or(0, ConsoleState::effective_width);
                 if let Some(st) = self.consoles.get_mut(&console_idx) {
                     st.disabled = true;
+                    st.last_abs_sent = None;
                     st.guest_w.store(0, Ordering::Relaxed);
                     st.guest_h.store(0, Ordering::Relaxed);
                     st.requested_w = 0;
@@ -1069,6 +1174,7 @@ impl DBusInputState {
         self.using_usb_mouse = false;
         for st in self.consoles.values_mut() {
             st.usb_relative = false;
+            st.last_abs_sent = None;
         }
     }
 
@@ -1094,20 +1200,31 @@ impl DBusInputState {
 /// keeps latest `(x, y)`; `PointerMotionRel` sums `(dx, dy)`) while preserving
 /// every discrete event (`Key`, `PointerButton`, `PointerAxis`, `Touch`,
 /// `Resize`, `OutputDisable`, `ReleaseAll`) in exact chronological order.
+#[cfg(test)]
 pub(crate) fn coalesce_input_batch(
     first: InputEvent,
     rx: &mut mpsc::Receiver<InputEvent>,
     max_extra: usize,
 ) -> Vec<InputEvent> {
     let mut batch = Vec::with_capacity(4);
-    push_coalesced_input(&mut batch, first);
+    coalesce_input_batch_into(first, rx, max_extra, &mut batch);
+    batch
+}
+
+fn coalesce_input_batch_into(
+    first: InputEvent,
+    rx: &mut mpsc::Receiver<InputEvent>,
+    max_extra: usize,
+    batch: &mut Vec<InputEvent>,
+) {
+    batch.clear();
+    push_coalesced_input(batch, first);
     for _ in 0..max_extra {
         match rx.try_recv() {
-            Ok(ev) => push_coalesced_input(&mut batch, ev),
+            Ok(ev) => push_coalesced_input(batch, ev),
             Err(_) => break,
         }
     }
-    batch
 }
 
 fn push_coalesced_input(batch: &mut Vec<InputEvent>, ev: InputEvent) {
@@ -1152,6 +1269,13 @@ fn push_coalesced_input(batch: &mut Vec<InputEvent>, ev: InputEvent) {
     }
 }
 
+async fn wait_for_key_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Dedicated async input forwarding loop decoupled from the D-Bus frame-reader
 /// task so `HID_KEY_GAP` pacing and `display_tx` backpressure never stall video
 /// frames or head-of-line block mouse/keyboard input.
@@ -1163,6 +1287,9 @@ async fn run_dbus_input_loop(
     err_tx: oneshot::Sender<Result<(), String>>,
 ) -> mpsc::Receiver<InputEvent> {
     let mut err_tx = Some(err_tx);
+    let mut batch = Vec::with_capacity(8);
+    let mut pending_keys: VecDeque<(u32, bool)> = VecDeque::new();
+    let mut next_key_at: Option<Instant> = None;
     loop {
         tokio::select! {
             biased;
@@ -1178,13 +1305,19 @@ async fn run_dbus_input_loop(
                     }
                     break;
                 };
-                let batch = coalesce_input_batch(first, &mut input_rx, 64);
+                coalesce_input_batch_into(first, &mut input_rx, 64, &mut batch);
                 let mut kick_pump = false;
                 let mut fatal = None;
-                for ev in batch {
-                    match input_state.handle_event(ev).await {
-                        Ok(true) => kick_pump = true,
-                        Ok(false) => {}
+                for ev in batch.drain(..) {
+                    match input_state.handle_event_nonblocking(ev, &mut pending_keys).await {
+                        Ok((kicked, wake_at)) => {
+                            kick_pump |= kicked;
+                            if pending_keys.is_empty() {
+                                next_key_at = None;
+                            } else if let Some(at) = wake_at {
+                                next_key_at = Some(at);
+                            }
+                        }
                         Err(err) => {
                             fatal = Some(format!("dbus input: {err}"));
                             break;
@@ -1199,6 +1332,22 @@ async fn run_dbus_input_loop(
                         let _ = tx.send(Err(err));
                     }
                     break;
+                }
+            }
+            _ = wait_for_key_deadline(next_key_at) => {
+                match input_state.flush_one_pending_key(&mut pending_keys).await {
+                    Ok((kicked, wake_at)) => {
+                        next_key_at = wake_at;
+                        if kicked {
+                            gate.notify_input();
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(tx) = err_tx.take() {
+                            let _ = tx.send(Err(format!("dbus input: {err}")));
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -1872,12 +2021,7 @@ impl DbusFrameArbiter {
         Some(ev)
     }
 
-    async fn emit(
-        &self,
-        display_tx: &mpsc::Sender<DisplayEvent>,
-        gate: &RefreshPumpGate,
-        route: ArbiterRoute,
-    ) {
+    async fn emit(&self, display_tx: &DisplaySender, gate: &RefreshPumpGate, route: ArbiterRoute) {
         if route.resumed {
             // Ask QEMU for fresh pixels now that its frames are visible again.
             gate.notify_dirty();
@@ -1897,7 +2041,7 @@ impl DbusFrameArbiter {
 
     async fn reclaim_and_emit(
         &mut self,
-        display_tx: &mpsc::Sender<DisplayEvent>,
+        display_tx: &DisplaySender,
         gate: &RefreshPumpGate,
         automation: Option<&mut DisplayAutomationTap>,
     ) {
@@ -1922,7 +2066,7 @@ impl DbusFrameArbiter {
 
 /// Sends a D-Bus frame event, through the `FastFrame` arbiter when enabled.
 async fn emit_frame(
-    display_tx: &mpsc::Sender<DisplayEvent>,
+    display_tx: &DisplaySender,
     arbiter: &mut Option<&mut DbusFrameArbiter>,
     automation: &mut Option<&mut DisplayAutomationTap>,
     gate: &RefreshPumpGate,
@@ -1957,10 +2101,11 @@ async fn emit_frame(
 /// `FastFrame` side closes or the surface consumer is gone.
 pub async fn run_fastframe_display_forwarder(
     mut from_fastframe: mpsc::Receiver<DisplayEvent>,
-    display_tx: mpsc::Sender<DisplayEvent>,
+    display_tx: impl Into<DisplaySender>,
     activity: Arc<FastFrameActivity>,
     automation_hub: Option<Arc<FrameSnapshotHub>>,
 ) {
+    let display_tx = display_tx.into();
     let mut caches = [FrameReplayCache::new(0), FrameReplayCache::new(1)];
     let mut automation = automation_hub.map(|hub| DisplayAutomationTap::new_demand_driven(hub, 0));
     while let Some(ev) = from_fastframe.recv().await {
@@ -1996,7 +2141,7 @@ pub async fn run_fastframe_display_forwarder(
 #[allow(clippy::too_many_arguments)]
 pub async fn run_dbus_display_loop(
     cfg: Config,
-    display_tx: mpsc::Sender<DisplayEvent>,
+    display_tx: impl Into<DisplaySender>,
     mut input_rx: mpsc::Receiver<InputEvent>,
     audio_queue: Option<Arc<PcmDropOldestQueue>>,
     mic_ring: Option<Arc<MicRingBuffer>>,
@@ -2009,6 +2154,7 @@ pub async fn run_dbus_display_loop(
     dmabuf_available: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let display_tx = display_tx.into();
     let mut backoff = Duration::from_secs(1);
     while !*shutdown.borrow() {
         let started = Instant::now();
@@ -2084,7 +2230,7 @@ impl SecondaryConsoleRecovery {
     }
 }
 
-async fn disable_secondary_console(display_tx: &mpsc::Sender<DisplayEvent>) -> Result<(), String> {
+async fn disable_secondary_console(display_tx: &DisplaySender) -> Result<(), String> {
     display_tx
         .send(DisplayEvent::Disable { console_idx: 1 })
         .await
@@ -2108,7 +2254,7 @@ fn spawn_secondary_console_registration(
 #[allow(clippy::too_many_arguments)]
 async fn run_dbus_session(
     cfg: &Config,
-    display_tx: &mpsc::Sender<DisplayEvent>,
+    display_tx: &DisplaySender,
     input_rx: mpsc::Receiver<InputEvent>,
     audio_queue: Option<&Arc<PcmDropOldestQueue>>,
     mic_ring: Option<&Arc<MicRingBuffer>>,
@@ -2514,7 +2660,7 @@ async fn run_dbus_session(
 
     let mut automation_tap = automation_hub
         .as_ref()
-        .map(|hub| DisplayAutomationTap::new(Arc::clone(hub), 0));
+        .map(|hub| DisplayAutomationTap::new_demand_driven(Arc::clone(hub), 0));
 
     // Opt-in FastFrame arbitration (`None` = unchanged D-Bus frame path).
     let mut arbiters = fastframe.map(|l| {
@@ -2576,16 +2722,17 @@ async fn run_dbus_session(
         input_err_tx,
     ));
 
+    let mut msg0 = DBusMessage::default();
     let res = loop {
         tokio::select! {
-            msg_res = listener.read_message() => {
+            msg_res = listener.read_message_into(&mut msg0) => {
                 match msg_res {
-                    Ok(msg) => {
+                    Ok(()) => {
                         if let Err(err) = dispatch_listener_msg_inner(
                             cfg,
                             0,
                             &mut listener,
-                            msg,
+                            &mut msg0,
                             display_tx,
                             &guest_w0,
                             &guest_h0,
@@ -2636,19 +2783,21 @@ async fn run_dbus_session(
                 }
             }, if listener_1.is_some() => {
                 let outcome = match msg1_res {
-                    Ok(msg) => match listener_1.as_mut() {
-                        Some(l1) => dispatch_listener_msg_arbitrated(
+                    Ok(mut msg) => match listener_1.as_mut() {
+                        Some(l1) => dispatch_listener_msg_inner(
                             cfg,
                             1,
                             l1,
-                            msg,
+                            &mut msg,
                             display_tx,
                             &guest_w1,
                             &guest_h1,
                             &gate,
                             dmabuf_available,
                             arbiters.as_mut().map(|a| &mut a[1]),
-                        ).await,
+                            None,
+                        )
+                        .await,
                         None => Ok(()),
                     },
                     Err(err) => Err(err),
@@ -2979,7 +3128,7 @@ fn spawn_extra_console_listener(
     console_idx: u32,
     cfg: Config,
     client: Arc<Mutex<DBusWriter>>,
-    display_tx: mpsc::Sender<DisplayEvent>,
+    display_tx: DisplaySender,
     guest_w: Arc<AtomicU32>,
     guest_h: Arc<AtomicU32>,
     gate: Arc<RefreshPumpGate>,
@@ -3013,17 +3162,18 @@ fn spawn_extra_console_listener(
                     _ = shutdown.changed() => return,
                 };
                 let outcome = match msg_res {
-                    Ok(msg) => {
-                        dispatch_listener_msg_arbitrated(
+                    Ok(mut msg) => {
+                        dispatch_listener_msg_inner(
                             &cfg,
                             console_idx,
                             &mut conn,
-                            msg,
+                            &mut msg,
                             &display_tx,
                             &guest_w,
                             &guest_h,
                             &gate,
                             &dmabuf_available,
+                            None,
                             None,
                         )
                         .await
@@ -3128,7 +3278,7 @@ pub async fn dispatch_listener_msg_arbitrated(
     cfg: &Config,
     console_idx: u32,
     listener: &mut DBusConn,
-    msg: DBusMessage,
+    mut msg: DBusMessage,
     display_tx: &mpsc::Sender<DisplayEvent>,
     guest_w: &AtomicU32,
     guest_h: &AtomicU32,
@@ -3136,12 +3286,13 @@ pub async fn dispatch_listener_msg_arbitrated(
     dmabuf_available: &AtomicBool,
     arbiter: Option<&mut DbusFrameArbiter>,
 ) -> Result<(), String> {
+    let sender = DisplaySender::direct(display_tx.clone());
     dispatch_listener_msg_inner(
         cfg,
         console_idx,
         listener,
-        msg,
-        display_tx,
+        &mut msg,
+        &sender,
         guest_w,
         guest_h,
         gate,
@@ -3157,8 +3308,8 @@ async fn dispatch_listener_msg_inner(
     cfg: &Config,
     console_idx: u32,
     listener: &mut DBusConn,
-    mut msg: DBusMessage,
-    display_tx: &mpsc::Sender<DisplayEvent>,
+    msg: &mut DBusMessage,
+    display_tx: &DisplaySender,
     guest_w: &AtomicU32,
     guest_h: &AtomicU32,
     gate: &RefreshPumpGate,
@@ -3218,7 +3369,7 @@ async fn dispatch_listener_msg_inner(
                 )
                 .await?;
         }
-        "ScanoutMap" => match parse_and_validate_scanout_map(&mut msg, console_idx) {
+        "ScanoutMap" => match parse_and_validate_scanout_map(msg, console_idx) {
             Ok(ev) => {
                 if let DisplayEvent::ScanoutMap {
                     width,
@@ -3297,7 +3448,7 @@ async fn dispatch_listener_msg_inner(
                 emit_frame(display_tx, &mut arbiter, &mut automation, gate, ev).await;
             }
         }
-        "ScanoutDMABUF2" => match parse_scanout_dmabuf2(&mut msg, console_idx) {
+        "ScanoutDMABUF2" => match parse_scanout_dmabuf2(msg, console_idx) {
             Ok(ev) => {
                 if let DisplayEvent::ScanoutDmabuf { width, height, .. } = &ev {
                     guest_w.store(*width, Ordering::Relaxed);
@@ -3318,7 +3469,7 @@ async fn dispatch_listener_msg_inner(
                 }
             }
         },
-        "ScanoutDMABUF" => match parse_scanout_dmabuf_v1(&mut msg, console_idx) {
+        "ScanoutDMABUF" => match parse_scanout_dmabuf_v1(msg, console_idx) {
             Ok(ev) => {
                 if let DisplayEvent::ScanoutDmabuf { width, height, .. } = &ev {
                     guest_w.store(*width, Ordering::Relaxed);
@@ -5345,8 +5496,9 @@ mod tests {
         assert!(suppressed.forward.is_none());
 
         // FastFrame releases -> DbusFrameArbiter reclaims and populates dbus_tap.map & hub!
+        let out_sender = DisplaySender::direct(out_tx.clone());
         act.release(0);
-        arb.reclaim_and_emit(&out_tx, &gate, Some(&mut dbus_tap))
+        arb.reclaim_and_emit(&out_sender, &gate, Some(&mut dbus_tap))
             .await;
         let _ = out_rx.recv().await.unwrap();
         let seq3 = hub.frame_seq();
@@ -5360,7 +5512,7 @@ mod tests {
         let mut arb_opt = Some(&mut arb);
         let mut tap_opt = Some(&mut dbus_tap);
         emit_frame(
-            &out_tx,
+            &out_sender,
             &mut arb_opt,
             &mut tap_opt,
             &gate,
@@ -5404,7 +5556,8 @@ mod tests {
     #[tokio::test]
     async fn secondary_console_disconnect_disables_and_bounds_retry_backoff() {
         let (display_tx, mut display_rx) = mpsc::channel(1);
-        disable_secondary_console(&display_tx).await.unwrap();
+        let sender = DisplaySender::direct(display_tx);
+        disable_secondary_console(&sender).await.unwrap();
         assert!(matches!(
             display_rx.recv().await,
             Some(DisplayEvent::Disable { console_idx: 1 })
@@ -5835,5 +5988,176 @@ mod tests {
         )
         .expect("split keyboard+tablet specs should be allowed");
         assert_eq!(split.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn dbus_demand_driven_tap_is_zero_copy_when_idle_and_refreshes_on_demand() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut tap = DisplayAutomationTap::new_demand_driven(Arc::clone(&hub), 0);
+        let mut tmp = tempfile_shm_pixels(4, 4, 0x33);
+
+        // 1. ScanoutMap + UpdateMap while :9090 is idle must NOT copy/materialize pixels.
+        let fd = tmp.try_clone().unwrap().into();
+        tap.observe(&DisplayEvent::ScanoutMap {
+            console_idx: 0,
+            fd,
+            backing_id: (9, 9),
+            offset: 0,
+            width: 4,
+            height: 4,
+            stride: 16,
+            pixman_format: crate::types::PIXMAN_X8R8G8B8,
+            damage: None,
+            lease: None,
+        });
+        assert_eq!(
+            hub.frame_seq(),
+            0,
+            "idle demand-driven tap must not copy on ScanoutMap"
+        );
+        assert!(hub.damage_gen() >= 1);
+
+        // 2. On-demand :9090 refresh materializes fresh pixels cleanly.
+        hub.request_refresh(Duration::from_millis(50)).await;
+        assert_eq!(hub.frame_seq(), 1);
+        assert_eq!(hub.snapshot().unwrap().pixels[0], 0x33);
+
+        // 3. Subsequent UpdateMap while idle bumps damage_gen with 0 copies; next refresh picks up 0x88.
+        tmp.seek(SeekFrom::Start(0)).unwrap();
+        tmp.write_all(&[0x88; 16 * 4]).unwrap();
+        tap.observe(&DisplayEvent::UpdateMap {
+            console_idx: 0,
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        });
+        assert_eq!(
+            hub.frame_seq(),
+            1,
+            "idle demand-driven tap must not copy on UpdateMap"
+        );
+        hub.request_refresh(Duration::from_millis(50)).await;
+        assert_eq!(hub.frame_seq(), 2);
+        assert_eq!(hub.snapshot().unwrap().pixels[0], 0x88);
+
+        // 4. While an active waiter (`wait_change`) is attached, UpdateMap
+        // refreshes eagerly so subscribers wake immediately.
+        let waiter_hub = Arc::clone(&hub);
+        let waiter = tokio::spawn(async move { waiter_hub.wait_change(None, 1000, 1, 1).await });
+        for _ in 0..50 {
+            if hub.active_waiters() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(hub.active_waiters() > 0);
+        tmp.seek(SeekFrom::Start(0)).unwrap();
+        tmp.write_all(&[0xAA; 16 * 4]).unwrap();
+        tap.observe(&DisplayEvent::UpdateMap {
+            console_idx: 0,
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        });
+        assert!(waiter.await.unwrap().unwrap().changed);
+        assert_eq!(hub.frame_seq(), 3);
+        assert_eq!(hub.snapshot().unwrap().pixels[0], 0xAA);
+    }
+
+    #[tokio::test]
+    async fn pointer_motion_preempts_hid_key_gap_and_dedups_identical_abs_coords() {
+        let (client_sock, server_sock) = crate::dbus::wire::unix_socketpair().unwrap();
+        let (_, writer) = DBusConn::from_authenticated_stream(client_sock).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(server_sock);
+
+        let gw = Arc::new(AtomicU32::new(1920));
+        let gh = Arc::new(AtomicU32::new(1080));
+        let mut state = DBusInputState::new(Arc::new(Mutex::new(writer)), gw, gh);
+        state.set_input_pacing(InputPacing::UsbHid);
+
+        // Duplicate identical PointerMotionAbs only emits ONE SetAbsPosition over D-Bus.
+        assert!(
+            state
+                .handle_event(InputEvent::PointerMotionAbs {
+                    console_idx: 0,
+                    x: 100.1,
+                    y: 200.2,
+                    surface_w: 1920,
+                    surface_h: 1080,
+                })
+                .await
+                .unwrap()
+        );
+        assert!(
+            !state
+                .handle_event(InputEvent::PointerMotionAbs {
+                    console_idx: 0,
+                    x: 100.4,
+                    y: 199.8,
+                    surface_w: 1920,
+                    surface_h: 1080,
+                })
+                .await
+                .unwrap(),
+            "sub-pixel jitter rounding to the same guest pixel should be deduped"
+        );
+        let first_abs = timeout(Duration::from_secs(1), qemu.read_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_abs.member, "SetAbsPosition");
+
+        // Now run the decoupled input loop: send a burst of keys exceeding HID_KEY_BURST
+        // followed immediately by a PointerMotionAbs — the pointer move must arrive BEFORE
+        // the paced trailing keys without waiting on HID_KEY_GAP!
+        let (input_tx, input_rx) = mpsc::channel(32);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (err_tx, _err_rx) = oneshot::channel();
+        let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
+        let loop_task = tokio::spawn(run_dbus_input_loop(state, input_rx, gate, stop_rx, err_tx));
+
+        for i in 0..(HID_KEY_BURST + 3) {
+            input_tx
+                .send(InputEvent::Key {
+                    evdev_code: 30,
+                    pressed: i % 2 == 0,
+                })
+                .await
+                .unwrap();
+        }
+        input_tx
+            .send(InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 500.0,
+                y: 600.0,
+                surface_w: 1920,
+                surface_h: 1080,
+            })
+            .await
+            .unwrap();
+
+        let mut members = Vec::new();
+        for _ in 0..(HID_KEY_BURST as usize + 4) {
+            let m = timeout(Duration::from_secs(1), qemu.read_message())
+                .await
+                .unwrap()
+                .unwrap();
+            members.push(m.member);
+        }
+        let abs_pos = members
+            .iter()
+            .position(|m| m == "SetAbsPosition")
+            .expect("SetAbsPosition must arrive");
+        assert!(
+            abs_pos <= HID_KEY_BURST as usize,
+            "pointer motion must preempt paced HID keys (got order: {members:?})"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = loop_task.await.unwrap();
     }
 }

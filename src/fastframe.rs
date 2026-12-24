@@ -1887,6 +1887,7 @@ impl ShmPoller {
             return Ok(ShmPoll::Idle);
         }
 
+        let prev_generation = self.last_generation;
         let lease = if hdr.version == SQSH_VERSION_V2 {
             // Negotiated SQSH v2: require strict READY -> IN_USE CAS on the
             // published slot and bind a generation-guarded RAII lease released
@@ -1929,11 +1930,20 @@ impl ShmPoller {
         self.last_seq_advance = Some(now);
 
         if self.last_key != Some(key) || lease.is_some() {
-            // Re-check the file length in case the backing file was resized.
-            self.file_len = self.file.metadata()?.len();
-            if self.validate(&hdr, meta.slot2_offset).is_err() {
-                // Dropping `lease` here returns the claimed v2 slot to FREE.
-                return Ok(ShmPoll::NotReady);
+            // Re-check file length via `fstat` only on initial open, geometry
+            // change, or SQSH v2 generation change (steady-state slot 0/1/2
+            // flips in the same generation already passed `self.validate()`).
+            let steady_v2_flip = lease.is_some()
+                && meta.generation == prev_generation
+                && self
+                    .last_key
+                    .is_some_and(|previous| previous.geometry() == key.geometry());
+            if !steady_v2_flip {
+                self.file_len = self.file.metadata()?.len();
+                if self.validate(&hdr, meta.slot2_offset).is_err() {
+                    // Dropping `lease` here returns the claimed v2 slot to FREE.
+                    return Ok(ShmPoll::NotReady);
+                }
             }
             let fd = OwnedFd::from(self.file.try_clone()?);
             let damage = self.last_key.and_then(|previous| {

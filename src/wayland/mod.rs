@@ -367,6 +367,8 @@ async fn run_session(
         .map_err(|e| format!("register wayland AsyncFd: {e}"))?;
     let mut display_batch = Vec::with_capacity(33);
     let mut automation_poll_deadline: Option<Instant> = None;
+    let mut needs_flush = false;
+    let mut readable_streak: u8 = 0;
 
     loop {
         if *shutdown.borrow() {
@@ -374,7 +376,7 @@ async fn run_session(
             return Ok(SessionExit::Shutdown);
         }
 
-        event_queue
+        let dispatched = event_queue
             .dispatch_pending(&mut state)
             .map_err(|e| format!("wayland dispatch_pending: {e}"))?;
 
@@ -383,9 +385,33 @@ async fn run_session(
         }
 
         state.sync_fastframe_cursor();
-        conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
-        state.notify_frames_flushed();
+        if dispatched > 0 || needs_flush {
+            conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
+            state.notify_frames_flushed();
+            needs_flush = false;
+        }
         state.flush_input();
+
+        // Bound consecutive socket reads during pointer storms so incoming
+        // 120 Hz video frames are never starved behind `biased;` input priority.
+        if readable_streak >= 4 {
+            readable_streak = 0;
+            display_batch.clear();
+            drain_display_rx_batch(None, display_rx, display_mailbox, &mut display_batch);
+            display_mailbox.take_ready(&mut display_batch);
+            if !display_batch.is_empty() {
+                walk_display_batch(&mut display_batch, |step| match step {
+                    DisplayBatchStep::FlushDamage => state.flush_deferred_commits(),
+                    DisplayBatchStep::Event(ev) => {
+                        state.handle_display_event_batched(ev, &qh);
+                    }
+                });
+                state.sync_fastframe_cursor();
+                conn.flush()
+                    .map_err(|e| format!("wayland flush after interleaved display batch: {e}"))?;
+                state.notify_frames_flushed();
+            }
+        }
 
         let Some(read_guard) = conn.prepare_read() else {
             continue;
@@ -403,15 +429,7 @@ async fn run_session(
         }
 
         tokio::select! {
-            _ = wait_for_timer(timer_deadline) => {
-                drop(read_guard);
-                let now = Instant::now();
-                state.flush_due_resizes(now);
-                state.flush_expired_disable(now);
-                state.flush_input();
-                conn.flush().map_err(|e| format!("wayland flush after timer: {e}"))?;
-                state.notify_frames_flushed();
-            }
+            biased;
             res = shutdown.changed() => {
                 drop(read_guard);
                 if res.is_err() || *shutdown.borrow() {
@@ -428,17 +446,19 @@ async fn run_session(
                     state.input_outbox.flush_with_permit(permit, &tx);
                 }
             }
-            // Poll socket readiness fairly with display work so neither a pointer
-            // storm nor a frame burst can monopolize the session loop.
+            // Prioritize incoming Wayland socket events (`wl_pointer`, `wl_keyboard`,
+            // `wl_buffer.release`) first; `readable_streak >= 4` interleaves pending
+            // display batches above so pointer storms cannot starve 120 Hz video.
             readable = async_fd.readable() => {
                 let mut ready_guard = readable
                     .map_err(|e| format!("wayland AsyncFd readable: {e}"))?;
                 match read_guard.read() {
                     Ok(_) => {
-                        // Keep edge-triggered readiness armed until WouldBlock drains the socket.
+                        readable_streak = readable_streak.saturating_add(1);
                     }
                     Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {
                         ready_guard.clear_ready();
+                        readable_streak = 0;
                     }
                     Err(e) => {
                         return Err(format!("wayland socket read: {e}"));
@@ -447,6 +467,7 @@ async fn run_session(
             }
             maybe_ev = display_rx.recv() => {
                 drop(read_guard);
+                readable_streak = 0;
                 match maybe_ev {
                     Some(ev) => {
                         display_batch.clear();
@@ -469,6 +490,7 @@ async fn run_session(
             }
             _ = display_mailbox.notified() => {
                 drop(read_guard);
+                readable_streak = 0;
                 display_batch.clear();
                 // Drain any pending control barriers before mailbox frames so
                 // Disable/mode-switch ordering is strictly preserved.
@@ -486,12 +508,22 @@ async fn run_session(
                     state.notify_frames_flushed();
                 }
             }
+            _ = wait_for_timer(timer_deadline) => {
+                drop(read_guard);
+                readable_streak = 0;
+                let now = Instant::now();
+                state.flush_due_resizes(now);
+                state.flush_expired_disable(now);
+                state.flush_input();
+                needs_flush = true;
+            }
             maybe_clip = recv_guest_clipboard(clipboard) => {
                 drop(read_guard);
+                readable_streak = 0;
                 match maybe_clip {
                     Some(clip_ev) => {
                         state.handle_guest_clipboard_event(clip_ev, &qh);
-                        conn.flush().map_err(|e| format!("wayland flush after clipboard event: {e}"))?;
+                        needs_flush = true;
                     }
                     None => {
                         // Guest clipboard sender closed; stop polling it.
@@ -501,15 +533,17 @@ async fn run_session(
             }
             _ = wait_for_automation_notify(automation_refresh) => {
                 drop(read_guard);
+                readable_streak = 0;
                 automation_poll_deadline = None;
                 state.request_automation_capture(&qh);
-                conn.flush().map_err(|e| format!("wayland flush after automation capture: {e}"))?;
+                needs_flush = true;
             }
             _ = wait_for_timer(automation_poll_deadline) => {
                 drop(read_guard);
+                readable_streak = 0;
                 automation_poll_deadline = None;
                 state.request_automation_capture(&qh);
-                conn.flush().map_err(|e| format!("wayland flush after automation poll: {e}"))?;
+                needs_flush = true;
             }
         }
     }

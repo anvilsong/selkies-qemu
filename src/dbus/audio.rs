@@ -394,14 +394,20 @@ mod asrc {
             *self = Self::new(channels);
         }
 
-        /// Resamples a frame-aligned `s16le` byte slice using rate adjustment
-        /// `ratio_ppm` (clamped to `+-ASRC_MAX_PPM`).
-        pub fn process(&mut self, input: &[u8], ratio_ppm: f64) -> Vec<u8> {
+        /// Resamples a frame-aligned `s16le` byte slice into `out` (reusing its
+        /// allocation) using rate adjustment `ratio_ppm` (clamped to `+-ASRC_MAX_PPM`).
+        ///
+        /// Returns `false` on the bit-exact unity fast path (`ratio_ppm == 0` and
+        /// `phase == 0.0`), signalling that the caller may write
+        /// `&input[..in_frames * frame_bytes]` directly with ZERO allocation or copy.
+        /// Returns `true` when resampled bytes were written into `out`.
+        pub fn process_into(&mut self, input: &[u8], ratio_ppm: f64, out: &mut Vec<u8>) -> bool {
+            out.clear();
             let channels = self.channels;
             let frame_bytes = channels * 2;
             let in_frames = input.len() / frame_bytes;
             if in_frames == 0 {
-                return Vec::new();
+                return true;
             }
 
             let clamped_ppm = if ratio_ppm.is_finite() {
@@ -419,7 +425,7 @@ mod asrc {
                     *slot = i16::from_le_bytes([input[off], input[off + 1]]);
                 }
                 self.has_prev = true;
-                return input[..in_frames * frame_bytes].to_vec();
+                return false;
             }
 
             let read_sample = |frame_idx: usize, ch: usize| -> i16 {
@@ -428,7 +434,10 @@ mod asrc {
             };
 
             let est_out = ((in_frames as f64) / step).ceil() as usize + 2;
-            let mut out = Vec::with_capacity(est_out.saturating_mul(frame_bytes));
+            let est_bytes = est_out.saturating_mul(frame_bytes);
+            if out.capacity() < est_bytes {
+                out.reserve(est_bytes - out.len());
+            }
             let max_pos = (in_frames - 1) as f64;
 
             while self.phase <= max_pos {
@@ -475,7 +484,20 @@ mod asrc {
             }
             self.has_prev = true;
             self.phase -= in_frames as f64;
-            out
+            true
+        }
+
+        /// Resamples a frame-aligned `s16le` byte slice using rate adjustment
+        /// `ratio_ppm` (clamped to `+-ASRC_MAX_PPM`).
+        pub fn process(&mut self, input: &[u8], ratio_ppm: f64) -> Vec<u8> {
+            let mut out = Vec::new();
+            if self.process_into(input, ratio_ppm, &mut out) {
+                out
+            } else {
+                let frame_bytes = self.channels * 2;
+                let in_frames = input.len() / frame_bytes;
+                input[..in_frames * frame_bytes].to_vec()
+            }
         }
     }
 
@@ -534,6 +556,49 @@ mod asrc {
         }
 
         /// Updates the 3-state PI controller using pre-pop queue occupancy
+        /// (`q_res = max(0, q_pre - T_chunk)`) and resamples `input` into `out`
+        /// when needed, returning a slice directly into `input` on the unity
+        /// fast path (zero allocation, zero copy).
+        pub fn process_chunk_pre_pop_into<'a>(
+            &mut self,
+            input: &'a [u8],
+            pre_pop_bytes: usize,
+            out: &'a mut Vec<u8>,
+        ) -> &'a [u8] {
+            let residual_bytes = pre_pop_bytes.saturating_sub(input.len());
+            self.process_chunk_into(input, residual_bytes, out)
+        }
+
+        /// Updates the 3-state PI controller using the residual queue occupancy
+        /// after pop (`q_res`) and resamples `input` into `out` when needed.
+        pub fn process_chunk_into<'a>(
+            &mut self,
+            input: &'a [u8],
+            queued_bytes_after_pop: usize,
+            out: &'a mut Vec<u8>,
+        ) -> &'a [u8] {
+            let fb = self.fmt.frame_bytes.max(1);
+            let in_frames = input.len() / fb;
+            if in_frames == 0 {
+                out.clear();
+                return &[];
+            }
+            let q_res_ms = self.fmt.bytes_to_ms(queued_bytes_after_pop);
+            let chunk_dt_s = in_frames as f64 / f64::from(self.fmt.rate.max(1));
+            let ppm = self.controller.advance_audio_time(q_res_ms, chunk_dt_s);
+            if self.fmt.is_s16le_resamplable() {
+                if self.resampler.process_into(input, ppm, out) {
+                    out.as_slice()
+                } else {
+                    &input[..in_frames * fb]
+                }
+            } else {
+                out.clear();
+                &input[..in_frames * fb]
+            }
+        }
+
+        /// Updates the 3-state PI controller using pre-pop queue occupancy
         /// (`q_res = max(0, q_pre - T_chunk)`) and resamples `input`.
         pub fn process_chunk_pre_pop(&mut self, input: &[u8], pre_pop_bytes: usize) -> Vec<u8> {
             let residual_bytes = pre_pop_bytes.saturating_sub(input.len());
@@ -543,18 +608,16 @@ mod asrc {
         /// Updates the 3-state PI controller using the residual queue occupancy
         /// after pop (`q_res`) and resamples `input` continuously for `pacat`.
         pub fn process_chunk(&mut self, input: &[u8], queued_bytes_after_pop: usize) -> Vec<u8> {
-            let fb = self.fmt.frame_bytes.max(1);
-            let in_frames = input.len() / fb;
-            if in_frames == 0 {
-                return Vec::new();
-            }
-            let q_res_ms = self.fmt.bytes_to_ms(queued_bytes_after_pop);
-            let chunk_dt_s = in_frames as f64 / f64::from(self.fmt.rate.max(1));
-            let ppm = self.controller.advance_audio_time(q_res_ms, chunk_dt_s);
-            if self.fmt.is_s16le_resamplable() {
-                self.resampler.process(input, ppm)
+            let mut out = Vec::new();
+            let len = self
+                .process_chunk_into(input, queued_bytes_after_pop, &mut out)
+                .len();
+            if len == 0 {
+                Vec::new()
+            } else if out.is_empty() {
+                input[..len].to_vec()
             } else {
-                input[..in_frames * fb].to_vec()
+                out
             }
         }
     }
@@ -2039,6 +2102,7 @@ pub async fn run_pacat_sink_with_tuning(
         }
 
         let mut rate_matcher = AudioRateMatcher::new(fmt);
+        let mut resample_scratch = Vec::with_capacity(PACAT_PIPE_BYTES);
         let mut last_clear_gen = queue.clear_generation();
         let mut last_trim_gen = queue.emergency_trim_generation();
         let mut last_chunk_at: Option<Instant> = None;
@@ -2096,7 +2160,11 @@ pub async fn run_pacat_sink_with_tuning(
                                 last_trim_gen = trim_gen;
                                 rate_matcher.note_emergency_trim(queue.queued_bytes());
                             }
-                            let resampled = rate_matcher.process_chunk_pre_pop(&chunk, pre_pop_bytes);
+                            let resampled = rate_matcher.process_chunk_pre_pop_into(
+                                &chunk,
+                                pre_pop_bytes,
+                                &mut resample_scratch,
+                            );
                             queue.set_asrc_state(
                                 rate_matcher.ratio_ppm(),
                                 rate_matcher.is_saturated(),
@@ -2112,7 +2180,7 @@ pub async fn run_pacat_sink_with_tuning(
                                 );
                             }
                             if !resampled.is_empty()
-                                && let Err(err) = stdin.write_all(&resampled).await
+                                && let Err(err) = stdin.write_all(resampled).await
                             {
                                 warn!(err = %err, "pacat write failed — restarting");
                                 break;
@@ -2198,11 +2266,11 @@ mod tests {
             serial: 1,
             reply_serial: 0,
             unix_fds: 0,
-            path: String::new(),
-            iface: String::new(),
-            member: "Write".to_string(),
-            error_name: String::new(),
-            signature: "tay".to_string(),
+            path: "".into(),
+            iface: "".into(),
+            member: "Write".into(),
+            error_name: "".into(),
+            signature: "tay".into(),
             body,
             fds: Vec::new(),
         };
@@ -3271,5 +3339,48 @@ mod tests {
             matcher.ratio_ppm() < before_recovery,
             "anti-windup must let PI recover smoothly once backlog clears"
         );
+    }
+
+    #[test]
+    fn linear_resampler_process_into_unity_zero_alloc_and_resampled_parity() {
+        let mut pcm = Vec::with_capacity(960);
+        for i in 0..240i16 {
+            let l = i.wrapping_mul(120);
+            let r = (-i).wrapping_mul(95);
+            pcm.extend_from_slice(&l.to_le_bytes());
+            pcm.extend_from_slice(&r.to_le_bytes());
+        }
+
+        // 1. Unity (0 ppm) fast path returns false and leaves scratch untouched (zero alloc).
+        let mut r_into = LinearS16leResampler::new(2);
+        let mut scratch = Vec::new();
+        assert!(!r_into.process_into(&pcm, 0.0, &mut scratch));
+        assert_eq!(scratch.capacity(), 0);
+        assert!(scratch.is_empty());
+
+        // 2. Non-zero ppm produces bit-identical output to `process()` and reuses capacity.
+        let mut r_ref = LinearS16leResampler::new(2);
+        let mut r_opt = LinearS16leResampler::new(2);
+        let mut buf = Vec::with_capacity(2048);
+        let init_ptr = buf.as_ptr();
+        let init_cap = buf.capacity();
+        for ppm in [250.0, -400.0, 1500.0, -1200.0] {
+            let expected = r_ref.process(&pcm, ppm);
+            assert!(r_opt.process_into(&pcm, ppm, &mut buf));
+            assert_eq!(buf, expected, "process_into mismatch at {ppm} ppm");
+            assert_eq!(buf.as_ptr(), init_ptr, "scratch buffer must not reallocate");
+            assert_eq!(buf.capacity(), init_cap);
+        }
+
+        // 3. AudioRateMatcher::process_chunk_pre_pop_into matches process_chunk_pre_pop.
+        let fmt = PcmFormat::default();
+        let mut m_ref = AudioRateMatcher::new(fmt);
+        let mut m_opt = AudioRateMatcher::new(fmt);
+        let mut m_buf = Vec::with_capacity(2048);
+        for pre_pop in [960usize, 1_920, 4_800, 1_920, 960] {
+            let expected = m_ref.process_chunk_pre_pop(&pcm, pre_pop);
+            let got = m_opt.process_chunk_pre_pop_into(&pcm, pre_pop, &mut m_buf);
+            assert_eq!(got, expected.as_slice());
+        }
     }
 }

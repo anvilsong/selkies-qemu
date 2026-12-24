@@ -474,8 +474,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// Converts packed BGRA8888 to 8-bit grayscale luma (`Y = (77R + 150G + 29B) >> 8`).
-pub fn bgra_to_luma(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
+/// Converts packed BGRA8888 into a caller-supplied 8-bit grayscale luma buffer
+/// (`Y = (77R + 150G + 29B) >> 8`), reusing `out`'s existing allocation.
+pub fn bgra_to_luma_into(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
@@ -487,17 +493,23 @@ pub fn bgra_to_luma(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, Str
         ));
     }
     let count = (width as usize) * (height as usize);
-    let mut luma = vec![0u8; count];
-    let mut src = 0usize;
-    let mut dst = 0usize;
-    while dst < count {
-        let b = bgra[src] as u32;
-        let g = bgra[src + 1] as u32;
-        let r = bgra[src + 2] as u32;
-        luma[dst] = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
-        src += 4;
-        dst += 1;
+    if out.len() != count {
+        out.resize(count, 0);
     }
+    // Tight chunked iterator over 4-byte pixels lets LLVM auto-vectorize to AVX2/NEON.
+    for (dst, px) in out.iter_mut().zip(bgra.as_chunks::<4>().0) {
+        let b = u32::from(px[0]);
+        let g = u32::from(px[1]);
+        let r = u32::from(px[2]);
+        *dst = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+    }
+    Ok(())
+}
+
+/// Converts packed BGRA8888 to 8-bit grayscale luma (`Y = (77R + 150G + 29B) >> 8`).
+pub fn bgra_to_luma(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
+    let mut luma = Vec::new();
+    bgra_to_luma_into(width, height, bgra, &mut luma)?;
     Ok(luma)
 }
 
@@ -650,30 +662,40 @@ pub fn diff_bgra_tiles(
             let mut y = y0;
             'tile: while y < y1 {
                 let row_base = (y as usize) * stride;
-                let mut idx = row_base + (x0 as usize) * 4;
+                let start = row_base + (x0 as usize) * 4;
                 let end = row_base + (x1 as usize) * 4;
+                let prev_row = &prev_bgra[start..end];
+                let cur_row = &cur_bgra[start..end];
+                // Fast SIMD `memcmp` skip: byte-identical rows cannot differ in B/G/R
+                // for any `channel_tol`.
+                if prev_row == cur_row {
+                    y += 1;
+                    continue;
+                }
                 if channel_tol == 0 {
-                    while idx < end {
-                        if prev_bgra[idx] != cur_bgra[idx]
-                            || prev_bgra[idx + 1] != cur_bgra[idx + 1]
-                            || prev_bgra[idx + 2] != cur_bgra[idx + 2]
-                        {
-                            dirty = true;
-                            break 'tile;
-                        }
-                        idx += 4;
+                    if prev_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(cur_row.as_chunks::<4>().0)
+                        .any(|(p, c)| p[0] != c[0] || p[1] != c[1] || p[2] != c[2])
+                    {
+                        dirty = true;
+                        break 'tile;
                     }
-                } else {
-                    while idx < end {
-                        if prev_bgra[idx].abs_diff(cur_bgra[idx]) > channel_tol
-                            || prev_bgra[idx + 1].abs_diff(cur_bgra[idx + 1]) > channel_tol
-                            || prev_bgra[idx + 2].abs_diff(cur_bgra[idx + 2]) > channel_tol
-                        {
-                            dirty = true;
-                            break 'tile;
-                        }
-                        idx += 4;
-                    }
+                } else if prev_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(cur_row.as_chunks::<4>().0)
+                    .any(|(p, c)| {
+                        p[0].abs_diff(c[0]) > channel_tol
+                            || p[1].abs_diff(c[1]) > channel_tol
+                            || p[2].abs_diff(c[2]) > channel_tol
+                    })
+                {
+                    dirty = true;
+                    break 'tile;
                 }
                 y += 1;
             }
@@ -810,32 +832,53 @@ pub fn detect_ui_candidates_luma(
 
     // Collect horizontal border segments (strong vertical gradient).
     let mut h_runs: Vec<(u32, u32, u32)> = Vec::new(); // (y, x1, x2)
+    let x_start_us = x_start as usize;
+    let x_end_us = x_end as usize;
+    let span_len = x_end_us - x_start_us;
     let mut y = y_start;
     while y < y_end {
         let row = (y as usize) * w;
         let prev_row = ((y - 1) as usize) * w;
-        let mut x = x_start;
-        while x < x_end {
-            let diff = luma[row + x as usize].abs_diff(luma[prev_row + x as usize]);
-            if diff >= EDGE_THRESH {
-                let run_x1 = x;
-                x += 1;
-                while x < x_end {
-                    let d = luma[row + x as usize].abs_diff(luma[prev_row + x as usize]);
-                    if d < EDGE_THRESH {
+        let cur_slice = &luma[row + x_start_us..row + x_end_us];
+        let prev_slice = &luma[prev_row + x_start_us..prev_row + x_end_us];
+        let mut idx = 0usize;
+        while idx < span_len {
+            // Fast 16-byte flat-background skip: LLVM vectorizes `abs_diff >= thresh`
+            // across 16 pixels at once, skipping smooth desktop backgrounds in ~1 cycle.
+            while idx + 16 <= span_len {
+                let mut any_edge = false;
+                for k in 0..16 {
+                    if cur_slice[idx + k].abs_diff(prev_slice[idx + k]) >= EDGE_THRESH {
+                        any_edge = true;
                         break;
                     }
-                    x += 1;
                 }
-                let run_w = x - run_x1;
+                if !any_edge {
+                    idx += 16;
+                } else {
+                    break;
+                }
+            }
+            if idx >= span_len {
+                break;
+            }
+            if cur_slice[idx].abs_diff(prev_slice[idx]) >= EDGE_THRESH {
+                let run_start = idx;
+                idx += 1;
+                while idx < span_len && cur_slice[idx].abs_diff(prev_slice[idx]) >= EDGE_THRESH {
+                    idx += 1;
+                }
+                let run_w = (idx - run_start) as u32;
                 if (MIN_W..=MAX_W).contains(&run_w) {
-                    h_runs.push((y, run_x1, x));
+                    let rx1 = x_start + run_start as u32;
+                    let rx2 = x_start + idx as u32;
+                    h_runs.push((y, rx1, rx2));
                     if h_runs.len() >= MAX_H_RUNS {
                         break;
                     }
                 }
             } else {
-                x += 1;
+                idx += 1;
             }
         }
         if h_runs.len() >= MAX_H_RUNS {
@@ -1899,7 +1942,7 @@ struct RetainedSnapshot {
     rev: u64,
     width: u32,
     height: u32,
-    bgra: Vec<u8>,
+    bgra: Arc<[u8]>,
     elements: Vec<TrackedElement>,
 }
 
@@ -1910,7 +1953,8 @@ pub struct PerceptionEngine {
     next_id_num: u64,
     viewport: [u32; 2],
     last_frame_seq: u64,
-    last_bgra: Vec<u8>,
+    last_bgra: Option<Arc<[u8]>>,
+    luma_scratch: Vec<u8>,
     cached_ocr: Vec<OcrSpan>,
     elements: Vec<TrackedElement>,
     rev_history: VecDeque<RevisionRecord>,
@@ -1934,7 +1978,8 @@ impl PerceptionEngine {
             next_id_num: 1,
             viewport: [0, 0],
             last_frame_seq: 0,
-            last_bgra: Vec::new(),
+            last_bgra: None,
+            luma_scratch: Vec::new(),
             cached_ocr: Vec::new(),
             elements: Vec::new(),
             rev_history: VecDeque::with_capacity(MAX_REV_HISTORY),
@@ -1943,6 +1988,15 @@ impl PerceptionEngine {
             ocr_invocations: 0,
             dirty_ocr_invocations: 0,
         }
+    }
+
+    /// Returns `true` when the engine has already observed `(frame_seq, width, height)`
+    /// so callers can short-circuit `spawn_blocking` and serve `build_ui_tree` directly.
+    pub fn is_current(&self, frame_seq: u64, width: u32, height: u32) -> bool {
+        self.rev > 0
+            && self.last_frame_seq == frame_seq
+            && self.viewport == [width, height]
+            && !self.rev_history.is_empty()
     }
 
     pub fn epoch(&self) -> String {
@@ -1961,12 +2015,19 @@ impl PerceptionEngine {
         (self.ocr_invocations, self.dirty_ocr_invocations)
     }
 
-    /// Convenience wrapper around [`Self::observe`] taking a [`FrameSnapshot`].
+    /// Zero-copy wrapper around [`Self::observe`] taking a [`FrameSnapshot`],
+    /// retaining `Arc::clone(&snap.pixels)` without duplicating the 8.3 MB BGRA buffer.
     pub fn observe_snapshot(
         &mut self,
         snap: &FrameSnapshot,
     ) -> Result<PerceptionCheckpoint, String> {
-        self.observe(snap.width, snap.height, &snap.pixels, snap.frame_seq)
+        self.observe_inner(
+            snap.width,
+            snap.height,
+            &snap.pixels,
+            Some(&snap.pixels),
+            snap.frame_seq,
+        )
     }
 
     /// Observes a packed-BGRA framebuffer snapshot, updating dirty tiles,
@@ -1977,6 +2038,17 @@ impl PerceptionEngine {
         width: u32,
         height: u32,
         bgra: &[u8],
+        frame_seq: u64,
+    ) -> Result<PerceptionCheckpoint, String> {
+        self.observe_inner(width, height, bgra, None, frame_seq)
+    }
+
+    fn observe_inner(
+        &mut self,
+        width: u32,
+        height: u32,
+        bgra: &[u8],
+        owned_arc: Option<&Arc<[u8]>>,
         frame_seq: u64,
     ) -> Result<PerceptionCheckpoint, String> {
         let expected = (width as usize)
@@ -2015,8 +2087,8 @@ impl PerceptionEngine {
             self.rev_history.clear();
         }
 
-        let diff = if self.last_bgra.is_empty() || dim_changed {
-            DirtyTileDiff {
+        let diff = match self.last_bgra.as_deref() {
+            None => DirtyTileDiff {
                 changed_tiles: vec![Rect::new(0, 0, width, height)],
                 dirty_regions: vec![Rect::new(0, 0, width, height)],
                 dirty_bbox: Some(Rect::new(0, 0, width, height)),
@@ -2024,18 +2096,26 @@ impl PerceptionEngine {
                 changed_tile_count: width.div_ceil(TILE_SIZE) * height.div_ceil(TILE_SIZE),
                 changed_ratio: 1.0,
                 dimension_changed: true,
-            }
-        } else {
-            diff_bgra_tiles(
+            },
+            Some(_) if dim_changed => DirtyTileDiff {
+                changed_tiles: vec![Rect::new(0, 0, width, height)],
+                dirty_regions: vec![Rect::new(0, 0, width, height)],
+                dirty_bbox: Some(Rect::new(0, 0, width, height)),
+                total_tiles: width.div_ceil(TILE_SIZE) * height.div_ceil(TILE_SIZE),
+                changed_tile_count: width.div_ceil(TILE_SIZE) * height.div_ceil(TILE_SIZE),
+                changed_ratio: 1.0,
+                dimension_changed: true,
+            },
+            Some(prev_bgra) => diff_bgra_tiles(
                 self.viewport[0],
                 self.viewport[1],
-                &self.last_bgra,
+                prev_bgra,
                 width,
                 height,
                 bgra,
                 None,
                 4,
-            )
+            ),
         };
 
         // If pixels are unchanged on an existing revision, skip perception work.
@@ -2053,7 +2133,7 @@ impl PerceptionEngine {
             }
         }
 
-        let luma = bgra_to_luma(width, height, bgra)?;
+        bgra_to_luma_into(width, height, bgra, &mut self.luma_scratch)?;
 
         // Update incremental dirty-tile OCR cache if a backend is configured.
         if let Some(backend) = self.ocr_backend.as_ref() {
@@ -2088,7 +2168,7 @@ impl PerceptionEngine {
                     self.dirty_ocr_invocations += 1;
                 }
                 if let Ok(new_spans) =
-                    backend.recognize_regions(width, height, &luma, &bounded_regions)
+                    backend.recognize_regions(width, height, &self.luma_scratch, &bounded_regions)
                 {
                     let room = MAX_CACHED_OCR_SPANS.saturating_sub(self.cached_ocr.len());
                     self.cached_ocr.extend(new_spans.into_iter().take(room));
@@ -2097,16 +2177,19 @@ impl PerceptionEngine {
         }
 
         // Detect geometric controls & fuse with cached OCR text spans.
-        let geo = detect_ui_candidates_luma(width, height, &luma, None);
+        let geo = detect_ui_candidates_luma(width, height, &self.luma_scratch, None);
         let fused = fuse_geometry_and_ocr(&geo, &self.cached_ocr);
 
         // Associate with prior tracked elements to preserve stable opaque IDs.
         let next_elements = self.reconcile_elements(fused);
 
+        let shared_bgra: Arc<[u8]> = match owned_arc {
+            Some(arc) => Arc::clone(arc),
+            None => Arc::from(bgra),
+        };
         self.viewport = [width, height];
         self.last_frame_seq = frame_seq;
-        self.last_bgra.clear();
-        self.last_bgra.extend_from_slice(bgra);
+        self.last_bgra = Some(Arc::clone(&shared_bgra));
         self.rev += 1;
         self.elements = next_elements;
 
@@ -2134,7 +2217,7 @@ impl PerceptionEngine {
             rev: self.rev,
             width,
             height,
-            bgra: bgra.to_vec(),
+            bgra: shared_bgra,
             elements: self.elements.clone(),
         });
 
@@ -2290,6 +2373,24 @@ impl PerceptionEngine {
                 }
             }
         };
+
+        // Fast path: unchanged revision delta -> zero allocations, zero HashMap/HashSet work.
+        if since_rev == Some(cur.rev) {
+            return Some(UiTreeResponse {
+                schema: "ui.1",
+                epoch: self.epoch(),
+                rev: cur.rev,
+                base_rev: Some(cur.rev),
+                frame_seq: cur.frame_seq,
+                screen_hash: cur.screen_hash.clone(),
+                state_hash: cur.state_hash.clone(),
+                viewport: self.viewport,
+                cols: UI_V1_COLS,
+                upsert: Vec::new(),
+                remove: Vec::new(),
+                truncated: false,
+            });
+        }
 
         let cur_filtered: Vec<&TrackedElement> =
             cur.elements.iter().filter(|e| filter_scope(e)).collect();
@@ -3127,5 +3228,100 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn bgra_to_luma_into_reuses_capacity_and_matches_scalar_formula() {
+        let mut bgra = vec![0u8; 64 * 32 * 4];
+        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+            px[0] = (i.wrapping_mul(17) & 0xFF) as u8; // B
+            px[1] = (i.wrapping_mul(31) & 0xFF) as u8; // G
+            px[2] = (i.wrapping_mul(47) & 0xFF) as u8; // R
+            px[3] = 255;
+        }
+        let mut scratch = Vec::with_capacity(4096);
+        bgra_to_luma_into(64, 32, &bgra, &mut scratch).unwrap();
+        let cap_after_first = scratch.capacity();
+        let ptr_after_first = scratch.as_ptr();
+        assert_eq!(scratch.len(), 64 * 32);
+
+        for (i, &got) in scratch.iter().enumerate() {
+            let b = u32::from(bgra[i * 4]);
+            let g = u32::from(bgra[i * 4 + 1]);
+            let r = u32::from(bgra[i * 4 + 2]);
+            let expected = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+            assert_eq!(got, expected, "luma mismatch at pixel {i}");
+        }
+
+        // Second call reuses existing allocation without reallocating.
+        bgra_to_luma_into(64, 32, &bgra, &mut scratch).unwrap();
+        assert_eq!(scratch.capacity(), cap_after_first);
+        assert_eq!(scratch.as_ptr(), ptr_after_first);
+        assert_eq!(scratch, bgra_to_luma(64, 32, &bgra).unwrap());
+    }
+
+    #[test]
+    fn diff_bgra_tiles_fast_row_skip_preserves_exact_tol_and_alpha_semantics() {
+        let base = solid_bgra(128, 128, 100, 110, 120);
+
+        // Identical frames -> zero changed tiles via fast memcmp row skip.
+        let same = diff_bgra_tiles(128, 128, &base, 128, 128, &base, None, 0);
+        assert_eq!(same.changed_tile_count, 0);
+        assert_eq!(same.changed_ratio, 0.0);
+
+        // Alpha-only change must NOT count as a visible RGB change.
+        let mut alpha_only = base.clone();
+        alpha_only[3] = 12;
+        let alpha_diff = diff_bgra_tiles(128, 128, &base, 128, 128, &alpha_only, None, 0);
+        assert_eq!(alpha_diff.changed_tile_count, 0);
+
+        // Channel change within tolerance ignored; above tolerance detected in exact tile.
+        let mut small = base.clone();
+        small[(40 * 128 + 70) * 4 + 2] = 125; // +5 on R (base R=120)
+        assert_eq!(
+            diff_bgra_tiles(128, 128, &base, 128, 128, &small, None, 5).changed_tile_count,
+            0
+        );
+        let hit = diff_bgra_tiles(128, 128, &base, 128, 128, &small, None, 4);
+        assert_eq!(hit.changed_tile_count, 1);
+        assert_eq!(hit.dirty_regions.len(), 1);
+    }
+
+    #[test]
+    fn observe_snapshot_shares_arc_zero_copy_and_unchanged_delta_is_empty() {
+        let mut engine = PerceptionEngine::new(None);
+        let mut frame = solid_bgra(160, 120, 235, 235, 235);
+        fill_rect_bgra(&mut frame, 160, 120, Rect::new(20, 20, 100, 32), 40, 40, 40);
+        let snap = crate::automation::FrameSnapshot {
+            width: 160,
+            height: 120,
+            pixels: Arc::from(frame),
+            frame_seq: 7,
+            updated_at: std::time::Instant::now(),
+        };
+
+        assert!(!engine.is_current(7, 160, 120));
+        let cp = engine.observe_snapshot(&snap).unwrap();
+        assert!(engine.is_current(7, 160, 120));
+        assert!(!engine.is_current(8, 160, 120));
+        // Zero-copy Arc sharing with both last_bgra and retained crop snapshot!
+        assert!(Arc::ptr_eq(
+            engine.last_bgra.as_ref().unwrap(),
+            &snap.pixels
+        ));
+        assert!(Arc::ptr_eq(
+            &engine.crop_snapshots.back().unwrap().bgra,
+            &snap.pixels
+        ));
+
+        // Unchanged revision delta takes the zero-allocation fast path.
+        let delta = engine
+            .build_ui_tree(Some(cp.rev), UiScope::Active, 256)
+            .unwrap();
+        assert_eq!(delta.rev, cp.rev);
+        assert_eq!(delta.base_rev, Some(cp.rev));
+        assert!(delta.upsert.is_empty());
+        assert!(delta.remove.is_empty());
+        assert!(!delta.truncated);
     }
 }

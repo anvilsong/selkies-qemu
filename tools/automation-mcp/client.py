@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+"""Zero-dependency HTTP/1.1 keep-alive & Unix-socket client for selkies-qemu :9090 API."""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import socket
+import ssl
+import threading
+import urllib.parse
+from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
+
+
+class AutomationError(RuntimeError):
+    """Typed HTTP or transport error raised by :class:`AutomationClient`."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        body: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.body = body
+
+
+@dataclass(frozen=True)
+class ImageCapture:
+    """Binary image response from ``/api/v1/screenshot`` or ``/api/v1/ui-tree/crop``."""
+
+    data: bytes
+    content_type: str
+    headers: dict[str, str]
+    label_map: list[tuple[str, str]]
+    frame_seq: int | None = None
+    width: int | None = None
+    height: int | None = None
+    encode_ms: int | None = None
+    epoch: str | None = None
+    rev: int | None = None
+    crop_rect: str | None = None
+
+    def to_base64(self) -> str:
+        return base64.b64encode(self.data).decode("ascii")
+
+
+class _KeepAliveHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 connection with ``TCP_NODELAY`` for low-latency keep-alive reuse."""
+
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+
+class _KeepAliveHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS/1.1 connection with ``TCP_NODELAY`` for low-latency keep-alive reuse."""
+
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            try:
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 connection over a local ``AF_UNIX`` stream socket."""
+
+    def __init__(self, socket_path: str, timeout: float = 35.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self._socket_path)
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def _parse_int_header(headers: Mapping[str, str], name: str) -> int | None:
+    raw = headers.get(name.lower())
+    if raw is None:
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+def _parse_label_map(raw: str | None) -> list[tuple[str, str]]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    pairs: list[tuple[str, str]] = []
+    if isinstance(parsed, dict):
+        for label, elem_id in parsed.items():
+            pairs.append((str(label), str(elem_id)))
+    elif isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                pairs.append((str(item[0]), str(item[1])))
+            elif isinstance(item, dict) and "label" in item and "id" in item:
+                pairs.append((str(item["label"]), str(item["id"])))
+    return pairs
+
+
+def _validate_filename(filename: str) -> str:
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+        or filename in (".", "..")
+    ):
+        raise ValueError(f"invalid upload filename: {filename!r}")
+    return filename
+
+
+class AutomationClient:
+    """Thread-safe persistent HTTP/1.1 keep-alive client for selkies-qemu ``:9090``."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        socket_path: str | None = None,
+        token: str | None = None,
+        timeout: float = 35.0,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
+        if socket_path and base_url:
+            raise ValueError("specify only one of base_url or socket_path")
+        self._socket_path = socket_path
+        self._token = token or None
+        self._timeout = float(timeout)
+        self._ssl_context = ssl_context
+        self._lock = threading.RLock()
+        self._conn: http.client.HTTPConnection | None = None
+
+        if socket_path:
+            self._scheme = "unix"
+            self._host = "localhost"
+            self._port = 80
+            self._host_header = "localhost"
+            self._prefix = ""
+        else:
+            raw_url = (base_url or "http://127.0.0.1:9090").strip()
+            if "://" not in raw_url:
+                raw_url = f"http://{raw_url}"
+            parsed = urllib.parse.urlsplit(raw_url)
+            if parsed.scheme not in ("http", "https"):
+                raise ValueError(f"unsupported URL scheme: {parsed.scheme!r}")
+            if not parsed.hostname:
+                raise ValueError(f"missing host in base_url: {base_url!r}")
+            self._scheme = parsed.scheme
+            self._host = parsed.hostname
+            default_port = 443 if parsed.scheme == "https" else 80
+            self._port = parsed.port or default_port
+            if ":" in self._host:
+                host_fmt = f"[{self._host}]"
+            else:
+                host_fmt = self._host
+            self._host_header = (
+                host_fmt if self._port == default_port else f"{host_fmt}:{self._port}"
+            )
+            self._prefix = parsed.path.rstrip("/")
+
+    def __repr__(self) -> str:
+        target = self._socket_path or f"{self._scheme}://{self._host_header}{self._prefix}"
+        auth = "bearer" if self._token else "none"
+        return f"AutomationClient(target={target!r}, auth={auth})"
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> AutomationClient:
+        """Construct a client from ``AUTOMATION_SOCKET`` or ``AUTOMATION_URL``/``AUTOMATION_LISTEN``."""
+        source = os.environ if env is None else env
+        sock = (source.get("AUTOMATION_SOCKET") or "").strip() or None
+        url = (source.get("AUTOMATION_URL") or "").strip() or None
+        if not sock and not url:
+            listen = (source.get("AUTOMATION_LISTEN") or "").strip()
+            if listen:
+                url = listen if "://" in listen else f"http://{listen}"
+        token = (source.get("AUTOMATION_TOKEN") or "").strip() or None
+        timeout_raw = (source.get("AUTOMATION_TIMEOUT") or "").strip()
+        timeout = float(timeout_raw) if timeout_raw else 35.0
+        if sock:
+            return cls(socket_path=sock, token=None, timeout=timeout)
+        return cls(base_url=url or "http://127.0.0.1:9090", token=token, timeout=timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                finally:
+                    self._conn = None
+
+    def __enter__(self) -> AutomationClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def _ensure_conn(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            if self._socket_path is not None:
+                self._conn = _UnixHTTPConnection(self._socket_path, timeout=self._timeout)
+            elif self._scheme == "https":
+                self._conn = _KeepAliveHTTPSConnection(
+                    self._host,
+                    self._port,
+                    timeout=self._timeout,
+                    context=self._ssl_context,
+                )
+            else:
+                self._conn = _KeepAliveHTTPConnection(
+                    self._host,
+                    self._port,
+                    timeout=self._timeout,
+                )
+        return self._conn
+
+    def _reset_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+
+    def _redact_text(self, text: str) -> str:
+        if self._token and self._token in text:
+            return text.replace(self._token, "[REDACTED]")
+        return text
+
+    def _redact_body(self, value: Any) -> Any:
+        if not self._token:
+            return value
+        if isinstance(value, str):
+            return self._redact_text(value)
+        if isinstance(value, dict):
+            return {k: self._redact_body(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._redact_body(v) for v in value]
+        return value
+
+    def request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Mapping[str, Any] | None = None,
+        body: bytes | None = None,
+        content_type: str | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Issue an HTTP/1.1 request reusing the persistent keep-alive socket."""
+        full_path = f"{self._prefix}{path}"
+        if query:
+            items = [
+                (k, str(v))
+                for k, v in query.items()
+                if v is not None
+            ]
+            if items:
+                full_path = f"{full_path}?{urllib.parse.urlencode(items)}"
+
+        headers: dict[str, str] = {
+            "Host": self._host_header,
+            "Connection": "keep-alive",
+            "Accept": "*/*",
+        }
+        if self._token and self._socket_path is None:
+            headers["Authorization"] = f"Bearer {self._token}"
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers[k] = v
+
+        # Restrict stale keep-alive EOF retries strictly to GET requests.
+        max_attempts = 2 if method == "GET" else 1
+
+        with self._lock:
+            last_exc: Exception | None = None
+            for attempt in range(max_attempts):
+                conn = self._ensure_conn()
+                try:
+                    conn.request(method, full_path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    raw_body = resp.read()
+                    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                    status = resp.status
+                    if resp.will_close or resp_headers.get("connection", "").lower() == "close":
+                        self._reset_conn()
+                    return status, resp_headers, raw_body
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.CannotSendRequest,
+                    http.client.ResponseNotReady,
+                    http.client.BadStatusLine,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                ) as exc:
+                    self._reset_conn()
+                    last_exc = exc
+                    if attempt + 1 < max_attempts:
+                        continue
+                    raise AutomationError(
+                        self._redact_text(f"HTTP transport error on {method} {path}: {exc}")
+                    ) from exc
+                except OSError as exc:
+                    self._reset_conn()
+                    raise AutomationError(
+                        self._redact_text(f"socket error on {method} {path}: {exc}")
+                    ) from exc
+            raise AutomationError(
+                self._redact_text(f"HTTP request failed on {method} {path}: {last_exc}")
+            )
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Mapping[str, Any] | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        raw_payload = (
+            None
+            if payload is None
+            else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        )
+        status, headers, raw_body = self.request_raw(
+            method,
+            path,
+            query=query,
+            body=raw_payload,
+            content_type="application/json" if raw_payload is not None else None,
+        )
+        parsed: Any = None
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = raw_body.decode("utf-8", errors="replace")
+        if status >= 400:
+            safe_body = self._redact_body(parsed)
+            detail = (
+                safe_body.get("error")
+                if isinstance(safe_body, dict) and "error" in safe_body
+                else safe_body or f"HTTP {status}"
+            )
+            raise AutomationError(
+                self._redact_text(f"{method} {path} failed ({status}): {detail}"),
+                status=status,
+                body=safe_body,
+            )
+        if not isinstance(parsed, dict):
+            raise AutomationError(
+                self._redact_text(
+                    f"{method} {path} returned unexpected JSON type ({headers.get('content-type', '')})"
+                ),
+                status=status,
+                body=self._redact_body(parsed),
+            )
+        return parsed
+
+    def _request_image(
+        self,
+        path: str,
+        *,
+        query: Mapping[str, Any],
+    ) -> ImageCapture:
+        status, headers, raw_body = self.request_raw("GET", path, query=query)
+        if status >= 400:
+            parsed: Any = None
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = raw_body.decode("utf-8", errors="replace")
+            safe_body = self._redact_body(parsed)
+            detail = (
+                safe_body.get("error")
+                if isinstance(safe_body, dict) and "error" in safe_body
+                else safe_body or f"HTTP {status}"
+            )
+            raise AutomationError(
+                self._redact_text(f"GET {path} failed ({status}): {detail}"),
+                status=status,
+                body=safe_body,
+            )
+        content_type = headers.get("content-type", "application/octet-stream").split(";")[0].strip()
+        return ImageCapture(
+            data=raw_body,
+            content_type=content_type,
+            headers=headers,
+            label_map=_parse_label_map(headers.get("x-label-map")),
+            frame_seq=_parse_int_header(headers, "x-frame-seq"),
+            width=_parse_int_header(headers, "x-frame-width"),
+            height=_parse_int_header(headers, "x-frame-height"),
+            encode_ms=_parse_int_header(headers, "x-encode-ms"),
+            epoch=headers.get("x-epoch"),
+            rev=_parse_int_header(headers, "x-rev"),
+            crop_rect=headers.get("x-crop-rect"),
+        )
+
+    # ---- High-level :9090 v1.6.x endpoints ---------------------------------
+
+    def info(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/v1/info")
+
+    def screenshot(
+        self,
+        *,
+        fmt: str = "jpeg",
+        quality: int = 80,
+        x: int | None = None,
+        y: int | None = None,
+        w: int | None = None,
+        h: int | None = None,
+        scale: int | None = None,
+        console_idx: int = 0,
+    ) -> ImageCapture:
+        query: dict[str, Any] = {
+            "format": fmt,
+            "console_idx": console_idx,
+        }
+        if fmt in ("jpeg", "jpg"):
+            query["quality"] = quality
+        if any(v is not None for v in (x, y, w, h)):
+            if not all(v is not None for v in (x, y, w, h)):
+                raise ValueError("x, y, w, h must all be provided together")
+            query.update({"x": x, "y": y, "w": w, "h": h})
+        if scale is not None:
+            query["scale"] = scale
+        return self._request_image("/api/v1/screenshot", query=query)
+
+    def ui_tree(
+        self,
+        *,
+        since: int | None = None,
+        scope: str = "active",
+        limit: int = 256,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        query: dict[str, Any] = {
+            "scope": scope,
+            "limit": limit,
+            "console_idx": console_idx,
+        }
+        if since is not None:
+            query["since"] = since
+        return self.request_json("GET", "/api/v1/ui-tree", query=query)
+
+    def ui_tree_crop(
+        self,
+        *,
+        epoch: str,
+        rev: int,
+        ids: Sequence[str] | None = None,
+        pad: int = 32,
+        max_edge: int = 1024,
+        annotate: bool = True,
+        neutral_labels: bool = True,
+        fmt: str = "jpeg",
+        quality: int = 80,
+        console_idx: int = 0,
+    ) -> ImageCapture:
+        query: dict[str, Any] = {
+            "epoch": epoch,
+            "rev": rev,
+            "pad": pad,
+            "max_edge": max_edge,
+            "annotate": 1 if annotate else 0,
+            "neutral_labels": 1 if neutral_labels else 0,
+            "format": fmt,
+            "console_idx": console_idx,
+        }
+        if ids:
+            query["ids"] = ",".join(ids)
+        if fmt in ("jpeg", "jpg"):
+            query["quality"] = quality
+        return self._request_image("/api/v1/ui-tree/crop", query=query)
+
+    def wait_change(
+        self,
+        *,
+        rect: Sequence[int] | None = None,
+        timeout_ms: int = 5000,
+        min_changed_pixels: int = 10,
+        sample_step: int = 2,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "timeout_ms": timeout_ms,
+            "min_changed_pixels": min_changed_pixels,
+            "sample_step": sample_step,
+            "console_idx": console_idx,
+        }
+        if rect is not None:
+            payload["rect"] = list(rect)
+        return self.request_json("POST", "/api/v1/wait-change", payload=payload)
+
+    def wait_stable(
+        self,
+        *,
+        quiet_ms: int = 80,
+        timeout_ms: int = 5000,
+        max_changed_ratio: float = 0.002,
+        channel_tol: int = 6,
+        rect: Sequence[int] | None = None,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "quiet_ms": quiet_ms,
+            "timeout_ms": timeout_ms,
+            "max_changed_ratio": max_changed_ratio,
+            "channel_tol": channel_tol,
+            "console_idx": console_idx,
+        }
+        if rect is not None:
+            payload["rect"] = list(rect)
+        return self.request_json("POST", "/api/v1/wait-stable", payload=payload)
+
+    def register_template(
+        self,
+        template_id: str,
+        *,
+        rect: Sequence[int] | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        bgra_base64: str | None = None,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"id": template_id, "console_idx": console_idx}
+        if rect is not None:
+            payload["rect"] = list(rect)
+        else:
+            if width is None or height is None or bgra_base64 is None:
+                raise ValueError("provide either rect or (width, height, bgra_base64)")
+            payload.update({"width": width, "height": height, "bgra_base64": bgra_base64})
+        return self.request_json("POST", "/api/v1/templates", payload=payload)
+
+    def delete_template(self, template_id: str) -> dict[str, Any]:
+        return self.request_json("DELETE", "/api/v1/templates", query={"id": template_id})
+
+    def find_template(
+        self,
+        template_id: str,
+        *,
+        threshold: float = 0.85,
+        max_matches: int = 5,
+        region: Sequence[int] | None = None,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "id": template_id,
+            "threshold": threshold,
+            "max_matches": max_matches,
+            "console_idx": console_idx,
+        }
+        if region is not None:
+            payload["region"] = list(region)
+        return self.request_json("POST", "/api/v1/find-template", payload=payload)
+
+    def clipboard_get(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/v1/clipboard")
+
+    def clipboard_set(
+        self,
+        *,
+        text: str | None = None,
+        png_base64: str | None = None,
+    ) -> dict[str, Any]:
+        if (text is None) == (png_base64 is None):
+            raise ValueError("provide exactly one of text or png_base64")
+        payload = {"text": text} if text is not None else {"png_base64": png_base64}
+        return self.request_json("POST", "/api/v1/clipboard", payload=payload)
+
+    def upload(self, filename: str, content: bytes, *, raw_binary: bool = False) -> dict[str, Any]:
+        safe_name = _validate_filename(filename)
+        if raw_binary:
+            status, _, raw_body = self.request_raw(
+                "POST",
+                "/api/v1/upload",
+                body=content,
+                content_type="application/octet-stream",
+                extra_headers={"X-Filename": safe_name},
+            )
+            parsed = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            if status >= 400:
+                safe_body = self._redact_body(parsed)
+                detail = safe_body.get("error", f"HTTP {status}") if isinstance(safe_body, dict) else safe_body
+                raise AutomationError(
+                    self._redact_text(f"POST /api/v1/upload failed ({status}): {detail}"),
+                    status=status,
+                    body=safe_body,
+                )
+            return parsed
+        payload = {
+            "filename": safe_name,
+            "content_base64": base64.b64encode(content).decode("ascii"),
+        }
+        return self.request_json("POST", "/api/v1/upload", payload=payload)
+
+    def mouse_move(
+        self,
+        x: int,
+        y: int,
+        *,
+        steps: int = 1,
+        duration_ms: int = 0,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/v1/mouse/move",
+            payload={
+                "x": x,
+                "y": y,
+                "steps": steps,
+                "duration_ms": duration_ms,
+                "console_idx": console_idx,
+            },
+        )
+
+    def mouse_click(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str = "left",
+        count: int = 1,
+        hold_ms: int = 25,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/v1/mouse/click",
+            payload={
+                "x": x,
+                "y": y,
+                "button": button,
+                "count": count,
+                "hold_ms": hold_ms,
+                "console_idx": console_idx,
+            },
+        )
+
+    def mouse_drag(
+        self,
+        src: Sequence[int],
+        dst: Sequence[int],
+        *,
+        button: str = "left",
+        steps: int = 12,
+        duration_ms: int = 120,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/v1/mouse/drag",
+            payload={
+                "from": list(src),
+                "to": list(dst),
+                "button": button,
+                "steps": steps,
+                "duration_ms": duration_ms,
+                "console_idx": console_idx,
+            },
+        )
+
+    def mouse_scroll(
+        self,
+        x: int,
+        y: int,
+        *,
+        dy: int = 0,
+        dx: int = 0,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/v1/mouse/scroll",
+            payload={"x": x, "y": y, "dy": dy, "dx": dx, "console_idx": console_idx},
+        )
+
+    def mouse_rel(
+        self,
+        dx: float,
+        dy: float,
+        *,
+        button: str | None = None,
+        pressed: bool | None = None,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"dx": dx, "dy": dy, "console_idx": console_idx}
+        if button is not None:
+            payload["button"] = button
+        if pressed is not None:
+            payload["pressed"] = pressed
+        return self.request_json("POST", "/api/v1/mouse/rel", payload=payload)
+
+    def keyboard_key(
+        self,
+        key: str,
+        *,
+        action: str = "tap",
+        modifiers: Sequence[str] | None = None,
+        hold_ms: int = 20,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "key": key,
+            "action": action,
+            "hold_ms": hold_ms,
+            "console_idx": console_idx,
+        }
+        if modifiers:
+            payload["modifiers"] = list(modifiers)
+        return self.request_json("POST", "/api/v1/keyboard/key", payload=payload)
+
+    def keyboard_type(
+        self,
+        text: str,
+        *,
+        key_delay_ms: int = 8,
+        paste: bool = False,
+        paste_shortcut: str | None = None,
+        console_idx: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "text": text,
+            "key_delay_ms": key_delay_ms,
+            "paste": paste,
+            "console_idx": console_idx,
+        }
+        if paste_shortcut is not None:
+            payload["paste_shortcut"] = paste_shortcut
+        return self.request_json("POST", "/api/v1/keyboard/type", payload=payload)
+
+    def keyboard_release_all(self, *, console_idx: int = 0) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/v1/keyboard/release-all",
+            payload={"console_idx": console_idx},
+        )
+
+    def batch(self, actions: Sequence[Mapping[str, Any]], *, console_idx: int = 0) -> dict[str, Any]:
+        return self.request_json(
+            "POST",
+            "/api/v1/batch",
+            payload={"actions": [dict(a) for a in actions], "console_idx": console_idx},
+        )
+
+    def plan(
+        self,
+        steps: Sequence[Mapping[str, Any]],
+        *,
+        plan_id: str | None = None,
+        session_id: str | None = None,
+        idempotency_key: str | None = None,
+        console_idx: int = 0,
+        deadline_ms: int = 15000,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "steps": [dict(s) for s in steps],
+            "console_idx": console_idx,
+            "deadline_ms": deadline_ms,
+        }
+        if plan_id is not None:
+            payload["plan_id"] = plan_id
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
+        return self.request_json("POST", "/api/v1/plan", payload=payload)
+
+    def plan_resume(
+        self,
+        resume_token: str,
+        decision: Mapping[str, Any],
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "resume_token": resume_token,
+            "decision": dict(decision),
+        }
+        if session_id is not None:
+            payload["session_id"] = session_id
+        return self.request_json("POST", "/api/v1/plan/resume", payload=payload)

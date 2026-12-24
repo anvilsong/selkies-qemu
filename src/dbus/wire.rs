@@ -84,7 +84,7 @@ impl DBusVal<'_> {
 }
 
 /// Decoded incoming D-Bus message with attached `SCM_RIGHTS` file descriptors.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct DBusMessage {
     pub msg_type: u8,
     pub flags: u8,
@@ -98,6 +98,30 @@ pub struct DBusMessage {
     pub signature: String,
     pub body: Vec<u8>,
     pub fds: Vec<OwnedFd>,
+}
+
+impl DBusMessage {
+    /// Resets message contents while preserving heap capacities of `path`,
+    /// `iface`, `member`, `error_name`, `signature`, `body`, and `fds` for
+    /// zero-allocation steady-state hot-loop reads via
+    /// [`DBusConn::read_message_into`].
+    pub fn clear_for_reuse(&mut self) {
+        self.msg_type = 0;
+        self.flags = 0;
+        self.serial = 0;
+        self.reply_serial = 0;
+        self.unix_fds = 0;
+        self.path.clear();
+        self.iface.clear();
+        self.member.clear();
+        self.error_name.clear();
+        self.signature.clear();
+        self.body.clear();
+        if self.body.capacity() > WIRE_BUF_SHRINK_THRESHOLD {
+            self.body = Vec::new();
+        }
+        self.fds.clear();
+    }
 }
 
 /// Initial capacity of the reusable per-writer message encoding scratch buffer.
@@ -114,7 +138,8 @@ pub struct DBusConn {
     writer: DBusWriter,
     buf: Vec<u8>,
     read_off: usize,
-    rbuf: Vec<u8>,
+    write_off: usize,
+    last_large_msg: Option<Instant>,
     fds: VecDeque<OwnedFd>,
 }
 
@@ -124,7 +149,8 @@ pub struct DBusReader {
     stream: Arc<UnixStream>,
     buf: Vec<u8>,
     read_off: usize,
-    rbuf: Vec<u8>,
+    write_off: usize,
+    last_large_msg: Option<Instant>,
     fds: VecDeque<OwnedFd>,
 }
 
@@ -147,12 +173,13 @@ enum BodySrc<'b, 'a> {
 }
 
 impl DBusConn {
-    fn with_stream(stream: UnixStream, buf_cap: usize, rbuf_len: usize) -> Self {
+    fn with_stream(stream: UnixStream, initial_buf_len: usize) -> Self {
         Self {
             writer: DBusWriter::new(Arc::new(stream)),
-            buf: Vec::with_capacity(buf_cap),
+            buf: vec![0u8; initial_buf_len],
             read_off: 0,
-            rbuf: vec![0u8; rbuf_len],
+            write_off: 0,
+            last_large_msg: None,
             fds: VecDeque::new(),
         }
     }
@@ -163,7 +190,8 @@ impl DBusConn {
             stream: Arc::clone(&self.writer.stream),
             buf: self.buf,
             read_off: self.read_off,
-            rbuf: self.rbuf,
+            write_off: self.write_off,
+            last_large_msg: self.last_large_msg,
             fds: self.fds,
         };
         (reader, self.writer)
@@ -210,14 +238,14 @@ impl DBusConn {
         .await
         .map_err(|_| "dbus auth handshake timed out".to_string())??;
 
-        Ok(Self::with_stream(stream, 64 * 1024, 1 << 20))
+        Ok(Self::with_stream(stream, WIRE_BUF_SHRINK_THRESHOLD))
     }
 
     /// Creates a `DBusConn` directly over an already-authenticated Unix stream
     /// (for unit tests).
     #[cfg(test)]
     pub(crate) fn from_authenticated_stream(stream: UnixStream) -> Self {
-        Self::with_stream(stream, 16 * 1024, 64 * 1024)
+        Self::with_stream(stream, 16 * 1024)
     }
 
     /// Sends a D-Bus `METHOD_CALL` with a pre-encoded body.
@@ -301,12 +329,23 @@ impl DBusConn {
     /// Reads one complete D-Bus message, attaching any `SCM_RIGHTS` FDs declared
     /// by its `UNIX_FDS` header field.
     pub async fn read_message(&mut self) -> Result<DBusMessage, String> {
-        read_message_parts(
+        let mut msg = DBusMessage::default();
+        self.read_message_into(&mut msg).await?;
+        Ok(msg)
+    }
+
+    /// Reads one complete D-Bus message into `out`, reusing its heap capacities
+    /// for zero-allocation steady-state hot-loop parsing (`UpdateMap`,
+    /// `UpdateDMABUF`, `MouseSet`, etc.).
+    pub async fn read_message_into(&mut self, out: &mut DBusMessage) -> Result<(), String> {
+        read_message_parts_into(
             &self.writer.stream,
             &mut self.buf,
             &mut self.read_off,
-            &mut self.rbuf,
+            &mut self.write_off,
+            &mut self.last_large_msg,
             &mut self.fds,
+            out,
         )
         .await
     }
@@ -315,14 +354,18 @@ impl DBusConn {
 impl DBusReader {
     /// Reads one complete D-Bus message from the split read half.
     pub async fn read_message(&mut self) -> Result<DBusMessage, String> {
-        read_message_parts(
+        let mut msg = DBusMessage::default();
+        read_message_parts_into(
             &self.stream,
             &mut self.buf,
             &mut self.read_off,
-            &mut self.rbuf,
+            &mut self.write_off,
+            &mut self.last_large_msg,
             &mut self.fds,
+            &mut msg,
         )
-        .await
+        .await?;
+        Ok(msg)
     }
 }
 
@@ -565,45 +608,61 @@ fn encode_error(out: &mut Vec<u8>, serial: u32, reply_to: u32, err_name: &str, e
 
 const MAX_QUEUED_FDS: usize = 256;
 const WIRE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
-const WIRE_INCREMENTAL_RESERVE: usize = 64 * 1024;
+const WIRE_INCREMENTAL_GROW: usize = 256 * 1024;
+const WIRE_LARGE_RETAIN_WINDOW: Duration = Duration::from_secs(2);
+const WIRE_MAX_MSG_BYTES: usize = 128 * 1024 * 1024;
 
-async fn read_message_parts(
+async fn read_message_parts_into(
     stream: &UnixStream,
     buf: &mut Vec<u8>,
     read_off: &mut usize,
-    rbuf: &mut [u8],
+    write_off: &mut usize,
+    last_large_msg: &mut Option<Instant>,
     fds: &mut VecDeque<OwnedFd>,
-) -> Result<DBusMessage, String> {
+    out: &mut DBusMessage,
+) -> Result<(), String> {
     loop {
-        let avail = buf.len() - *read_off;
+        let avail = *write_off - *read_off;
         if avail >= 16 {
-            let slice = &buf[*read_off..];
+            let slice = &buf[*read_off..*write_off];
             let blen = u32::from_le_bytes(slice[4..8].try_into().unwrap()) as usize;
             let hlen = u32::from_le_bytes(slice[12..16].try_into().unwrap()) as usize;
             let hdr_end = align(16usize.saturating_add(hlen), 8);
             let total = hdr_end.saturating_add(blen);
-            if total > 128 * 1024 * 1024 {
+            if total > WIRE_MAX_MSG_BYTES {
                 return Err(format!("dbus message too large ({total} bytes)"));
             }
             if avail >= total {
+                if total > WIRE_BUF_SHRINK_THRESHOLD {
+                    *last_large_msg = Some(Instant::now());
+                }
                 let raw = &buf[*read_off..*read_off + total];
-                let mut msg = parse_message(raw)?;
+                parse_message_into(raw, out)?;
                 *read_off += total;
-                let buf_drained = *read_off == buf.len();
+                let buf_drained = *read_off == *write_off;
                 if buf_drained {
-                    buf.clear();
                     *read_off = 0;
-                    if buf.capacity() > WIRE_BUF_SHRINK_THRESHOLD {
+                    *write_off = 0;
+                    // Delay shrinking oversized buffers while inline frames are
+                    // streaming so we never mmap/munmap 8.3 MiB on every frame,
+                    // while still reclaiming after 2s idle.
+                    if buf.len() > WIRE_BUF_SHRINK_THRESHOLD
+                        && last_large_msg.is_none_or(|t| t.elapsed() >= WIRE_LARGE_RETAIN_WINDOW)
+                    {
+                        buf.truncate(WIRE_BUF_SHRINK_THRESHOLD);
                         buf.shrink_to(WIRE_BUF_SHRINK_THRESHOLD);
+                        *last_large_msg = None;
                     }
                 } else if *read_off >= 256 * 1024 {
-                    buf.drain(..*read_off);
+                    let rem = *write_off - *read_off;
+                    buf.copy_within(*read_off..*write_off, 0);
                     *read_off = 0;
+                    *write_off = rem;
                 }
-                let want = msg.unix_fds as usize;
+                let want = out.unix_fds as usize;
                 for _ in 0..want {
                     if let Some(fd) = fds.pop_front() {
-                        msg.fds.push(fd);
+                        out.fds.push(fd);
                     } else {
                         break;
                     }
@@ -614,12 +673,38 @@ async fn read_message_parts(
                 if buf_drained && !fds.is_empty() {
                     fds.clear();
                 }
-                return Ok(msg);
+                return Ok(());
             }
-            // Reserve incrementally in bounded chunks so a crafted 16-byte
-            // header claiming 128 MiB cannot force a giant upfront allocation.
-            let needed = (total - avail).min(WIRE_INCREMENTAL_RESERVE);
-            buf.reserve(needed);
+            // Grow incrementally in bounded chunks so a crafted 16-byte header
+            // claiming 128 MiB cannot force a giant upfront allocation, while
+            // reading directly into `buf` with zero intermediate `rbuf` copy.
+            let spare = buf.len() - *write_off;
+            let want_more = (total - avail).min(WIRE_INCREMENTAL_GROW);
+            if spare < want_more {
+                if *read_off > 0 {
+                    let rem = *write_off - *read_off;
+                    buf.copy_within(*read_off..*write_off, 0);
+                    *read_off = 0;
+                    *write_off = rem;
+                }
+                let spare_after = buf.len() - *write_off;
+                if spare_after < want_more {
+                    let new_len = (*write_off + want_more).min(WIRE_MAX_MSG_BYTES);
+                    if new_len > buf.len() {
+                        buf.resize(new_len, 0);
+                    }
+                }
+            }
+        } else if *write_off == buf.len() {
+            if *read_off > 0 {
+                let rem = *write_off - *read_off;
+                buf.copy_within(*read_off..*write_off, 0);
+                *read_off = 0;
+                *write_off = rem;
+            } else {
+                let new_len = (buf.len() + WIRE_BUF_SHRINK_THRESHOLD).min(WIRE_MAX_MSG_BYTES);
+                buf.resize(new_len, 0);
+            }
         }
 
         stream
@@ -633,7 +718,7 @@ async fn read_message_parts(
         let recv_flags = RecvFlags::empty();
 
         let res = stream.try_io(Interest::READABLE, || {
-            let mut iov = [IoSliceMut::new(rbuf)];
+            let mut iov = [IoSliceMut::new(&mut buf[*write_off..])];
             let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(16))];
             let mut anc = RecvAncillaryBuffer::new(&mut cmsg_space);
             let m = recvmsg(stream.as_fd(), &mut iov, &mut anc, recv_flags)
@@ -653,7 +738,7 @@ async fn read_message_parts(
                     return Err("dbus queued FD limit exceeded".to_string());
                 }
                 fds.extend(got_fds);
-                buf.extend_from_slice(&rbuf[..n]);
+                *write_off += n;
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(format!("dbus read: {e}")),
@@ -905,11 +990,15 @@ async fn write_all_unix(
 ) -> Result<(), String> {
     let mut sent = 0usize;
     let mut fd_pending = fd;
+    let mut need_wait = false;
     while sent < data.len() {
-        stream
-            .writable()
-            .await
-            .map_err(|e| format!("dbus write wait: {e}"))?;
+        if need_wait {
+            stream
+                .writable()
+                .await
+                .map_err(|e| format!("dbus write wait: {e}"))?;
+            need_wait = false;
+        }
         let chunk = &data[sent..];
         let res = stream.try_io(Interest::WRITABLE, || {
             let iov = [IoSlice::new(chunk)];
@@ -933,7 +1022,9 @@ async fn write_all_unix(
                 sent += n;
                 fd_pending = None;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                need_wait = true;
+            }
             Err(e) => return Err(format!("dbus write: {e}")),
         }
     }
@@ -1098,8 +1189,25 @@ pub fn parse_dbus_string(body: &[u8], off: usize) -> Option<(String, usize)> {
     Some((s, end))
 }
 
+fn assign_lossy_utf8(dst: &mut String, raw: &[u8]) {
+    dst.clear();
+    match std::str::from_utf8(raw) {
+        Ok(valid) => dst.push_str(valid),
+        Err(_) => dst.push_str(&String::from_utf8_lossy(raw)),
+    }
+}
+
 /// Parses one complete little-endian D-Bus wire message.
 pub fn parse_message(raw: &[u8]) -> Result<DBusMessage, String> {
+    let mut m = DBusMessage::default();
+    parse_message_into(raw, &mut m)?;
+    Ok(m)
+}
+
+/// Parses one complete little-endian D-Bus wire message into `m`, reusing its
+/// `String` and `Vec` capacities so steady-state hot-loop parsing performs zero
+/// heap allocations.
+pub fn parse_message_into(raw: &[u8], m: &mut DBusMessage) -> Result<(), String> {
     if raw.len() < 16 {
         return Err(format!("short dbus header ({} bytes)", raw.len()));
     }
@@ -1125,20 +1233,11 @@ pub fn parse_message(raw: &[u8]) -> Result<DBusMessage, String> {
         ));
     }
 
-    let mut m = DBusMessage {
-        msg_type,
-        flags,
-        serial,
-        reply_serial: 0,
-        unix_fds: 0,
-        path: String::new(),
-        iface: String::new(),
-        member: String::new(),
-        error_name: String::new(),
-        signature: String::new(),
-        body: raw[body_start..body_end].to_vec(),
-        fds: Vec::new(),
-    };
+    m.clear_for_reuse();
+    m.msg_type = msg_type;
+    m.flags = flags;
+    m.serial = serial;
+    m.body.extend_from_slice(&raw[body_start..body_end]);
 
     let mut off = 16usize;
     while off < end {
@@ -1165,14 +1264,14 @@ pub fn parse_message(raw: &[u8]) -> Result<DBusMessage, String> {
                 if str_end + 1 > end {
                     return Err("truncated dbus header string body".to_string());
                 }
-                let s = String::from_utf8_lossy(&raw[off + 4..str_end]).into_owned();
+                let bytes = &raw[off + 4..str_end];
                 off = str_end + 1;
                 match code {
-                    DBUS_FIELD_PATH => m.path = s,
-                    DBUS_FIELD_INTERFACE => m.iface = s,
-                    DBUS_FIELD_MEMBER => m.member = s,
-                    DBUS_FIELD_ERROR_NAME => m.error_name = s,
-                    DBUS_FIELD_SIGNATURE => m.signature = s,
+                    DBUS_FIELD_PATH => assign_lossy_utf8(&mut m.path, bytes),
+                    DBUS_FIELD_INTERFACE => assign_lossy_utf8(&mut m.iface, bytes),
+                    DBUS_FIELD_MEMBER => assign_lossy_utf8(&mut m.member, bytes),
+                    DBUS_FIELD_ERROR_NAME => assign_lossy_utf8(&mut m.error_name, bytes),
+                    DBUS_FIELD_SIGNATURE => assign_lossy_utf8(&mut m.signature, bytes),
                     _ => {}
                 }
             }
@@ -1185,10 +1284,10 @@ pub fn parse_message(raw: &[u8]) -> Result<DBusMessage, String> {
                 if off + n + 1 > end {
                     return Err("truncated dbus header sig body".to_string());
                 }
-                let s = String::from_utf8_lossy(&raw[off..off + n]).into_owned();
+                let bytes = &raw[off..off + n];
                 off += n + 1;
                 if code == DBUS_FIELD_SIGNATURE {
-                    m.signature = s;
+                    assign_lossy_utf8(&mut m.signature, bytes);
                 }
             }
             b'u' => {
@@ -1217,7 +1316,7 @@ pub fn parse_message(raw: &[u8]) -> Result<DBusMessage, String> {
         off = align(off, 8);
     }
 
-    Ok(m)
+    Ok(())
 }
 
 /// Creates a connected Unix stream socketpair where our end is a non-blocking
@@ -1745,7 +1844,9 @@ mod tests {
         let mut sender = DBusConn::from_authenticated_stream(a);
         let mut receiver = DBusConn::from_authenticated_stream(b);
 
-        // Send a 256 KiB message with no FDs; after draining, receiver buf shrinks to <= 64 KiB.
+        // Send a 256 KiB message with no FDs: while streaming large frames,
+        // `buf` stays allocated to avoid per-frame mmap/munmap churn, then
+        // shrinks to <= 64 KiB once the retention window expires on a drained read.
         let big = vec![0xABu8; 256 * 1024];
         let send_task = tokio::spawn(async move {
             sender
@@ -1753,11 +1854,73 @@ mod tests {
                 .await
                 .unwrap();
             sender
+                .call_no_reply_raw("/o", "org.test.I", "Small", "", &[1, 2, 3, 4])
+                .await
+                .unwrap();
+            sender
         });
         let msg = receiver.read_message().await.unwrap();
         assert_eq!(msg.body.len(), 256 * 1024);
-        assert!(receiver.buf.is_empty());
+        assert_eq!(receiver.read_off, 0);
+        assert_eq!(receiver.write_off, 0);
+        assert!(receiver.buf.capacity() >= 256 * 1024);
+
+        // Expire the large-buffer retention window and read a small message -> shrinks back.
+        receiver.last_large_msg =
+            Some(Instant::now() - WIRE_LARGE_RETAIN_WINDOW - Duration::from_secs(1));
+        let small = receiver.read_message().await.unwrap();
+        assert_eq!(small.member, "Small");
+        assert_eq!(small.body, vec![1, 2, 3, 4]);
+        assert_eq!(receiver.read_off, 0);
+        assert_eq!(receiver.write_off, 0);
         assert!(receiver.buf.capacity() <= WIRE_BUF_SHRINK_THRESHOLD);
+        let _sender = send_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_message_into_reuses_header_and_body_capacities_without_reallocating() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut sender = DBusConn::from_authenticated_stream(a);
+        let mut receiver = DBusConn::from_authenticated_stream(b);
+
+        let send_task = tokio::spawn(async move {
+            for i in 0..8u32 {
+                sender
+                    .call_no_reply(
+                        "/org/qemu/Display1/Listener",
+                        "org.qemu.Display1.Listener.Unix.Map",
+                        "UpdateMap",
+                        "iiii",
+                        &[
+                            DBusVal::Int32(i as i32),
+                            DBusVal::Int32(0),
+                            DBusVal::Int32(1920),
+                            DBusVal::Int32(1080),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+            sender
+        });
+
+        let mut msg = DBusMessage::default();
+        receiver.read_message_into(&mut msg).await.unwrap();
+        assert_eq!(msg.member, "UpdateMap");
+        let path_ptr = msg.path.as_ptr();
+        let iface_ptr = msg.iface.as_ptr();
+        let member_ptr = msg.member.as_ptr();
+        let body_ptr = msg.body.as_ptr();
+
+        for i in 1..8u32 {
+            receiver.read_message_into(&mut msg).await.unwrap();
+            assert_eq!(msg.member, "UpdateMap");
+            assert_eq!(u32::from_le_bytes(msg.body[0..4].try_into().unwrap()), i);
+            assert_eq!(msg.path.as_ptr(), path_ptr);
+            assert_eq!(msg.iface.as_ptr(), iface_ptr);
+            assert_eq!(msg.member.as_ptr(), member_ptr);
+            assert_eq!(msg.body.as_ptr(), body_ptr);
+        }
         let _sender = send_task.await.unwrap();
     }
 }
