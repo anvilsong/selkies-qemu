@@ -57,15 +57,16 @@ flowchart LR
 
 ---
 
-## Why `selkies-qemu` Exists
+## Relationship to Upstream `selkies qemu`
 
-Upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies) is intentionally focused on Linux-native desktop and container streaming. Bundling QEMU/libvirt into core Selkies was explicitly declined upstream ([`selkies-project/selkies#178`](https://github.com/selkies-project/selkies/issues/178)), while users running QEMU VMs and containerized Windows/macOS desktops remain stuck on legacy noVNC consoles with 30–33 Hz caps, idle poll ramps, no audio, and flaky clipboard sync.
+Core QEMU D-Bus streaming (zero-copy `ScanoutMap` / `ScanoutDMABUF2`, Wayland input, multi-head, clipboard, and audio) was upstreamed into [`selkies-project/selkies`](https://github.com/selkies-project/selkies) via [`selkies-project/selkies#753`](https://github.com/selkies-project/selkies/pull/753) (`selkies qemu`), and we continue contributing generic core improvements upstream (such as [`#846`](https://github.com/selkies-project/selkies/pull/846), [`#854`](https://github.com/selkies-project/selkies/pull/854), and [`#856`](https://github.com/selkies-project/selkies/pull/856)).
 
-`selkies-qemu` solves this as a **clean, out-of-process Rust companion sidecar (Model C)**:
+Use **`selkies-qemu`** when you want a turnkey, standalone **Apache-2.0** VM sidecar and prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container image consuming official SHA-256-pinned Selkies releases with features outside upstream `selkies`' scope:
 
-- Keeps core Selkies untouched and uncoupled from virtualization — consumes the unmodified, SHA-256-verified **Selkies 2.3.0** release tarball directly (keeping all upstream patched `x264`/`x265`/`libvpx`/`SVT-AV1` codecs and <90 s Docker builds).
-- Ships as a lean ~2.5 MiB pure-Rust binary (`Apache-2.0`, zero C-FFI, compiles on Linux & macOS without `libwayland-dev`) paired with `debian:trixie-slim` — clean **Apache-2.0 / MPL-2.0** license boundary with no copyleft-licensed code linked into `selkies-qemu` and zero Python runtime.
-- Speaks QEMU's `org.qemu.Display1` D-Bus protocol (custom Tokio wire codec with `DBUS_COOKIE_SHA1`, `SCM_RIGHTS`, `Unix.Map` `ScanoutMap`/`UpdateMap`, `ScanoutDMABUF2`, `CursorDefine`, `Console.SetUIInfo`, `org.qemu.Display1.Audio`), QMP, and Wayland (`wayland-client` pure-Rust backend) directly.
+- **Decision-Model-Native `:9090` Automation API**, pure-Rust OCR (`Dockerfile.ocr` / `:ocr`), and zero-dependency MCP server (`tools/automation-mcp/`)
+- **FreeRDP 3.x Windows backend (`BACKEND=rdp`)** with configurable guest-visible printer, drive, and hostname labels
+- **Zero-driver pure-Rust `usbredir`** (`1000 Hz` stealth-profile composite HID via `USBREDIR_*` / `USBREDIR_PROFILE_FILE`, UVC 1.1 webcam, and DS4 gamepad)
+- **`FastFrame` 120 Hz `SQFF`/`SQSH v2` (`ivshmem-plain`)**, unified `com.redhat.spice.0` `vdagent` (16 MiB PNG clipboard + streaming file upload), **3-state safe-Rust ASRC**, and audio-safe macOS QMP BQL refresh pacing
 
 ---
 
