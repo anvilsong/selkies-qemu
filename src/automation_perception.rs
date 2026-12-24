@@ -3233,7 +3233,7 @@ mod tests {
     #[test]
     fn bgra_to_luma_into_reuses_capacity_and_matches_scalar_formula() {
         let mut bgra = vec![0u8; 64 * 32 * 4];
-        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (i.wrapping_mul(17) & 0xFF) as u8; // B
             px[1] = (i.wrapping_mul(31) & 0xFF) as u8; // G
             px[2] = (i.wrapping_mul(47) & 0xFF) as u8; // R

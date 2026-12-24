@@ -6166,7 +6166,7 @@ mod tests {
     async fn screenshot_cache_hits_invalidates_evicts_and_normalizes_png_quality() {
         let hub = Arc::new(FrameSnapshotHub::new());
         let mut bgra = vec![0u8; 32 * 32 * 4];
-        for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+        for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (i & 0xFF) as u8;
             px[1] = ((i >> 3) & 0xFF) as u8;
             px[2] = 180;
