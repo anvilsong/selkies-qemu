@@ -827,8 +827,10 @@
       value: "0",
       "aria-label": "File upload progress",
     });
-    const uploadPct = el("span", {}, "0%");
-    uploadBar.append(uploadLabel, progressEl, uploadPct);
+    const uploadMeta = el("span", { className: "sq-upload-meta" }, "0%");
+    const uploadRetryBtn = el("button", { type: "button", className: "sq-btn sq-btn-primary", hidden: true }, "Retry / Resume");
+    const uploadCancelBtn = el("button", { type: "button", className: "sq-btn sq-btn-danger" }, "Cancel");
+    uploadBar.append(uploadLabel, progressEl, uploadMeta, uploadRetryBtn, uploadCancelBtn);
 
     // Breadcrumbs
     const breadcrumbs = el("nav", { className: "sq-breadcrumbs", "aria-label": "Folder path" });
@@ -966,29 +968,36 @@
     }
 
     async function downloadFile(relPath, fileName) {
-      const url = `/sq/files/download?path=${encodeURIComponent(relPath)}`;
       if (!authRequired) {
-        const a = el("a", { href: url, download: fileName });
+        const url = `/sq/files/download?path=${encodeURIComponent(relPath)}`;
+        const a = el("a", { href: url, download: fileName, rel: "noreferrer" });
         document.body.appendChild(a);
         a.click();
         a.remove();
         return;
       }
       try {
-        const resp = await fetch(url, { headers: authHeaders(), cache: "no-store" });
+        const resp = await fetch("/sq/files/download-ticket", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({ path: relPath }),
+          cache: "no-store",
+        });
         if (resp.status === 401) {
           authBar.hidden = false;
           setBanner("Authentication required to download files.", true);
           return;
         }
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const blob = await resp.blob();
-        const blobUrl = URL.createObjectURL(blob);
-        const a = el("a", { href: blobUrl, download: fileName });
+        if (!resp.ok) {
+          const errBody = await resp.json().catch(() => ({}));
+          throw new Error(errBody.error || `HTTP ${resp.status}`);
+        }
+        const data = await resp.json();
+        const ticketUrl = data.url || `/sq/files/download?ticket=${encodeURIComponent(data.ticket || "")}`;
+        const a = el("a", { href: ticketUrl, download: fileName, rel: "noreferrer" });
         document.body.appendChild(a);
         a.click();
         a.remove();
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
       } catch (err) {
         setBanner(`Download failed: ${err.message}`, true);
       }
@@ -1142,34 +1151,64 @@
       }
     }
 
-    function uploadSingleFile(file, idx, total) {
+    let activeXhr = null;
+    let uploadCancelled = false;
+    let activeUploadSessionId = null;
+    let pendingResume = null;
+
+    function formatEta(secs) {
+      if (!Number.isFinite(secs) || secs < 0) return "";
+      const s = Math.round(secs);
+      if (s < 60) return `${s}s left`;
+      const m = Math.floor(s / 60);
+      const rem = s % 60;
+      if (m < 60) return `${m}m ${rem}s left`;
+      const h = Math.floor(m / 60);
+      return `${h}h ${m % 60}m left`;
+    }
+
+    function updateUploadStats(sentBytes, totalBytes, startedAtMs, baseOffset) {
+      const pct = totalBytes > 0 ? Math.min(100, Math.round((sentBytes / totalBytes) * 100)) : 100;
+      progressEl.value = pct;
+      const elapsedSec = Math.max(0.05, (performance.now() - startedAtMs) / 1000);
+      const deltaBytes = Math.max(0, sentBytes - baseOffset);
+      const rateBps = deltaBytes / elapsedSec;
+      const rateStr = rateBps > 0 ? `${(rateBps / (1024 * 1024)).toFixed(1)} MB/s` : "…";
+      const etaStr = rateBps > 0 && totalBytes > sentBytes ? ` · ${formatEta((totalBytes - sentBytes) / rateBps)}` : "";
+      uploadMeta.textContent = `${pct}% · ${rateStr}${etaStr}`;
+    }
+
+    function sendChunkXhr(sessionId, offset, blobSlice, onProgress) {
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        const url = `/sq/files/upload?path=${encodeURIComponent(currentPath)}`;
-        xhr.open("POST", url, true);
+        activeXhr = xhr;
+        xhr.open("PATCH", `/sq/files/uploads/${encodeURIComponent(sessionId)}`, true);
         const token = getStoredToken();
         if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-        const headerName = /^[\x20-\x7e]+$/.test(file.name) ? file.name : encodeURIComponent(file.name);
-        xhr.setRequestHeader("X-Filename", headerName);
         xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.setRequestHeader("X-Upload-Offset", String(offset));
 
         xhr.upload.addEventListener("progress", (ev) => {
-          if (ev.lengthComputable && ev.total > 0) {
-            const pct = Math.round((ev.loaded / ev.total) * 100);
-            progressEl.value = pct;
-            uploadPct.textContent = `${pct}%`;
-          } else {
-            progressEl.removeAttribute("value");
-            uploadPct.textContent = "…";
+          if (ev.lengthComputable) {
+            onProgress(ev.loaded);
           }
         });
 
         xhr.addEventListener("load", () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve();
+          activeXhr = null;
+          if (xhr.status === 204 || (xhr.status >= 200 && xhr.status < 300)) {
+            const nextHdr = xhr.getResponseHeader("X-Upload-Offset");
+            const nextOffset = nextHdr !== null ? parseInt(nextHdr, 10) : offset + blobSlice.size;
+            resolve({ conflict: false, offset: Number.isFinite(nextOffset) ? nextOffset : offset + blobSlice.size });
+          } else if (xhr.status === 409) {
+            const authHdr = xhr.getResponseHeader("X-Upload-Offset");
+            const authOffset = authHdr !== null ? parseInt(authHdr, 10) : NaN;
+            resolve({ conflict: true, offset: Number.isFinite(authOffset) ? authOffset : null });
           } else if (xhr.status === 401) {
             authBar.hidden = false;
             reject(new Error("401 Unauthorized"));
+          } else if (xhr.status === 507) {
+            reject(new Error("507 Insufficient Storage"));
           } else {
             let msg = `HTTP ${xhr.status}`;
             try {
@@ -1182,31 +1221,192 @@
           }
         });
 
-        xhr.addEventListener("error", () => reject(new Error("network error")));
-        uploadLabel.textContent = `Uploading (${idx + 1}/${total}): ${file.name}`;
-        progressEl.value = 0;
-        uploadPct.textContent = "0%";
-        xhr.send(file);
+        xhr.addEventListener("abort", () => {
+          activeXhr = null;
+          reject(new Error("Upload cancelled"));
+        });
+        xhr.addEventListener("error", () => {
+          activeXhr = null;
+          reject(new Error("Network error"));
+        });
+        xhr.send(blobSlice);
       });
     }
 
-    async function uploadFiles(fileList) {
+    async function cancelActiveUploadSession() {
+      uploadCancelled = true;
+      if (activeXhr) {
+        try {
+          activeXhr.abort();
+        } catch (_e) {
+          // ignore
+        }
+        activeXhr = null;
+      }
+      const sid = activeUploadSessionId || (pendingResume && pendingResume.sessionId);
+      activeUploadSessionId = null;
+      pendingResume = null;
+      if (sid) {
+        try {
+          await fetch(`/sq/files/uploads/${encodeURIComponent(sid)}`, {
+            method: "DELETE",
+            headers: authHeaders(),
+          });
+        } catch (_e) {
+          // ignore cleanup failure
+        }
+      }
+      uploadRetryBtn.hidden = true;
+      uploadBar.hidden = true;
+      setBanner("Upload cancelled.", false);
+    }
+
+    async function uploadSingleFileChunked(file, idx, total, resumeSession) {
+      const defaultChunk = Number(meta.files_chunk_bytes) || 16777216;
+      let sessionId = resumeSession ? resumeSession.sessionId : null;
+      let offset = 0;
+      let chunkBytes = defaultChunk;
+
+      if (sessionId) {
+        const statusResp = await fetch(`/sq/files/uploads/${encodeURIComponent(sessionId)}`, {
+          headers: authHeaders(),
+          cache: "no-store",
+        });
+        if (statusResp.ok) {
+          const st = await statusResp.json();
+          offset = Number(st.offset) || 0;
+          chunkBytes = Number(st.chunk_bytes) || defaultChunk;
+        } else {
+          sessionId = null;
+        }
+      }
+
+      if (!sessionId) {
+        const initResp = await fetch("/sq/files/uploads", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({
+            path: currentPath,
+            filename: file.name,
+            size: file.size,
+            overwrite: true,
+          }),
+        });
+        if (initResp.status === 401) {
+          authBar.hidden = false;
+          throw new Error("401 Unauthorized");
+        }
+        if (initResp.status === 507) {
+          throw new Error("507 Insufficient Storage");
+        }
+        if (!initResp.ok) {
+          const errBody = await initResp.json().catch(() => ({}));
+          throw new Error(errBody.error || `HTTP ${initResp.status}`);
+        }
+        const initData = await initResp.json();
+        sessionId = String(initData.id);
+        offset = Number(initData.offset) || 0;
+        chunkBytes = Number(initData.chunk_bytes) || defaultChunk;
+      }
+
+      activeUploadSessionId = sessionId;
+      uploadLabel.textContent = `Uploading (${idx + 1}/${total}): ${file.name}`;
+      const startedAtMs = performance.now();
+      const baseOffset = offset;
+      updateUploadStats(offset, file.size, startedAtMs, baseOffset);
+
+      let conflictRetries = 0;
+      while (offset < file.size) {
+        if (uploadCancelled) throw new Error("Upload cancelled");
+        const end = Math.min(file.size, offset + chunkBytes);
+        const slice = file.slice(offset, end);
+        const chunkStart = offset;
+        let res;
+        try {
+          res = await sendChunkXhr(sessionId, chunkStart, slice, (loaded) => {
+            updateUploadStats(chunkStart + loaded, file.size, startedAtMs, baseOffset);
+          });
+        } catch (err) {
+          if (!uploadCancelled) {
+            pendingResume = { files: null, idx, sessionId };
+          }
+          throw err;
+        }
+        if (res.conflict) {
+          conflictRetries += 1;
+          if (conflictRetries > 5) throw new Error("Repeated upload offset conflict (409)");
+          if (res.offset !== null) {
+            offset = res.offset;
+          } else {
+            const stResp = await fetch(`/sq/files/uploads/${encodeURIComponent(sessionId)}`, {
+              headers: authHeaders(),
+              cache: "no-store",
+            });
+            if (!stResp.ok) throw new Error(`Resume status HTTP ${stResp.status}`);
+            const st = await stResp.json();
+            offset = Number(st.offset) || 0;
+          }
+          continue;
+        }
+        conflictRetries = 0;
+        offset = res.offset;
+        updateUploadStats(offset, file.size, startedAtMs, baseOffset);
+      }
+
+      if (uploadCancelled) throw new Error("Upload cancelled");
+      uploadLabel.textContent = `Verifying (${idx + 1}/${total}): ${file.name}`;
+      const commitResp = await fetch(`/sq/files/uploads/${encodeURIComponent(sessionId)}/commit`, {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (!commitResp.ok) {
+        const errBody = await commitResp.json().catch(() => ({}));
+        throw new Error(errBody.error || `Commit HTTP ${commitResp.status}`);
+      }
+      activeUploadSessionId = null;
+      pendingResume = null;
+    }
+
+    async function uploadFiles(fileList, resumeCtx) {
       if (!canUpload || !fileList || !fileList.length) return;
       const files = Array.from(fileList);
+      const startIdx = resumeCtx ? resumeCtx.idx : 0;
+      uploadCancelled = false;
+      uploadRetryBtn.hidden = true;
       uploadBar.hidden = false;
       setBanner("", false);
       try {
-        for (let i = 0; i < files.length; i++) {
-          await uploadSingleFile(files[i], i, files.length);
+        for (let i = startIdx; i < files.length; i++) {
+          const sess = resumeCtx && i === startIdx ? resumeCtx : null;
+          await uploadSingleFileChunked(files[i], i, files.length, sess);
         }
         liveStatus.textContent = `Uploaded ${files.length} file${files.length === 1 ? "" : "s"}.`;
+        uploadBar.hidden = true;
         await loadDir(currentPath);
       } catch (err) {
-        setBanner(`Upload failed: ${err.message}`, true);
-      } finally {
-        uploadBar.hidden = true;
+        if (uploadCancelled) return;
+        if (pendingResume) {
+          pendingResume.files = files;
+          uploadRetryBtn.hidden = false;
+          setBanner(`Upload paused: ${err.message}. Click Retry / Resume to continue from last committed chunk.`, true);
+        } else {
+          uploadBar.hidden = true;
+          setBanner(`Upload failed: ${err.message}`, true);
+        }
       }
     }
+
+    uploadCancelBtn.addEventListener("click", () => {
+      cancelActiveUploadSession();
+    });
+
+    uploadRetryBtn.addEventListener("click", () => {
+      if (pendingResume && pendingResume.files) {
+        const ctx = pendingResume;
+        pendingResume = null;
+        uploadFiles(ctx.files, ctx);
+      }
+    });
 
     // Event wiring
     authBar.addEventListener("submit", (e) => {
@@ -1302,6 +1502,434 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Time Machine / Checkpoints Component (Drawer tab + /sq/checkpoints) */
+  /* ------------------------------------------------------------------ */
+  function createCheckpointsPanel(container, opts) {
+    const showPopout = Boolean(opts.showPopout);
+    const meta = opts.meta || {};
+    const cpEnabled = Boolean(meta.checkpoints_enabled);
+
+    let vmGeneration = 0;
+    let pollTimer = 0;
+    let activeJobId = null;
+
+    const BLOCKER_DESCRIPTIONS = {
+      writable_raw_disk: "Attached writable disk uses raw format (convert or wrap in qcow2 overlay for live snapshots).",
+      writable_raw_pflash: "UEFI NVRAM pflash uses raw format (convert OVMF_VARS to qcow2 for live snapshots).",
+      ivshmem_attached: "ivshmem device is attached and blocks live VM state save.",
+      virtiofs_attached: "virtiofs (vhost-user-fs) is attached and blocks live VM state save.",
+      vfio_attached: "VFIO PCI passthrough device blocks live VM state save.",
+      qmp_unavailable: "QMP monitor socket is not connected.",
+    };
+
+    const wrap = el("div", { className: "sq-cp-wrap" });
+
+    // Toolbar
+    const toolbar = el("div", { className: "sq-toolbar" });
+    const leftGroup = el("div", { className: "sq-toolbar-group" });
+    const summaryBadge = el("span", { className: "sq-badge" }, "Loading…");
+    leftGroup.append(summaryBadge);
+
+    const rightGroup = el("div", { className: "sq-toolbar-group" });
+    const saveToggleBtn = el("button", { type: "button", className: "sq-btn sq-btn-primary" }, "+ Save");
+    const refreshBtn = el("button", { type: "button", className: "sq-btn" }, "Refresh");
+    rightGroup.append(saveToggleBtn, refreshBtn);
+
+    if (showPopout) {
+      const popoutBtn = el("button", { type: "button", className: "sq-btn" }, "↗ Open in New Tab");
+      popoutBtn.addEventListener("click", () => {
+        window.open("/sq/checkpoints", "_blank");
+      });
+      rightGroup.append(popoutBtn);
+    }
+    toolbar.append(leftGroup, rightGroup);
+
+    // Banner + Auth bar + Save form + Job bar + Blockers
+    const banner = el("div", { className: "sq-banner", hidden: true, role: "status" });
+    const bannerText = el("span");
+    banner.append(bannerText);
+
+    const authBar = el("form", { className: "sq-auth-bar", hidden: true });
+    const tokenInput = el("input", {
+      type: "password",
+      className: "sq-input",
+      placeholder: "Enter AUTOMATION_TOKEN for Time Machine (sessionStorage only)",
+      autocomplete: "off",
+      "aria-label": "Automation Bearer token for checkpoints",
+    });
+    const authBtn = el("button", { type: "submit", className: "sq-btn sq-btn-primary" }, "Unlock");
+    authBar.append(tokenInput, authBtn);
+
+    const saveForm = el("form", { className: "sq-cp-form", hidden: true });
+    const labelInput = el("input", {
+      type: "text",
+      className: "sq-input",
+      placeholder: "Checkpoint label (e.g. Before upgrade)",
+      maxlength: "120",
+      "aria-label": "Checkpoint label",
+    });
+    const pinLabel = el("label", { className: "sq-cp-check" });
+    const pinCheck = el("input", { type: "checkbox" });
+    pinLabel.append(pinCheck, document.createTextNode("Pin (skip auto-prune)"));
+    const saveSubmitBtn = el("button", { type: "submit", className: "sq-btn sq-btn-primary" }, "Save Snapshot");
+    const saveCancelBtn = el("button", { type: "button", className: "sq-btn sq-btn-ghost" }, "Cancel");
+    saveForm.append(labelInput, pinLabel, saveSubmitBtn, saveCancelBtn);
+
+    const jobBar = el("div", { className: "sq-upload-bar", hidden: true });
+    const jobLabel = el("span", {}, "Working…");
+    const jobProgress = el("progress", { className: "sq-progress", "aria-label": "Checkpoint job progress" });
+    jobBar.append(jobLabel, jobProgress);
+
+    const blockersBox = el("div", { className: "sq-cp-blockers", hidden: true });
+    const listWrap = el("div", { className: "sq-cp-list-wrap sq-scroller" });
+    const liveStatus = el("div", { className: "sq-sr-only", role: "status", "aria-live": "polite" });
+
+    wrap.append(toolbar, banner, authBar, saveForm, jobBar, blockersBox, listWrap, liveStatus);
+    container.replaceChildren(wrap);
+
+    function setBanner(msg, isError) {
+      if (!msg) {
+        banner.hidden = true;
+        return;
+      }
+      banner.hidden = false;
+      banner.className = isError ? "sq-banner sq-banner-err" : "sq-banner";
+      bannerText.textContent = msg;
+    }
+
+    function authHeaders() {
+      const token = getStoredToken();
+      return token ? { Authorization: `Bearer ${token}` } : {};
+    }
+
+    function stopPolling() {
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = 0;
+      }
+      activeJobId = null;
+      jobBar.hidden = true;
+    }
+
+    async function pollJob(jobId) {
+      activeJobId = jobId;
+      jobBar.hidden = false;
+      try {
+        const resp = await fetch(`/sq/checkpoints/jobs/${encodeURIComponent(jobId)}`, {
+          headers: authHeaders(),
+          cache: "no-store",
+        });
+        if (!resp.ok) throw new Error(`Job HTTP ${resp.status}`);
+        const job = await resp.json();
+        jobLabel.textContent = `Checkpoint ${job.kind || "job"}: ${job.status || "running"}…`;
+        if (job.status === "succeeded" || job.status === "completed") {
+          stopPolling();
+          const clockNote =
+            job.kind === "restore" && job.clock_sync === "unverified"
+              ? " Guest clock may be skewed — verify time sync."
+              : "";
+          const msg = `Checkpoint ${job.kind || "job"} succeeded.${clockNote}`;
+          setBanner(msg, false);
+          liveStatus.textContent = msg;
+          await refreshAll();
+        } else if (job.status === "failed" || job.status === "outcome_unknown") {
+          stopPolling();
+          setBanner(`Checkpoint ${job.kind || "job"} ${job.status}: ${job.error || "unknown error"}`, true);
+          await refreshAll();
+        } else {
+          pollTimer = setTimeout(() => pollJob(jobId), 300);
+        }
+      } catch (err) {
+        stopPolling();
+        setBanner(`Job polling error: ${err.message}`, true);
+      }
+    }
+
+    function renderBlockers(caps) {
+      const full = (caps && caps.full) || {};
+      const blockers = Array.isArray(full.blockers) ? full.blockers : [];
+      saveToggleBtn.disabled = !full.available || Boolean(activeJobId);
+      if (full.available || !blockers.length) {
+        blockersBox.hidden = true;
+        blockersBox.replaceChildren();
+        return;
+      }
+      blockersBox.hidden = false;
+      const frag = document.createDocumentFragment();
+      frag.appendChild(el("strong", {}, "Live full-state checkpoints unavailable:"));
+      const ul = el("ul");
+      for (const code of blockers) {
+        const desc = BLOCKER_DESCRIPTIONS[code] || String(code);
+        ul.appendChild(el("li", {}, `${code} — ${desc}`));
+      }
+      blockersBox.replaceChildren(frag, ul);
+    }
+
+    function renderTimeline(listData) {
+      const cps = Array.isArray(listData.checkpoints) ? listData.checkpoints : [];
+      vmGeneration = Number(listData.vm_generation || 0);
+      const freeStr = listData.free_bytes !== undefined && listData.free_bytes !== null
+        ? `${formatBytes(listData.free_bytes)} free`
+        : "space unknown";
+      summaryBadge.textContent = `${cps.length} checkpoints · ${freeStr} · gen #${vmGeneration}`;
+
+      if (!cps.length) {
+        listWrap.replaceChildren(
+          el("div", { className: "sq-empty-state" }, "No checkpoints yet. Click + Save to capture a live VM snapshot.")
+        );
+        return;
+      }
+
+      const ul = el("ol", { className: "sq-cp-timeline" });
+      for (const cp of cps) {
+        const cid = cp.id || cp.checkpoint_id || "";
+        const pinned = Boolean(cp.pinned);
+        const li = el("li", { className: pinned ? "sq-cp-card sq-cp-card-pinned" : "sq-cp-card" });
+
+        const top = el("div", { className: "sq-cp-card-top" });
+        const title = el("div", { className: "sq-cp-card-title" });
+        title.appendChild(el("span", {}, cp.label || cid));
+        if (pinned) {
+          title.appendChild(el("span", { className: "sq-badge sq-badge-pin" }, "Pinned"));
+        }
+
+        const actions = el("div", { className: "sq-row-actions" });
+        const pinBtn = el("button", { type: "button", className: "sq-btn" }, pinned ? "Unpin" : "Pin");
+        const restoreBtn = el("button", { type: "button", className: "sq-btn sq-btn-primary" }, "Restore");
+        const delBtn = el("button", { type: "button", className: "sq-btn sq-btn-danger" }, "Delete");
+        actions.append(pinBtn, restoreBtn, delBtn);
+        top.append(title, actions);
+
+        const metaRow = el("div", { className: "sq-cp-card-meta" });
+        metaRow.append(
+          el("span", {}, `ID: ${cid}`),
+          el("span", {}, `Created: ${formatDate(cp.created_at_ms || cp.created_ms || cp.created_at)}`)
+        );
+        if (cp.vm_generation !== undefined) {
+          metaRow.appendChild(el("span", {}, `Gen #${cp.vm_generation}`));
+        }
+        if (cp.status && cp.status !== "ready") {
+          metaRow.appendChild(el("span", {}, `Status: ${cp.status}`));
+        }
+
+        // Inline two-step Restore confirmation (zero window.confirm!)
+        const restoreConfirm = el("div", { className: "sq-cp-confirm", hidden: true });
+        restoreConfirm.appendChild(
+          el(
+            "span",
+            {},
+            "Warning: Unsaved guest RAM and disk state will be lost. External network/API side effects remain."
+          )
+        );
+        const restoreConfirmBtns = el("div", { className: "sq-row-actions" });
+        const restoreYes = el("button", { type: "button", className: "sq-btn sq-btn-danger" }, "Confirm Restore");
+        const restoreNo = el("button", { type: "button", className: "sq-btn sq-btn-ghost" }, "Cancel");
+        restoreConfirmBtns.append(restoreYes, restoreNo);
+        restoreConfirm.appendChild(restoreConfirmBtns);
+
+        // Inline two-step Delete confirmation
+        const delConfirm = el("div", { className: "sq-cp-confirm", hidden: true });
+        delConfirm.appendChild(el("span", {}, `Permanently delete checkpoint "${cp.label || cid}"?`));
+        const delConfirmBtns = el("div", { className: "sq-row-actions" });
+        const delYes = el("button", { type: "button", className: "sq-btn sq-btn-danger" }, "Confirm Delete");
+        const delNo = el("button", { type: "button", className: "sq-btn sq-btn-ghost" }, "Cancel");
+        delConfirmBtns.append(delYes, delNo);
+        delConfirm.appendChild(delConfirmBtns);
+
+        pinBtn.addEventListener("click", async () => {
+          try {
+            const resp = await fetch(`/sq/checkpoints/${encodeURIComponent(cid)}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json", ...authHeaders() },
+              body: JSON.stringify({ pinned: !pinned }),
+            });
+            if (!resp.ok) {
+              const errBody = await resp.json().catch(() => ({}));
+              throw new Error(errBody.error || `HTTP ${resp.status}`);
+            }
+            await refreshAll();
+          } catch (err) {
+            setBanner(`Update failed: ${err.message}`, true);
+          }
+        });
+
+        restoreBtn.addEventListener("click", () => {
+          delConfirm.hidden = true;
+          restoreConfirm.hidden = false;
+          restoreYes.focus();
+        });
+        restoreNo.addEventListener("click", () => {
+          restoreConfirm.hidden = true;
+          restoreBtn.focus();
+        });
+        restoreYes.addEventListener("click", async () => {
+          restoreConfirm.hidden = true;
+          try {
+            const resp = await fetch(`/sq/checkpoints/${encodeURIComponent(cid)}/restore`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...authHeaders() },
+              body: JSON.stringify({
+                confirm_checkpoint_id: cid,
+                expected_vm_generation: vmGeneration,
+                allow_irreversible: true,
+              }),
+            });
+            if (resp.status === 409) {
+              setBanner("VM generation changed (409). Refreshed timeline — confirm restore again.", true);
+              await refreshAll();
+              return;
+            }
+            if (resp.status === 423) {
+              setBanner("VM is busy with another checkpoint operation (423).", true);
+              return;
+            }
+            if (!resp.ok) {
+              const errBody = await resp.json().catch(() => ({}));
+              throw new Error(errBody.error || `HTTP ${resp.status}`);
+            }
+            const job = await resp.json();
+            if (job.job_id) pollJob(job.job_id);
+            else await refreshAll();
+          } catch (err) {
+            setBanner(`Restore failed: ${err.message}`, true);
+          }
+        });
+
+        delBtn.addEventListener("click", () => {
+          restoreConfirm.hidden = true;
+          delConfirm.hidden = false;
+          delYes.focus();
+        });
+        delNo.addEventListener("click", () => {
+          delConfirm.hidden = true;
+          delBtn.focus();
+        });
+        delYes.addEventListener("click", async () => {
+          delConfirm.hidden = true;
+          try {
+            const resp = await fetch(`/sq/checkpoints/${encodeURIComponent(cid)}`, {
+              method: "DELETE",
+              headers: { "Content-Type": "application/json", ...authHeaders() },
+              body: JSON.stringify({
+                confirm_checkpoint_id: cid,
+                allow_irreversible: true,
+              }),
+            });
+            if (!resp.ok) {
+              const errBody = await resp.json().catch(() => ({}));
+              throw new Error(errBody.error || `HTTP ${resp.status}`);
+            }
+            const job = await resp.json();
+            if (job.job_id) pollJob(job.job_id);
+            else await refreshAll();
+          } catch (err) {
+            setBanner(`Delete failed: ${err.message}`, true);
+          }
+        });
+
+        li.append(top, metaRow, restoreConfirm, delConfirm);
+        ul.appendChild(li);
+      }
+      listWrap.replaceChildren(ul);
+    }
+
+    async function refreshAll() {
+      if (!cpEnabled) {
+        setBanner("Checkpoints are disabled (set CHECKPOINTS_ENABLED=true and AUTOMATION_TOKEN).", false);
+        saveToggleBtn.disabled = true;
+        return;
+      }
+      if (!getStoredToken()) {
+        authBar.hidden = false;
+        setBanner("Enter AUTOMATION_TOKEN to access Time Machine checkpoints.", false);
+        return;
+      }
+      try {
+        const [capsResp, listResp] = await Promise.all([
+          fetch("/sq/checkpoints/capabilities", { headers: authHeaders(), cache: "no-store" }),
+          fetch("/sq/checkpoints", { headers: authHeaders(), cache: "no-store" }),
+        ]);
+        if (capsResp.status === 401 || listResp.status === 401) {
+          setStoredToken("");
+          authBar.hidden = false;
+          setBanner("Authentication rejected (401). Please re-enter AUTOMATION_TOKEN.", true);
+          return;
+        }
+        if (!capsResp.ok) throw new Error(`Capabilities HTTP ${capsResp.status}`);
+        if (!listResp.ok) throw new Error(`List HTTP ${listResp.status}`);
+        authBar.hidden = true;
+        const caps = await capsResp.json();
+        const listData = await listResp.json();
+        renderBlockers(caps);
+        renderTimeline(listData);
+        if (caps.active_job && caps.active_job.job_id && !activeJobId) {
+          pollJob(caps.active_job.job_id);
+        }
+      } catch (err) {
+        setBanner(`Failed to load checkpoints: ${err.message}`, true);
+      }
+    }
+
+    authBar.addEventListener("submit", (e) => {
+      e.preventDefault();
+      setStoredToken(tokenInput.value);
+      refreshAll();
+    });
+
+    refreshBtn.addEventListener("click", () => refreshAll());
+
+    saveToggleBtn.addEventListener("click", () => {
+      saveForm.hidden = !saveForm.hidden;
+      if (!saveForm.hidden) {
+        labelInput.value = "";
+        pinCheck.checked = false;
+        labelInput.focus();
+      }
+    });
+
+    saveCancelBtn.addEventListener("click", () => {
+      saveForm.hidden = true;
+    });
+
+    saveForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      saveForm.hidden = true;
+      setBanner("", false);
+      try {
+        const payload = { pinned: Boolean(pinCheck.checked) };
+        const lbl = labelInput.value.trim();
+        if (lbl) payload.label = lbl;
+        const resp = await fetch("/sq/checkpoints", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify(payload),
+        });
+        if (resp.status === 423) {
+          setBanner("VM is busy with another checkpoint operation (423).", true);
+          return;
+        }
+        if (resp.status === 507) {
+          setBanner("Insufficient host disk space for checkpoint (507).", true);
+          return;
+        }
+        if (!resp.ok) {
+          const errBody = await resp.json().catch(() => ({}));
+          throw new Error(errBody.error || `HTTP ${resp.status}`);
+        }
+        const job = await resp.json();
+        if (job.job_id) pollJob(job.job_id);
+        else await refreshAll();
+      } catch (err) {
+        setBanner(`Save failed: ${err.message}`, true);
+      }
+    });
+
+    return {
+      refresh: refreshAll,
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Unified Bottom-Right Pill + Resizable Drawer (injected on GET /)    */
   /* ------------------------------------------------------------------ */
   async function mountDrawer() {
@@ -1313,7 +1941,7 @@
       return;
     }
     if (!meta || !meta.ui_tools) return;
-    if (!meta.serial_enabled && !meta.files_enabled) return;
+    if (!meta.serial_enabled && !meta.files_enabled && !meta.checkpoints_enabled) return;
 
     const root = el("div", { id: "sq-ui-root", className: "sq-root" });
 
@@ -1339,13 +1967,23 @@
       },
       "Files"
     );
-    pill.append(pillShellBtn, pillFilesBtn);
+    const pillCpBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "sq-pill-btn",
+        hidden: !meta.checkpoints_enabled,
+        title: "Open Time Machine Checkpoints",
+      },
+      "Time Machine"
+    );
+    pill.append(pillShellBtn, pillFilesBtn, pillCpBtn);
 
     // Resizable drawer
     const drawer = el("section", {
       className: "sq-drawer",
       hidden: true,
-      "aria-label": "Selkies shell and files drawer",
+      "aria-label": "Selkies shell, files, and time machine drawer",
     });
 
     // Restore persisted height (20..75 vh)
@@ -1391,11 +2029,57 @@
       },
       "Files"
     );
-    tablist.append(tabShell, tabFiles);
+    const tabCp = el(
+      "button",
+      {
+        type: "button",
+        id: "sq-tab-checkpoints",
+        className: "sq-tab",
+        role: "tab",
+        "aria-selected": "false",
+        hidden: !meta.checkpoints_enabled,
+      },
+      "Time Machine"
+    );
+    tablist.append(tabShell, tabFiles, tabCp);
 
     const headerActions = el("div", { className: "sq-header-actions" });
+    const cadBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "sq-btn",
+        title: "Send Ctrl+Alt+Del to guest VM",
+        hidden: !meta.cad_available,
+      },
+      "Ctrl+Alt+Del"
+    );
+    cadBtn.addEventListener("click", async () => {
+      cadBtn.disabled = true;
+      const orig = "Ctrl+Alt+Del";
+      try {
+        const headers = {};
+        const tok = getToken();
+        if (tok) headers.Authorization = "Bearer " + tok;
+        const r = await fetch("/sq/vm/cad", { method: "POST", headers });
+        if (r.status === 401) {
+          cadBtn.textContent = "Unlock token first";
+        } else if (r.ok) {
+          cadBtn.textContent = "Sent!";
+        } else {
+          cadBtn.textContent = "Unavailable";
+        }
+      } catch {
+        cadBtn.textContent = "Failed";
+      } finally {
+        setTimeout(() => {
+          cadBtn.textContent = orig;
+          cadBtn.disabled = false;
+        }, 1200);
+      }
+    });
     const closeBtn = el("button", { type: "button", className: "sq-btn sq-btn-ghost", title: "Collapse drawer (Ctrl+Shift+`)" }, "✕");
-    headerActions.append(closeBtn);
+    headerActions.append(cadBtn, closeBtn);
     header.append(tablist, headerActions);
 
     const body = el("div", { className: "sq-drawer-body" });
@@ -1411,7 +2095,13 @@
       "aria-labelledby": "sq-tab-files",
       hidden: true,
     });
-    body.append(panelShell, panelFiles);
+    const panelCp = el("div", {
+      className: "sq-tabpanel",
+      role: "tabpanel",
+      "aria-labelledby": "sq-tab-checkpoints",
+      hidden: true,
+    });
+    body.append(panelShell, panelFiles, panelCp);
     drawer.append(resizeHandle, header, body);
     root.append(pill, drawer);
     document.body.appendChild(root);
@@ -1422,23 +2112,31 @@
     const filesCtrl = meta.files_enabled
       ? createFilesPanel(panelFiles, { showPopout: true, meta })
       : null;
+    const cpCtrl = meta.checkpoints_enabled
+      ? createCheckpointsPanel(panelCp, { showPopout: true, meta })
+      : null;
 
-    let activeTab = meta.serial_enabled ? "shell" : "files";
+    let activeTab = meta.serial_enabled ? "shell" : meta.files_enabled ? "files" : "checkpoints";
     let isOpen = false;
 
     function selectTab(name) {
-      if (name === "shell" && !meta.serial_enabled) name = "files";
-      if (name === "files" && !meta.files_enabled) name = "shell";
+      if (name === "shell" && !meta.serial_enabled) name = meta.files_enabled ? "files" : "checkpoints";
+      if (name === "files" && !meta.files_enabled) name = meta.serial_enabled ? "shell" : "checkpoints";
+      if (name === "checkpoints" && !meta.checkpoints_enabled) name = meta.serial_enabled ? "shell" : "files";
       activeTab = name;
       tabShell.setAttribute("aria-selected", String(name === "shell"));
       tabFiles.setAttribute("aria-selected", String(name === "files"));
+      tabCp.setAttribute("aria-selected", String(name === "checkpoints"));
       panelShell.hidden = name !== "shell";
       panelFiles.hidden = name !== "files";
+      panelCp.hidden = name !== "checkpoints";
       if (name === "shell" && serialCtrl) {
         serialCtrl.connectIfReady();
         serialCtrl.focus();
       } else if (name === "files" && filesCtrl) {
         filesCtrl.refresh();
+      } else if (name === "checkpoints" && cpCtrl) {
+        cpCtrl.refresh();
       }
     }
 
@@ -1453,17 +2151,21 @@
 
     pillShellBtn.addEventListener("click", () => setOpen(true, "shell"));
     pillFilesBtn.addEventListener("click", () => setOpen(true, "files"));
+    pillCpBtn.addEventListener("click", () => setOpen(true, "checkpoints"));
     tabShell.addEventListener("click", () => selectTab("shell"));
     tabFiles.addEventListener("click", () => selectTab("files"));
+    tabCp.addEventListener("click", () => selectTab("checkpoints"));
     closeBtn.addEventListener("click", () => setOpen(false));
 
     // Keyboard tablist arrows
     tablist.addEventListener("keydown", (e) => {
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-        const visible = [tabShell, tabFiles].filter((t) => !t.hidden);
+        const visible = [tabShell, tabFiles, tabCp].filter((t) => !t.hidden);
         if (visible.length < 2) return;
         e.preventDefault();
-        const next = document.activeElement === visible[0] ? visible[1] : visible[0];
+        const curIdx = Math.max(0, visible.indexOf(document.activeElement));
+        const delta = e.key === "ArrowRight" ? 1 : -1;
+        const next = visible[(curIdx + delta + visible.length) % visible.length];
         next.focus();
         next.click();
       }
@@ -1527,6 +2229,9 @@
     } else if (kind === "files") {
       const ctrl = createFilesPanel(bodyEl, { showPopout: false, meta });
       ctrl.refresh();
+    } else if (kind === "checkpoints") {
+      const ctrl = createCheckpointsPanel(bodyEl, { showPopout: false, meta });
+      ctrl.refresh();
     }
   }
 
@@ -1534,7 +2239,7 @@
 
   function boot() {
     const standaloneKind = document.documentElement.dataset.sqStandalone;
-    if (standaloneKind === "serial" || standaloneKind === "files") {
+    if (standaloneKind === "serial" || standaloneKind === "files" || standaloneKind === "checkpoints") {
       mountStandalone(standaloneKind);
     } else {
       mountDrawer();

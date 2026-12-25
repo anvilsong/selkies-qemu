@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Duration;
 
 use selkies_qemu::automation::{AutomationServerConfig, FrameSnapshotHub};
+use selkies_qemu::checkpoints::{CheckpointConfig, CheckpointManager};
 use selkies_qemu::config::{Backend, Config, DbusDisplayServer, QemuAudioMode, RdpDisplayServer};
 use selkies_qemu::dbus::audio::{
     FrameAligner, MIC_RING_CAPACITY, MicRingBuffer, PCM_QUEUE_CAPACITY, PcmDropOldestQueue,
@@ -27,6 +28,7 @@ use selkies_qemu::fastframe::{
     FastFrameChannels, FastFrameConfig, FastFrameError, FastFrameHooks, run_fastframe,
     run_ivshmem_poller_with_hooks_and_automation,
 };
+use selkies_qemu::files_api::{JailedFiles, TransferConfig, TransferManager};
 use selkies_qemu::rdp::run_rdp_loop;
 use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
 use selkies_qemu::types::{
@@ -439,17 +441,37 @@ async fn run_dbus_backend(
         } else {
             None
         };
+    let transfer_manager = Arc::new(TransferManager::new(
+        JailedFiles::new(
+            std::path::PathBuf::from(&cfg.file_transfer_dir),
+            cfg.file_transfers,
+        ),
+        TransferConfig::from_config(&cfg),
+    ));
+    let checkpoint_manager = if cfg.checkpoints_enabled {
+        Some(Arc::new(CheckpointManager::new(
+            CheckpointConfig::from_config(&cfg),
+            Some(input_tx.clone()),
+            serial_manager.clone(),
+        )))
+    } else {
+        None
+    };
 
     if cfg.enable_ui_tools {
         let proxy_cfg = selkies_qemu::ui_proxy::UiProxyConfig::from_config(&cfg);
         let proxy_serial = serial_manager.clone();
+        let proxy_transfers = Arc::clone(&transfer_manager);
+        let proxy_checkpoints = checkpoint_manager.clone();
         let proxy_hub = automation_hub.clone();
         let proxy_input = Some(input_tx.clone());
         let proxy_sd = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
-            if let Err(err) = selkies_qemu::ui_proxy::run_ui_proxy(
+            if let Err(err) = selkies_qemu::ui_proxy::run_ui_proxy_full(
                 proxy_cfg,
                 proxy_serial,
+                proxy_transfers,
+                proxy_checkpoints,
                 proxy_hub,
                 proxy_input,
                 proxy_sd,
@@ -467,14 +489,18 @@ async fn run_dbus_backend(
         let server_input = input_tx.clone();
         let server_usb = usb_input.clone();
         let server_serial = serial_manager.clone();
+        let server_transfers = Some(Arc::clone(&transfer_manager));
+        let server_checkpoints = checkpoint_manager.clone();
         let server_shutdown = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
-            if let Err(err) = selkies_qemu::automation::run_server_with_serial(
+            if let Err(err) = selkies_qemu::automation::run_server_full(
                 server_cfg,
                 server_hub,
                 server_input,
                 server_usb,
                 server_serial,
+                server_transfers,
+                server_checkpoints,
                 server_shutdown,
             )
             .await
@@ -626,6 +652,7 @@ async fn run_dbus_backend(
             fastframe_link,
             automation_dbus,
             serial_manager,
+            checkpoint_manager,
             dmabuf_dbus,
             sd_dbus,
         )

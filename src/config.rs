@@ -613,6 +613,32 @@ pub struct Config {
     /// Per-message `SQFF` frame payload cap (`FASTFRAME_MAX_FRAME_BYTES`).
     pub fastframe_max_frame_bytes: usize,
 
+    /// Jailed file transfer max single-file bytes (`FILE_TRANSFER_MAX_BYTES`; `0` = unlimited).
+    pub file_transfer_max_bytes: u64,
+    /// Resumable chunked upload chunk size (`FILE_TRANSFER_CHUNK_BYTES`, default 16 MiB).
+    pub file_transfer_chunk_bytes: usize,
+    /// Maximum concurrent streaming file transfers (`FILE_TRANSFER_MAX_CONCURRENT`, default 4).
+    pub file_transfer_max_concurrent: usize,
+    /// Minimum free bytes preserved on `FILE_TRANSFER_DIR` filesystem before returning `507`
+    /// (`FILE_TRANSFER_MIN_FREE_BYTES`, default 1 GiB).
+    pub file_transfer_min_free_bytes: u64,
+
+    // Opt-in Tier 1 QEMU VM Checkpoints / Time Machine (default disabled; fail-closed).
+    /// Explicitly enables QMP `snapshot-save`/`snapshot-load`/`snapshot-delete` checkpoints
+    /// (`CHECKPOINTS_ENABLED`, default `false`; requires non-empty `AUTOMATION_TOKEN`).
+    pub checkpoints_enabled: bool,
+    /// Durable checkpoint manifest directory (`CHECKPOINT_STATE_DIR`, default
+    /// `<wayland_runtime_dir>/checkpoints`).
+    pub checkpoint_state_dir: PathBuf,
+    /// Maximum unpinned checkpoints retained before auto-pruning (`CHECKPOINT_MAX_UNPINNED`).
+    pub checkpoint_max_unpinned: usize,
+    /// Maximum pinned checkpoints allowed (`CHECKPOINT_MAX_PINNED`).
+    pub checkpoint_max_pinned: usize,
+    /// Minimum free bytes required on checkpoint storage (`CHECKPOINT_MIN_FREE_BYTES`, default 2 GiB).
+    pub checkpoint_min_free_bytes: u64,
+    /// Auto-prune oldest unpinned checkpoint after successful save (`CHECKPOINT_AUTO_PRUNE`).
+    pub checkpoint_auto_prune: bool,
+
     /// Opt-in transparent `:8080` UI proxy injecting the unified Shell Drawer
     /// + inline Files UI (`/sq/*`, default `false`).
     pub enable_ui_tools: bool,
@@ -739,6 +765,22 @@ impl fmt::Debug for Config {
             .field("fastframe_shm_path", &self.fastframe_shm_path)
             .field("fastframe_shm_poll_ms", &self.fastframe_shm_poll_ms)
             .field("fastframe_max_frame_bytes", &self.fastframe_max_frame_bytes)
+            .field("file_transfer_max_bytes", &self.file_transfer_max_bytes)
+            .field("file_transfer_chunk_bytes", &self.file_transfer_chunk_bytes)
+            .field(
+                "file_transfer_max_concurrent",
+                &self.file_transfer_max_concurrent,
+            )
+            .field(
+                "file_transfer_min_free_bytes",
+                &self.file_transfer_min_free_bytes,
+            )
+            .field("checkpoints_enabled", &self.checkpoints_enabled)
+            .field("checkpoint_state_dir", &self.checkpoint_state_dir)
+            .field("checkpoint_max_unpinned", &self.checkpoint_max_unpinned)
+            .field("checkpoint_max_pinned", &self.checkpoint_max_pinned)
+            .field("checkpoint_min_free_bytes", &self.checkpoint_min_free_bytes)
+            .field("checkpoint_auto_prune", &self.checkpoint_auto_prune)
             .field("enable_ui_tools", &self.enable_ui_tools)
             .field("selkies_internal_port", &self.selkies_internal_port)
             .field("automation_socket", &self.automation_socket)
@@ -1156,6 +1198,75 @@ impl Config {
                 FASTFRAME_MAX_FRAME_BYTES_MIN as u64,
                 FASTFRAME_MAX_FRAME_BYTES_MAX as u64,
             )? as usize,
+            file_transfer_max_bytes: parse_u64_env(
+                "FILE_TRANSFER_MAX_BYTES",
+                &get("FILE_TRANSFER_MAX_BYTES"),
+                0,
+                0,
+                u64::MAX,
+            )?,
+            file_transfer_chunk_bytes: parse_u64_env(
+                "FILE_TRANSFER_CHUNK_BYTES",
+                &get("FILE_TRANSFER_CHUNK_BYTES"),
+                16 * 1024 * 1024,
+                1024 * 1024,
+                64 * 1024 * 1024,
+            )? as usize,
+            file_transfer_max_concurrent: parse_u64_env(
+                "FILE_TRANSFER_MAX_CONCURRENT",
+                &get("FILE_TRANSFER_MAX_CONCURRENT"),
+                4,
+                1,
+                32,
+            )? as usize,
+            file_transfer_min_free_bytes: parse_u64_env(
+                "FILE_TRANSFER_MIN_FREE_BYTES",
+                &get("FILE_TRANSFER_MIN_FREE_BYTES"),
+                1024 * 1024 * 1024,
+                0,
+                u64::MAX,
+            )?,
+            checkpoints_enabled: parse_bool_env(
+                "CHECKPOINTS_ENABLED",
+                &get("CHECKPOINTS_ENABLED"),
+                false,
+            )?,
+            checkpoint_state_dir: match getenv("CHECKPOINT_STATE_DIR")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                Some(raw) => PathBuf::from(raw),
+                None => {
+                    let rt_dir = env_or(&get, "XDG_RUNTIME_DIR", "/tmp/selkies-runtime");
+                    PathBuf::from(rt_dir.trim()).join("checkpoints")
+                }
+            },
+            checkpoint_max_unpinned: parse_u64_env(
+                "CHECKPOINT_MAX_UNPINNED",
+                &get("CHECKPOINT_MAX_UNPINNED"),
+                3,
+                1,
+                32,
+            )? as usize,
+            checkpoint_max_pinned: parse_u64_env(
+                "CHECKPOINT_MAX_PINNED",
+                &get("CHECKPOINT_MAX_PINNED"),
+                5,
+                0,
+                32,
+            )? as usize,
+            checkpoint_min_free_bytes: parse_u64_env(
+                "CHECKPOINT_MIN_FREE_BYTES",
+                &get("CHECKPOINT_MIN_FREE_BYTES"),
+                2 * 1024 * 1024 * 1024,
+                0,
+                u64::MAX,
+            )?,
+            checkpoint_auto_prune: parse_bool_env(
+                "CHECKPOINT_AUTO_PRUNE",
+                &get("CHECKPOINT_AUTO_PRUNE"),
+                true,
+            )?,
             enable_ui_tools: parse_bool_env("ENABLE_UI_TOOLS", &get("ENABLE_UI_TOOLS"), false)?,
             selkies_internal_port: match getenv("SELKIES_INTERNAL_PORT")
                 .map(|v| v.trim().to_string())
@@ -1394,6 +1505,16 @@ impl Config {
             return Err(
                 "SELKIES_INTERNAL_PORT must differ from SELKIES_PORT when ENABLE_UI_TOOLS=true"
                     .to_string(),
+            );
+        }
+        if self.checkpoints_enabled
+            && self
+                .automation_token
+                .as_deref()
+                .is_none_or(|token| token.is_empty())
+        {
+            return Err(
+                "CHECKPOINTS_ENABLED=true requires a non-empty AUTOMATION_TOKEN".to_string(),
             );
         }
         if self.automation_enable_serial
@@ -1789,6 +1910,20 @@ fn env_or<F: Fn(&str) -> String>(get: &F, key: &str, fallback: &str) -> String {
     } else {
         v
     }
+}
+
+fn parse_u64_env(name: &str, raw: &str, fallback: u64, min: u64, max: u64) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(fallback);
+    }
+    let val = trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("{name} {raw:?} must be an unsigned integer"))?;
+    if val < min || val > max {
+        return Err(format!("{name} {val} must be between {min} and {max}"));
+    }
+    Ok(val)
 }
 
 fn parse_bool_env(name: &str, raw: &str, fallback: bool) -> Result<bool, String> {

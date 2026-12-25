@@ -442,11 +442,24 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
         opt_in_bool_env(cfg.backend == Backend::DBus && cfg.enable_second_screen),
     ));
 
+    // Container-local `.desktop` Apps launcher is inert inside a QEMU VM sidecar.
+    if !has_non_empty_env(base, "SELKIES_UI_SIDEBAR_SHOW_APPS") {
+        set.push(("SELKIES_UI_SIDEBAR_SHOW_APPS".into(), "false|locked".into()));
+    }
+
     if cfg.file_transfers.is_enabled() {
         set.push((
             "SELKIES_FILE_MANAGER_PATH".into(),
             cfg.file_transfer_dir.clone(),
         ));
+        // When the :8080 inline Files drawer (`ENABLE_UI_TOOLS=true`) is active,
+        // hide Selkies' stock popup-based Files sidebar item to avoid duplicate UI.
+        if cfg.enable_ui_tools && !has_non_empty_env(base, "SELKIES_UI_SIDEBAR_SHOW_FILES") {
+            set.push((
+                "SELKIES_UI_SIDEBAR_SHOW_FILES".into(),
+                "false|locked".into(),
+            ));
+        }
     }
 
     if cfg.enable_printing && !has_non_empty_env(base, "SELKIES_PRINT_SPOOL_PATH") {

@@ -4,6 +4,32 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.7.0] - 2026-12-25
+
+**Zero-Install Shell, 100 GB+ Zero-OOM Files, Agent Time Machine & `:8080` Drawer UI Release** — adds an opt-in native QEMU D-Bus serial shell plane (Linux headless pre-login via SMBIOS Type 11 + Windows `COM1` 2-stage / macOS `/dev/cu.serial1` unlocked bootstrap), a zero-upstream-fork `:8080` resizable bottom drawer & standalone new-tab UI (`>_ Shell`, `Files`, `Time Machine`, `Ctrl+Alt+Del`), a `64 KiB` streaming `TransferManager` supporting uncapped 100 GB+ resumable uploads & native capability-ticket downloads with `0.0 MiB` RSS growth, Tier 1 incremental `qcow2` QMP checkpoints (`snapshot-save`/`load`/`delete`), and an expanded 32-tool hybrid Shell+Files+Vision+Checkpoints MCP server — all with **zero new Rust crates**. (`362/362` Rust tests + `19/19` MCP tests passing on Linux `rust:1-trixie`, `0` clippy warnings on default & `--features automation-ocr`.)
+
+### Added
+
+- **Native QEMU D-Bus Serial Console & Zero-Install Shell Plane (`src/dbus/{chardev,serial,display}.rs`, `src/automation.rs`)**:
+  - Opt-in (`AUTOMATION_ENABLE_SERIAL=true`, fail-closed without non-empty `AUTOMATION_TOKEN`): discovers `org.qemu.console.serial.*` / `hvc.*` via `/org/qemu/Display1` `ObjectManager`, attaches via `Chardev.Register(fd)` + `SendBreak()`, bounded `256 KiB` RX ring, event-driven `Notify` reads, exclusive writer leases (`409 Conflict`, `lease_id` redacted from status & logs), randomized-sentinel `/v1/serial/exec` (`posix`/`powershell`/`cmd`), and pure-ASCII one-shot `/v1/serial/bootstrap` (160-char 2-stage Windows `Win+R` → `COM1` PowerShell 5.1, stock macOS `/bin/zsh` + `stty` on `/dev/cu.serial1` with zero Xcode CLT stubs, Linux `/dev/ttyS0`).
+  - Live-verified headless Debian 13 pre-login `root` shell (`31–36 ms` `exec`, `-net none`, zero SSH/agent/disk edit).
+- **100 GB+ Zero-OOM Resumable File Transfers (`src/files_api.rs`, `src/ui_proxy.rs`, `src/automation.rs`)**:
+  - Shared `64 KiB` streaming `TransferManager` (`FILE_TRANSFER_MAX_BYTES=0` uncapped, private `.sqpart/` staging hidden & jailed inside `FILE_TRANSFER_DIR`, `statvfs` disk-headroom `507` admission, pure-Rust streaming `SHA-256`, atomic rename).
+  - Sequential resumable `16 MiB` `File.slice()` uploads (`POST`/`GET`/`PATCH` with `409` authoritative offset sync & interrupted-chunk truncation/`commit`/`DELETE`), streaming `PUT`/`GET`/`HEAD` over TCP & UDS with RFC 9110 `Range` (`206`/`416`) + `ETag` + `If-Range`, and 256-bit opaque capability download tickets (`POST /sq/files/download-ticket` → native browser streaming download, `0 MB` browser RAM).
+  - Live-verified `272 MiB` resumable upload & full download with **`0.0 MiB` `VmRSS` delta** (`13.2 → 13.2 MiB`), `409` offset resume, `507` quota rejection, and `400`/`403` traversal/symlink rejection.
+- **Tier 1 Agent Checkpoints / "Time Machine" (`src/checkpoints.rs`, `src/dbus/display.rs`, `src/automation.rs`, `src/ui_proxy.rs`)**:
+  - Opt-in (`CHECKPOINTS_ENABLED=true`, fail-closed without `AUTOMATION_TOKEN`): live QMP `qcow2` compatibility discovery & actionable blockers, async `snapshot-save` / `snapshot-load` / `snapshot-delete` (`query-jobs` polling + `job-dismiss`), durable `checkpoints.json`, per-VM lock (`423`), HID `ReleaseAll` before save, `vm_generation` bump (`409` on stale restore), irreversible confirmation gate, bounded unpinned auto-prune (`CHECKPOINT_MAX_UNPINNED=3`), and `clock_sync` reporting.
+  - Live-verified on QEMU 11.1.1 (`1.77 s` save, `1.18 s` full RAM+disk rollback restoring disk & processes cleanly while `selkies-qemu` D-Bus display + serial stay live).
+- **Opt-In `:8080` Unified Drawer & Standalone New-Tab UI (`src/ui_proxy.rs`, `ui/{drawer.css,drawer.js,serial.html,files.html,checkpoints.html}`)**:
+  - Transparent `:8080` HTTP + raw WebSocket proxy (`ENABLE_UI_TOOLS=true`, loopback `selkies` on `SELKIES_INTERNAL_PORT`) injecting a zero-CDN, XSS-safe Selkies-dark resizable bottom drawer (`Ctrl+Shift+\``) with **`>_ Shell`** (RFC 6455 `/sq/serial/ws`, ANSI/VT100, drawer→tab lease handoff), **`Files`** (inline sortable list + drag-and-drop multi-file resumable upload + native ticket download), **`Time Machine`** timeline, **`Ctrl+Alt+Del`** (`POST /sq/vm/cad`), and **`↗ Open in New Tab`** (`/sq/serial`, `/sq/files`, `/sq/checkpoints`).
+- **32-Tool Hybrid MCP Server & Capabilities API (`tools/automation-mcp/`, `docs/automation-api.md`)**:
+  - Added `GET /api/v1/health`, `GET /api/v1/capabilities`, streaming `files_upload_from_path` / `files_download_to_path`, `serial_*`, and 7 `vm_checkpoint_*` MCP tools (plus Unix-socket Bearer auth fix).
+
+### Fixed
+
+- **Packed Shared `ScanoutMap` Prefix Offset (`src/types.rs`, `src/dbus/display.rs`, `src/wayland/surface.rs`)**: Backported `selkies#872` (`scanout_left_bytes`) so packed rows (`width * 4 == stride`) preserve byte header prefixes instead of misinterpreting them as horizontal crops.
+- **UI Sidebar Hygiene (`src/selkies.rs`)**: Hidden the inert container-local `Apps` sidebar item (`SELKIES_UI_SIDEBAR_SHOW_APPS=false|locked`) and suppressed Selkies' duplicate popup `Files` item when the `:8080` inline `Files` drawer (`ENABLE_UI_TOOLS=true`) is active.
+
 ## [1.6.5] - 2026-12-24
 
 **Upstream `#856` & `#857` Backport Release** — pulls `@ehfd`'s merged upstream improvements into `selkies-qemu` while preserving all `selkies-qemu`-exclusive capabilities (`:9090` automation + OCR, OEM stealth USB profiles, 1000 Hz HID + DS4 gamepad, FreeRDP, `SQSH v2`, ASRC, `vdagent.rs`). (`345/345` Rust tests passing on Linux `rust:1-trixie` `rustc 1.100.1`, `0` clippy warnings on both default and `--features automation-ocr`.)

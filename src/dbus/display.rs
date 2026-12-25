@@ -21,6 +21,7 @@ use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
 use crate::automation::{DisplayAutomationTap, FrameSnapshotHub};
+use crate::checkpoints::CheckpointManager;
 use crate::config::{Config, QemuAudioMode, RefreshPumpMode};
 use crate::dbus::audio::{
     MicRingBuffer, PcmDropOldestQueue, try_register_dbus_audio, try_register_dbus_audio_in,
@@ -2260,6 +2261,7 @@ pub async fn run_dbus_display_loop(
     fastframe: Option<FastFrameLink>,
     automation_hub: Option<Arc<FrameSnapshotHub>>,
     serial_manager: Option<Arc<SerialConsoleManager>>,
+    checkpoints: Option<Arc<CheckpointManager>>,
     dmabuf_available: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -2280,10 +2282,14 @@ pub async fn run_dbus_display_loop(
             fastframe.as_ref(),
             automation_hub.clone(),
             serial_manager.clone(),
+            checkpoints.clone(),
             &dmabuf_available,
             shutdown.clone(),
         )
         .await;
+        if let Some(ckpt) = checkpoints.as_ref() {
+            ckpt.set_qmp(None).await;
+        }
         input_rx = returned_rx;
         match outcome {
             Ok(()) => return,
@@ -2375,6 +2381,7 @@ async fn run_dbus_session(
     fastframe: Option<&FastFrameLink>,
     automation_hub: Option<Arc<FrameSnapshotHub>>,
     serial_manager: Option<Arc<SerialConsoleManager>>,
+    checkpoints: Option<Arc<CheckpointManager>>,
     dmabuf_available: &Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (Result<(), String>, mpsc::Receiver<InputEvent>) {
@@ -2382,6 +2389,9 @@ async fn run_dbus_session(
         Ok(q) => Arc::new(q),
         Err(e) => return (Err(e), input_rx),
     };
+    if let Some(ckpt) = checkpoints.as_ref() {
+        ckpt.set_qmp(Some(Arc::clone(&qmp))).await;
+    }
 
     // 1. Hand over display p2p socketpair via QMP getfd + add_client @dbus-display.
     let (our_display, qemu_display) = match unix_socketpair_handover() {

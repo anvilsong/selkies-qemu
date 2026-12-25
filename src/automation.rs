@@ -43,18 +43,23 @@ use crate::automation_plan::{
     HostUiTree, HostUploadResult, HostWaitChange, HostWaitStable, PlanEngine, PlanRequest,
     ResumePlanRequest,
 };
+use crate::checkpoints::{CheckpointError, CheckpointManager};
 use crate::config::{Backend, Config, FileTransferMode};
 use crate::dbus::serial::{
     BOOTSTRAP_READY_SENTINEL, BOOTSTRAP_STAGE1_SENTINEL, BootstrapOs, DEFAULT_BOOTSTRAP_IDLE_SECS,
     DEFAULT_BOOTSTRAP_READY_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS, MAX_READ_BYTES, MAX_WRITE_BYTES,
     SERIAL_RING_CAPACITY, SerialConsoleManager, SerialError, SerialShell, build_bootstrap_spec,
 };
-use crate::files_api::{JailedFiles, MAX_FILES_UPLOAD_BYTES, files_mode_name};
+use crate::files_api::{
+    FilesError, JailedFiles, MAX_FILES_UPLOAD_BYTES, TransferConfig, TransferManager,
+    files_mode_name,
+};
 use crate::types::{
     CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, InputEvent,
     MAX_CLIPBOARD_PNG_BYTES, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
     is_native_xrgb_pixman,
 };
+use crate::ui_proxy::stream_file_download_response;
 use crate::usbredir::UsbRedirInput;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -2562,6 +2567,8 @@ pub struct AutomationServerConfig {
     pub file_transfers: FileTransferMode,
     /// Jailed file-transfer root directory (`FILE_TRANSFER_DIR`).
     pub file_transfer_dir: PathBuf,
+    /// Opt-in Tier 1 QEMU VM Checkpoints (`CHECKPOINTS_ENABLED`).
+    pub checkpoints_enabled: bool,
 }
 
 impl AutomationServerConfig {
@@ -2584,6 +2591,7 @@ impl AutomationServerConfig {
             enable_ui_tools: config.enable_ui_tools,
             file_transfers: config.file_transfers,
             file_transfer_dir: PathBuf::from(&config.file_transfer_dir),
+            checkpoints_enabled: config.checkpoints_enabled,
         }
     }
 }
@@ -2606,6 +2614,8 @@ struct ServerState {
     input: InputController,
     usb_input: Option<Arc<UsbRedirInput>>,
     serial: Option<Arc<SerialConsoleManager>>,
+    transfers: Arc<TransferManager>,
+    checkpoints: Option<Arc<CheckpointManager>>,
     perception: Arc<Mutex<PerceptionEngine>>,
     templates: Arc<Mutex<TemplateRegistry>>,
     plans: PlanEngine,
@@ -2616,6 +2626,7 @@ struct ServerState {
 }
 
 impl ServerState {
+    #[cfg(test)]
     fn new(
         config: AutomationServerConfig,
         hub: Arc<FrameSnapshotHub>,
@@ -2623,6 +2634,24 @@ impl ServerState {
         usb_input: Option<Arc<UsbRedirInput>>,
         serial: Option<Arc<SerialConsoleManager>>,
     ) -> Self {
+        Self::new_full(config, hub, input_tx, usb_input, serial, None, None)
+    }
+
+    fn new_full(
+        config: AutomationServerConfig,
+        hub: Arc<FrameSnapshotHub>,
+        input_tx: mpsc::Sender<InputEvent>,
+        usb_input: Option<Arc<UsbRedirInput>>,
+        serial: Option<Arc<SerialConsoleManager>>,
+        transfers: Option<Arc<TransferManager>>,
+        checkpoints: Option<Arc<CheckpointManager>>,
+    ) -> Self {
+        let transfers = transfers.unwrap_or_else(|| {
+            Arc::new(TransferManager::new(
+                JailedFiles::new(config.file_transfer_dir.clone(), config.file_transfers),
+                TransferConfig::default(),
+            ))
+        });
         #[cfg(feature = "automation-ocr")]
         let ocr_backend: Option<Arc<dyn crate::automation_perception::OcrBackend>> =
             config.ocr_model_dir.as_ref().map(|dir| {
@@ -2645,6 +2674,8 @@ impl ServerState {
             },
             usb_input,
             serial,
+            transfers,
+            checkpoints,
             perception: Arc::new(Mutex::new(PerceptionEngine::new(ocr_backend))),
             templates: Arc::new(Mutex::new(TemplateRegistry::new())),
             plans: PlanEngine::new(),
@@ -2762,6 +2793,25 @@ pub async fn run_server_with_serial(
     serial: Option<Arc<SerialConsoleManager>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    run_server_full(
+        config, hub, input_tx, usb_input, serial, None, None, shutdown,
+    )
+    .await
+}
+
+/// Runs all configured listeners with shared [`TransferManager`] and optional
+/// [`SerialConsoleManager`] & [`CheckpointManager`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_server_full(
+    config: AutomationServerConfig,
+    hub: Arc<FrameSnapshotHub>,
+    input_tx: mpsc::Sender<InputEvent>,
+    usb_input: Option<Arc<UsbRedirInput>>,
+    serial: Option<Arc<SerialConsoleManager>>,
+    transfers: Option<Arc<TransferManager>>,
+    checkpoints: Option<Arc<CheckpointManager>>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
     if config.socket.is_none() && config.listen.is_none() {
         return Ok(());
     }
@@ -2773,7 +2823,18 @@ pub async fn run_server_with_serial(
             "AUTOMATION_ENABLE_SERIAL=true requires a non-empty AUTOMATION_TOKEN".to_string(),
         );
     }
-    let state = Arc::new(ServerState::new(config, hub, input_tx, usb_input, serial));
+    if config.checkpoints_enabled && config.token.as_deref().is_none_or(|token| token.is_empty()) {
+        return Err("CHECKPOINTS_ENABLED=true requires a non-empty AUTOMATION_TOKEN".to_string());
+    }
+    let state = Arc::new(ServerState::new_full(
+        config,
+        hub,
+        input_tx,
+        usb_input,
+        serial,
+        transfers,
+        checkpoints,
+    ));
 
     let unix = async {
         if let Some(path) = state.config.socket.as_deref() {
@@ -2928,9 +2989,15 @@ where
         )
         .await
         {
-            Ok(Some(request)) => {
+            Ok(Some(ReadOutcome::Buffered(request))) => {
                 let want_ka = request.keep_alive && (req_count + 1) < MAX_REQUESTS_PER_CONN;
                 (route_request(request, &state).await, want_ka)
+            }
+            Ok(Some(ReadOutcome::Streaming(sreq))) => {
+                let _ =
+                    handle_streaming_files_request(&mut stream, &mut read_buf, sreq, &state).await;
+                let _ = stream.shutdown().await;
+                return;
             }
             Ok(None) => {
                 // Clean EOF between keep-alive requests or idle timeout.
@@ -2968,13 +3035,34 @@ impl Request {
     }
 }
 
+#[derive(Debug)]
+enum ReadOutcome {
+    Buffered(Request),
+    Streaming(StreamingRequest),
+}
+
+#[derive(Debug)]
+struct StreamingRequest {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    content_length: Option<u64>,
+}
+
+fn is_streaming_files_route(method: &str, path: &str) -> bool {
+    (matches!(method, "PUT" | "POST") && path == "/api/v1/files/upload")
+        || (method == "PATCH" && path.starts_with("/api/v1/files/uploads/"))
+        || (matches!(method, "GET" | "HEAD") && path == "/api/v1/files/download")
+}
+
 async fn read_request<S>(
     stream: &mut S,
     buffer: &mut Vec<u8>,
     idle_timeout: Duration,
     required_token: Option<&str>,
     enforce_loopback_host: bool,
-) -> Result<Option<Request>, ApiError>
+) -> Result<Option<ReadOutcome>, ApiError>
 where
     S: AsyncRead + Unpin,
 {
@@ -3044,7 +3132,7 @@ async fn read_request_inner<S>(
     buffer: &mut Vec<u8>,
     required_token: Option<&str>,
     enforce_loopback_host: bool,
-) -> Result<Request, ApiError>
+) -> Result<ReadOutcome, ApiError>
 where
     S: AsyncRead + Unpin,
 {
@@ -3141,10 +3229,27 @@ where
         });
     }
     let (path, query) = parse_target(target)?;
-    let max_body = if matches!(
-        path.as_str(),
-        "/api/v1/upload" | "/api/v1/clipboard" | "/api/v1/files/upload"
-    ) {
+    // Zero-OOM streaming bypass for `/api/v1/files/{upload,uploads/*,download}`:
+    // never cap at `MAX_UPLOAD_BODY_BYTES` or buffer the file in `Vec<u8>`.
+    if is_streaming_files_route(method, &path) {
+        let content_length = match headers.get("content-length") {
+            Some(raw) => Some(
+                raw.parse::<u64>()
+                    .map_err(|_| ApiError::bad_request("invalid Content-Length"))?,
+            ),
+            None => None,
+        };
+        let method = method.to_string();
+        buffer.drain(..header_end);
+        return Ok(ReadOutcome::Streaming(StreamingRequest {
+            method,
+            path,
+            query,
+            headers,
+            content_length,
+        }));
+    }
+    let max_body = if matches!(path.as_str(), "/api/v1/upload" | "/api/v1/clipboard") {
         MAX_UPLOAD_BODY_BYTES
     } else {
         MAX_BODY_BYTES
@@ -3193,14 +3298,132 @@ where
         buffer.extend_from_slice(&body_chunk[..n]);
     }
     let body: Vec<u8> = buffer.drain(..content_length).collect();
-    Ok(Request {
+    Ok(ReadOutcome::Buffered(Request {
         method,
         path,
         query,
         headers,
         body,
         keep_alive,
-    })
+    }))
+}
+
+async fn handle_streaming_files_request<S>(
+    stream: &mut S,
+    leftover: &mut Vec<u8>,
+    req: StreamingRequest,
+    state: &Arc<ServerState>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
+        && !authorized_headers(&req.headers, Some(tok))
+    {
+        return write_response(
+            stream,
+            json_error(401, "missing or invalid Authorization: Bearer token"),
+            false,
+        )
+        .await;
+    }
+    let mgr = &state.transfers;
+    let map_err = |e: FilesError| {
+        let mut resp = json_error(e.status(), e.message());
+        if let Some(off) = e.expected_offset() {
+            resp.extra_headers
+                .push(("X-Upload-Offset".to_string(), off.to_string()));
+        }
+        if let FilesError::RangeNotSatisfiable { total_size } = e {
+            resp.extra_headers
+                .push(("Content-Range".to_string(), format!("bytes */{total_size}")));
+        }
+        resp
+    };
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("PUT" | "POST", "/api/v1/files/upload") => {
+            let Some(len) = req.content_length else {
+                return write_response(
+                    stream,
+                    json_error(400, "Content-Length header is required"),
+                    false,
+                )
+                .await;
+            };
+            let rel_dir = req.query.get("path").map(String::as_str).unwrap_or("");
+            let filename = req
+                .headers
+                .get("x-filename")
+                .map(String::as_str)
+                .or_else(|| req.query.get("filename").map(String::as_str))
+                .unwrap_or("");
+            let overwrite = req
+                .query
+                .get("overwrite")
+                .map(|v| v != "false" && v != "0")
+                .unwrap_or(true);
+            let init = std::mem::take(leftover);
+            let resp = match mgr
+                .stream_direct_upload(rel_dir, filename, len, overwrite, &init, stream)
+                .await
+            {
+                Ok(r) => json_response(200, serde_json::to_value(r).unwrap_or_else(|_| json!({}))),
+                Err(e) => map_err(e),
+            };
+            write_response(stream, resp, false).await
+        }
+        ("PATCH", p) if p.starts_with("/api/v1/files/uploads/") => {
+            let id = p.trim_start_matches("/api/v1/files/uploads/");
+            let Some(off) = req
+                .headers
+                .get("x-upload-offset")
+                .and_then(|v| v.parse::<u64>().ok())
+            else {
+                return write_response(
+                    stream,
+                    json_error(400, "missing or invalid X-Upload-Offset header"),
+                    false,
+                )
+                .await;
+            };
+            let Some(len) = req.content_length else {
+                return write_response(
+                    stream,
+                    json_error(400, "missing or invalid Content-Length header"),
+                    false,
+                )
+                .await;
+            };
+            let init = std::mem::take(leftover);
+            let resp = match mgr.write_chunk(id, off, len, &init, stream).await {
+                Ok(new_off) => HttpResponse {
+                    status: 204,
+                    content_type: "application/octet-stream",
+                    body: ResponseBody::Owned(Vec::new()),
+                    extra_headers: vec![("X-Upload-Offset".to_string(), new_off.to_string())],
+                },
+                Err(e) => map_err(e),
+            };
+            write_response(stream, resp, false).await
+        }
+        ("GET" | "HEAD", "/api/v1/files/download") => {
+            let rel = req.query.get("path").map(String::as_str).unwrap_or("");
+            match mgr.resolve_download_info(rel) {
+                Ok(target) => {
+                    stream_file_download_response(
+                        stream,
+                        &target,
+                        &req.headers,
+                        req.method == "HEAD",
+                    )
+                    .await
+                }
+                Err(e) => write_response(stream, map_err(e), false).await,
+            }
+        }
+        _ => write_response(stream, json_error(405, "method not allowed"), false).await,
+    }
 }
 
 fn payload_too_large(message: impl Into<String>) -> ApiError {
@@ -3345,13 +3568,20 @@ where
 {
     let reason = match response.status {
         200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
+        423 => "Locked",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
     let conn_line = if keep_alive {
@@ -3414,10 +3644,14 @@ async fn route_inner(
     if path.starts_with("/api/v1/files/") {
         return route_files(request, state, method, path).await;
     }
+    if path == "/api/v1/vm/checkpoints" || path.starts_with("/api/v1/vm/checkpoints/") {
+        return route_checkpoints(request, state, method, path).await;
+    }
     match (method, path) {
         ("GET", "/api/v1/health") => Ok(json_response(200, json!({"ok": true}))),
         ("GET", "/api/v1/capabilities") => {
             let serial_attached = state.serial.as_ref().is_some_and(|s| s.status().attached);
+            let checkpoints_enabled = state.checkpoints.as_ref().is_some_and(|c| c.is_enabled());
             Ok(json_response(
                 200,
                 json!({
@@ -3425,7 +3659,10 @@ async fn route_inner(
                     "serial_attached": serial_attached,
                     "files_enabled": state.config.file_transfers.is_enabled(),
                     "files_mode": files_mode_name(state.config.file_transfers),
+                    "files_streaming": true,
+                    "files_chunk_bytes": state.transfers.config().chunk_bytes,
                     "ui_tools_enabled": state.config.enable_ui_tools,
+                    "checkpoints_enabled": checkpoints_enabled,
                     "supported_shells": ["posix", "powershell", "cmd"],
                     "limits": {
                         "serial_ring_bytes": SERIAL_RING_CAPACITY,
@@ -3433,6 +3670,7 @@ async fn route_inner(
                         "serial_max_write_bytes": MAX_WRITE_BYTES,
                         "serial_max_exec_timeout_ms": MAX_EXEC_TIMEOUT_MS,
                         "files_max_upload_bytes": MAX_FILES_UPLOAD_BYTES,
+                        "files_chunk_bytes": state.transfers.config().chunk_bytes,
                     }
                 }),
             ))
@@ -3963,14 +4201,65 @@ async fn route_files(
             message: "missing or invalid Authorization: Bearer token".to_string(),
         });
     }
-    let jail = JailedFiles::new(
-        state.config.file_transfer_dir.clone(),
-        state.config.file_transfers,
-    );
     let map_err = |e: crate::files_api::FilesError| ApiError {
         status: e.status(),
-        message: e.message().to_string(),
+        message: e.message(),
     };
+    let mgr = &state.transfers;
+    if path == "/api/v1/files/uploads" && method == "POST" {
+        #[derive(Deserialize)]
+        struct InitReq {
+            #[serde(default)]
+            path: String,
+            filename: String,
+            size: u64,
+            #[serde(default = "default_true_bool")]
+            overwrite: bool,
+        }
+        let req: InitReq = request.json()?;
+        let view = mgr
+            .create_upload(&req.path, &req.filename, req.size, req.overwrite)
+            .map_err(map_err)?;
+        return Ok(json_response(
+            200,
+            serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+        ));
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/files/uploads/") {
+        if let Some(id) = rest.strip_suffix("/commit") {
+            if method != "POST" {
+                return Err(ApiError {
+                    status: 405,
+                    message: "method not allowed".to_string(),
+                });
+            }
+            let res = mgr.commit_upload(id).await.map_err(map_err)?;
+            return Ok(json_response(
+                200,
+                serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+            ));
+        }
+        if !rest.contains('/') {
+            return match method {
+                "GET" => {
+                    let view = mgr.get_upload(rest).map_err(map_err)?;
+                    Ok(json_response(
+                        200,
+                        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+                    ))
+                }
+                "DELETE" => {
+                    mgr.abort_upload(rest).map_err(map_err)?;
+                    Ok(json_response(200, json!({"ok": true})))
+                }
+                _ => Err(ApiError {
+                    status: 405,
+                    message: "method not allowed".to_string(),
+                }),
+            };
+        }
+    }
+    let jail = mgr.jail();
     match (method, path) {
         ("GET", "/api/v1/files/list") => {
             let rel = request.query.get("path").map(String::as_str).unwrap_or("");
@@ -4061,6 +4350,176 @@ async fn route_files(
             message: "endpoint not found".to_string(),
         }),
     }
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn api_error_from_ckpt(err: CheckpointError) -> ApiError {
+    ApiError {
+        status: err.status(),
+        message: err.message().to_string(),
+    }
+}
+
+async fn route_checkpoints(
+    request: &Request,
+    state: &Arc<ServerState>,
+    method: &str,
+    path: &str,
+) -> Result<HttpResponse, ApiError> {
+    let Some(ckpt) = state.checkpoints.as_ref().filter(|c| c.is_enabled()) else {
+        return Err(ApiError {
+            status: 404,
+            message: "checkpoints are disabled (set CHECKPOINTS_ENABLED=true)".to_string(),
+        });
+    };
+    let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty()) else {
+        return Err(ApiError {
+            status: 401,
+            message: "AUTOMATION_TOKEN is required for checkpoints".to_string(),
+        });
+    };
+    if !authorized_headers(&request.headers, Some(tok)) {
+        return Err(ApiError {
+            status: 401,
+            message: "missing or invalid Authorization: Bearer token".to_string(),
+        });
+    }
+
+    if method == "GET" && path == "/api/v1/vm/checkpoints/capabilities" {
+        let caps = ckpt.discover_capabilities().await;
+        return Ok(json_response(
+            200,
+            serde_json::to_value(caps).unwrap_or_else(|_| json!({})),
+        ));
+    }
+    if method == "GET" && path == "/api/v1/vm/checkpoints" {
+        let list = ckpt.list();
+        return Ok(json_response(
+            200,
+            serde_json::to_value(list).unwrap_or_else(|_| json!({})),
+        ));
+    }
+    if method == "POST" && path == "/api/v1/vm/checkpoints" {
+        #[derive(Default, Deserialize)]
+        struct CreateReq {
+            #[serde(default)]
+            label: Option<String>,
+            #[serde(default)]
+            pinned: bool,
+        }
+        let req: CreateReq = if request.body.is_empty() {
+            CreateReq::default()
+        } else {
+            request.json()?
+        };
+        let acc = ckpt
+            .start_create(req.label, req.pinned)
+            .await
+            .map_err(api_error_from_ckpt)?;
+        return Ok(json_response(
+            202,
+            serde_json::to_value(acc).unwrap_or_else(|_| json!({})),
+        ));
+    }
+    if let Some(job_id) = path.strip_prefix("/api/v1/vm/checkpoints/jobs/") {
+        if method != "GET" {
+            return Err(ApiError {
+                status: 405,
+                message: "method not allowed".to_string(),
+            });
+        }
+        let j = ckpt.get_job(job_id).map_err(api_error_from_ckpt)?;
+        return Ok(json_response(
+            200,
+            serde_json::to_value(j).unwrap_or_else(|_| json!({})),
+        ));
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/vm/checkpoints/") {
+        if let Some(id) = rest.strip_suffix("/restore") {
+            if method != "POST" {
+                return Err(ApiError {
+                    status: 405,
+                    message: "method not allowed".to_string(),
+                });
+            }
+            #[derive(Deserialize)]
+            struct RestoreReq {
+                confirm_checkpoint_id: String,
+                expected_vm_generation: u64,
+                #[serde(default)]
+                allow_irreversible: bool,
+            }
+            let req: RestoreReq = request.json()?;
+            let acc = ckpt
+                .start_restore(
+                    id,
+                    &req.confirm_checkpoint_id,
+                    req.expected_vm_generation,
+                    req.allow_irreversible,
+                )
+                .await
+                .map_err(api_error_from_ckpt)?;
+            return Ok(json_response(
+                202,
+                serde_json::to_value(acc).unwrap_or_else(|_| json!({})),
+            ));
+        }
+        if !rest.contains('/') {
+            return match method {
+                "PATCH" => {
+                    #[derive(Deserialize)]
+                    struct PatchReq {
+                        #[serde(default)]
+                        label: Option<String>,
+                        #[serde(default)]
+                        pinned: Option<bool>,
+                    }
+                    let req: PatchReq = request.json()?;
+                    let rec = ckpt
+                        .update_checkpoint(rest, req.label, req.pinned)
+                        .map_err(api_error_from_ckpt)?;
+                    Ok(json_response(200, json!({"checkpoint": rec})))
+                }
+                "DELETE" => {
+                    #[derive(Default, Deserialize)]
+                    struct DelReq {
+                        #[serde(default)]
+                        confirm_checkpoint_id: Option<String>,
+                        #[serde(default)]
+                        allow_irreversible: Option<bool>,
+                    }
+                    let req: DelReq = if request.body.is_empty() {
+                        DelReq::default()
+                    } else {
+                        request.json()?
+                    };
+                    let acc = ckpt
+                        .start_delete(
+                            rest,
+                            req.confirm_checkpoint_id.as_deref(),
+                            req.allow_irreversible,
+                        )
+                        .await
+                        .map_err(api_error_from_ckpt)?;
+                    Ok(json_response(
+                        202,
+                        serde_json::to_value(acc).unwrap_or_else(|_| json!({})),
+                    ))
+                }
+                _ => Err(ApiError {
+                    status: 405,
+                    message: "method not allowed".to_string(),
+                }),
+            };
+        }
+    }
+    Err(ApiError {
+        status: 404,
+        message: "endpoint not found".to_string(),
+    })
 }
 
 /// Shared HID bootstrap injector used by both `:9090` `POST /v1/serial/bootstrap`
@@ -5941,6 +6400,7 @@ mod tests {
             enable_ui_tools: false,
             file_transfers: FileTransferMode::None,
             file_transfer_dir: PathBuf::from("/transfer"),
+            checkpoints_enabled: false,
         }
     }
 

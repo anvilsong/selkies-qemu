@@ -1,24 +1,39 @@
-//! Canonicalized jailed file-transfer API (`/sq/files/*`) backed by
-//! `FILE_TRANSFER_DIR` and gated by `ENABLE_FILE_TRANSFERS`.
+//! Canonicalized jailed file-transfer API (`/sq/files/*` and `/api/v1/files/*`)
+//! with 100 GB+ zero-OOM `64 KiB` streaming I/O, resumable chunked uploads,
+//! RFC 9110 `Range` downloads, opaque capability download tickets, and disk
+//! headroom admission (`507 Insufficient Storage`).
 //!
 //! Security invariants:
-//! - Rejects NUL bytes, absolute paths, `..` components, backslashes, and any
-//!   symlink that escapes the canonicalized `FILE_TRANSFER_DIR` root.
-//! - Enforces `FileTransferMode` (`none` / `upload` / `download` / `both`) on
-//!   every operation.
-//! - Caps single-file uploads at [`MAX_FILES_UPLOAD_BYTES`] (256 MiB).
+//! - Rejects NUL bytes, absolute paths, `..` components, backslashes, `.sqpart`
+//!   staging directory access, and any symlink escaping `FILE_TRANSFER_DIR`.
+//! - Enforces `FileTransferMode` (`none` / `upload` / `download` / `both`).
+//! - NEVER logs download tickets, auth tokens, or file contents.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tokio::fs::{File, OpenOptions};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Semaphore;
 
-use crate::config::FileTransferMode;
+use crate::config::{Config, FileTransferMode};
 
-/// Maximum single-file upload size accepted by `/sq/files/upload` (256 MiB).
+/// Legacy constant retained for backwards compatibility; streaming uploads now
+/// honor `FILE_TRANSFER_MAX_BYTES` (`0` = unlimited).
 pub const MAX_FILES_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Reserved internal staging directory name inside `FILE_TRANSFER_DIR`.
+pub const STAGING_DIR_NAME: &str = ".sqpart";
+/// Fixed streaming copy buffer size (64 KiB -> < 1 MiB RSS even at 100 GB+).
+pub const STREAM_BUF_BYTES: usize = 64 * 1024;
+/// Default download capability ticket TTL (60 s).
+pub const DOWNLOAD_TICKET_TTL_SECS: u64 = 60;
+/// Maximum in-memory opaque download tickets retained concurrently.
+const MAX_DOWNLOAD_TICKETS: usize = 256;
 
 /// Streaming SHA-256 hasher (FIPS 180-4, zero external crates) for upload
 /// integrity verification.
@@ -161,12 +176,32 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.finish_hex()
 }
 
+/// Returns available free bytes on the filesystem containing `path` (or its
+/// nearest existing ancestor), using `rustix::fs::statvfs`.
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    let mut cur = path;
+    while !cur.exists() {
+        cur = cur.parent()?;
+    }
+    let st = rustix::fs::statvfs(cur).ok()?;
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilesError {
     BadRequest(String),
+    Unauthorized(String),
     Forbidden(String),
     NotFound(String),
+    Conflict {
+        message: String,
+        expected_offset: Option<u64>,
+    },
     PayloadTooLarge(String),
+    RangeNotSatisfiable {
+        total_size: u64,
+    },
+    InsufficientStorage(String),
     Internal(String),
 }
 
@@ -174,20 +209,39 @@ impl FilesError {
     pub fn status(&self) -> u16 {
         match self {
             Self::BadRequest(_) => 400,
+            Self::Unauthorized(_) => 401,
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
+            Self::Conflict { .. } => 409,
             Self::PayloadTooLarge(_) => 413,
+            Self::RangeNotSatisfiable { .. } => 416,
+            Self::InsufficientStorage(_) => 507,
             Self::Internal(_) => 500,
         }
     }
 
-    pub fn message(&self) -> &str {
+    pub fn message(&self) -> String {
         match self {
             Self::BadRequest(m)
+            | Self::Unauthorized(m)
             | Self::Forbidden(m)
             | Self::NotFound(m)
+            | Self::Conflict { message: m, .. }
             | Self::PayloadTooLarge(m)
-            | Self::Internal(m) => m,
+            | Self::InsufficientStorage(m)
+            | Self::Internal(m) => m.clone(),
+            Self::RangeNotSatisfiable { total_size } => {
+                format!("requested range not satisfiable (total size {total_size})")
+            }
+        }
+    }
+
+    pub fn expected_offset(&self) -> Option<u64> {
+        match self {
+            Self::Conflict {
+                expected_offset, ..
+            } => *expected_offset,
+            _ => None,
         }
     }
 }
@@ -230,6 +284,10 @@ impl JailedFiles {
         Self { root, mode }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn mode(&self) -> FileTransferMode {
         self.mode
     }
@@ -242,7 +300,7 @@ impl JailedFiles {
         self.mode.is_enabled()
     }
 
-    fn canonical_root(&self) -> Result<PathBuf, FilesError> {
+    pub fn canonical_root(&self) -> Result<PathBuf, FilesError> {
         if !self.mode.is_enabled() {
             return Err(FilesError::Forbidden(
                 "file transfers are disabled (ENABLE_FILE_TRANSFERS=none)".to_string(),
@@ -257,7 +315,7 @@ impl JailedFiles {
     }
 
     /// Validates a user-supplied relative path string and returns normalized
-    /// clean relative components.
+    /// clean relative components. Rejects `.sqpart` staging directory access.
     fn parse_rel_components(raw: &str) -> Result<Vec<String>, FilesError> {
         if raw.contains('\0') {
             return Err(FilesError::BadRequest("path contains NUL byte".to_string()));
@@ -286,6 +344,11 @@ impl JailedFiles {
                     if s.is_empty() || s == "." || s == ".." {
                         return Err(FilesError::BadRequest("invalid path segment".to_string()));
                     }
+                    if s == STAGING_DIR_NAME {
+                        return Err(FilesError::Forbidden(
+                            "staging directory is reserved".to_string(),
+                        ));
+                    }
                     parts.push(s.to_string());
                 }
                 Component::CurDir => {}
@@ -299,12 +362,13 @@ impl JailedFiles {
         Ok(parts)
     }
 
-    /// Validates a single filename component (no `/`, `\`, `..`, `.`, or NUL).
+    /// Validates a single filename component (no `/`, `\`, `..`, `.`, `.sqpart`, or NUL).
     pub fn validate_filename(raw: &str) -> Result<String, FilesError> {
         let name = raw.trim();
         if name.is_empty()
             || name == "."
             || name == ".."
+            || name == STAGING_DIR_NAME
             || name.contains('/')
             || name.contains('\\')
             || name.contains('\0')
@@ -315,8 +379,6 @@ impl JailedFiles {
         Ok(name.to_string())
     }
 
-    /// Resolves an existing path inside `canonical_root`, rejecting any symlink
-    /// (direct or intermediate) that escapes the jail.
     fn resolve_existing(&self, rel: &str) -> Result<(PathBuf, PathBuf, String), FilesError> {
         let root = self.canonical_root()?;
         let parts = Self::parse_rel_components(rel)?;
@@ -340,9 +402,6 @@ impl JailedFiles {
         Ok((root, canon, parts.join("/")))
     }
 
-    /// Resolves a target path that may not exist yet (for `upload` / `mkdir`),
-    /// ensuring every existing ancestor stays strictly inside `canonical_root`
-    /// and no symlink component exists along the path.
     fn resolve_for_create(&self, rel: &str) -> Result<(PathBuf, PathBuf, String), FilesError> {
         let root = self.canonical_root()?;
         let parts = Self::parse_rel_components(rel)?;
@@ -380,21 +439,24 @@ impl JailedFiles {
             .map_err(|e| FilesError::Internal(format!("read directory: {e}")))?;
         for item in rd {
             let Ok(entry) = item else { continue };
-            let Ok(sym_meta) = entry.metadata() else {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            // Skip symlinks (defense in depth: never expose escaping links).
+            // Always hide reserved staging directory.
+            if name == STAGING_DIR_NAME {
+                continue;
+            }
             if entry.file_type().map(|ft| ft.is_symlink()).unwrap_or(true) {
                 continue;
             }
+            let Ok(sym_meta) = entry.metadata() else {
+                continue;
+            };
             if let Ok(canon) = fs::canonicalize(entry.path())
                 && !canon.starts_with(&root)
             {
                 continue;
             }
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
             let modified_ms = sym_meta
                 .modified()
                 .ok()
@@ -520,6 +582,678 @@ impl JailedFiles {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 100 GB+ Zero-OOM Streaming TransferManager
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct TransferConfig {
+    pub max_bytes: u64,
+    pub chunk_bytes: usize,
+    pub max_concurrent: usize,
+    pub min_free_bytes: u64,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 0,
+            chunk_bytes: 16 * 1024 * 1024,
+            max_concurrent: 4,
+            min_free_bytes: 1024 * 1024 * 1024,
+        }
+    }
+}
+
+impl TransferConfig {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            max_bytes: cfg.file_transfer_max_bytes,
+            chunk_bytes: cfg.file_transfer_chunk_bytes,
+            max_concurrent: cfg.file_transfer_max_concurrent,
+            min_free_bytes: cfg.file_transfer_min_free_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UploadManifest {
+    upload_id: String,
+    rel_dir: String,
+    filename: String,
+    target_rel: String,
+    size: u64,
+    offset: u64,
+    overwrite: bool,
+    created_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadSessionView {
+    pub upload_id: String,
+    pub path: String,
+    pub size: u64,
+    pub offset: u64,
+    pub chunk_size: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadCommitResponse {
+    pub ok: bool,
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadTarget {
+    pub file_path: PathBuf,
+    pub filename: String,
+    pub size: u64,
+    pub etag: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DownloadTicketView {
+    pub ticket: String,
+    pub url: String,
+    pub expires_in: u64,
+}
+
+struct TicketEntry {
+    file_path: PathBuf,
+    filename: String,
+    expires_at: Instant,
+}
+
+/// Shared zero-OOM streaming transfer manager used by both `:8080 /sq/files/*`
+/// and `:9090 /api/v1/files/*`.
+pub struct TransferManager {
+    jail: JailedFiles,
+    cfg: TransferConfig,
+    concurrency: Arc<Semaphore>,
+    session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    tickets: Mutex<HashMap<String, TicketEntry>>,
+}
+
+impl TransferManager {
+    pub fn new(jail: JailedFiles, cfg: TransferConfig) -> Self {
+        let permits = cfg.max_concurrent.max(1);
+        Self {
+            jail,
+            cfg,
+            concurrency: Arc::new(Semaphore::new(permits)),
+            session_locks: Mutex::new(HashMap::new()),
+            tickets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn jail(&self) -> &JailedFiles {
+        &self.jail
+    }
+
+    pub fn config(&self) -> &TransferConfig {
+        &self.cfg
+    }
+
+    fn staging_dir(&self) -> Result<PathBuf, FilesError> {
+        let root = self.jail.canonical_root()?;
+        let dir = root.join(STAGING_DIR_NAME);
+        if !dir.exists() {
+            fs::create_dir_all(&dir)
+                .map_err(|e| FilesError::Internal(format!("create staging dir: {e}")))?;
+        }
+        Ok(dir)
+    }
+
+    fn validate_upload_id(id: &str) -> Result<&str, FilesError> {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FilesError::BadRequest("invalid upload_id".to_string()));
+        }
+        Ok(id)
+    }
+
+    fn session_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn check_size_and_free_space(&self, needed_bytes: u64) -> Result<(), FilesError> {
+        if self.cfg.max_bytes > 0 && needed_bytes > self.cfg.max_bytes {
+            return Err(FilesError::PayloadTooLarge(format!(
+                "file size {needed_bytes} exceeds FILE_TRANSFER_MAX_BYTES ({})",
+                self.cfg.max_bytes
+            )));
+        }
+        let root = self.jail.canonical_root()?;
+        if let Some(free) = available_disk_bytes(&root) {
+            let required = needed_bytes.saturating_add(self.cfg.min_free_bytes);
+            if free < required {
+                return Err(FilesError::InsufficientStorage(format!(
+                    "insufficient disk headroom: {free} bytes free, need {required} bytes"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn manifest_path(staging: &Path, id: &str) -> PathBuf {
+        staging.join(format!("{id}.json"))
+    }
+
+    fn part_path(staging: &Path, id: &str) -> PathBuf {
+        staging.join(format!("{id}.part"))
+    }
+
+    fn write_manifest(staging: &Path, manifest: &UploadManifest) -> Result<(), FilesError> {
+        let final_path = Self::manifest_path(staging, &manifest.upload_id);
+        let tmp_path = staging.join(format!("{}.json.tmp", manifest.upload_id));
+        let data = serde_json::to_vec(manifest)
+            .map_err(|e| FilesError::Internal(format!("serialize manifest: {e}")))?;
+        fs::write(&tmp_path, data)
+            .map_err(|e| FilesError::Internal(format!("write manifest tmp: {e}")))?;
+        fs::rename(&tmp_path, &final_path)
+            .map_err(|e| FilesError::Internal(format!("rename manifest: {e}")))?;
+        Ok(())
+    }
+
+    fn read_manifest(staging: &Path, id: &str) -> Result<UploadManifest, FilesError> {
+        let path = Self::manifest_path(staging, id);
+        let raw = fs::read(&path).map_err(|e| map_io_err(e, "upload session not found"))?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| FilesError::Internal(format!("corrupt upload manifest: {e}")))
+    }
+
+    /// Initializes a new resumable chunked upload session (`POST .../uploads`).
+    pub fn create_upload(
+        &self,
+        rel_dir: &str,
+        filename: &str,
+        size: u64,
+        overwrite: bool,
+    ) -> Result<UploadSessionView, FilesError> {
+        let (target_path, target_rel) = self.jail.resolve_upload_target(rel_dir, filename)?;
+        if !overwrite && target_path.exists() {
+            return Err(FilesError::Conflict {
+                message: "target file already exists (pass overwrite=true to replace)".to_string(),
+                expected_offset: None,
+            });
+        }
+        self.check_size_and_free_space(size)?;
+        let staging = self.staging_dir()?;
+        let upload_id = random_hex(16)?;
+        let part = Self::part_path(&staging, &upload_id);
+        fs::File::create(&part)
+            .map_err(|e| FilesError::Internal(format!("create part file: {e}")))?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let manifest = UploadManifest {
+            upload_id: upload_id.clone(),
+            rel_dir: rel_dir.trim().to_string(),
+            filename: JailedFiles::validate_filename(filename)?,
+            target_rel: target_rel.clone(),
+            size,
+            offset: 0,
+            overwrite,
+            created_ms: now_ms,
+        };
+        Self::write_manifest(&staging, &manifest)?;
+        Ok(UploadSessionView {
+            upload_id,
+            path: target_rel,
+            size,
+            offset: 0,
+            chunk_size: self.cfg.chunk_bytes,
+        })
+    }
+
+    /// Queries an existing resumable upload session (`GET .../uploads/{id}`).
+    pub fn get_upload(&self, id: &str) -> Result<UploadSessionView, FilesError> {
+        let id = Self::validate_upload_id(id)?;
+        let staging = self.staging_dir()?;
+        let m = Self::read_manifest(&staging, id)?;
+        Ok(UploadSessionView {
+            upload_id: m.upload_id,
+            path: m.target_rel,
+            size: m.size,
+            offset: m.offset,
+            chunk_size: self.cfg.chunk_bytes,
+        })
+    }
+
+    /// Streams one sequential chunk (`PATCH .../uploads/{id}`) into `.sqpart/{id}.part`
+    /// using a bounded 64 KiB buffer. Truncates back to the last committed offset on
+    /// any interrupted stream so retries always resume cleanly.
+    pub async fn write_chunk<S: AsyncRead + Unpin>(
+        &self,
+        id: &str,
+        expected_offset: u64,
+        chunk_len: u64,
+        initial: &[u8],
+        stream: &mut S,
+    ) -> Result<u64, FilesError> {
+        let id = Self::validate_upload_id(id)?.to_string();
+        if !self.jail.mode().allows_upload() {
+            return Err(FilesError::Forbidden(
+                "file upload is disabled by ENABLE_FILE_TRANSFERS".to_string(),
+            ));
+        }
+        if chunk_len > self.cfg.chunk_bytes as u64 {
+            return Err(FilesError::PayloadTooLarge(format!(
+                "chunk size {chunk_len} exceeds FILE_TRANSFER_CHUNK_BYTES ({})",
+                self.cfg.chunk_bytes
+            )));
+        }
+        let _permit = self
+            .concurrency
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| FilesError::Internal("transfer semaphore closed".to_string()))?;
+        let lock = self.session_lock(&id);
+        let _guard = lock.lock().await;
+
+        let staging = self.staging_dir()?;
+        let mut manifest = Self::read_manifest(&staging, &id)?;
+        if expected_offset != manifest.offset {
+            return Err(FilesError::Conflict {
+                message: format!(
+                    "upload offset mismatch: expected {}, got {}",
+                    manifest.offset, expected_offset
+                ),
+                expected_offset: Some(manifest.offset),
+            });
+        }
+        let new_offset = manifest.offset.saturating_add(chunk_len);
+        if new_offset > manifest.size {
+            return Err(FilesError::BadRequest(format!(
+                "chunk exceeds declared upload size ({new_offset} > {})",
+                manifest.size
+            )));
+        }
+        self.check_size_and_free_space(chunk_len)?;
+
+        let part = Self::part_path(&staging, &id);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(&part)
+            .await
+            .map_err(|e| map_io_err(e, "upload part file missing"))?;
+        file.set_len(manifest.offset)
+            .await
+            .map_err(|e| FilesError::Internal(format!("align part file: {e}")))?;
+        file.seek(std::io::SeekFrom::Start(manifest.offset))
+            .await
+            .map_err(|e| FilesError::Internal(format!("seek part file: {e}")))?;
+
+        let mut remaining = chunk_len;
+        let init_take = (initial.len() as u64).min(remaining) as usize;
+        if init_take > 0 {
+            if let Err(e) = file.write_all(&initial[..init_take]).await {
+                let _ = file.set_len(manifest.offset).await;
+                return Err(FilesError::Internal(format!("write chunk: {e}")));
+            }
+            remaining -= init_take as u64;
+        }
+        let mut buf = vec![0u8; STREAM_BUF_BYTES];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            match stream.read(&mut buf[..want]).await {
+                Ok(0) => {
+                    let _ = file.set_len(manifest.offset).await;
+                    return Err(FilesError::BadRequest(
+                        "connection closed before full chunk body".to_string(),
+                    ));
+                }
+                Ok(n) => {
+                    if let Err(e) = file.write_all(&buf[..n]).await {
+                        let _ = file.set_len(manifest.offset).await;
+                        return Err(FilesError::Internal(format!("write chunk: {e}")));
+                    }
+                    remaining -= n as u64;
+                }
+                Err(e) => {
+                    let _ = file.set_len(manifest.offset).await;
+                    return Err(FilesError::BadRequest(format!("chunk read failed: {e}")));
+                }
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|e| FilesError::Internal(format!("flush chunk: {e}")))?;
+
+        manifest.offset = new_offset;
+        Self::write_manifest(&staging, &manifest)?;
+        Ok(new_offset)
+    }
+
+    /// Commits a completed upload session (`POST .../uploads/{id}/commit`),
+    /// computing streaming SHA-256 in 64 KiB chunks and atomically renaming
+    /// `.part` into the destination inside the canonicalized jail.
+    pub async fn commit_upload(&self, id: &str) -> Result<UploadCommitResponse, FilesError> {
+        let id = Self::validate_upload_id(id)?.to_string();
+        let lock = self.session_lock(&id);
+        let _guard = lock.lock().await;
+
+        let staging = self.staging_dir()?;
+        let manifest = Self::read_manifest(&staging, &id)?;
+        if manifest.offset != manifest.size {
+            return Err(FilesError::Conflict {
+                message: format!(
+                    "upload incomplete: committed {} of {} bytes",
+                    manifest.offset, manifest.size
+                ),
+                expected_offset: Some(manifest.offset),
+            });
+        }
+        let (target_path, norm_path) = self
+            .jail
+            .resolve_upload_target(&manifest.rel_dir, &manifest.filename)?;
+        if !manifest.overwrite && target_path.exists() {
+            return Err(FilesError::Conflict {
+                message: "target file already exists".to_string(),
+                expected_offset: None,
+            });
+        }
+
+        let part = Self::part_path(&staging, &id);
+        let mut f = File::open(&part)
+            .await
+            .map_err(|e| map_io_err(e, "upload part file missing"))?;
+        let mut hasher = Sha256Hasher::new();
+        let mut buf = vec![0u8; STREAM_BUF_BYTES];
+        loop {
+            let n = f
+                .read(&mut buf)
+                .await
+                .map_err(|e| FilesError::Internal(format!("hash part file: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let _ = f.sync_data().await;
+        drop(f);
+
+        fs::rename(&part, &target_path)
+            .map_err(|e| FilesError::Internal(format!("atomic rename upload: {e}")))?;
+        let _ = fs::remove_file(Self::manifest_path(&staging, &id));
+        {
+            let mut map = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&id);
+        }
+
+        Ok(UploadCommitResponse {
+            ok: true,
+            path: norm_path,
+            size: manifest.size,
+            sha256: hasher.finish_hex(),
+        })
+    }
+
+    /// Cancels and deletes an in-progress upload session (`DELETE .../uploads/{id}`).
+    pub fn abort_upload(&self, id: &str) -> Result<(), FilesError> {
+        let id = Self::validate_upload_id(id)?;
+        let staging = self.staging_dir()?;
+        let _ = fs::remove_file(Self::part_path(&staging, id));
+        let _ = fs::remove_file(Self::manifest_path(&staging, id));
+        {
+            let mut map = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(id);
+        }
+        Ok(())
+    }
+
+    /// Direct streaming upload (`PUT .../upload` or legacy `POST .../upload`):
+    /// streams 64 KiB slices straight into `.sqpart/direct_*.part` with on-the-fly
+    /// SHA-256 and atomic `rename` (zero full-file RAM buffering!).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_direct_upload<S: AsyncRead + Unpin>(
+        &self,
+        rel_dir: &str,
+        filename: &str,
+        content_len: u64,
+        overwrite: bool,
+        initial: &[u8],
+        stream: &mut S,
+    ) -> Result<UploadCommitResponse, FilesError> {
+        let (target_path, norm_path) = self.jail.resolve_upload_target(rel_dir, filename)?;
+        if !overwrite && target_path.exists() {
+            return Err(FilesError::Conflict {
+                message: "target file already exists".to_string(),
+                expected_offset: None,
+            });
+        }
+        self.check_size_and_free_space(content_len)?;
+        let _permit = self
+            .concurrency
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| FilesError::Internal("transfer semaphore closed".to_string()))?;
+
+        let staging = self.staging_dir()?;
+        let tmp_id = random_hex(12)?;
+        let tmp_part = staging.join(format!("direct_{tmp_id}.part"));
+        let mut file = File::create(&tmp_part)
+            .await
+            .map_err(|e| FilesError::Internal(format!("create staging file: {e}")))?;
+
+        let mut hasher = Sha256Hasher::new();
+        let mut remaining = content_len;
+        let init_take = (initial.len() as u64).min(remaining) as usize;
+        if init_take > 0 {
+            if let Err(e) = file.write_all(&initial[..init_take]).await {
+                drop(file);
+                let _ = fs::remove_file(&tmp_part);
+                return Err(FilesError::Internal(format!("write upload: {e}")));
+            }
+            hasher.update(&initial[..init_take]);
+            remaining -= init_take as u64;
+        }
+        let mut buf = vec![0u8; STREAM_BUF_BYTES];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            match stream.read(&mut buf[..want]).await {
+                Ok(0) => {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_part);
+                    return Err(FilesError::BadRequest(
+                        "connection closed before full upload body".to_string(),
+                    ));
+                }
+                Ok(n) => {
+                    if let Err(e) = file.write_all(&buf[..n]).await {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_part);
+                        return Err(FilesError::Internal(format!("write upload: {e}")));
+                    }
+                    hasher.update(&buf[..n]);
+                    remaining -= n as u64;
+                }
+                Err(e) => {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_part);
+                    return Err(FilesError::BadRequest(format!("upload read failed: {e}")));
+                }
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|e| FilesError::Internal(format!("flush upload: {e}")))?;
+        let _ = file.sync_data().await;
+        drop(file);
+
+        fs::rename(&tmp_part, &target_path)
+            .map_err(|e| FilesError::Internal(format!("atomic rename upload: {e}")))?;
+        Ok(UploadCommitResponse {
+            ok: true,
+            path: norm_path,
+            size: content_len,
+            sha256: hasher.finish_hex(),
+        })
+    }
+
+    /// Resolves download metadata (canonical path, filename, size, strong ETag).
+    pub fn resolve_download_info(&self, rel_file: &str) -> Result<DownloadTarget, FilesError> {
+        let (file_path, filename, size) = self.jail.resolve_download_target(rel_file)?;
+        let etag = compute_etag(&file_path, size);
+        Ok(DownloadTarget {
+            file_path,
+            filename,
+            size,
+            etag,
+        })
+    }
+
+    /// Mints an opaque 256-bit capability ticket bound to `rel_file` (60 s TTL,
+    /// NEVER logged!).
+    pub fn mint_download_ticket(&self, rel_file: &str) -> Result<DownloadTicketView, FilesError> {
+        let target = self.resolve_download_info(rel_file)?;
+        let ticket = random_hex(32)?;
+        let now = Instant::now();
+        let expires_at = now + Duration::from_secs(DOWNLOAD_TICKET_TTL_SECS);
+        {
+            let mut map = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, v| v.expires_at > now);
+            if map.len() >= MAX_DOWNLOAD_TICKETS
+                && let Some(oldest_k) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_k);
+            }
+            map.insert(
+                ticket.clone(),
+                TicketEntry {
+                    file_path: target.file_path,
+                    filename: target.filename,
+                    expires_at,
+                },
+            );
+        }
+        let url = format!("/sq/files/download?ticket={ticket}");
+        Ok(DownloadTicketView {
+            ticket,
+            url,
+            expires_in: DOWNLOAD_TICKET_TTL_SECS,
+        })
+    }
+
+    /// Redeems an opaque capability ticket (validates TTL and extends active
+    /// stream lease by 60 s for HTTP Range retries).
+    pub fn resolve_download_ticket(&self, ticket: &str) -> Result<DownloadTarget, FilesError> {
+        if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FilesError::Unauthorized(
+                "invalid or expired download ticket".to_string(),
+            ));
+        }
+        let now = Instant::now();
+        let (file_path, filename) = {
+            let mut map = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, v| v.expires_at > now);
+            let Some(entry) = map.get_mut(ticket) else {
+                return Err(FilesError::Unauthorized(
+                    "invalid or expired download ticket".to_string(),
+                ));
+            };
+            // Extend bounded lease so multi-range downloads can resume cleanly.
+            entry.expires_at = now + Duration::from_secs(DOWNLOAD_TICKET_TTL_SECS);
+            (entry.file_path.clone(), entry.filename.clone())
+        };
+        let meta = fs::metadata(&file_path).map_err(|e| map_io_err(e, "file not found"))?;
+        if !meta.is_file() {
+            return Err(FilesError::NotFound("file no longer exists".to_string()));
+        }
+        let size = meta.len();
+        let etag = compute_etag(&file_path, size);
+        Ok(DownloadTarget {
+            file_path,
+            filename,
+            size,
+            etag,
+        })
+    }
+}
+
+/// Parses an RFC 9110 `Range: bytes=...` header into an inclusive `(start, end)`
+/// byte range for a resource of `total_size` bytes.
+pub fn parse_byte_range(header: &str, total_size: u64) -> Result<Option<(u64, u64)>, FilesError> {
+    let trimmed = header.trim();
+    let Some(spec) = trimmed.strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    // Only single byte ranges are served; multi-range falls back to full 200.
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    if total_size == 0 {
+        return Err(FilesError::RangeNotSatisfiable { total_size: 0 });
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return Err(FilesError::RangeNotSatisfiable { total_size });
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if start_s.is_empty() {
+        // Suffix range: bytes=-N
+        let suffix: u64 = end_s
+            .parse()
+            .map_err(|_| FilesError::RangeNotSatisfiable { total_size })?;
+        if suffix == 0 {
+            return Err(FilesError::RangeNotSatisfiable { total_size });
+        }
+        let start = total_size.saturating_sub(suffix);
+        return Ok(Some((start, total_size - 1)));
+    }
+    let start: u64 = start_s
+        .parse()
+        .map_err(|_| FilesError::RangeNotSatisfiable { total_size })?;
+    if start >= total_size {
+        return Err(FilesError::RangeNotSatisfiable { total_size });
+    }
+    let end = if end_s.is_empty() {
+        total_size - 1
+    } else {
+        let parsed: u64 = end_s
+            .parse()
+            .map_err(|_| FilesError::RangeNotSatisfiable { total_size })?;
+        parsed.min(total_size - 1)
+    };
+    if end < start {
+        return Err(FilesError::RangeNotSatisfiable { total_size });
+    }
+    Ok(Some((start, end)))
+}
+
+fn compute_etag(path: &Path, size: u64) -> String {
+    let mtime_ns = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("\"{size:x}-{mtime_ns:x}\"")
+}
+
+fn random_hex(num_bytes: usize) -> Result<String, FilesError> {
+    let mut buf = vec![0u8; num_bytes];
+    getrandom::fill(&mut buf)
+        .map_err(|e| FilesError::Internal(format!("random generator failed: {e}")))?;
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in buf {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
 fn map_io_err(err: std::io::Error, not_found_msg: &str) -> FilesError {
     if err.kind() == std::io::ErrorKind::NotFound {
         FilesError::NotFound(not_found_msg.to_string())
@@ -550,7 +1284,6 @@ mod tests {
         let root = temp_jail("crud");
         let jail = JailedFiles::new(root.clone(), FileTransferMode::Both);
 
-        // mkdir + upload + list + download + delete
         assert_eq!(jail.mkdir("sub/dir").unwrap(), "sub/dir");
         let (up_path, norm) = jail.resolve_upload_target("sub/dir", "hello.txt").unwrap();
         assert_eq!(norm, "sub/dir/hello.txt");
@@ -570,7 +1303,6 @@ mod tests {
         jail.delete("sub").unwrap();
         assert!(jail.list("").unwrap().entries.is_empty());
 
-        // Mode gating: download-only rejects upload/mkdir/delete; upload-only rejects download.
         let dl_only = JailedFiles::new(root.clone(), FileTransferMode::Download);
         assert_eq!(
             dl_only
@@ -593,17 +1325,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_path_traversal_and_symlink_escapes() {
+    fn rejects_path_traversal_sqpart_and_symlink_escapes() {
         let root = temp_jail("sec");
         let outside = temp_jail("outside");
         let secret_file = outside.join("secret.txt");
         fs::write(&secret_file, b"top-secret").unwrap();
         symlink(&secret_file, root.join("escape_file")).unwrap();
         symlink(&outside, root.join("escape_dir")).unwrap();
+        fs::create_dir_all(root.join(STAGING_DIR_NAME)).unwrap();
 
         let jail = JailedFiles::new(root.clone(), FileTransferMode::Both);
 
-        // Traversal & absolute paths -> 400
         for bad in [
             "../etc/passwd",
             "/etc/passwd",
@@ -618,8 +1350,14 @@ mod tests {
                 "bad={bad:?}"
             );
         }
-
-        // Symlink escape -> 403 on download, upload, mkdir, delete, and hidden from list
+        // `.sqpart` is reserved and hidden from listing.
+        assert_eq!(jail.list(STAGING_DIR_NAME).unwrap_err().status(), 403);
+        assert_eq!(
+            jail.resolve_download_target(".sqpart/foo.part")
+                .unwrap_err()
+                .status(),
+            403
+        );
         assert_eq!(
             jail.resolve_download_target("escape_file")
                 .unwrap_err()
@@ -639,5 +1377,125 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn resumable_chunked_upload_conflict_truncate_commit_and_ticket() {
+        let root = temp_jail("chunk");
+        let mgr = TransferManager::new(
+            JailedFiles::new(root.clone(), FileTransferMode::Both),
+            TransferConfig {
+                max_bytes: 0,
+                chunk_bytes: 64 * 1024,
+                max_concurrent: 2,
+                min_free_bytes: 0,
+            },
+        );
+
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_sha = sha256_hex(&payload);
+
+        let sess = mgr
+            .create_upload("nested", "big.bin", payload.len() as u64, true)
+            .unwrap();
+        assert_eq!(sess.offset, 0);
+
+        // Chunk 1 (64 KiB)
+        let mut c1 = &payload[..64 * 1024];
+        let off1 = mgr
+            .write_chunk(&sess.upload_id, 0, 64 * 1024, &[], &mut c1)
+            .await
+            .unwrap();
+        assert_eq!(off1, 64 * 1024);
+
+        // Wrong offset -> 409 with authoritative expected_offset
+        let mut dummy = &b"abc"[..];
+        let err = mgr
+            .write_chunk(&sess.upload_id, 0, 3, &[], &mut dummy)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 409);
+        assert_eq!(err.expected_offset(), Some(64 * 1024));
+
+        // Interrupted chunk (declares 64 KiB, EOF after 100 B) -> truncates back to 64 KiB!
+        let mut short = &payload[64 * 1024..64 * 1024 + 100];
+        let err2 = mgr
+            .write_chunk(&sess.upload_id, 64 * 1024, 64 * 1024, &[], &mut short)
+            .await
+            .unwrap_err();
+        assert_eq!(err2.status(), 400);
+        assert_eq!(mgr.get_upload(&sess.upload_id).unwrap().offset, 64 * 1024);
+
+        // Retry Chunk 2 (64 KiB) + Chunk 3 (22 KiB)
+        let mut c2 = &payload[64 * 1024..128 * 1024];
+        assert_eq!(
+            mgr.write_chunk(&sess.upload_id, 64 * 1024, 64 * 1024, &[], &mut c2)
+                .await
+                .unwrap(),
+            128 * 1024
+        );
+        let mut c3 = &payload[128 * 1024..];
+        assert_eq!(
+            mgr.write_chunk(
+                &sess.upload_id,
+                128 * 1024,
+                (payload.len() - 128 * 1024) as u64,
+                &[],
+                &mut c3
+            )
+            .await
+            .unwrap(),
+            payload.len() as u64
+        );
+
+        let committed = mgr.commit_upload(&sess.upload_id).await.unwrap();
+        assert!(committed.ok);
+        assert_eq!(committed.path, "nested/big.bin");
+        assert_eq!(committed.size, payload.len() as u64);
+        assert_eq!(committed.sha256, expected_sha);
+
+        // Capability download ticket + invalid ticket rejection
+        let ticket = mgr.mint_download_ticket("nested/big.bin").unwrap();
+        let resolved = mgr.resolve_download_ticket(&ticket.ticket).unwrap();
+        assert_eq!(resolved.size, payload.len() as u64);
+        assert_eq!(
+            mgr.resolve_download_ticket("bad-ticket")
+                .unwrap_err()
+                .status(),
+            401
+        );
+
+        // Range parsing (206 + 416)
+        assert_eq!(parse_byte_range("bytes=0-99", 1000).unwrap(), Some((0, 99)));
+        assert_eq!(
+            parse_byte_range("bytes=-50", 1000).unwrap(),
+            Some((950, 999))
+        );
+        assert_eq!(
+            parse_byte_range("bytes=2000-2100", 1000)
+                .unwrap_err()
+                .status(),
+            416
+        );
+
+        // 507 Insufficient Storage admission check
+        let tiny_quota = TransferManager::new(
+            JailedFiles::new(root.clone(), FileTransferMode::Both),
+            TransferConfig {
+                max_bytes: 0,
+                chunk_bytes: 64 * 1024,
+                max_concurrent: 2,
+                min_free_bytes: u64::MAX / 2,
+            },
+        );
+        assert_eq!(
+            tiny_quota
+                .create_upload("", "nope.bin", 1024, true)
+                .unwrap_err()
+                .status(),
+            507
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

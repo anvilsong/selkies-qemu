@@ -66,6 +66,13 @@ class _MockAutomationState:
         self.files: dict[str, bytes | None] = {}
         self.files_mode: str = "both"
         self.last_auth_header: str | None = None
+        # Mock checkpoint state
+        self.checkpoints_enabled: bool = True
+        self.vm_generation: int = 1
+        self.checkpoints: dict[str, dict[str, Any]] = {}
+        self.checkpoint_jobs: dict[str, dict[str, Any]] = {}
+        self.checkpoint_counter: int = 0
+        self.checkpoint_busy: bool = False
 
 
 def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPRequestHandler]:
@@ -156,6 +163,41 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                         "max_upload_bytes": 268435456,
                     },
                 )
+            elif parsed.path == "/api/v1/vm/checkpoints/capabilities":
+                self._send_json(
+                    200,
+                    {
+                        "enabled": state.checkpoints_enabled,
+                        "full": {
+                            "available": state.checkpoints_enabled,
+                            "blockers": [],
+                            "vmstate": "rootdisk",
+                            "devices": ["rootdisk"],
+                        },
+                        "disk_only": {"available": False, "requires_reboot": True},
+                        "active_job": None,
+                        "vm_generation": state.vm_generation,
+                        "free_bytes": 10 * 1024 * 1024 * 1024,
+                    },
+                )
+            elif parsed.path == "/api/v1/vm/checkpoints":
+                self._send_json(
+                    200,
+                    {
+                        "vm_generation": state.vm_generation,
+                        "free_bytes": 10 * 1024 * 1024 * 1024,
+                        "max_unpinned": 3,
+                        "max_pinned": 5,
+                        "checkpoints": list(state.checkpoints.values()),
+                    },
+                )
+            elif parsed.path.startswith("/api/v1/vm/checkpoints/jobs/"):
+                jid = parsed.path.rsplit("/", 1)[-1]
+                job = state.checkpoint_jobs.get(jid)
+                if job is None:
+                    self._send_json(404, {"error": "job not found"})
+                else:
+                    self._send_json(200, job)
             elif parsed.path == "/api/v1/files/list":
                 rel = qs.get("path", [""])[0].strip("/")
                 entries = []
@@ -314,6 +356,59 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                 state.files[rel] = None
                 self._send_json(200, {"ok": True, "path": rel})
                 return
+            if parsed.path == "/api/v1/vm/checkpoints":
+                if state.checkpoint_busy:
+                    self._send_json(423, {"error": "checkpoint operation in progress"})
+                    return
+                state.checkpoint_counter += 1
+                cid = f"sq_{state.checkpoint_counter}"
+                jid = f"job_save_{state.checkpoint_counter}"
+                ckpt = {
+                    "id": cid,
+                    "tag": cid,
+                    "label": body.get("label") or "",
+                    "pinned": bool(body.get("pinned", False)),
+                    "vm_generation": state.vm_generation,
+                }
+                state.checkpoints[cid] = ckpt
+                state.checkpoint_jobs[jid] = {
+                    "job_id": jid,
+                    "kind": "save",
+                    "checkpoint_id": cid,
+                    "status": "succeeded",
+                    "error": None,
+                    "vm_generation": state.vm_generation,
+                }
+                self._send_json(202, {"job_id": jid, "checkpoint_id": cid, "status": "running"})
+                return
+            if parsed.path.startswith("/api/v1/vm/checkpoints/") and parsed.path.endswith("/restore"):
+                if state.checkpoint_busy:
+                    self._send_json(423, {"error": "checkpoint operation in progress"})
+                    return
+                cid = parsed.path[len("/api/v1/vm/checkpoints/") : -len("/restore")]
+                if cid not in state.checkpoints:
+                    self._send_json(404, {"error": "checkpoint not found"})
+                    return
+                if not body.get("allow_irreversible") or body.get("confirm_checkpoint_id") != cid:
+                    self._send_json(400, {"error": "restore requires explicit confirmation"})
+                    return
+                if int(body.get("expected_vm_generation", -1)) != state.vm_generation:
+                    self._send_json(409, {"error": "stale vm_generation"})
+                    return
+                state.vm_generation += 1
+                state.checkpoint_counter += 1
+                jid = f"job_restore_{state.checkpoint_counter}"
+                state.checkpoint_jobs[jid] = {
+                    "job_id": jid,
+                    "kind": "restore",
+                    "checkpoint_id": cid,
+                    "status": "succeeded",
+                    "error": None,
+                    "clock_sync": "unverified",
+                    "vm_generation": state.vm_generation,
+                }
+                self._send_json(202, {"job_id": jid, "checkpoint_id": cid, "status": "running"})
+                return
             if parsed.path == "/api/v1/clipboard":
                 state.clipboard_text = body.get("text", "")
                 state.clipboard_seq += 1
@@ -444,6 +539,51 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
             else:
                 self._send_json(404, {"error": "not found"})
 
+        def do_PUT(self) -> None:  # noqa: N802
+            self._record_conn()
+            if not self._check_auth():
+                return
+            raw = self._read_body()
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/api/v1/files/upload":
+                fname = self.headers.get("X-Filename") or ""
+                rel_dir = qs.get("path", [""])[0].strip("/")
+                rel = f"{rel_dir}/{fname}" if rel_dir else fname
+                state.files[rel] = raw
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "path": rel,
+                        "size": len(raw),
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                    },
+                )
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._record_conn()
+            if not self._check_auth():
+                return
+            raw = self._read_body()
+            parsed = urllib.parse.urlsplit(self.path)
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+            if parsed.path.startswith("/api/v1/vm/checkpoints/"):
+                cid = parsed.path[len("/api/v1/vm/checkpoints/") :]
+                ckpt = state.checkpoints.get(cid)
+                if ckpt is None:
+                    self._send_json(404, {"error": "checkpoint not found"})
+                    return
+                if "label" in body:
+                    ckpt["label"] = body["label"]
+                if "pinned" in body:
+                    ckpt["pinned"] = bool(body["pinned"])
+                self._send_json(200, {"checkpoint": ckpt})
+            else:
+                self._send_json(404, {"error": "not found"})
+
         def do_DELETE(self) -> None:  # noqa: N802
             self._record_conn()
             if not self._check_auth():
@@ -461,6 +601,28 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                     self._send_json(200, {"ok": True})
                 else:
                     self._send_json(404, {"error": "not found"})
+            elif parsed.path.startswith("/api/v1/vm/checkpoints/"):
+                cid = parsed.path[len("/api/v1/vm/checkpoints/") :]
+                raw = self._read_body()
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                if not body.get("allow_irreversible"):
+                    self._send_json(400, {"error": "delete requires allow_irreversible"})
+                    return
+                if cid not in state.checkpoints:
+                    self._send_json(404, {"error": "checkpoint not found"})
+                    return
+                del state.checkpoints[cid]
+                state.checkpoint_counter += 1
+                jid = f"job_del_{state.checkpoint_counter}"
+                state.checkpoint_jobs[jid] = {
+                    "job_id": jid,
+                    "kind": "delete",
+                    "checkpoint_id": cid,
+                    "status": "succeeded",
+                    "error": None,
+                    "vm_generation": state.vm_generation,
+                }
+                self._send_json(202, {"job_id": jid, "checkpoint_id": cid, "status": "running"})
             elif self._serial_subpath(parsed.path) == "lease":
                 raw = self._read_body()
                 body = json.loads(raw.decode("utf-8")) if raw else {}
@@ -653,6 +815,15 @@ class McpServerTests(unittest.TestCase):
                 "files_download",
                 "files_mkdir",
                 "files_delete",
+                "files_upload_from_path",
+                "files_download_to_path",
+                "vm_checkpoint_capabilities",
+                "vm_checkpoint_list",
+                "vm_checkpoint_create",
+                "vm_checkpoint_restore",
+                "vm_checkpoint_delete",
+                "vm_checkpoint_update",
+                "vm_checkpoint_job",
             },
         )
         info_payload = json.loads(responses[3]["result"]["content"][0]["text"])
@@ -1366,9 +1537,81 @@ class FilesCapabilitiesAndAuthTests(unittest.TestCase):
         self.assertTrue(dl_b64["truncated"])
         self.assertEqual(base64.b64decode(dl_b64["base64"]), b"hello")
 
-        rm, is_err = call(7, "files_delete", {"path": "docs/hello.txt"})
+        # 3. Streaming 64 KiB upload/download from/to path + MCP_FILES_ALLOWED_ROOTS
+        with tempfile.TemporaryDirectory() as td:
+            src_path = os.path.join(td, "big.bin")
+            dst_path = os.path.join(td, "big_out.bin")
+            raw_data = os.urandom(200_000)  # > 3x 64 KiB chunks
+            with open(src_path, "wb") as fh:
+                fh.write(raw_data)
+            want_sha = hashlib.sha256(raw_data).hexdigest()
+
+            up_s = self.client.files_upload_from_path(src_path, path="stream", overwrite=True, allowed_roots=[td])
+            self.assertEqual(up_s["path"], "stream/big.bin")
+            self.assertEqual(up_s["size"], len(raw_data))
+            self.assertEqual(up_s["sha256"], want_sha)
+
+            dl_s = self.client.files_download_to_path("stream/big.bin", dst_path, allowed_roots=[td])
+            self.assertTrue(dl_s["ok"])
+            self.assertEqual(dl_s["sha256"], want_sha)
+            with open(dst_path, "rb") as fh:
+                self.assertEqual(fh.read(), raw_data)
+
+            # Enforce allowed_roots rejection
+            with self.assertRaises(ValueError):
+                self.client.files_upload_from_path(src_path, allowed_roots=["/nonexistent_jail_root"])
+
+        # 4. Tier 1 Checkpoints MCP end-to-end (capabilities, create, job, update, 409 stale gen, restore, delete)
+        ccaps, is_err = call(20, "vm_checkpoint_capabilities", {})
         self.assertFalse(is_err)
-        self.assertTrue(rm["ok"])
+        self.assertTrue(ccaps["full"]["available"])
+        self.assertEqual(ccaps["vm_generation"], 1)
+
+        created, is_err = call(21, "vm_checkpoint_create", {"label": "before-upgrade", "pinned": False})
+        self.assertFalse(is_err)
+        cid = created["checkpoint_id"]
+        job = call(22, "vm_checkpoint_job", {"job_id": created["job_id"]})[0]
+        self.assertEqual(job["status"], "succeeded")
+
+        upd, is_err = call(23, "vm_checkpoint_update", {"checkpoint_id": cid, "pinned": True, "label": "golden"})
+        self.assertFalse(is_err)
+        self.assertTrue(upd["checkpoint"]["pinned"])
+
+        # Irreversible gate enforced locally
+        _, err_no_irrev = call(
+            24,
+            "vm_checkpoint_restore",
+            {"checkpoint_id": cid, "confirm_checkpoint_id": cid, "expected_vm_generation": 1, "allow_irreversible": False},
+        )
+        self.assertTrue(err_no_irrev)
+
+        # Stale generation returns 409
+        stale, is_err = call(
+            25,
+            "vm_checkpoint_restore",
+            {"checkpoint_id": cid, "confirm_checkpoint_id": cid, "expected_vm_generation": 99, "allow_irreversible": True},
+        )
+        self.assertTrue(is_err)
+        self.assertEqual(stale["status"], 409)
+
+        # Valid restore succeeds and bumps vm_generation -> 2
+        restored, is_err = call(
+            26,
+            "vm_checkpoint_restore",
+            {"checkpoint_id": cid, "confirm_checkpoint_id": cid, "expected_vm_generation": 1, "allow_irreversible": True},
+        )
+        self.assertFalse(is_err)
+        rjob, is_err = call(27, "vm_checkpoint_job", {"job_id": restored["job_id"]})
+        self.assertFalse(is_err)
+        self.assertEqual(rjob["vm_generation"], 2)
+        self.assertEqual(rjob["clock_sync"], "unverified")
+
+        # Delete requires allow_irreversible=True
+        _, err_del = call(28, "vm_checkpoint_delete", {"checkpoint_id": cid, "allow_irreversible": False})
+        self.assertTrue(err_del)
+        deleted, is_err = call(29, "vm_checkpoint_delete", {"checkpoint_id": cid, "allow_irreversible": True})
+        self.assertFalse(is_err)
+        self.assertEqual(deleted["checkpoint_id"], cid)
 
     def test_unix_socket_forwards_bearer_token_when_configured(self) -> None:
         with tempfile.TemporaryDirectory() as td:

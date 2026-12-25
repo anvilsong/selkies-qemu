@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -137,6 +138,38 @@ def _validate_filename(filename: str) -> str:
 
 SERIAL_PATH_PREFIX = "/v1/serial"
 FILES_PATH_PREFIX = "/api/v1/files"
+CHECKPOINTS_PATH_PREFIX = "/api/v1/vm/checkpoints"
+STREAM_CHUNK_BYTES = 65536
+
+
+def _parse_allowed_roots(
+    allowed_roots: Sequence[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    if allowed_roots is not None:
+        raw_roots = list(allowed_roots)
+    else:
+        source = os.environ if env is None else env
+        raw_env = (source.get("MCP_FILES_ALLOWED_ROOTS") or "").strip()
+        raw_roots = [p.strip() for p in raw_env.split(os.pathsep) if p.strip()]
+    return [os.path.realpath(r) for r in raw_roots if r]
+
+
+def _validate_local_path(local_path: str, allowed_roots: Sequence[str]) -> str:
+    if not local_path or "\x00" in local_path:
+        raise ValueError("local_path must be a non-empty path without NUL bytes")
+    resolved = os.path.realpath(local_path)
+    if allowed_roots:
+        for root in allowed_roots:
+            try:
+                if os.path.commonpath([root, resolved]) == root:
+                    return resolved
+            except ValueError:
+                continue
+        raise ValueError(
+            f"local_path {local_path!r} is outside MCP_FILES_ALLOWED_ROOTS"
+        )
+    return resolved
 
 
 class AutomationClient:
@@ -1100,3 +1133,297 @@ class AutomationClient:
         if not path:
             raise ValueError("files_delete requires a non-empty relative path")
         return self.request_json("DELETE", f"{FILES_PATH_PREFIX}/item", query={"path": path})
+
+    def files_upload_from_path(
+        self,
+        local_path: str,
+        *,
+        filename: str | None = None,
+        path: str = "",
+        overwrite: bool = False,
+        allowed_roots: Sequence[str] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Stream a local file in bounded 64 KiB chunks to ``PUT /api/v1/files/upload`` (zero OOM)."""
+        roots = _parse_allowed_roots(allowed_roots)
+        resolved = _validate_local_path(local_path, roots)
+        if not os.path.isfile(resolved):
+            raise ValueError(f"local_path is not a readable file: {local_path!r}")
+        safe_name = _validate_filename(filename or os.path.basename(resolved))
+        file_size = os.path.getsize(resolved)
+
+        query_items: list[tuple[str, str]] = []
+        if path:
+            query_items.append(("path", path))
+        if overwrite:
+            query_items.append(("overwrite", "true"))
+        full_path = f"{self._prefix}{FILES_PATH_PREFIX}/upload"
+        if query_items:
+            full_path = f"{full_path}?{urllib.parse.urlencode(query_items)}"
+
+        headers: dict[str, str] = {
+            "Host": self._host_header,
+            "Connection": "keep-alive",
+            "Accept": "application/json",
+            "Content-Type": "application/octet-stream",
+            "Content-Length": str(file_size),
+            "X-Filename": safe_name,
+        }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+
+        req_timeout = max(self._timeout, float(timeout)) if timeout is not None else max(self._timeout, 300.0)
+        with self._lock:
+            conn = self._ensure_conn()
+            prev_timeout = conn.timeout
+            if conn.sock is not None and req_timeout != prev_timeout:
+                conn.sock.settimeout(req_timeout)
+            conn.timeout = req_timeout
+            try:
+                conn.putrequest("PUT", full_path, skip_host=True)
+                for k, v in headers.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
+                with open(resolved, "rb") as fh:
+                    while True:
+                        chunk = fh.read(STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+                resp = conn.getresponse()
+                raw_body = resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                status = resp.status
+                if resp.will_close or resp_headers.get("connection", "").lower() == "close":
+                    self._reset_conn()
+                elif self._conn is not None and req_timeout != prev_timeout:
+                    self._conn.timeout = prev_timeout
+                    if self._conn.sock is not None:
+                        self._conn.sock.settimeout(prev_timeout)
+            except OSError as exc:
+                self._reset_conn()
+                raise AutomationError(
+                    self._redact_text(f"streaming upload error on PUT {FILES_PATH_PREFIX}/upload: {exc}")
+                ) from exc
+
+        parsed: Any = None
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = raw_body.decode("utf-8", errors="replace")
+        if status >= 400:
+            safe_body = self._redact_body(parsed)
+            detail = (
+                safe_body.get("error")
+                if isinstance(safe_body, dict) and "error" in safe_body
+                else safe_body or f"HTTP {status}"
+            )
+            raise AutomationError(
+                self._redact_text(f"PUT {FILES_PATH_PREFIX}/upload failed ({status}): {detail}"),
+                status=status,
+                body=safe_body,
+            )
+        if not isinstance(parsed, dict):
+            raise AutomationError(
+                f"PUT {FILES_PATH_PREFIX}/upload returned unexpected JSON type",
+                status=status,
+                body=self._redact_body(parsed),
+            )
+        return parsed
+
+    def files_download_to_path(
+        self,
+        remote_path: str,
+        local_path: str,
+        *,
+        allowed_roots: Sequence[str] | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Stream ``GET /api/v1/files/download`` in bounded 64 KiB chunks to disk with atomic rename."""
+        if not remote_path:
+            raise ValueError("files_download_to_path requires a non-empty remote_path")
+        roots = _parse_allowed_roots(allowed_roots)
+        resolved = _validate_local_path(local_path, roots)
+        parent = os.path.dirname(resolved) or "."
+        if not os.path.isdir(parent):
+            raise ValueError(f"destination parent directory does not exist: {parent!r}")
+
+        full_path = f"{self._prefix}{FILES_PATH_PREFIX}/download?{urllib.parse.urlencode([('path', remote_path)])}"
+        headers: dict[str, str] = {
+            "Host": self._host_header,
+            "Connection": "keep-alive",
+            "Accept": "*/*",
+        }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+
+        req_timeout = max(self._timeout, float(timeout)) if timeout is not None else max(self._timeout, 300.0)
+        tmp_path = f"{resolved}.sqtmp.{os.getpid()}.{threading.get_ident()}"
+        hasher = hashlib.sha256()
+        total = 0
+        with self._lock:
+            conn = self._ensure_conn()
+            prev_timeout = conn.timeout
+            if conn.sock is not None and req_timeout != prev_timeout:
+                conn.sock.settimeout(req_timeout)
+            conn.timeout = req_timeout
+            try:
+                conn.request("GET", full_path, headers=headers)
+                resp = conn.getresponse()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                status = resp.status
+                if status >= 400:
+                    raw_err = resp.read()
+                    if resp.will_close or resp_headers.get("connection", "").lower() == "close":
+                        self._reset_conn()
+                    parsed_err: Any = None
+                    try:
+                        parsed_err = json.loads(raw_err.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parsed_err = raw_err.decode("utf-8", errors="replace")
+                    safe_body = self._redact_body(parsed_err)
+                    detail = (
+                        safe_body.get("error")
+                        if isinstance(safe_body, dict) and "error" in safe_body
+                        else safe_body or f"HTTP {status}"
+                    )
+                    raise AutomationError(
+                        self._redact_text(f"GET {FILES_PATH_PREFIX}/download failed ({status}): {detail}"),
+                        status=status,
+                        body=safe_body,
+                    )
+                with open(tmp_path, "wb") as out_fh:
+                    while True:
+                        chunk = resp.read(STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        out_fh.write(chunk)
+                        hasher.update(chunk)
+                        total += len(chunk)
+                os.replace(tmp_path, resolved)
+                if resp.will_close or resp_headers.get("connection", "").lower() == "close":
+                    self._reset_conn()
+                elif self._conn is not None and req_timeout != prev_timeout:
+                    self._conn.timeout = prev_timeout
+                    if self._conn.sock is not None:
+                        self._conn.sock.settimeout(prev_timeout)
+            except AutomationError:
+                raise
+            except OSError as exc:
+                self._reset_conn()
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise AutomationError(
+                    self._redact_text(f"streaming download error on GET {FILES_PATH_PREFIX}/download: {exc}")
+                ) from exc
+
+        content_type = resp_headers.get("content-type", "application/octet-stream").split(";")[0].strip()
+        return {
+            "ok": True,
+            "path": remote_path,
+            "local_path": resolved,
+            "size": total,
+            "sha256": hasher.hexdigest(),
+            "content_type": content_type,
+        }
+
+    # ---- Tier 1 Agent Checkpoints / Time Machine (/api/v1/vm/checkpoints*) --
+
+    def checkpoint_capabilities(self) -> dict[str, Any]:
+        return self.request_json("GET", f"{CHECKPOINTS_PATH_PREFIX}/capabilities")
+
+    def checkpoint_list(self) -> dict[str, Any]:
+        return self.request_json("GET", CHECKPOINTS_PATH_PREFIX)
+
+    def checkpoint_create(
+        self,
+        *,
+        label: str | None = None,
+        pinned: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"pinned": bool(pinned)}
+        if label is not None:
+            payload["label"] = label
+        return self.request_json("POST", CHECKPOINTS_PATH_PREFIX, payload=payload)
+
+    def checkpoint_job(self, job_id: str) -> dict[str, Any]:
+        if not job_id:
+            raise ValueError("checkpoint_job requires a non-empty job_id")
+        return self.request_json(
+            "GET",
+            f"{CHECKPOINTS_PATH_PREFIX}/jobs/{urllib.parse.quote(job_id, safe='')}",
+        )
+
+    def checkpoint_restore(
+        self,
+        checkpoint_id: str,
+        *,
+        confirm_checkpoint_id: str,
+        expected_vm_generation: int,
+        allow_irreversible: bool = False,
+    ) -> dict[str, Any]:
+        if not checkpoint_id:
+            raise ValueError("checkpoint_restore requires a non-empty checkpoint_id")
+        if not allow_irreversible:
+            raise ValueError("checkpoint_restore requires allow_irreversible=True")
+        if confirm_checkpoint_id != checkpoint_id:
+            raise ValueError("confirm_checkpoint_id must exactly match checkpoint_id")
+        payload = {
+            "confirm_checkpoint_id": confirm_checkpoint_id,
+            "expected_vm_generation": int(expected_vm_generation),
+            "allow_irreversible": True,
+        }
+        return self.request_json(
+            "POST",
+            f"{CHECKPOINTS_PATH_PREFIX}/{urllib.parse.quote(checkpoint_id, safe='')}/restore",
+            payload=payload,
+        )
+
+    def checkpoint_update(
+        self,
+        checkpoint_id: str,
+        *,
+        label: str | None = None,
+        pinned: bool | None = None,
+    ) -> dict[str, Any]:
+        if not checkpoint_id:
+            raise ValueError("checkpoint_update requires a non-empty checkpoint_id")
+        if label is None and pinned is None:
+            raise ValueError("checkpoint_update requires at least one of label or pinned")
+        payload: dict[str, Any] = {}
+        if label is not None:
+            payload["label"] = label
+        if pinned is not None:
+            payload["pinned"] = bool(pinned)
+        return self.request_json(
+            "PATCH",
+            f"{CHECKPOINTS_PATH_PREFIX}/{urllib.parse.quote(checkpoint_id, safe='')}",
+            payload=payload,
+        )
+
+    def checkpoint_delete(
+        self,
+        checkpoint_id: str,
+        *,
+        confirm_checkpoint_id: str | None = None,
+        allow_irreversible: bool = False,
+    ) -> dict[str, Any]:
+        if not checkpoint_id:
+            raise ValueError("checkpoint_delete requires a non-empty checkpoint_id")
+        if not allow_irreversible:
+            raise ValueError("checkpoint_delete requires allow_irreversible=True")
+        confirm = confirm_checkpoint_id if confirm_checkpoint_id is not None else checkpoint_id
+        if confirm != checkpoint_id:
+            raise ValueError("confirm_checkpoint_id must match checkpoint_id")
+        return self.request_json(
+            "DELETE",
+            f"{CHECKPOINTS_PATH_PREFIX}/{urllib.parse.quote(checkpoint_id, safe='')}",
+            payload={
+                "confirm_checkpoint_id": confirm,
+                "allow_irreversible": True,
+            },
+        )

@@ -24,19 +24,23 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::fs::File;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::automation::{FrameSnapshotHub, inject_serial_bootstrap_hid_raw};
+use crate::checkpoints::{CheckpointError, CheckpointManager};
 use crate::config::Config;
 use crate::dbus::serial::{
     BOOTSTRAP_READY_SENTINEL, BOOTSTRAP_STAGE1_SENTINEL, BootstrapOs, DEFAULT_BOOTSTRAP_IDLE_SECS,
     DEFAULT_BOOTSTRAP_READY_TIMEOUT_MS, DEFAULT_LEASE_TTL_MS, MAX_READ_BYTES, SerialConsoleManager,
     build_bootstrap_spec,
 };
-use crate::files_api::{JailedFiles, MAX_FILES_UPLOAD_BYTES, Sha256Hasher};
+use crate::files_api::{
+    DownloadTarget, FilesError, JailedFiles, STREAM_BUF_BYTES, TransferConfig, TransferManager,
+    parse_byte_range,
+};
 use crate::types::InputEvent;
 
 const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
@@ -48,6 +52,7 @@ const DRAWER_CSS: &str = include_str!("../ui/drawer.css");
 const DRAWER_JS: &str = include_str!("../ui/drawer.js");
 const SERIAL_HTML: &str = include_str!("../ui/serial.html");
 const FILES_HTML: &str = include_str!("../ui/files.html");
+const CHECKPOINTS_HTML: &str = include_str!("../ui/checkpoints.html");
 
 #[derive(Clone)]
 pub struct UiProxyConfig {
@@ -84,6 +89,8 @@ impl UiProxyConfig {
 pub struct UiProxyState {
     pub config: UiProxyConfig,
     pub serial: Option<Arc<SerialConsoleManager>>,
+    pub transfers: Arc<TransferManager>,
+    pub checkpoints: Option<Arc<CheckpointManager>>,
     pub hub: Option<Arc<FrameSnapshotHub>>,
     pub input_tx: Option<mpsc::Sender<InputEvent>>,
 }
@@ -92,6 +99,25 @@ pub struct UiProxyState {
 pub async fn run_ui_proxy(
     config: UiProxyConfig,
     serial: Option<Arc<SerialConsoleManager>>,
+    hub: Option<Arc<FrameSnapshotHub>>,
+    input_tx: Option<mpsc::Sender<InputEvent>>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let transfers = Arc::new(TransferManager::new(
+        config.files.clone(),
+        TransferConfig::default(),
+    ));
+    run_ui_proxy_full(config, serial, transfers, None, hub, input_tx, shutdown).await
+}
+
+/// Runs the `:8080` transparent UI proxy with shared [`TransferManager`] and
+/// optional [`CheckpointManager`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ui_proxy_full(
+    config: UiProxyConfig,
+    serial: Option<Arc<SerialConsoleManager>>,
+    transfers: Arc<TransferManager>,
+    checkpoints: Option<Arc<CheckpointManager>>,
     hub: Option<Arc<FrameSnapshotHub>>,
     input_tx: Option<mpsc::Sender<InputEvent>>,
     mut shutdown: watch::Receiver<bool>,
@@ -104,12 +130,15 @@ pub async fn run_ui_proxy(
         listen = %config.listen_addr,
         upstream = %config.upstream_addr,
         serial_enabled = config.serial_enabled,
+        checkpoints_enabled = checkpoints.as_ref().is_some_and(|c| c.is_enabled()),
         files_mode = config.files.mode_name(),
         "UI tools proxy listening"
     );
     let state = Arc::new(UiProxyState {
         config,
         serial,
+        transfers,
+        checkpoints,
         hub,
         input_tx,
     });
@@ -437,9 +466,24 @@ async fn handle_sq_route(
             )
             .await
         }
+        ("GET", "/sq/checkpoints")
+            if !req.headers.contains_key("authorization")
+                && req
+                    .headers
+                    .get("accept")
+                    .is_some_and(|a| a.contains("text/html")) =>
+        {
+            write_asset_response(
+                &mut stream,
+                "text/html; charset=utf-8",
+                CHECKPOINTS_HTML.as_bytes(),
+            )
+            .await
+        }
         ("GET", "/sq/meta") => {
             let serial_attached = state.serial.as_ref().is_some_and(|s| s.status().attached);
             let files_auth_required = state.config.token.as_deref().is_some_and(|t| !t.is_empty());
+            let checkpoints_enabled = state.checkpoints.as_ref().is_some_and(|c| c.is_enabled());
             let body = json!({
                 "ui_tools": true,
                 "serial_enabled": state.config.serial_enabled,
@@ -448,18 +492,111 @@ async fn handle_sq_route(
                 "files_enabled": state.config.files.is_enabled(),
                 "files_mode": state.config.files.mode_name(),
                 "files_auth_required": files_auth_required,
+                "files_streaming": true,
+                "files_chunk_bytes": state.transfers.config().chunk_bytes,
+                "checkpoints_enabled": checkpoints_enabled,
+                "cad_available": state.input_tx.is_some(),
             });
             write_json(&mut stream, 200, body).await
         }
+        ("POST", "/sq/vm/cad") => handle_vm_cad(stream, req, state).await,
         ("GET", "/sq/serial/ws") => handle_serial_ws(stream, req, state, shutdown).await,
         (_, p) if p.starts_with("/sq/files/") => handle_files_http(stream, req, state).await,
+        (_, p) if p == "/sq/checkpoints" || p.starts_with("/sq/checkpoints/") => {
+            handle_checkpoints_http(stream, req, state).await
+        }
         _ => write_json(&mut stream, 404, json!({"error": "endpoint not found"})).await,
     }
 }
 
 // ---------------------------------------------------------------------------
-// `/sq/files/*` HTTP Handlers (streaming upload/download + jailed CRUD)
+// `/sq/files/*` HTTP Handlers (100 GB+ zero-OOM streaming + resumable + Range)
 // ---------------------------------------------------------------------------
+
+async fn write_files_error<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    err: FilesError,
+) -> io::Result<()> {
+    let status = err.status();
+    let msg = err.message();
+    let mut extra = Vec::new();
+    if let Some(off) = err.expected_offset() {
+        extra.push(("X-Upload-Offset".to_string(), off.to_string()));
+    }
+    if let FilesError::RangeNotSatisfiable { total_size } = err {
+        extra.push(("Content-Range".to_string(), format!("bytes */{total_size}")));
+    }
+    let body = serde_json::to_vec(&json!({"error": msg})).unwrap_or_else(|_| b"{}".to_vec());
+    write_response_with_headers(stream, status, "application/json", &extra, &body).await
+}
+
+/// Streams a `GET` or `HEAD` file download over `stream` in 64 KiB slices with
+/// RFC 9110 `Range` (`206` / `416`), `ETag`, `If-Range`, `Accept-Ranges: bytes`,
+/// `Content-Disposition: attachment`, and `Referrer-Policy: no-referrer`.
+pub(crate) async fn stream_file_download_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    target: &DownloadTarget,
+    headers: &HashMap<String, String>,
+    head_only: bool,
+) -> io::Result<()> {
+    let range_hdr = headers.get("range").map(String::as_str);
+    let if_range_ok = match headers.get("if-range").map(String::as_str) {
+        Some(val) => val.trim() == target.etag,
+        None => true,
+    };
+    let byte_range = if let Some(rh) = range_hdr
+        && if_range_ok
+    {
+        match parse_byte_range(rh, target.size) {
+            Ok(r) => r,
+            Err(e) => return write_files_error(stream, e).await,
+        }
+    } else {
+        None
+    };
+
+    let (status, reason, start, length, content_range) = match byte_range {
+        Some((s, e)) => (
+            206u16,
+            "Partial Content",
+            s,
+            e - s + 1,
+            Some(format!("bytes {s}-{e}/{}", target.size)),
+        ),
+        None => (200u16, "OK", 0, target.size, None),
+    };
+
+    let safe_disp_name = target.filename.replace(['"', '\\', '\r', '\n'], "_");
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{safe_disp_name}\"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: private, no-store\r\nAccept-Ranges: bytes\r\nETag: {}\r\nContent-Length: {length}\r\n",
+        target.etag
+    );
+    if let Some(cr) = content_range {
+        head.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    if head_only {
+        return stream.flush().await;
+    }
+
+    let mut file = File::open(&target.file_path).await?;
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+    }
+    let mut remaining = length;
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..want]).await?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n]).await?;
+        remaining -= n as u64;
+    }
+    stream.flush().await
+}
 
 async fn handle_files_http(
     mut stream: TcpStream,
@@ -474,7 +611,14 @@ async fn handle_files_http(
         )
         .await;
     }
-    if let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
+
+    // Download supports either opaque `?ticket=` (no Bearer header needed) OR Bearer auth.
+    let is_ticket_download = matches!(req.method.as_str(), "GET" | "HEAD")
+        && req.path == "/sq/files/download"
+        && req.query.contains_key("ticket");
+
+    if !is_ticket_download
+        && let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
         && !check_bearer(&req.headers, tok)
     {
         return write_json(
@@ -485,10 +629,138 @@ async fn handle_files_http(
         .await;
     }
 
-    match (req.method.as_str(), req.path.as_str()) {
+    let mgr = &state.transfers;
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+
+    // Resumable chunked uploads: `/sq/files/uploads`, `/sq/files/uploads/{id}`, `/sq/files/uploads/{id}/commit`
+    if path == "/sq/files/uploads" && method == "POST" {
+        let body = read_bounded_body(&mut stream, &req, 64 * 1024).await?;
+        #[derive(Deserialize)]
+        struct InitUploadReq {
+            #[serde(default)]
+            path: String,
+            filename: String,
+            size: u64,
+            #[serde(default = "default_true")]
+            overwrite: bool,
+        }
+        let parsed: InitUploadReq = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return write_json(
+                    &mut stream,
+                    400,
+                    json!({"error": format!("invalid JSON: {e}")}),
+                )
+                .await;
+            }
+        };
+        return match mgr.create_upload(
+            &parsed.path,
+            &parsed.filename,
+            parsed.size,
+            parsed.overwrite,
+        ) {
+            Ok(view) => {
+                write_json(
+                    &mut stream,
+                    200,
+                    serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+                )
+                .await
+            }
+            Err(e) => write_files_error(&mut stream, e).await,
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/sq/files/uploads/") {
+        if let Some(id) = rest.strip_suffix("/commit") {
+            if method != "POST" {
+                return write_json(&mut stream, 405, json!({"error": "method not allowed"})).await;
+            }
+            return match mgr.commit_upload(id).await {
+                Ok(res) => {
+                    write_json(
+                        &mut stream,
+                        200,
+                        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                    )
+                    .await
+                }
+                Err(e) => write_files_error(&mut stream, e).await,
+            };
+        }
+        if !rest.contains('/') {
+            let id = rest;
+            return match method {
+                "GET" => match mgr.get_upload(id) {
+                    Ok(view) => {
+                        write_json(
+                            &mut stream,
+                            200,
+                            serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+                        )
+                        .await
+                    }
+                    Err(e) => write_files_error(&mut stream, e).await,
+                },
+                "PATCH" => {
+                    let Some(off) = req
+                        .headers
+                        .get("x-upload-offset")
+                        .and_then(|v| v.parse::<u64>().ok())
+                    else {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            json!({"error": "missing or invalid X-Upload-Offset header"}),
+                        )
+                        .await;
+                    };
+                    let Some(len) = req
+                        .headers
+                        .get("content-length")
+                        .and_then(|v| v.parse::<u64>().ok())
+                    else {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            json!({"error": "missing or invalid Content-Length header"}),
+                        )
+                        .await;
+                    };
+                    match mgr
+                        .write_chunk(id, off, len, &req.leftover, &mut stream)
+                        .await
+                    {
+                        Ok(new_off) => {
+                            let extra = vec![("X-Upload-Offset".to_string(), new_off.to_string())];
+                            write_response_with_headers(
+                                &mut stream,
+                                204,
+                                "application/octet-stream",
+                                &extra,
+                                &[],
+                            )
+                            .await
+                        }
+                        Err(e) => write_files_error(&mut stream, e).await,
+                    }
+                }
+                "DELETE" => match mgr.abort_upload(id) {
+                    Ok(()) => write_json(&mut stream, 200, json!({"ok": true})).await,
+                    Err(e) => write_files_error(&mut stream, e).await,
+                },
+                _ => write_json(&mut stream, 405, json!({"error": "method not allowed"})).await,
+            };
+        }
+    }
+
+    match (method, path) {
         ("GET", "/sq/files/list") => {
             let rel = req.query.get("path").map(String::as_str).unwrap_or("");
-            match state.config.files.list(rel) {
+            match mgr.jail().list(rel) {
                 Ok(resp) => {
                     write_json(
                         &mut stream,
@@ -497,47 +769,22 @@ async fn handle_files_http(
                     )
                     .await
                 }
-                Err(e) => write_json(&mut stream, e.status(), json!({"error": e.message()})).await,
+                Err(e) => write_files_error(&mut stream, e).await,
             }
         }
-        ("POST", "/sq/files/upload") => {
-            if !state.config.files.mode().allows_upload() {
+        ("POST" | "PUT", "/sq/files/upload") => {
+            let Some(content_len) = req
+                .headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+            else {
                 return write_json(
                     &mut stream,
-                    403,
-                    json!({"error": "file upload disabled by ENABLE_FILE_TRANSFERS"}),
+                    400,
+                    json!({"error": "Content-Length header is required"}),
                 )
                 .await;
-            }
-            let content_len = match req.headers.get("content-length") {
-                Some(raw) => match raw.parse::<u64>() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        return write_json(
-                            &mut stream,
-                            400,
-                            json!({"error": "invalid Content-Length"}),
-                        )
-                        .await;
-                    }
-                },
-                None => {
-                    return write_json(
-                        &mut stream,
-                        400,
-                        json!({"error": "Content-Length header is required"}),
-                    )
-                    .await;
-                }
             };
-            if content_len > MAX_FILES_UPLOAD_BYTES {
-                return write_json(
-                    &mut stream,
-                    413,
-                    json!({"error": "upload exceeds 256 MiB limit"}),
-                )
-                .await;
-            }
             let rel_dir = req.query.get("path").map(String::as_str).unwrap_or("");
             let filename = req
                 .headers
@@ -545,109 +792,76 @@ async fn handle_files_http(
                 .map(String::as_str)
                 .or_else(|| req.query.get("filename").map(String::as_str))
                 .unwrap_or("");
-            let (target_path, norm_path) =
-                match state.config.files.resolve_upload_target(rel_dir, filename) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return write_json(&mut stream, e.status(), json!({"error": e.message()}))
-                            .await;
-                    }
-                };
-            let mut file = match File::create(&target_path).await {
-                Ok(f) => f,
-                Err(e) => {
-                    return write_json(
+            let overwrite = req
+                .query
+                .get("overwrite")
+                .map(|v| v != "false" && v != "0")
+                .unwrap_or(true);
+            match mgr
+                .stream_direct_upload(
+                    rel_dir,
+                    filename,
+                    content_len,
+                    overwrite,
+                    &req.leftover,
+                    &mut stream,
+                )
+                .await
+            {
+                Ok(res) => {
+                    write_json(
                         &mut stream,
-                        500,
-                        json!({"error": format!("create file: {e}")}),
+                        200,
+                        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
                     )
-                    .await;
+                    .await
                 }
-            };
-            let mut hasher = Sha256Hasher::new();
-            let mut remaining = content_len;
-            let mut written: u64 = 0;
-
-            let initial = (req.leftover.len() as u64).min(remaining) as usize;
-            if initial > 0 {
-                file.write_all(&req.leftover[..initial]).await?;
-                hasher.update(&req.leftover[..initial]);
-                remaining -= initial as u64;
-                written += initial as u64;
+                Err(e) => write_files_error(&mut stream, e).await,
             }
-            let mut buf = [0u8; 64 * 1024];
-            while remaining > 0 {
-                let want = (remaining as usize).min(buf.len());
-                let n = stream.read(&mut buf[..want]).await?;
-                if n == 0 {
-                    let _ = tokio::fs::remove_file(&target_path).await;
+        }
+        ("POST", "/sq/files/download-ticket") => {
+            let body = read_bounded_body(&mut stream, &req, 64 * 1024).await?;
+            #[derive(Deserialize)]
+            struct TicketReq {
+                path: String,
+            }
+            let parsed: TicketReq = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
                     return write_json(
                         &mut stream,
                         400,
-                        json!({"error": "connection closed before full upload body"}),
+                        json!({"error": format!("invalid JSON: {e}")}),
                     )
                     .await;
                 }
-                file.write_all(&buf[..n]).await?;
-                hasher.update(&buf[..n]);
-                remaining -= n as u64;
-                written += n as u64;
-            }
-            file.flush().await?;
-            let sha256 = hasher.finish_hex();
-            info!(
-                target: "ui_proxy",
-                path = %norm_path,
-                size = written,
-                "uploaded file via /sq/files/upload"
-            );
-            write_json(
-                &mut stream,
-                200,
-                json!({
-                    "ok": true,
-                    "path": norm_path,
-                    "size": written,
-                    "sha256": sha256,
-                }),
-            )
-            .await
-        }
-        ("GET", "/sq/files/download") => {
-            let rel = req.query.get("path").map(String::as_str).unwrap_or("");
-            let (file_path, filename, size) = match state.config.files.resolve_download_target(rel)
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return write_json(&mut stream, e.status(), json!({"error": e.message()}))
-                        .await;
-                }
             };
-            let mut file = match File::open(&file_path).await {
-                Ok(f) => f,
-                Err(e) => {
-                    return write_json(
+            match mgr.mint_download_ticket(&parsed.path) {
+                Ok(view) => {
+                    write_json(
                         &mut stream,
-                        500,
-                        json!({"error": format!("open file: {e}")}),
+                        200,
+                        serde_json::to_value(view).unwrap_or_else(|_| json!({})),
                     )
-                    .await;
+                    .await
                 }
-            };
-            let safe_disp_name = filename.replace(['"', '\\', '\r', '\n'], "_");
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{safe_disp_name}\"\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
-            );
-            stream.write_all(head.as_bytes()).await?;
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                let n = file.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                stream.write_all(&buf[..n]).await?;
+                Err(e) => write_files_error(&mut stream, e).await,
             }
-            stream.flush().await
+        }
+        ("GET" | "HEAD", "/sq/files/download") => {
+            let target = if let Some(ticket) = req.query.get("ticket") {
+                mgr.resolve_download_ticket(ticket)
+            } else {
+                let rel = req.query.get("path").map(String::as_str).unwrap_or("");
+                mgr.resolve_download_info(rel)
+            };
+            match target {
+                Ok(t) => {
+                    stream_file_download_response(&mut stream, &t, &req.headers, method == "HEAD")
+                        .await
+                }
+                Err(e) => write_files_error(&mut stream, e).await,
+            }
         }
         ("POST", "/sq/files/mkdir") => {
             let body = read_bounded_body(&mut stream, &req, 64 * 1024).await?;
@@ -666,25 +880,304 @@ async fn handle_files_http(
                     .await;
                 }
             };
-            match state.config.files.mkdir(&parsed.path) {
+            match mgr.jail().mkdir(&parsed.path) {
                 Ok(norm) => write_json(&mut stream, 200, json!({"ok": true, "path": norm})).await,
-                Err(e) => write_json(&mut stream, e.status(), json!({"error": e.message()})).await,
+                Err(e) => write_files_error(&mut stream, e).await,
             }
         }
         ("DELETE", "/sq/files/item") => {
             let rel = req.query.get("path").map(String::as_str).unwrap_or("");
-            match state.config.files.delete(rel) {
+            match mgr.jail().delete(rel) {
                 Ok(()) => write_json(&mut stream, 200, json!({"ok": true})).await,
-                Err(e) => write_json(&mut stream, e.status(), json!({"error": e.message()})).await,
+                Err(e) => write_files_error(&mut stream, e).await,
             }
         }
         _ => write_json(&mut stream, 405, json!({"error": "method not allowed"})).await,
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// `/sq/checkpoints*` HTTP Handlers (Time Machine)
+// ---------------------------------------------------------------------------
+
+async fn write_ckpt_err(stream: &mut TcpStream, err: CheckpointError) -> io::Result<()> {
+    write_json(stream, err.status(), json!({"error": err.message()})).await
+}
+
+async fn handle_checkpoints_http(
+    mut stream: TcpStream,
+    req: ParsedHead,
+    state: Arc<UiProxyState>,
+) -> io::Result<()> {
+    let Some(ckpt) = state.checkpoints.as_ref().filter(|c| c.is_enabled()) else {
+        return write_json(
+            &mut stream,
+            404,
+            json!({"error": "checkpoints are disabled (set CHECKPOINTS_ENABLED=true)"}),
+        )
+        .await;
+    };
+    let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty()) else {
+        return write_json(
+            &mut stream,
+            401,
+            json!({"error": "AUTOMATION_TOKEN is required for checkpoints"}),
+        )
+        .await;
+    };
+    if !check_bearer(&req.headers, tok) {
+        return write_json(
+            &mut stream,
+            401,
+            json!({"error": "missing or invalid Authorization: Bearer token"}),
+        )
+        .await;
+    }
+
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+
+    if method == "GET" && path == "/sq/checkpoints/capabilities" {
+        let caps = ckpt.discover_capabilities().await;
+        return write_json(
+            &mut stream,
+            200,
+            serde_json::to_value(caps).unwrap_or_else(|_| json!({})),
+        )
+        .await;
+    }
+    if method == "GET" && path == "/sq/checkpoints" {
+        let list = ckpt.list();
+        return write_json(
+            &mut stream,
+            200,
+            serde_json::to_value(list).unwrap_or_else(|_| json!({})),
+        )
+        .await;
+    }
+    if method == "POST" && path == "/sq/checkpoints" {
+        let body = read_bounded_body(&mut stream, &req, 64 * 1024).await?;
+        #[derive(Default, Deserialize)]
+        struct CreateReq {
+            #[serde(default)]
+            label: Option<String>,
+            #[serde(default)]
+            pinned: bool,
+        }
+        let parsed: CreateReq = if body.is_empty() {
+            CreateReq::default()
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        json!({"error": format!("invalid JSON: {e}")}),
+                    )
+                    .await;
+                }
+            }
+        };
+        return match ckpt.start_create(parsed.label, parsed.pinned).await {
+            Ok(acc) => {
+                write_json(
+                    &mut stream,
+                    202,
+                    serde_json::to_value(acc).unwrap_or_else(|_| json!({})),
+                )
+                .await
+            }
+            Err(e) => write_ckpt_err(&mut stream, e).await,
+        };
+    }
+
+    if let Some(job_id) = path.strip_prefix("/sq/checkpoints/jobs/") {
+        if method != "GET" {
+            return write_json(&mut stream, 405, json!({"error": "method not allowed"})).await;
+        }
+        return match ckpt.get_job(job_id) {
+            Ok(j) => {
+                write_json(
+                    &mut stream,
+                    200,
+                    serde_json::to_value(j).unwrap_or_else(|_| json!({})),
+                )
+                .await
+            }
+            Err(e) => write_ckpt_err(&mut stream, e).await,
+        };
+    }
+
+    if let Some(rest) = path.strip_prefix("/sq/checkpoints/") {
+        if let Some(id) = rest.strip_suffix("/restore") {
+            if method != "POST" {
+                return write_json(&mut stream, 405, json!({"error": "method not allowed"})).await;
+            }
+            let body = read_bounded_body(&mut stream, &req, 64 * 1024).await?;
+            #[derive(Deserialize)]
+            struct RestoreReq {
+                confirm_checkpoint_id: String,
+                expected_vm_generation: u64,
+                #[serde(default)]
+                allow_irreversible: bool,
+            }
+            let parsed: RestoreReq = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        json!({"error": format!("invalid JSON: {e}")}),
+                    )
+                    .await;
+                }
+            };
+            return match ckpt
+                .start_restore(
+                    id,
+                    &parsed.confirm_checkpoint_id,
+                    parsed.expected_vm_generation,
+                    parsed.allow_irreversible,
+                )
+                .await
+            {
+                Ok(acc) => {
+                    write_json(
+                        &mut stream,
+                        202,
+                        serde_json::to_value(acc).unwrap_or_else(|_| json!({})),
+                    )
+                    .await
+                }
+                Err(e) => write_ckpt_err(&mut stream, e).await,
+            };
+        }
+
+        if !rest.contains('/') {
+            let id = rest;
+            return match method {
+                "PATCH" => {
+                    let body = read_bounded_body(&mut stream, &req, 64 * 1024).await?;
+                    #[derive(Deserialize)]
+                    struct PatchReq {
+                        #[serde(default)]
+                        label: Option<String>,
+                        #[serde(default)]
+                        pinned: Option<bool>,
+                    }
+                    let parsed: PatchReq = match serde_json::from_slice(&body) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return write_json(
+                                &mut stream,
+                                400,
+                                json!({"error": format!("invalid JSON: {e}")}),
+                            )
+                            .await;
+                        }
+                    };
+                    match ckpt.update_checkpoint(id, parsed.label, parsed.pinned) {
+                        Ok(rec) => write_json(&mut stream, 200, json!({"checkpoint": rec})).await,
+                        Err(e) => write_ckpt_err(&mut stream, e).await,
+                    }
+                }
+                "DELETE" => {
+                    let body = read_bounded_body(&mut stream, &req, 64 * 1024).await?;
+                    #[derive(Default, Deserialize)]
+                    struct DelReq {
+                        #[serde(default)]
+                        confirm_checkpoint_id: Option<String>,
+                        #[serde(default)]
+                        allow_irreversible: Option<bool>,
+                    }
+                    let parsed: DelReq = if body.is_empty() {
+                        DelReq::default()
+                    } else {
+                        serde_json::from_slice(&body).unwrap_or_default()
+                    };
+                    match ckpt
+                        .start_delete(
+                            id,
+                            parsed.confirm_checkpoint_id.as_deref(),
+                            parsed.allow_irreversible,
+                        )
+                        .await
+                    {
+                        Ok(acc) => {
+                            write_json(
+                                &mut stream,
+                                202,
+                                serde_json::to_value(acc).unwrap_or_else(|_| json!({})),
+                            )
+                            .await
+                        }
+                        Err(e) => write_ckpt_err(&mut stream, e).await,
+                    }
+                }
+                _ => write_json(&mut stream, 405, json!({"error": "method not allowed"})).await,
+            };
+        }
+    }
+
+    write_json(&mut stream, 404, json!({"error": "endpoint not found"})).await
+}
+
 // ---------------------------------------------------------------------------
 // RFC 6455 WebSocket Serial Console (`/sq/serial/ws`)
 // ---------------------------------------------------------------------------
+
+async fn handle_vm_cad(
+    mut stream: TcpStream,
+    req: ParsedHead,
+    state: Arc<UiProxyState>,
+) -> io::Result<()> {
+    if let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
+        && !check_bearer(&req.headers, tok)
+    {
+        return write_json(&mut stream, 401, json!({ "error": "unauthorized" })).await;
+    }
+    let Some(input_tx) = state.input_tx.as_ref() else {
+        return write_json(
+            &mut stream,
+            503,
+            json!({ "error": "HID input channel unavailable" }),
+        )
+        .await;
+    };
+    const CAD_KEYS: [u32; 3] = [29, 56, 111]; // KEY_LEFTCTRL, KEY_LEFTALT, KEY_DELETE
+    for &evdev_code in &CAD_KEYS {
+        if input_tx
+            .send(InputEvent::Key {
+                evdev_code,
+                pressed: true,
+            })
+            .await
+            .is_err()
+        {
+            return write_json(
+                &mut stream,
+                503,
+                json!({ "error": "HID input channel closed" }),
+            )
+            .await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    for &evdev_code in CAD_KEYS.iter().rev() {
+        let _ = input_tx
+            .send(InputEvent::Key {
+                evdev_code,
+                pressed: false,
+            })
+            .await;
+    }
+    write_json(&mut stream, 200, json!({ "ok": true })).await
+}
 
 async fn handle_serial_ws(
     mut stream: TcpStream,
@@ -1209,8 +1702,21 @@ async fn write_simple_response(
     content_type: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    write_response_with_headers(stream, status, content_type, &[], body).await
+}
+
+async fn write_response_with_headers<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    extra: &[(String, String)],
+    body: &[u8],
+) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1218,16 +1724,25 @@ async fn write_simple_response(
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
+        423 => "Locked",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n",
         body.len()
     );
+    for (k, v) in extra {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
     stream.flush().await
 }
 

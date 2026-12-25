@@ -3,6 +3,7 @@
 pub mod automation;
 pub mod automation_perception;
 pub mod automation_plan;
+pub mod checkpoints;
 pub mod config;
 pub mod dbus;
 pub mod fastframe;
