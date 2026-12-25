@@ -342,14 +342,21 @@ pub enum InputEvent {
         surface_w: u32,
         surface_h: u32,
     },
-    /// Wayland surface resize (`xdg_toplevel::configure`) forwarded to QEMU
-    /// `Console.SetUIInfo` on `console_idx`.
+    /// Wayland surface resize (`xdg_toplevel::configure` / `wl_output::done`)
+    /// forwarded to QEMU `Console.SetUIInfo` (or `UIInfo.Apply` on QEMU 11.2+
+    /// when `refresh_mhz > 0`) on `console_idx`.
     /// `scale_120` is fractional scale in 1/120th units (`120` = 1.0x).
+    /// `width_mm` / `height_mm` (`0` = unknown, derive from `scale_120`) and
+    /// `refresh_mhz` (`0` = unknown) propagate physical display density and
+    /// refresh rate from `wl_output`.
     Resize {
         console_idx: u32,
         width: u32,
         height: u32,
         scale_120: u32,
+        width_mm: u16,
+        height_mm: u16,
+        refresh_mhz: u32,
     },
     /// Secondary Wayland output removed (`wl_registry::global_remove` or secondary
     /// `xdg_toplevel::close`) — unplugs `Console_{console_idx}` via zero-sized `SetUIInfo`.

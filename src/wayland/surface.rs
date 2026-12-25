@@ -1115,13 +1115,73 @@ pub(crate) fn normalize_capture_bgra(
 }
 
 /// Complete client state for a single Wayland connection to Selkies Smithay.
+/// Tracked `wl_output` metadata (physical dimensions, current mode refresh rate,
+/// and integer scale) used to propagate DPI and refresh rate into QEMU
+/// `Console.SetUIInfo` / `org.qemu.Display1.UIInfo.Apply`.
+pub(crate) struct OutputInfo {
+    pub(crate) name: u32,
+    pub(crate) output: WlOutput,
+    pub(crate) scale: i32,
+    pub(crate) mode_size: Option<(u32, u32)>,
+    pub(crate) refresh_mhz: u32,
+    pub(crate) width_mm: u32,
+    pub(crate) height_mm: u32,
+}
+
+/// Pure helper deriving physical display dimensions `(width_mm, height_mm)` for
+/// a requested physical pixel viewport `(phys_w, phys_h)` from `wl_output`
+/// physical geometry + current mode when the implied DPI falls within `50..=600`.
+pub(crate) fn output_physical_mm(
+    output_width_mm: u32,
+    output_height_mm: u32,
+    mode_size: Option<(u32, u32)>,
+    phys_w: u32,
+    phys_h: u32,
+) -> (u16, u16) {
+    if output_width_mm == 0 || output_height_mm == 0 || phys_w == 0 || phys_h == 0 {
+        return (0, 0);
+    }
+    let Some((mode_w, _mode_h)) = mode_size else {
+        return (0, 0);
+    };
+    let Some(dpi) = (u64::from(mode_w) * 254).checked_div(u64::from(output_width_mm) * 10) else {
+        return (0, 0);
+    };
+    if !(50..=600).contains(&dpi) {
+        return (0, 0);
+    }
+    let tenths = dpi * 10;
+    let to_mm = |px: u32| -> u16 {
+        let mm = (u64::from(px) * 254 + tenths / 2) / tenths;
+        u16::try_from(mm.clamp(10, 4095)).unwrap_or(4095)
+    };
+    (to_mm(phys_w), to_mm(phys_h))
+}
+
+impl OutputInfo {
+    /// Derives physical display dimensions `(width_mm, height_mm)` for a
+    /// requested physical pixel viewport `(phys_w, phys_h)` from `wl_output`
+    /// geometry when the reported density falls within a realistic screen range
+    /// (`50..=600` DPI), returning `(0, 0)` when unknown so the D-Bus side falls
+    /// back to `scale_120`-derived EDID dimensions.
+    pub(crate) fn physical_mm(&self, phys_w: u32, phys_h: u32) -> (u16, u16) {
+        output_physical_mm(
+            self.width_mm,
+            self.height_mm,
+            self.mode_size,
+            phys_w,
+            phys_h,
+        )
+    }
+}
+
 pub(crate) struct WaylandState {
     // Required Wayland globals.
     pub(crate) compositor: Option<WlCompositor>,
     pub(crate) shm: Option<WlShm>,
     pub(crate) wm_base: Option<XdgWmBase>,
     pub(crate) seat: Option<WlSeat>,
-    pub(crate) outputs: Vec<(u32, WlOutput)>,
+    pub(crate) outputs: Vec<OutputInfo>,
 
     // Optional Wayland globals.
     pub(crate) dmabuf: Option<ZwpLinuxDmabufV1>,
@@ -1357,13 +1417,14 @@ impl WaylandState {
             return;
         }
         let start_damage_gen = hub.damage_gen();
-        let (Some(mgr), Some(src_mgr), Some((_, primary_output))) = (
+        let (Some(mgr), Some(src_mgr), Some(primary_info)) = (
             self.image_copy_capture_mgr.as_ref(),
             self.output_capture_source_mgr.as_ref(),
             self.outputs.first(),
         ) else {
             return;
         };
+        let primary_output = &primary_info.output;
         let source = src_mgr.create_source(primary_output, qh, ());
         let session = mgr.create_session(
             &source,
@@ -1532,7 +1593,7 @@ impl WaylandState {
         if !self.enable_second_screen || self.primary.is_none() || self.secondary.is_some() {
             return;
         }
-        let Some((output_name, output)) = self.outputs.get(1) else {
+        let Some(info) = self.outputs.get(1) else {
             return;
         };
         let (Some(compositor), Some(wm_base)) = (self.compositor.as_ref(), self.wm_base.as_ref())
@@ -1540,7 +1601,8 @@ impl WaylandState {
             return;
         };
 
-        let output_name = *output_name;
+        let output_name = info.name;
+        let output = &info.output;
         let surface = compositor.create_surface(qh, ());
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, 1u32);
         let xdg_toplevel = xdg_surface.get_toplevel(qh, 1u32);
@@ -1686,6 +1748,32 @@ impl WaylandState {
         }
     }
 
+    fn output_for_console(&self, console_idx: u32) -> Option<&OutputInfo> {
+        match console_idx {
+            0 => self.outputs.first(),
+            1 => {
+                let name = self.secondary_output_name?;
+                self.outputs.iter().find(|info| info.name == name)
+            }
+            _ => None,
+        }
+    }
+
+    fn output_display_metrics(
+        &self,
+        console_idx: u32,
+        width: u32,
+        height: u32,
+        scale_120: u32,
+    ) -> (u16, u16, u32) {
+        let Some(info) = self.output_for_console(console_idx) else {
+            return (0, 0, 0);
+        };
+        let (phys_w, phys_h, _, _) = compute_ui_info_geometry(width, height, scale_120);
+        let (w_mm, h_mm) = info.physical_mm(phys_w, phys_h);
+        (w_mm, h_mm, info.refresh_mhz)
+    }
+
     fn emit_resize_request(&mut self, console_idx: u32, request: ResizeRequest) {
         let should_emit = self.surface_mut(console_idx).is_some_and(|ds| {
             if ds.last_requested_resize == Some(request) {
@@ -1697,11 +1785,16 @@ impl WaylandState {
         });
         if should_emit {
             let (width, height, scale_120) = request;
+            let (width_mm, height_mm, refresh_mhz) =
+                self.output_display_metrics(console_idx, width, height, scale_120);
             self.emit_input(InputEvent::Resize {
                 console_idx,
                 width,
                 height,
                 scale_120,
+                width_mm,
+                height_mm,
+                refresh_mhz,
             });
         }
     }
@@ -2465,11 +2558,16 @@ impl WaylandState {
                 desired_h = rh,
                 "replaying UIInfo resize after guest scanout transition"
             );
+            let (width_mm, height_mm, refresh_mhz) =
+                self.output_display_metrics(idx, rw, rh, scale_120);
             self.emit_input(InputEvent::Resize {
                 console_idx: idx,
                 width: rw,
                 height: rh,
                 scale_120,
+                width_mm,
+                height_mm,
+                refresh_mhz,
             });
         }
     }
@@ -3519,8 +3617,16 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ()));
                 }
                 "wl_output" => {
-                    let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ());
-                    state.outputs.push((name, output));
+                    let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, name);
+                    state.outputs.push(OutputInfo {
+                        name,
+                        output,
+                        scale: 1,
+                        mode_size: None,
+                        refresh_mhz: 0,
+                        width_mm: 0,
+                        height_mm: 0,
+                    });
                     state.maybe_init_secondary(qh);
                 }
                 "zwp_linux_dmabuf_v1" if state.dmabuf_enabled => {
@@ -3620,10 +3726,10 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     }
                     state.sync_dmabuf_available();
                 }
-                if let Some(pos) = state.outputs.iter().position(|(n, _)| *n == name) {
-                    let (_, removed_output) = state.outputs.remove(pos);
-                    if removed_output.version() >= 3 {
-                        removed_output.release();
+                if let Some(pos) = state.outputs.iter().position(|info| info.name == name) {
+                    let removed = state.outputs.remove(pos);
+                    if removed.output.version() >= 3 {
+                        removed.output.release();
                     }
                     if state.secondary_output_name == Some(name) {
                         state.detach_secondary_output();
@@ -4253,7 +4359,84 @@ delegate_noop!(WaylandState: ignore WlCompositor);
 delegate_noop!(WaylandState: ignore WlRegion);
 delegate_noop!(WaylandState: ignore WlSurface);
 delegate_noop!(WaylandState: ignore WlShmPool);
-delegate_noop!(WaylandState: ignore WlOutput);
+impl Dispatch<WlOutput, u32> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlOutput,
+        event: wl_output::Event,
+        output_name: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let Some(info) = state.outputs.iter_mut().find(|o| o.name == *output_name) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Scale { factor } => {
+                info.scale = factor.max(1);
+            }
+            wl_output::Event::Geometry {
+                physical_width,
+                physical_height,
+                make,
+                ..
+            } => {
+                // Selkies' embedded compositor has no physical panel; ignore its synthetic dims.
+                if make == "Pixelflux" {
+                    info.width_mm = 0;
+                    info.height_mm = 0;
+                } else {
+                    info.width_mm = u32::try_from(physical_width).unwrap_or(0).min(100_000);
+                    info.height_mm = u32::try_from(physical_height).unwrap_or(0).min(100_000);
+                }
+            }
+            wl_output::Event::Mode {
+                flags: wayland_client::WEnum::Value(flags),
+                width,
+                height,
+                refresh,
+            } if flags.contains(wl_output::Mode::Current) => {
+                let w = u32::try_from(width).unwrap_or(0).min(16_384);
+                let h = u32::try_from(height).unwrap_or(0).min(16_384);
+                info.mode_size = (w > 0 && h > 0).then_some((w, h));
+                info.refresh_mhz = u32::try_from(refresh).unwrap_or(0);
+            }
+            wl_output::Event::Done => {
+                let console_idx = if state
+                    .outputs
+                    .first()
+                    .is_some_and(|o| o.name == *output_name)
+                {
+                    0u32
+                } else if state.secondary_output_name == Some(*output_name) {
+                    1u32
+                } else {
+                    return;
+                };
+                if let Some((w, h, scale_120)) = state
+                    .surface_mut(console_idx)
+                    .filter(|ds| ds.configured)
+                    .and_then(|ds| ds.last_requested_resize)
+                {
+                    let (width_mm, height_mm, refresh_mhz) =
+                        state.output_display_metrics(console_idx, w, h, scale_120);
+                    if width_mm > 0 || refresh_mhz > 0 {
+                        state.emit_input(InputEvent::Resize {
+                            console_idx,
+                            width: w,
+                            height: h,
+                            scale_120,
+                            width_mm,
+                            height_mm,
+                            refresh_mhz,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
 delegate_noop!(WaylandState: ignore WpFractionalScaleManagerV1);
 delegate_noop!(WaylandState: ignore WpViewporter);
 delegate_noop!(WaylandState: ignore WpViewport);
@@ -6166,6 +6349,33 @@ mod tests {
                 evdev_code: 47,
                 pressed: true,
             }
+        );
+    }
+
+    #[test]
+    fn output_physical_mm_scales_valid_dpi_and_ignores_bogus_or_missing_geometry() {
+        // 4K 27" monitor (~163 DPI): 3840x2160 @ 597x336 mm -> full viewport ~597x336 mm
+        let (w_mm, h_mm) = output_physical_mm(597, 336, Some((3840, 2160)), 3840, 2160);
+        assert!((595..=600).contains(&w_mm), "w_mm={w_mm}");
+        assert!((334..=339).contains(&h_mm), "h_mm={h_mm}");
+
+        // Half-width window on same 163 DPI screen gets half physical mm.
+        let (hw, hh) = output_physical_mm(597, 336, Some((3840, 2160)), 1920, 1080);
+        assert!((297..=301).contains(&hw), "hw={hw}");
+        assert!((167..=170).contains(&hh), "hh={hh}");
+
+        // Missing geometry (Pixelflux / 0 mm) or absurd DPI (<50 or >600) returns (0, 0).
+        assert_eq!(
+            output_physical_mm(0, 0, Some((1920, 1080)), 1920, 1080),
+            (0, 0)
+        );
+        assert_eq!(
+            output_physical_mm(10, 10, Some((3840, 2160)), 3840, 2160),
+            (0, 0)
+        );
+        assert_eq!(
+            output_physical_mm(5000, 3000, Some((1920, 1080)), 1920, 1080),
+            (0, 0)
         );
     }
 }

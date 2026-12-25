@@ -1,16 +1,16 @@
 # syntax=docker/dockerfile:1.7
 
 # selkies-qemu — Pure-Rust sidecar bridging QEMU (-display dbus + QMP) and
-# FreeRDP 3.x (xfreerdp3 / wlfreerdp3) into Selkies 2.3.0 (pure-Rust server +
+# FreeRDP 3.x (xfreerdp3 / wlfreerdp3) into Selkies 2.3.1 (pure-Rust server +
 # embedded Smithay Wayland compositor + patched XLibre Xvfb).
 #
 # License hygiene:
 #   - selkies-qemu Rust binary: Apache-2.0 (separate process from upstream Selkies)
-#   - Selkies 2.3.0 / pixelflux / pcmflux: MPL-2.0 (official SHA-256-verified bundle)
+#   - Selkies 2.3.1 / pixelflux / pcmflux: MPL-2.0 (official SHA-256-verified bundle)
 #   - FreeRDP 3.x: Apache-2.0
 #   - Base images: official public Docker Hub Rust & Debian images only (zero Python runtime).
 #
-# Platform note: the sha256-pinned Selkies 2.3.0 glibc bundles target
+# Platform note: the sha256-pinned Selkies 2.3.1 glibc bundles target
 # linux/amd64 (x86_64) and linux/arm64 (aarch64).
 
 # ---- Stage 1: build the pure-Rust selkies-qemu binary ------------------------
@@ -32,20 +32,20 @@ RUN if [ -f Cargo.lock ]; then \
  && cp /src/target/release/selkies-qemu /out/selkies-qemu \
  && strip /out/selkies-qemu
 
-# ---- Stage 2: runtime (Debian trixie + Selkies 2.3.0 Rust bundle) ------------
-# Selkies 2.3.0 ships a self-contained glibc (>=2.17) bundle containing the pure-Rust
-# `selkies` server (with linked pixelflux 2.3.0, pcmflux 2.3.0, embedded Smithay
+# ---- Stage 2: runtime (Debian trixie + Selkies 2.3.1 Rust bundle) ------------
+# Selkies 2.3.1 ships a self-contained glibc (>=2.17) bundle containing the pure-Rust
+# `selkies` server (with linked pixelflux 2.3.1, pcmflux 2.3.1, embedded Smithay
 # Wayland compositor, and embedded web UI) plus the patched XLibre Xvfb exposing
 # the `SELKIES-FRAMEBUFFER` zero-copy memfd extension.
 FROM debian:trixie-slim
 
 ARG TARGETARCH
-ARG SELKIES_VERSION=2.3.0
-ARG SELKIES_BUNDLE_SHA256_AMD64=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
-ARG SELKIES_BUNDLE_SHA256_ARM64=5c27fa6a4d2ebda71fa1ef6dbe1a9bcccd983ca177258ab423eb58463b635751
+ARG SELKIES_VERSION=2.3.1
+ARG SELKIES_BUNDLE_SHA256_AMD64=2b8d365558fbbe7fcabc5b40dc5b1be4a2a633c2111ae1e5e354d6daa7bc8cda
+ARG SELKIES_BUNDLE_SHA256_ARM64=e5be93502429a7b59723fe266add079c8e66522c97fe702a3e39298075c5f914
 
 LABEL org.opencontainers.image.title="selkies-qemu" \
-      org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP (Wayland 0-copy) and FreeRDP 3.x sidecar for Selkies 2.3.0" \
+      org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP (Wayland 0-copy) and FreeRDP 3.x sidecar for Selkies 2.3.1" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="https://github.com/selkies-qemu/selkies-qemu"
 
@@ -68,7 +68,7 @@ RUN apt-get update \
       procps \
  && rm -rf /var/lib/apt/lists/*
 
-# Download, SHA-256 verify, and install the official Selkies 2.3.0 glibc bundle.
+# Download, SHA-256 verify, and install the official Selkies 2.3.1 glibc bundle.
 RUN set -eu; \
     case "${TARGETARCH}" in \
       amd64) SELKIES_ARCH="x86_64";  SELKIES_SHA256="${SELKIES_BUNDLE_SHA256_AMD64}" ;; \
@@ -111,7 +111,7 @@ ENV BACKEND=dbus \
     XDG_RUNTIME_DIR=/tmp/selkies-runtime \
     LOG_LEVEL=info
 
-# Build-time runtime verification: confirm Selkies 2.3.0 runs, Xvfb is the
+# Build-time runtime verification: confirm Selkies 2.3.1 runs, Xvfb is the
 # bundled XLibre build (with -glamor / SELKIES-FRAMEBUFFER), bundled XKB/CUPS/
 # V4L2 interposer assets are intact, runtime dirs exist, and all supervised
 # binaries resolve.
@@ -132,7 +132,7 @@ RUN ldconfig \
 
 EXPOSE 8080
 
-# Selkies 2.3.0 serves /api/health without requiring Basic auth.
+# Selkies 2.3.1 serves /api/health without requiring Basic auth.
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
   CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${SELKIES_PORT:-8080}/api/health >/dev/null || exit 1"]
 

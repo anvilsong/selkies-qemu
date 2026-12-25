@@ -8,7 +8,7 @@
 # request from `AUTOMATION_OCR_MODEL_DIR` with fail-closed `SHA256SUMS` checks
 # (zero runtime network downloads).
 #
-# Platform note: the sha256-pinned Selkies 2.3.0 glibc bundles target
+# Platform note: the sha256-pinned Selkies 2.3.1 glibc bundles target
 # linux/amd64 (x86_64) and linux/arm64 (aarch64).
 
 # ---- Stage 1: build selkies-qemu with pure-Rust `automation-ocr` feature ----
@@ -45,16 +45,16 @@ RUN apt-get update \
  && chmod 0755 /opt/selkies/models /opt/selkies/models/ocr \
  && chmod 0644 /opt/selkies/models/ocr/*
 
-# ---- Stage 3: runtime (extends default Debian trixie + Selkies 2.3.0 stack) --
+# ---- Stage 3: runtime (extends default Debian trixie + Selkies 2.3.1 stack) --
 FROM debian:trixie-slim
 
 ARG TARGETARCH
-ARG SELKIES_VERSION=2.3.0
-ARG SELKIES_BUNDLE_SHA256_AMD64=ff9a276e0396d4630eb2d54311bfda35bba62ca0bdb717cba520e755d1a42530
-ARG SELKIES_BUNDLE_SHA256_ARM64=5c27fa6a4d2ebda71fa1ef6dbe1a9bcccd983ca177258ab423eb58463b635751
+ARG SELKIES_VERSION=2.3.1
+ARG SELKIES_BUNDLE_SHA256_AMD64=2b8d365558fbbe7fcabc5b40dc5b1be4a2a633c2111ae1e5e354d6daa7bc8cda
+ARG SELKIES_BUNDLE_SHA256_ARM64=e5be93502429a7b59723fe266add079c8e66522c97fe702a3e39298075c5f914
 
 LABEL org.opencontainers.image.title="selkies-qemu-ocr" \
-      org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP & FreeRDP sidecar for Selkies 2.3.0 with opt-in pure-Rust ocrs OCR weights" \
+      org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP & FreeRDP sidecar for Selkies 2.3.1 with opt-in pure-Rust ocrs OCR weights" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.source="https://github.com/selkies-qemu/selkies-qemu"
 
@@ -128,7 +128,7 @@ RUN ldconfig \
 
 EXPOSE 8080
 
-# Selkies 2.3.0 serves /api/health without requiring Basic auth.
+# Selkies 2.3.1 serves /api/health without requiring Basic auth.
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 \
   CMD ["sh", "-c", "curl -fsS http://127.0.0.1:${SELKIES_PORT:-8080}/api/health >/dev/null || exit 1"]
 

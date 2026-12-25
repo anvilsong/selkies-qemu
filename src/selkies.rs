@@ -1,4 +1,4 @@
-//! Supervision for PulseAudio, Selkies 2.3.0 (embedded Smithay Wayland or X11),
+//! Supervision for PulseAudio, Selkies 2.3.1 (embedded Smithay Wayland or X11),
 //! optional XLibre `Xvfb`, and the `/proc/net/tcp{,6}` active viewer counter.
 
 use std::collections::HashSet;
@@ -139,7 +139,7 @@ pub async fn wait_pulse_ready(shutdown: &mut watch::Receiver<bool>) -> Result<()
 }
 
 /// Supervises PulseAudio, optional XLibre `Xvfb` (only when `!cfg.uses_wayland()`),
-/// and Selkies 2.3.0 until `shutdown` becomes `true`.
+/// and Selkies 2.3.1 until `shutdown` becomes `true`.
 pub async fn run_selkies_stack(
     cfg: &Config,
     shutdown: watch::Receiver<bool>,
@@ -275,7 +275,7 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     )
 }
 
-/// Builds CLI arguments for Selkies 2.3.0.
+/// Builds CLI arguments for Selkies 2.3.1.
 pub(crate) fn selkies_args(cfg: &Config) -> Vec<String> {
     let mut args = Vec::with_capacity(4);
     if cfg.uses_wayland() {
@@ -302,7 +302,7 @@ fn opt_in_bool_env(enabled: bool) -> String {
     }
 }
 
-/// Constructs the sanitized environment for the supervised Selkies 2.3.0 child.
+/// Constructs the sanitized environment for the supervised Selkies 2.3.1 child.
 ///
 /// Any inherited key owned here, plus all auth-bypass keys (`SELKIES_MASTER_TOKEN`,
 /// `SELKIES_BASIC_AUTH_*`) and dynamic-resize manual dimension keys
@@ -477,6 +477,18 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
         set.push(("SELKIES_UI_SIDEBAR_SHOW_APPS".into(), "false|locked".into()));
     }
 
+    // Leave host/container MPRIS media players out of the guest page (upstream 756e131e9f).
+    if !has_non_empty_env(base, "SELKIES_MEDIA_PLAYER") {
+        set.push(("SELKIES_MEDIA_PLAYER".into(), "false".into()));
+    }
+
+    // Standalone sidecar cannot forward Selkies' in-process VM control buttons;
+    // `selkies-qemu` exposes Ctrl+Alt+Del via the :8080 drawer (`POST /sq/vm/cad`)
+    // instead (matching upstream standalone-bridge behavior in 185223c146).
+    if !has_non_empty_env(base, "SELKIES_VM_CONTROLS") {
+        set.push(("SELKIES_VM_CONTROLS".into(), "false".into()));
+    }
+
     if cfg.file_transfers.is_enabled() {
         set.push((
             "SELKIES_FILE_MANAGER_PATH".into(),
@@ -557,6 +569,9 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     }
 
     if cfg.backend == Backend::DBus {
+        // Keep the browser's input method out of the way of the guest's own IME:
+        // QEMU D-Bus takes physical keys, not composed characters (upstream 0263f7100b).
+        set.push(("SELKIES_KEYBOARD_KEYS_ONLY".into(), "true|locked".into()));
         if cfg.qemu_dbus_clipboard {
             set.push(("SELKIES_ENABLE_CLIPBOARD".into(), "true".into()));
             set.push(("SELKIES_UI_SIDEBAR_SHOW_CLIPBOARD".into(), "true".into()));
@@ -2162,5 +2177,37 @@ mod tests {
         assert!(ensure_print_spool_dir(&tmp).is_err());
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn selkies_231_profile_sets_keys_only_media_player_and_vm_controls() {
+        let dbus_cfg = load_cfg(&[("QMP_SOCKET", "/run/shm/qmp.sock")]);
+        let dbus_env = env_map(&selkies_env(&dbus_cfg, &[]));
+        assert_eq!(
+            dbus_env
+                .get("SELKIES_KEYBOARD_KEYS_ONLY")
+                .map(String::as_str),
+            Some("true|locked")
+        );
+        assert_eq!(
+            dbus_env.get("SELKIES_MEDIA_PLAYER").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            dbus_env.get("SELKIES_VM_CONTROLS").map(String::as_str),
+            Some("false")
+        );
+
+        let rdp_cfg = load_cfg(&[("BACKEND", "rdp"), ("RDP_HOST", "vm-win")]);
+        let rdp_env = env_map(&selkies_env(&rdp_cfg, &[]));
+        assert!(!rdp_env.contains_key("SELKIES_KEYBOARD_KEYS_ONLY"));
+        assert_eq!(
+            rdp_env.get("SELKIES_MEDIA_PLAYER").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            rdp_env.get("SELKIES_VM_CONTROLS").map(String::as_str),
+            Some("false")
+        );
     }
 }

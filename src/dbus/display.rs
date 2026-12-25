@@ -65,6 +65,8 @@ pub const DBUS_VM_IFACE: &str = "org.qemu.Display1.VM";
 pub const DBUS_CONSOLE_OBJ: &str = "/org/qemu/Display1/Console_0";
 pub const DBUS_CONSOLE_1_OBJ: &str = "/org/qemu/Display1/Console_1";
 pub const DBUS_CONSOLE_IFACE: &str = "org.qemu.Display1.Console";
+/// QEMU 11.2+ extended console UI info interface supporting `refresh_rate` (`Apply(a{sv})`).
+pub const DBUS_UI_INFO_IFACE: &str = "org.qemu.Display1.UIInfo";
 pub const DBUS_KEYBOARD_IFACE: &str = "org.qemu.Display1.Keyboard";
 pub const DBUS_MOUSE_IFACE: &str = "org.qemu.Display1.Mouse";
 pub const DBUS_MULTITOUCH_IFACE: &str = "org.qemu.Display1.MultiTouch";
@@ -93,6 +95,137 @@ pub fn compute_ui_info_geometry(
     let width_mm = ((f64::from(phys_w) * 25.4 / f64::from(dpi)).round() as u32).clamp(10, 4095);
     let height_mm = ((f64::from(phys_h) * 25.4 / f64::from(dpi)).round() as u32).clamp(10, 4095);
     (phys_w, phys_h, width_mm as u16, height_mm as u16)
+}
+
+/// Encodes the D-Bus `a{sv}` body for QEMU 11.2+ `org.qemu.Display1.UIInfo.Apply(a{sv})`.
+pub fn encode_ui_info_apply_body(
+    width_mm: u16,
+    height_mm: u16,
+    xoff: i32,
+    yoff: i32,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+) -> Vec<u8> {
+    let mut entries = Vec::with_capacity(192);
+    let pairs: [(&str, &str, DBusVal<'_>); 7] = [
+        ("width_mm", "q", DBusVal::Uint16(width_mm)),
+        ("height_mm", "q", DBusVal::Uint16(height_mm)),
+        ("xoff", "i", DBusVal::Int32(xoff)),
+        ("yoff", "i", DBusVal::Int32(yoff)),
+        ("width", "u", DBusVal::Uint32(width)),
+        ("height", "u", DBusVal::Uint32(height)),
+        ("refresh_rate", "u", DBusVal::Uint32(refresh_mhz)),
+    ];
+    for (idx, (key, sig, val)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            let rem = entries.len() % 8;
+            if rem != 0 {
+                entries.resize(entries.len() + (8 - rem), 0);
+            }
+        }
+        // Dict entry `{sv}` starts on an 8-byte boundary (offset 8 + entries.len()).
+        crate::dbus::wire::enc_basic(&mut entries, &DBusVal::Str(key), 8);
+        entries.push(sig.len() as u8);
+        entries.extend_from_slice(sig.as_bytes());
+        entries.push(0);
+        crate::dbus::wire::enc_basic(&mut entries, val, 8);
+    }
+    let mut out = vec![0u8; 8 + entries.len()];
+    out[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    out[8..].copy_from_slice(&entries);
+    out
+}
+
+/// Sends a console screen description to QEMU: uses `org.qemu.Display1.UIInfo.Apply`
+/// when QEMU 11.2+ exports it and `refresh_mhz > 0`, otherwise falls back cleanly
+/// to `org.qemu.Display1.Console.SetUIInfo`.
+#[allow(clippy::too_many_arguments)]
+async fn send_console_ui_info(
+    c: &mut DBusWriter,
+    console_idx: u32,
+    has_ui_info: bool,
+    width_mm: u16,
+    height_mm: u16,
+    xoff: i32,
+    width: u32,
+    height: u32,
+    refresh_mhz: u32,
+) {
+    let obj = dbus_console_path(console_idx);
+    if has_ui_info && refresh_mhz > 0 {
+        let body =
+            encode_ui_info_apply_body(width_mm, height_mm, xoff, 0, width, height, refresh_mhz);
+        let _ = c
+            .call_no_reply_raw(&obj, DBUS_UI_INFO_IFACE, "Apply", "a{sv}", &body)
+            .await;
+        return;
+    }
+    let _ = c
+        .call_no_reply(
+            &obj,
+            DBUS_CONSOLE_IFACE,
+            "SetUIInfo",
+            "qqiiuu",
+            &[
+                DBusVal::Uint16(width_mm),
+                DBusVal::Uint16(height_mm),
+                DBusVal::Int32(xoff),
+                DBusVal::Int32(0),
+                DBusVal::Uint32(width),
+                DBusVal::Uint32(height),
+            ],
+        )
+        .await;
+}
+
+/// Probes whether QEMU exports `org.qemu.Display1.UIInfo` (QEMU 11.2+) on
+/// `/org/qemu/Display1/Console_{console_idx}` via `Introspectable.Introspect`.
+/// Fails closed to `false` on QEMU <= 11.1, error, or timeout.
+pub async fn probe_console_ui_info(
+    client: &mut DBusConn,
+    console_idx: u32,
+    probe_timeout: Duration,
+) -> bool {
+    let obj = dbus_console_path(console_idx);
+    let Ok(Ok(serial)) = timeout(
+        probe_timeout,
+        client.call(
+            &obj,
+            "org.freedesktop.DBus.Introspectable",
+            "Introspect",
+            "",
+            &[],
+            None,
+        ),
+    )
+    .await
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + probe_timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        let Ok(Ok(msg)) = timeout(rem, client.read_message()).await else {
+            return false;
+        };
+        if msg.reply_serial != serial {
+            continue;
+        }
+        if msg.msg_type != DBUS_TYPE_METHOD_RETURN || msg.body.len() < 4 {
+            return false;
+        }
+        let xml_len = u32::from_le_bytes(msg.body[0..4].try_into().unwrap()) as usize;
+        if let Some(xml_bytes) = msg.body.get(4..4 + xml_len)
+            && let Ok(xml) = std::str::from_utf8(xml_bytes)
+        {
+            return xml.contains(DBUS_UI_INFO_IFACE);
+        }
+        return false;
+    }
 }
 
 /// Returns the QEMU D-Bus object path for `console_idx` (`0` -> `Console_0`,
@@ -219,6 +352,8 @@ pub struct ConsoleState {
     pub guest_h: Arc<AtomicU32>,
     pub requested_w: u32,
     pub requested_ui: Option<(u16, u16, u32, u32)>,
+    pub requested_refresh_mhz: u32,
+    pub has_ui_info: bool,
     pub usb_relative: bool,
     pub disabled: bool,
 }
@@ -234,6 +369,8 @@ impl ConsoleState {
             guest_h,
             requested_w: 0,
             requested_ui: None,
+            requested_refresh_mhz: 0,
+            has_ui_info: false,
             usb_relative: false,
             disabled: false,
         }
@@ -422,29 +559,31 @@ impl DBusInputState {
         total.min(i32::MAX as u32) as i32
     }
 
-    /// Re-emits `SetUIInfo` with updated `xoff` values for every registered
-    /// console with ID `> changed_console_idx` that has an active requested mode.
+    /// Records whether QEMU exports `org.qemu.Display1.UIInfo` (QEMU 11.2+) on
+    /// `console_idx` so `Resize` can forward `refresh_rate` via `UIInfo.Apply`.
+    pub fn set_console_ui_info(&mut self, console_idx: u32, available: bool) {
+        self.console_mut(console_idx).has_ui_info = available;
+    }
+
+    /// Re-emits `SetUIInfo` (or `UIInfo.Apply` on QEMU 11.2+ with refresh rate)
+    /// with updated `xoff` values for every registered console with ID
+    /// `> changed_console_idx` that has an active requested mode.
     async fn cascade_xoff_after(&self, c: &mut DBusWriter, changed_console_idx: u32) {
         let mut running_xoff = self.xoff_for(changed_console_idx.saturating_add(1));
         for (&id, st) in self.consoles.range(changed_console_idx.saturating_add(1)..) {
             if let Some((wmm, hmm, w, h)) = st.requested_ui {
-                let obj = dbus_console_path(id);
-                let _ = c
-                    .call_no_reply(
-                        &obj,
-                        DBUS_CONSOLE_IFACE,
-                        "SetUIInfo",
-                        "qqiiuu",
-                        &[
-                            DBusVal::Uint16(wmm),
-                            DBusVal::Uint16(hmm),
-                            DBusVal::Int32(running_xoff),
-                            DBusVal::Int32(0),
-                            DBusVal::Uint32(w),
-                            DBusVal::Uint32(h),
-                        ],
-                    )
-                    .await;
+                send_console_ui_info(
+                    c,
+                    id,
+                    st.has_ui_info,
+                    wmm,
+                    hmm,
+                    running_xoff,
+                    w,
+                    h,
+                    st.requested_refresh_mhz,
+                )
+                .await;
             }
             running_xoff =
                 running_xoff.saturating_add(st.effective_width().min(i32::MAX as u32) as i32);
@@ -1041,47 +1180,52 @@ impl DBusInputState {
                 width,
                 height,
                 scale_120,
+                width_mm: explicit_w_mm,
+                height_mm: explicit_h_mm,
+                refresh_mhz,
             } => {
                 if width == 0 || height == 0 || width > 16384 || height > 16384 {
                     return Ok(false);
                 }
-                let (phys_w, phys_h, width_mm, height_mm) =
+                let (phys_w, phys_h, derived_w_mm, derived_h_mm) =
                     compute_ui_info_geometry(width, height, scale_120);
+                let (width_mm, height_mm) = if explicit_w_mm > 0 && explicit_h_mm > 0 {
+                    (explicit_w_mm, explicit_h_mm)
+                } else {
+                    (derived_w_mm, derived_h_mm)
+                };
                 let prev_eff_w = self
                     .consoles
                     .get(&console_idx)
                     .map_or(0, ConsoleState::effective_width);
-                {
+                let has_ui_info = {
                     let st = self.console_mut(console_idx);
                     st.disabled = false;
                     st.last_abs_sent = None;
                     st.requested_w = phys_w;
                     st.requested_ui = Some((width_mm, height_mm, phys_w, phys_h));
-                }
+                    st.requested_refresh_mhz = refresh_mhz;
+                    st.has_ui_info
+                };
                 if let Some(ref tx) = self.fastframe_resize {
                     // Never block input; a full queue (no guest attached) drops.
                     let _ = tx.try_send((console_idx, phys_w, phys_h));
                 }
                 // Sum effective widths of all consoles with ID < console_idx.
                 let xoff = self.xoff_for(console_idx);
-                let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
-                let _ = c
-                    .call_no_reply(
-                        &obj,
-                        DBUS_CONSOLE_IFACE,
-                        "SetUIInfo",
-                        "qqiiuu",
-                        &[
-                            DBusVal::Uint16(width_mm),
-                            DBusVal::Uint16(height_mm),
-                            DBusVal::Int32(xoff),
-                            DBusVal::Int32(0),
-                            DBusVal::Uint32(phys_w),
-                            DBusVal::Uint32(phys_h),
-                        ],
-                    )
-                    .await;
+                send_console_ui_info(
+                    &mut c,
+                    console_idx,
+                    has_ui_info,
+                    width_mm,
+                    height_mm,
+                    xoff,
+                    phys_w,
+                    phys_h,
+                    refresh_mhz,
+                )
+                .await;
                 if prev_eff_w != phys_w {
                     self.cascade_xoff_after(&mut c, console_idx).await;
                 }
@@ -1104,6 +1248,7 @@ impl DBusInputState {
                     st.guest_h.store(0, Ordering::Relaxed);
                     st.requested_w = 0;
                     st.requested_ui = None;
+                    st.requested_refresh_mhz = 0;
                 }
                 let obj = dbus_console_path(console_idx);
                 let mut c = self.client.lock().await;
@@ -2918,6 +3063,13 @@ async fn run_dbus_session(
     };
     drop(qemu_listener);
 
+    let console_0_ui_info = probe_console_ui_info(&mut client, 0, Duration::from_millis(250)).await;
+    let console_1_ui_info = if has_console_1 {
+        probe_console_ui_info(&mut client, 1, Duration::from_millis(250)).await
+    } else {
+        false
+    };
+
     let (mut client_reader, client_writer) = client.into_split();
     let client = Arc::new(Mutex::new(client_writer));
 
@@ -2925,6 +3077,8 @@ async fn run_dbus_session(
         qmp = %cfg.qmp_socket,
         mouse_is_absolute,
         second_console = has_console_1,
+        console_0_ui_info,
+        console_1_ui_info,
         dbus_usbredir = dbus_usb_attached,
         "dbus capture connected"
     );
@@ -3061,6 +3215,8 @@ async fn run_dbus_session(
         mouse_is_absolute,
         rel_mouse,
     );
+    input_state.set_console_ui_info(0, console_0_ui_info);
+    input_state.set_console_ui_info(1, console_1_ui_info);
     input_state.set_usb_mouse(effective_usb_mouse);
     input_state.set_usb_input(effective_usb_input);
     input_state.set_input_pacing(cfg.qemu_input_pacing);
@@ -4934,7 +5090,10 @@ mod tests {
                     console_idx: 0,
                     width: 1600,
                     height: 900,
-                    scale_120: 180
+                    scale_120: 180,
+                    width_mm: 0,
+                    height_mm: 0,
+                    refresh_mhz: 0,
                 })
                 .await
                 .unwrap()
@@ -5127,6 +5286,9 @@ mod tests {
                 width: 1280,
                 height: 720,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -5337,6 +5499,9 @@ mod tests {
                 width: 1280,
                 height: 720,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -5371,6 +5536,9 @@ mod tests {
                 width: 1600,
                 height: 900,
                 scale_120: 240,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -5388,6 +5556,9 @@ mod tests {
                 width: 1280,
                 height: 720,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -6212,6 +6383,9 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -6224,6 +6398,9 @@ mod tests {
                 width: 1280,
                 height: 720,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -6238,6 +6415,9 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -6352,6 +6532,9 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -6365,6 +6548,9 @@ mod tests {
                 width: 1280,
                 height: 720,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -6378,6 +6564,9 @@ mod tests {
                 width: 1600,
                 height: 900,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -6393,6 +6582,9 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 scale_120: 120,
+                width_mm: 0,
+                height_mm: 0,
+                refresh_mhz: 0,
             })
             .await
             .unwrap();
@@ -7044,5 +7236,110 @@ mod tests {
             crate::types::PIXMAN_X8R8G8B8,
             &[0xBB; 64],
         );
+    }
+
+    #[tokio::test]
+    async fn resize_propagates_physical_mm_and_uses_ui_info_apply_when_supported() {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let (_, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+
+        let gw = Arc::new(AtomicU32::new(1920));
+        let gh = Arc::new(AtomicU32::new(1080));
+        let mut state = DBusInputState::new(Arc::new(Mutex::new(writer)), gw, gh);
+
+        // 1. QEMU <= 11.1 (`has_ui_info = false`): uses SetUIInfo with explicit physical mm.
+        state
+            .handle_event(InputEvent::Resize {
+                console_idx: 0,
+                width: 1920,
+                height: 1080,
+                scale_120: 120,
+                width_mm: 254,
+                height_mm: 143,
+                refresh_mhz: 144_000,
+            })
+            .await
+            .unwrap();
+        let m1 = qemu.read_message().await.unwrap();
+        assert_eq!(m1.iface, DBUS_CONSOLE_IFACE);
+        assert_eq!(m1.member, "SetUIInfo");
+        assert_eq!(u16::from_le_bytes(m1.body[0..2].try_into().unwrap()), 254);
+        assert_eq!(u16::from_le_bytes(m1.body[2..4].try_into().unwrap()), 143);
+
+        // 2. QEMU 11.2+ (`has_ui_info = true`) with refresh_mhz > 0: uses UIInfo.Apply(a{sv}).
+        state.set_console_ui_info(0, true);
+        state
+            .handle_event(InputEvent::Resize {
+                console_idx: 0,
+                width: 1920,
+                height: 1080,
+                scale_120: 120,
+                width_mm: 254,
+                height_mm: 143,
+                refresh_mhz: 144_000,
+            })
+            .await
+            .unwrap();
+        let m2 = qemu.read_message().await.unwrap();
+        assert_eq!(m2.iface, DBUS_UI_INFO_IFACE);
+        assert_eq!(m2.member, "Apply");
+        assert_eq!(m2.signature, "a{sv}");
+        assert_eq!(
+            m2.body,
+            encode_ui_info_apply_body(254, 143, 0, 0, 1920, 1080, 144_000)
+        );
+        // Verify dictionary contains refresh_rate key and 144_000 value.
+        assert!(m2.body.windows(12).any(|w| w == b"refresh_rate"));
+        assert!(m2.body.windows(4).any(|w| w == 144_000u32.to_le_bytes()));
+
+        // 3. QEMU 11.2+ (`has_ui_info = true`) with refresh_mhz == 0: falls back to SetUIInfo.
+        state
+            .handle_event(InputEvent::Resize {
+                console_idx: 0,
+                width: 1920,
+                height: 1080,
+                scale_120: 120,
+                width_mm: 254,
+                height_mm: 143,
+                refresh_mhz: 0,
+            })
+            .await
+            .unwrap();
+        let m3 = qemu.read_message().await.unwrap();
+        assert_eq!(m3.iface, DBUS_CONSOLE_IFACE);
+        assert_eq!(m3.member, "SetUIInfo");
+    }
+
+    #[tokio::test]
+    async fn probe_console_ui_info_detects_interface_and_falls_back_gracefully() {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let mut client = DBusConn::from_authenticated_stream(a);
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+
+        let server = tokio::spawn(async move {
+            // Reply 1: QEMU 11.2+ XML exporting org.qemu.Display1.UIInfo.
+            let req1 = qemu.read_message().await.unwrap();
+            assert_eq!(req1.member, "Introspect");
+            let xml1 = "<node><interface name=\"org.qemu.Display1.UIInfo\"/></node>";
+            let mut body1 = Vec::new();
+            crate::dbus::wire::enc_basic(&mut body1, &DBusVal::Str(xml1), 0);
+            qemu.reply_method_return(req1.serial, "s", &body1)
+                .await
+                .unwrap();
+
+            // Reply 2: QEMU <= 11.1 XML without UIInfo.
+            let req2 = qemu.read_message().await.unwrap();
+            let xml2 = "<node><interface name=\"org.qemu.Display1.Console\"/></node>";
+            let mut body2 = Vec::new();
+            crate::dbus::wire::enc_basic(&mut body2, &DBusVal::Str(xml2), 0);
+            qemu.reply_method_return(req2.serial, "s", &body2)
+                .await
+                .unwrap();
+        });
+
+        assert!(probe_console_ui_info(&mut client, 0, Duration::from_secs(1)).await);
+        assert!(!probe_console_ui_info(&mut client, 0, Duration::from_secs(1)).await);
+        server.await.unwrap();
     }
 }

@@ -308,6 +308,18 @@ impl QmpClient {
         Ok(())
     }
 
+    /// Triggers a hard machine reset via QMP `system_reset`.
+    pub async fn system_reset(&self) -> Result<(), String> {
+        self.cmd("system_reset", None).await?;
+        Ok(())
+    }
+
+    /// Sends an ACPI power-button press to the guest via QMP `system_powerdown`.
+    pub async fn system_powerdown(&self) -> Result<(), String> {
+        self.cmd("system_powerdown", None).await?;
+        Ok(())
+    }
+
     /// Inspects `/machine/peripheral` via QOM (`qom-list` + `qom-get parent_bus`)
     /// to detect whether a named `usb-tablet` (such as `mac-tab0` or `sq-tab0`)
     /// is already attached to `xhci.0`.
@@ -1264,5 +1276,62 @@ mod tests {
             .unwrap_err();
         assert!(err2.contains("socket closed"), "unexpected err2: {err2}");
         assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn system_reset_and_powerdown_execute_and_surface_qmp_errors() {
+        let (client_end, server_end) = mock_qmp_pair().await;
+        let server = tokio::spawn(async move {
+            let mut r = BufReader::new(server_end);
+            r.get_mut()
+                .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}}}}\n")
+                .await
+                .unwrap();
+
+            let mut line = String::new();
+            // qmp_capabilities
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["execute"], "qmp_capabilities");
+            r.get_mut()
+                .write_all(format!("{{\"return\":{{}},\"id\":{}}}\n", req["id"]).as_bytes())
+                .await
+                .unwrap();
+
+            // system_reset -> ok
+            line.clear();
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["execute"], "system_reset");
+            assert!(req.get("arguments").is_none());
+            r.get_mut()
+                .write_all(format!("{{\"return\":{{}},\"id\":{}}}\n", req["id"]).as_bytes())
+                .await
+                .unwrap();
+
+            // system_powerdown -> error
+            line.clear();
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["execute"], "system_powerdown");
+            assert!(req.get("arguments").is_none());
+            r.get_mut()
+                .write_all(
+                    format!(
+                        "{{\"error\":{{\"class\":\"GenericError\",\"desc\":\"denied\"}},\"id\":{}}}\n",
+                        req["id"]
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let qmp = QmpClient::from_stream(client_end).await.unwrap();
+        assert_eq!(qmp.system_reset().await, Ok(()));
+        let err = qmp.system_powerdown().await.unwrap_err();
+        assert_eq!(err, "qmp system_powerdown: denied");
+        drop(qmp);
+        server.await.unwrap();
     }
 }

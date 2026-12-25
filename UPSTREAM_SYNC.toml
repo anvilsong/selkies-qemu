@@ -10,18 +10,15 @@ watched_paths = [
 ]
 
 # Runtime Selkies binary bundle pinned in Dockerfile and Dockerfile.ocr.
-selkies_release = "2.3.0"
+selkies_release = "2.3.1"
 
 # Last upstream `main` commit audited and synced into anvilsong/selkies-qemu.
-# 3b4b947d24 = feat(qemu): Give the guest the browser's camera (#857) (backported in v1.6.5).
-qemu_crate_commit = "3b4b947d241aa96a8bf83ddd89bb1da547c6478d"
+qemu_crate_commit = "185223c146c86bcfa872504154f0c5d9c45503cf"
 
 # Commits after `qemu_crate_commit` already ported into selkies-qemu.
-# Format: { sha = "<40-char>", note = "..." }
 ported = []
 
 # Commits after `qemu_crate_commit` intentionally not ported (e.g. monorepo-only).
-# Format: { sha = "<40-char>", reason = "..." }
 skipped = []
 
 [path_map]

@@ -4,16 +4,16 @@
 [![Release](https://img.shields.io/badge/Release-v1.7.2-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Selkies 2.3.0](https://img.shields.io/badge/Selkies-2.3.0-6E56CF)](https://github.com/selkies-project/selkies)
+[![Selkies 2.3.1](https://img.shields.io/badge/Selkies-2.3.1-6E56CF)](https://github.com/selkies-project/selkies)
 
-**High-framerate (60 fps) HTML5 browser streaming for QEMU virtual machines powered by a pure-Rust sidecar and [Selkies 2.3.0](https://github.com/selkies-project/selkies) (pure-Rust server + embedded Smithay Wayland compositor + patched XLibre `Xvfb`).**
+**High-framerate (60 fps) HTML5 browser streaming for QEMU virtual machines powered by a pure-Rust sidecar and [Selkies 2.3.1](https://github.com/selkies-project/selkies) (pure-Rust server + embedded Smithay Wayland compositor + patched XLibre `Xvfb`).**
 
 `selkies-qemu` is a standalone, **pure-Rust (Apache-2.0, zero C-FFI)** sidecar that bridges either:
 
-- **QEMU's native D-Bus display + QMP (`BACKEND=dbus`)** — feeds QEMU's `ScanoutMap` (`Unix.Map` `memfd`) and `ScanoutDMABUF2` straight into Selkies 2.3.0's embedded **Smithay Wayland compositor** (`wl_shm` / `zwp_linux_dmabuf_v1`) with **zero `Xvfb`**, **zero pixel copies**, **audio-safe BQL-paced refresh**, native **`org.qemu.Display1.Audio`** + `/run/shm/audio.sock` fallback, **`CursorDefine` hardware cursor plane**, and **`Console.SetUIInfo` dynamic resize**, or
+- **QEMU's native D-Bus display + QMP (`BACKEND=dbus`)** — feeds QEMU's `ScanoutMap` (`Unix.Map` `memfd`) and `ScanoutDMABUF2` straight into Selkies 2.3.1's embedded **Smithay Wayland compositor** (`wl_shm` / `zwp_linux_dmabuf_v1`) with **zero `Xvfb`**, **zero pixel copies**, **audio-safe BQL-paced refresh**, native **`org.qemu.Display1.Audio`** + `/run/shm/audio.sock` fallback, **`CursorDefine` hardware cursor plane**, and **`Console.SetUIInfo` dynamic resize**, or
 - **FreeRDP 3.x (`BACKEND=rdp`)** — a drop-in 60 fps video + low-latency audio (`rdpsnd latency:30`) + bidirectional `CLIPRDR` clipboard + dynamic browser resize replacement for noVNC alongside Windows QEMU containers (such as [`dockurr/windows`](https://hub.docker.com/r/dockurr/windows)), supporting both `xfreerdp3` (on XLibre `Xvfb` `SELKIES-FRAMEBUFFER`, default) and `wlfreerdp3` (opt-in Wayland)
 
-into an embedded headless **Selkies 2.3.0** (`pixelflux` + `pcmflux` + embedded web client) + PulseAudio stack — with **zero Python runtime** in the container image.
+into an embedded headless **Selkies 2.3.1** (`pixelflux` + `pcmflux` + embedded web client) + PulseAudio stack — with **zero Python runtime** in the container image.
 
 ---
 
@@ -30,11 +30,11 @@ flowchart LR
   subgraph Sidecar["selkies-qemu Container (Pure Rust, Zero Python)"]
     direction TB
     RS["selkies-qemu<br/>(Pure Rust, Tokio + wayland-client)"]
-    WL["Selkies 2.3.0 --wayland<br/>(Smithay Compositor, 0 Xvfb)<br/>wl_shm / dmabuf / wl_seat"]
+    WL["Selkies 2.3.1 --wayland<br/>(Smithay Compositor, 0 Xvfb)<br/>wl_shm / dmabuf / wl_seat"]
     XVFB["XLibre Xvfb (:99)<br/>SELKIES-FRAMEBUFFER memfd<br/>(RDP default)"]
     PA["PulseAudio 17.0<br/>Null Sink (sq_audio.monitor)"]
     RDP["xfreerdp3 / wlfreerdp3<br/>(/from-stdin, AVC444/RFX,<br/>+dynamic-resolution, latency:30)"]
-    SELKIES["Selkies 2.3.0 (Rust)<br/>pixelflux + pcmflux + embedded UI<br/>:8080"]
+    SELKIES["Selkies 2.3.1 (Rust)<br/>pixelflux + pcmflux + embedded UI<br/>:8080"]
 
     RS -- "wl_shm memfd / dmabuf<br/>+ wl_seat input / CursorDefine" --> WL
     RS -- "pacat PCM feeder<br/>(drop-oldest ring)" --> PA
@@ -152,7 +152,7 @@ Replace noVNC on a Windows QEMU container (`dockurr/windows`) with 60 fps Selkie
 
 WebRTC uses `SELKIES_PORT` (default `8080/tcp`) for the web interface and signaling, plus UDP for media. Expose a bounded media range and forward the same ports without remapping; size the range for the expected concurrent sessions. For example, `SELKIES_WEBRTC_PORT_RANGE=50000-50063` requires `50000-50063:50000-50063/udp` in Compose. A single shared port can instead use `SELKIES_WEBRTC_UDP_MUX_PORT`; a configured mux port takes precedence over the range.
 
-- **Public IP / ICE candidates:** On static 1:1 NAT, set `SELKIES_WEBRTC_PUBLIC_IP` to the externally reachable IPv4 and/or IPv6 address (comma- or space-separated). This replaces the private address in host ICE candidates while leaving STUN-reflexive and TURN-relayed candidates intact. Older GStreamer-based deployments call this mapping `SELKIES_NAT_1TO1_IPS`; the bundled Selkies 2.3.0 uses `SELKIES_WEBRTC_PUBLIC_IP`, so set the latter for this image. Leave both unset when no static NAT mapping exists.
+- **Public IP / ICE candidates:** On static 1:1 NAT, set `SELKIES_WEBRTC_PUBLIC_IP` to the externally reachable IPv4 and/or IPv6 address (comma- or space-separated). This replaces the private address in host ICE candidates while leaving STUN-reflexive and TURN-relayed candidates intact. Older GStreamer-based deployments call this mapping `SELKIES_NAT_1TO1_IPS`; the bundled Selkies 2.3.1 uses `SELKIES_WEBRTC_PUBLIC_IP`, so set the latter for this image. Leave both unset when no static NAT mapping exists.
 - **STUN:** Optionally override `SELKIES_STUN_HOST` and `SELKIES_STUN_PORT` when the default STUN service is unsuitable or unreachable.
 - **TURN:** Set `SELKIES_TURN_HOST` and `SELKIES_TURN_PORT`, then authenticate with `SELKIES_TURN_USERNAME` + `SELKIES_TURN_PASSWORD`, or with `SELKIES_TURN_SHARED_SECRET` for time-limited credentials. Supply credentials through your deployment secret store, not committed Compose files. Open the TURN listener and its separately configured relay range on the TURN server; those relay ports are distinct from the sidecar's WebRTC range.
 
@@ -243,7 +243,7 @@ All configuration is environment-first for container deployments.
 | `DISPLAY_HEIGHT` | `1080` | No | Virtual display height in pixels (`1`–`16384`). |
 | `FPS` | `60` | No | Target stream framerate (`1`–`240`). |
 | `XDG_RUNTIME_DIR` | `/tmp/selkies-runtime` | No | Runtime directory (`0700`) hosting Selkies' embedded Wayland socket (`wayland-0`), CUPS socket, and webcam interposer socket. |
-| `SELKIES_PORT` | `8080` | No | TCP port Selkies 2.3.0 listens on. |
+| `SELKIES_PORT` | `8080` | No | TCP port Selkies 2.3.1 listens on. |
 | `SELKIES_BIND_HOST` | `0.0.0.0` | No | Bind host for Selkies (`0.0.0.0` passes `--public`; `127.0.0.1`/`localhost` omits `--public` so Selkies binds loopback). |
 | `SELKIES_MODE` | `websockets` | No | Primary Selkies transport: `websockets` (default) or `webrtc`. (`SELKIES_WEBRTC_*`, `SELKIES_STUN_*`, `SELKIES_TURN_*` pass through untouched.) |
 | `SELKIES_ENABLE_DUAL_MODE` | `0` | No | Set `1` to allow live browser switching between WebSockets and WebRTC in the Selkies UI. |
@@ -349,7 +349,7 @@ All optional guest capabilities default to **fail-closed (`0` / `none`)** so exi
 
 ### 1. Zero-Copy Wayland Smithay Pipeline (`BACKEND=dbus`, 0 `Xvfb`)
 
-On `BACKEND=dbus` (`DBUS_DISPLAY_SERVER=wayland`, default), `selkies-qemu` launches `selkies 2.3.0 --wayland` (pinning `SELKIES_WAYLAND_SOCKET_INDEX=0` under `/tmp/selkies-runtime`) and connects as a pure-Rust Wayland client (`src/wayland/`):
+On `BACKEND=dbus` (`DBUS_DISPLAY_SERVER=wayland`, default), `selkies-qemu` launches `selkies 2.3.1 --wayland` (pinning `SELKIES_WAYLAND_SOCKET_INDEX=0` under `/tmp/selkies-runtime`) and connects as a pure-Rust Wayland client (`src/wayland/`):
 
 - **Zero `Xvfb` & zero pixel copies:** QEMU's `org.qemu.Display1.Listener.Unix.Map` (`ScanoutMap`) `memfd` is handed directly to `wl_shm::create_pool(fd)` (matching QEMU's `PIXMAN_x8r8g8b8` / `0x20020888` 1:1 to Wayland `XRGB8888`). Consecutive DWM dirty rectangles share one damage batch and one `wl_surface::commit`, with an immediate flush at every ordering boundary. `ScanoutDMABUF2` is advertised only when the compositor supports `zwp_linux_dmabuf_v1` v2+, imports sub-rectangles through `wp_viewport::set_source`, and acknowledges `UpdateDMABUF` only after the Wayland flush (100 ms bounded fallback); otherwise QEMU cleanly uses `ScanoutMap` or inline scanout.
 - **Native Wayland input, cursor & HiDPI drag-resize:** `wl_seat` delivers raw Linux evdev keycodes, absolute pointer motion, clicks, and scroll detents straight to QEMU D-Bus (with 2 ms HID pacing and `ReleaseAll` on disconnect). `QEMU_HW_CURSOR=auto` attaches the first non-empty `CursorDefine` sprite for instant browser CSS cursors and suppresses it during `FastFrame` capture; `off` always hides it. `wp_fractional_scale_v1` and `wp_viewport` produce sharp physical-pixel scanouts on Retina displays. Browser drags live-scale the existing buffer, emit `Console.SetUIInfo` after a 175 ms trailing pause, and preserve the last valid buffer across primary mode switches for up to 300 ms.
@@ -375,7 +375,7 @@ Continuous blind 60 Hz QMP `screendump /dev/null` calls can contend on QEMU's Bi
 When running in `BACKEND=rdp` mode (`src/rdp.rs`):
 
 - **Zero credentials in `argv`:** FreeRDP is always invoked with `/from-stdin` and the password written over an anonymous pipe, never via `/p:` on the command line (invisible in `ps` / `/proc/<pid>/cmdline`).
-- **Low-latency audio, dynamic resize, GFX codecs & hardened clipboard:** Configures `rdpsnd` with `latency:30`, enables `SELKIES_ENABLE_RESIZE=true` alongside `+dynamic-resolution` (omitting `SELKIES_MANUAL_{WIDTH,HEIGHT}` so Selkies 2.3.0 resizes dynamically across `1024x768 ↔ 1600x900 ↔ 1920x1080`), supports `RDP_GFX_MODE=rfx|avc444|progressive|avc420`, and pins `/clipboard:direction-to:all,files-to:off`.
+- **Low-latency audio, dynamic resize, GFX codecs & hardened clipboard:** Configures `rdpsnd` with `latency:30`, enables `SELKIES_ENABLE_RESIZE=true` alongside `+dynamic-resolution` (omitting `SELKIES_MANUAL_{WIDTH,HEIGHT}` so Selkies 2.3.1 resizes dynamically across `1024x768 ↔ 1600x900 ↔ 1920x1080`), supports `RDP_GFX_MODE=rfx|avc444|progressive|avc420`, and pins `/clipboard:direction-to:all,files-to:off`.
 - **Why `RDP_DISPLAY_SERVER=x11` is the default (live A/B benchmark on Windows 11 Pro):** On CPU-only KVM hosts, `xfreerdp3` on bundled XLibre `Xvfb` (`SELKIES-FRAMEBUFFER` in-place tile capture) streams at **7.39% CPU / 328 MiB RAM** with clean dynamic resize and bidirectional `CLIPRDR`, whereas `wlfreerdp3 3.15` on software Pixman hit **64.77% CPU** (8.7x higher) and exhibited multi-resolution surface artifacts after resize. `RDP_DISPLAY_SERVER=wayland` remains available as an opt-in knob for GPU/Wayland testing.
 - **Selkies auth hardening:** When `SELKIES_AUTH_USER` and `SELKIES_AUTH_PASSWORD` are set, `selkies-qemu` locks `SELKIES_ENABLE_BASIC_AUTH=true|locked`, pins `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD=""`, and pins `SELKIES_MASTER_TOKEN=""` so WebSocket handshakes cannot bypass Basic authentication.
 
@@ -386,8 +386,8 @@ When running in `BACKEND=rdp` mode (`src/rdp.rs`):
 - **PulseAudio & Wayland runtime directories:** The image pre-creates `/var/run/pulse` (`0755`), `/var/lib/xkb` (`1777`), and `/tmp/selkies-runtime` (`0700`, `XDG_RUNTIME_DIR`). Do **not** bind-mount `/tmp` from the host into the container.
 - **Shared memory:** Allocate at least `shm_size: "512m"` in Docker Compose so Smithay/XLibre `Xvfb`, `pixelflux`, and FreeRDP have ample shared memory at 1080p/1440p 60 fps.
 - **Network exposure:** Bind port `8080` to `127.0.0.1` (`127.0.0.1:8080:8080`) and place a TLS reverse proxy in front of `selkies-qemu` for remote access (or configure Selkies' `--https-port` directly). Always set `SELKIES_AUTH_USER` and `SELKIES_AUTH_PASSWORD` on shared networks.
-- **Healthcheck:** The Dockerfile probes `http://127.0.0.1:${SELKIES_PORT:-8080}/api/health`, which Selkies 2.3.0 serves unauthenticated even when Basic auth is enabled.
-- **Platform:** Multi-arch (`linux/amd64` / `x86_64` and `linux/arm64` / `aarch64`) with per-architecture SHA-256-pinned Selkies 2.3.0 glibc bundles (`Dockerfile` and `Dockerfile.ocr`).
+- **Healthcheck:** The Dockerfile probes `http://127.0.0.1:${SELKIES_PORT:-8080}/api/health`, which Selkies 2.3.1 serves unauthenticated even when Basic auth is enabled.
+- **Platform:** Multi-arch (`linux/amd64` / `x86_64` and `linux/arm64` / `aarch64`) with per-architecture SHA-256-pinned Selkies 2.3.1 glibc bundles (`Dockerfile` and `Dockerfile.ocr`).
 
 ---
 
@@ -416,7 +416,7 @@ Component license boundaries in the container image:
 | Component | License | Relationship |
 | --- | --- | --- |
 | `selkies-qemu` (Rust binary & harness scripts) | **Apache-2.0** | Original code in this repository; runs as a separate process |
-| [`selkies`](https://github.com/selkies-project/selkies) 2.3.0, `pixelflux`, `pcmflux` | **MPL-2.0** (+ upstream bundle codecs) | Official SHA-256-verified release bundle invoked out-of-process |
+| [`selkies`](https://github.com/selkies-project/selkies) 2.3.1, `pixelflux`, `pcmflux` | **MPL-2.0** (+ upstream bundle codecs) | Official SHA-256-verified release bundle invoked out-of-process |
 | [`FreeRDP`](https://github.com/FreeRDP/FreeRDP) 3.x (`freerdp3-x11`, `freerdp3-wayland`) | **Apache-2.0** | Installed from Debian `trixie` packages |
 | QEMU (`org.qemu.Display1` D-Bus / QMP) | Out-of-process IPC | Communicates strictly over Unix sockets; no QEMU source is linked or bundled |
 
@@ -426,7 +426,7 @@ Official Rust and Debian base images are used exclusively — no reciprocal-lice
 
 ## Roadmap
 
-- [x] Multi-arch (`linux/amd64` + `linux/arm64`) Selkies 2.3.0 bundle selection and Docker manifest support
+- [x] Multi-arch (`linux/amd64` + `linux/arm64`) Selkies 2.3.1 bundle selection and Docker manifest support
 - [ ] Graduate optional Windows & macOS guest agents from `wip/guest-agents` into versioned release artifacts
 - [ ] Hardware encoder passthrough verification (`ScanoutDMABUF2` → `zwp_linux_dmabuf_v1` → VA-API / NVENC) on GPU-equipped KVM hosts
 - [ ] Direct `ironrdp-egfx` `AVC420` NALU passthrough exploration for zero-re-encode Windows streaming

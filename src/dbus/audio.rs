@@ -14,7 +14,7 @@
 //! so slow downstream playback never backpressures QEMU or accumulates
 //! standing latency.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::Stdio;
@@ -57,6 +57,9 @@ pub const PACAT_PIPE_BYTES: usize = 4_096;
 /// Maximum buffered microphone bytes (~500 ms @ 48 kHz s16le stereo) in the
 /// non-blocking `AudioInListener` ring buffer.
 pub const MIC_RING_CAPACITY: usize = 48_000 * PCM_FRAME_BYTES / 2;
+/// Maximum simultaneous guest audio streams permitted in each direction
+/// (`AudioOutListener` and `AudioInListener`), matching upstream `STREAMS = 16`.
+pub const MAX_AUDIO_STREAMS: usize = 16;
 
 /// PCM stream format negotiated via `org.qemu.Display1.AudioOutListener.Init`
 /// (defaults to 48 kHz stereo `s16le` for `AUDIO_SOCKET` and initial boot prime).
@@ -119,6 +122,18 @@ impl PcmFormat {
     pub fn prime_silence_bytes(self) -> usize {
         let frames = (self.rate as usize / 100).max(1);
         frames.saturating_mul(self.frame_bytes.max(1))
+    }
+
+    /// Returns whole frames of silence (at most `bytes` long): `0x80` for
+    /// unsigned 8-bit PCM (`u8`), `0x00` for signed/float formats.
+    pub fn silence(self, bytes: usize) -> Vec<u8> {
+        let frame = self.frame_bytes.max(1);
+        let level = if self.pacat_format == "u8" {
+            0x80
+        } else {
+            0x00
+        };
+        vec![level; (bytes / frame) * frame]
     }
 
     /// Bytes per millisecond of PCM audio for this format.
@@ -738,12 +753,22 @@ impl FrameAligner {
     }
 }
 
-/// Extracts the `ay` PCM payload of `AudioOutListener.Write(t id, ay data)`
-/// by shifting it in place inside the owned message body (no allocation).
-fn take_write_pcm(msg: &mut DBusMessage) -> Option<Vec<u8>> {
+/// Extracts the leading QEMU audio stream `id: t` (`u64`) from an
+/// `AudioOutListener` or `AudioInListener` D-Bus method call body.
+fn parse_audio_stream_id(body: &[u8]) -> Option<u64> {
+    if body.len() < 8 {
+        return None;
+    }
+    Some(u64::from_le_bytes(body[0..8].try_into().ok()?))
+}
+
+/// Extracts `(id, pcm)` from `AudioOutListener.Write(t id, ay data)` by
+/// shifting the payload in place inside the owned message body (no allocation).
+fn take_write_pcm(msg: &mut DBusMessage) -> Option<(u64, Vec<u8>)> {
     if msg.body.len() < 12 {
         return None;
     }
+    let id = u64::from_le_bytes(msg.body[0..8].try_into().ok()?);
     let len = u32::from_le_bytes(msg.body[8..12].try_into().ok()?) as usize;
     let end = 12usize.checked_add(len)?;
     if end > msg.body.len() {
@@ -752,7 +777,7 @@ fn take_write_pcm(msg: &mut DBusMessage) -> Option<Vec<u8>> {
     let mut body = std::mem::take(&mut msg.body);
     body.truncate(end);
     body.drain(..12);
-    Some(body)
+    Some((id, body))
 }
 
 /// Bounded drop-oldest async queue for aligned PCM chunks, plus an optional
@@ -1178,7 +1203,7 @@ impl MicRingBuffer {
             g.buf.clear();
             g.frame_bytes = fmt.frame_bytes.max(1);
             drop(g);
-            let _ = self.format_tx.send(fmt);
+            self.format_tx.send_replace(fmt);
         }
     }
 
@@ -1345,8 +1370,254 @@ pub async fn run_audio_telemetry(
     }
 }
 
+struct OutStreamEntry {
+    aligner: FrameAligner,
+    enabled: bool,
+    muted: bool,
+    queue: Arc<PcmDropOldestQueue>,
+    is_primary: bool,
+    stop_tx: Option<watch::Sender<bool>>,
+    sink_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for OutStreamEntry {
+    fn drop(&mut self) {
+        if !self.is_primary {
+            self.queue.close();
+            if let Some(tx) = self.stop_tx.take() {
+                let _ = tx.send(true);
+            }
+            if let Some(task) = self.sink_task.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+/// Multi-stream playback router keyed by QEMU `AudioOutListener` stream `id`.
+///
+/// The first active stream reuses the eagerly-primed primary `PcmDropOldestQueue`
+/// (preserving 4 ms startup priming + ASRC + telemetry); any additional
+/// simultaneous guest playback streams (up to [`MAX_AUDIO_STREAMS`]) each get
+/// their own bounded `PcmDropOldestQueue` and dedicated `pacat` output task so
+/// PulseAudio's `sq_audio` sink mixes every stream cleanly.
+struct AudioOutStreams {
+    primary_queue: Arc<PcmDropOldestQueue>,
+    primary_id: Option<u64>,
+    open: HashMap<u64, OutStreamEntry>,
+    spawn_secondary_sinks: bool,
+    tuning: PulseAudioTuning,
+}
+
+impl AudioOutStreams {
+    fn new(
+        primary_queue: Arc<PcmDropOldestQueue>,
+        spawn_secondary_sinks: bool,
+        tuning: PulseAudioTuning,
+    ) -> Self {
+        Self {
+            primary_queue,
+            primary_id: None,
+            open: HashMap::new(),
+            spawn_secondary_sinks,
+            tuning,
+        }
+    }
+
+    fn init(&mut self, id: u64, fmt: Option<PcmFormat>) -> Result<(), String> {
+        if !self.open.contains_key(&id) {
+            if self.open.len() >= MAX_AUDIO_STREAMS {
+                return Err(format!("{MAX_AUDIO_STREAMS} playback streams already open"));
+            }
+            let (queue, is_primary, stop_tx, sink_task) = if self.primary_id.is_none() {
+                self.primary_id = Some(id);
+                (Arc::clone(&self.primary_queue), true, None, None)
+            } else {
+                let q = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
+                if let Some(f) = fmt {
+                    q.set_format(f);
+                }
+                let (stop_tx, sink_task) = if self.spawn_secondary_sinks {
+                    let (tx, rx) = watch::channel(false);
+                    let q_run = Arc::clone(&q);
+                    let tuning = self.tuning;
+                    let handle = tokio::spawn(async move {
+                        run_pacat_sink_with_tuning(q_run, tuning, rx).await;
+                    });
+                    (Some(tx), Some(handle))
+                } else {
+                    (None, None)
+                };
+                (q, false, stop_tx, sink_task)
+            };
+            self.open.insert(
+                id,
+                OutStreamEntry {
+                    aligner: FrameAligner::default(),
+                    enabled: true,
+                    muted: false,
+                    queue,
+                    is_primary,
+                    stop_tx,
+                    sink_task,
+                },
+            );
+        }
+        if let Some(entry) = self.open.get_mut(&id) {
+            entry.enabled = true;
+            entry.muted = false;
+            if let Some(f) = fmt {
+                entry.aligner.set_frame_bytes(f.frame_bytes);
+                entry.queue.set_format(f);
+            } else {
+                entry.aligner.clear();
+                entry.queue.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, id: u64, pcm: Vec<u8>) {
+        if !self.open.contains_key(&id) && self.open.is_empty() {
+            let _ = self.init(id, None);
+        }
+        let Some(entry) = self.open.get_mut(&id).filter(|e| e.enabled && !e.muted) else {
+            return;
+        };
+        if let Some(chunk) = entry.aligner.push_owned(pcm) {
+            entry.queue.push(chunk);
+        }
+    }
+
+    fn set_enabled(&mut self, id: u64, enabled: bool) {
+        if let Some(entry) = self.open.get_mut(&id) {
+            entry.enabled = enabled;
+            if !enabled {
+                entry.queue.clear();
+            }
+        }
+    }
+
+    fn set_volume(&mut self, id: u64, mute: bool) {
+        if let Some(entry) = self.open.get_mut(&id) {
+            entry.muted = mute;
+            if mute {
+                entry.queue.clear();
+            }
+        }
+    }
+
+    fn fini(&mut self, id: u64) {
+        if let Some(entry) = self.open.remove(&id)
+            && entry.is_primary
+        {
+            entry.queue.clear();
+            if self.primary_id == Some(id) {
+                self.primary_id = None;
+            }
+        }
+        // Dropping a non-primary `OutStreamEntry` closes its queue & stops its pacat task.
+    }
+}
+
+struct InStreamEntry {
+    format: PcmFormat,
+    enabled: bool,
+    muted: bool,
+}
+
+/// Multi-stream capture router keyed by QEMU `AudioInListener` stream `id`.
+///
+/// Hands the shared [`MicRingBuffer`] to the most recently enabled recording
+/// stream, returning aligned silence (`PcmFormat::silence`) to other enabled
+/// or muted streams so QEMU's audio device timer never stalls.
+struct AudioInStreams {
+    ring: Arc<MicRingBuffer>,
+    open: HashMap<u64, InStreamEntry>,
+    recording: Option<u64>,
+}
+
+impl AudioInStreams {
+    fn new(ring: Arc<MicRingBuffer>) -> Self {
+        Self {
+            ring,
+            open: HashMap::new(),
+            recording: None,
+        }
+    }
+
+    fn hand_over(&mut self, preferred_id: u64) {
+        let records = |id: &u64| self.open.get(id).is_some_and(|s| s.enabled);
+        self.recording = Some(preferred_id)
+            .filter(records)
+            .or_else(|| self.open.keys().copied().find(records));
+        self.ring.set_capture_active(self.recording.is_some());
+        if let Some(stream) = self.recording.and_then(|id| self.open.get(&id)) {
+            self.ring.set_format(stream.format);
+        }
+    }
+
+    fn init(&mut self, id: u64, fmt: PcmFormat) -> Result<(), String> {
+        if self.open.len() >= MAX_AUDIO_STREAMS && !self.open.contains_key(&id) {
+            return Err(format!("{MAX_AUDIO_STREAMS} capture streams already open"));
+        }
+        self.open.insert(
+            id,
+            InStreamEntry {
+                format: fmt,
+                enabled: true,
+                muted: false,
+            },
+        );
+        let holder = self.recording.unwrap_or(id);
+        self.hand_over(holder);
+        Ok(())
+    }
+
+    fn set_enabled(&mut self, id: u64, enabled: bool) {
+        if !self.open.contains_key(&id) && self.open.is_empty() {
+            let _ = self.init(id, PcmFormat::default());
+        }
+        let Some(entry) = self.open.get_mut(&id) else {
+            return;
+        };
+        entry.enabled = enabled;
+        if enabled || self.recording == Some(id) {
+            self.hand_over(id);
+        }
+    }
+
+    fn set_volume(&mut self, id: u64, mute: bool) {
+        if let Some(entry) = self.open.get_mut(&id) {
+            entry.muted = mute;
+        }
+    }
+
+    fn fini(&mut self, id: u64) {
+        self.open.remove(&id);
+        if self.recording == Some(id) {
+            self.hand_over(id);
+        }
+    }
+
+    fn read(&mut self, id: u64, req_size: usize) -> Vec<u8> {
+        if self.open.is_empty() {
+            // Preserve compatibility with callers that issue Read before Init.
+            return self.ring.drain_up_to(req_size);
+        }
+        let Some(entry) = self.open.get(&id).filter(|s| s.enabled) else {
+            return Vec::new();
+        };
+        if self.recording != Some(id) || entry.muted {
+            return entry.format.silence(req_size);
+        }
+        self.ring.drain_up_to(req_size)
+    }
+}
+
 /// Registers an `org.qemu.Display1.AudioOutListener` over the active QEMU D-Bus
-/// client connection and spawns its reader task feeding `queue`.
+/// client connection and spawns its reader task feeding `queue` (plus dedicated
+/// `pacat` streams for any simultaneous secondary guest playback streams).
 ///
 /// `auth_timeout` bounds how long we wait for QEMU to open and authenticate the
 /// handed-over audio listener socket (use a short probe timeout like 500 ms in
@@ -1402,7 +1673,7 @@ pub async fn try_register_dbus_audio(
         let _active_guard = DbusAudioActiveGuard {
             queue: Arc::clone(&queue),
         };
-        let mut aligner = FrameAligner::default();
+        let mut streams = AudioOutStreams::new(queue, true, PulseAudioTuning::default());
         loop {
             tokio::select! {
                 msg_res = listener.read_message() => {
@@ -1427,43 +1698,69 @@ pub async fn try_register_dbus_audio(
                                 }
                                 "Write" => {
                                     // Write(id: t [8 bytes], data: ay [u32 len + bytes])
-                                    if let Some(pcm) = take_write_pcm(&mut msg)
-                                        && let Some(chunk) = aligner.push_owned(pcm)
-                                    {
-                                        queue.push(chunk);
+                                    if let Some((id, pcm)) = take_write_pcm(&mut msg) {
+                                        streams.write(id, pcm);
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
                                     }
                                 }
                                 "Init" => {
-                                    if let Some(fmt) = parse_audio_init_format(&msg.body) {
+                                    let id = parse_audio_stream_id(&msg.body).unwrap_or(0);
+                                    let fmt = parse_audio_init_format(&msg.body);
+                                    if let Some(f) = fmt {
                                         info!(
-                                            rate = fmt.rate,
-                                            channels = fmt.channels,
-                                            format = fmt.pacat_format,
-                                            frame_bytes = fmt.frame_bytes,
+                                            id,
+                                            rate = f.rate,
+                                            channels = f.channels,
+                                            format = f.pacat_format,
+                                            frame_bytes = f.frame_bytes,
                                             "dbus audio out Init"
                                         );
-                                        aligner.set_frame_bytes(fmt.frame_bytes);
-                                        queue.set_format(fmt);
                                     } else {
                                         debug!(
+                                            id,
                                             body_len = msg.body.len(),
                                             "dbus audio out Init (using default 48kHz s16le)"
                                         );
-                                        aligner.clear();
-                                        queue.clear();
+                                    }
+                                    if let Err(err) = streams.init(id, fmt) {
+                                        warn!(id, err = %err, "dbus audio out Init rejected");
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
                                     }
                                 }
-                                "Fini" | "SetEnabled" | "SetVolume" => {
-                                    debug!(member = %msg.member, "dbus audio listener event");
-                                    if msg.member == "Fini" {
-                                        aligner.clear();
-                                        queue.clear();
+                                "SetEnabled" => {
+                                    if let Some(id) = parse_audio_stream_id(&msg.body)
+                                        && msg.body.len() >= 12
+                                    {
+                                        let enabled = u32::from_le_bytes(
+                                            msg.body[8..12].try_into().unwrap(),
+                                        ) != 0;
+                                        streams.set_enabled(id, enabled);
+                                    }
+                                    if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                                        let _ = listener.reply_method_return(msg.serial, "", &[]).await;
+                                    }
+                                }
+                                "SetVolume" => {
+                                    if let Some(id) = parse_audio_stream_id(&msg.body)
+                                        && msg.body.len() >= 12
+                                    {
+                                        let mute = u32::from_le_bytes(
+                                            msg.body[8..12].try_into().unwrap(),
+                                        ) != 0;
+                                        streams.set_volume(id, mute);
+                                    }
+                                    if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                                        let _ = listener.reply_method_return(msg.serial, "", &[]).await;
+                                    }
+                                }
+                                "Fini" => {
+                                    if let Some(id) = parse_audio_stream_id(&msg.body) {
+                                        debug!(id, "dbus audio out Fini");
+                                        streams.fini(id);
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
@@ -1530,7 +1827,7 @@ pub async fn try_register_dbus_audio_in(
     info!("mic feeder: connected (org.qemu.Display1.AudioInListener)");
 
     let handle = tokio::spawn(async move {
-        let mut enabled = true;
+        let mut streams = AudioInStreams::new(ring);
         loop {
             tokio::select! {
                 msg_res = listener.read_message() => {
@@ -1556,17 +1853,14 @@ pub async fn try_register_dbus_audio_in(
                                 "Read" => {
                                     // Read(id: t [0..8], size: t [8..16]) -> (data: ay)
                                     // MUST NEVER BLOCK (QEMU calls call_read_sync on its audio timer).
+                                    let id = parse_audio_stream_id(&msg.body).unwrap_or(0);
                                     let req_size = if msg.body.len() >= 16 {
                                         u64::from_le_bytes(msg.body[8..16].try_into().unwrap())
                                             .min(65_536) as usize
                                     } else {
                                         0
                                     };
-                                    let pcm = if enabled {
-                                        ring.drain_up_to(req_size)
-                                    } else {
-                                        Vec::new()
-                                    };
+                                    let pcm = streams.read(id, req_size);
                                     let mut reply_body = Vec::with_capacity(4 + pcm.len());
                                     enc_byte_array(&mut reply_body, &pcm, 0);
                                     if listener
@@ -1578,44 +1872,53 @@ pub async fn try_register_dbus_audio_in(
                                     }
                                 }
                                 "SetEnabled" => {
-                                    if msg.body.len() >= 12 {
-                                        enabled = u32::from_le_bytes(
+                                    if let Some(id) = parse_audio_stream_id(&msg.body)
+                                        && msg.body.len() >= 12
+                                    {
+                                        let enabled = u32::from_le_bytes(
                                             msg.body[8..12].try_into().unwrap(),
                                         ) != 0;
-                                        ring.set_capture_active(enabled);
+                                        streams.set_enabled(id, enabled);
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
                                     }
                                 }
                                 "Init" => {
-                                    // Reset enabled state on a fresh guest voice Init so a
-                                    // pre-reboot SetEnabled(false) can never mute post-reboot capture.
-                                    enabled = true;
-                                    ring.set_capture_active(true);
-                                    if let Some(fmt) = parse_audio_init_format(&msg.body) {
-                                        info!(
-                                            rate = fmt.rate,
-                                            channels = fmt.channels,
-                                            format = fmt.pacat_format,
-                                            frame_bytes = fmt.frame_bytes,
-                                            "dbus audio in Init"
-                                        );
-                                        ring.set_format(fmt);
-                                    } else {
-                                        debug!(
-                                            body_len = msg.body.len(),
-                                            "dbus audio in Init (using default 48kHz s16le)"
-                                        );
+                                    let id = parse_audio_stream_id(&msg.body).unwrap_or(0);
+                                    let fmt = parse_audio_init_format(&msg.body)
+                                        .unwrap_or_default();
+                                    info!(
+                                        id,
+                                        rate = fmt.rate,
+                                        channels = fmt.channels,
+                                        format = fmt.pacat_format,
+                                        frame_bytes = fmt.frame_bytes,
+                                        "dbus audio in Init"
+                                    );
+                                    if let Err(err) = streams.init(id, fmt) {
+                                        warn!(id, err = %err, "dbus audio in Init rejected");
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
                                     }
                                 }
-                                "Fini" | "SetVolume" => {
-                                    if msg.member == "Fini" {
-                                        enabled = false;
-                                        ring.set_capture_active(false);
+                                "SetVolume" => {
+                                    if let Some(id) = parse_audio_stream_id(&msg.body)
+                                        && msg.body.len() >= 12
+                                    {
+                                        let mute = u32::from_le_bytes(
+                                            msg.body[8..12].try_into().unwrap(),
+                                        ) != 0;
+                                        streams.set_volume(id, mute);
+                                    }
+                                    if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
+                                        let _ = listener.reply_method_return(msg.serial, "", &[]).await;
+                                    }
+                                }
+                                "Fini" => {
+                                    if let Some(id) = parse_audio_stream_id(&msg.body) {
+                                        streams.fini(id);
                                     }
                                     if msg.flags & DBUS_FLAG_NO_REPLY_EXPECTED == 0 {
                                         let _ = listener.reply_method_return(msg.serial, "", &[]).await;
@@ -2320,7 +2623,7 @@ mod tests {
             body,
             fds: Vec::new(),
         };
-        let pcm = take_write_pcm(&mut msg).unwrap();
+        let (_id, pcm) = take_write_pcm(&mut msg).unwrap();
         assert_eq!(pcm, vec![9, 8, 7, 6]);
         assert_eq!(pcm.as_ptr(), ptr);
         let mut short = DBusMessage {
@@ -3452,5 +3755,119 @@ mod tests {
             "shutdown cancellation took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn pcm_format_silence_uses_u8_midpoint_and_frame_alignment() {
+        let s16 = PcmFormat::default();
+        assert_eq!(s16.silence(10), vec![0x00; 8]);
+        assert_eq!(s16.silence(3), Vec::<u8>::new());
+
+        let u8_mono = PcmFormat {
+            rate: 22_050,
+            channels: 1,
+            pacat_format: "u8",
+            frame_bytes: 1,
+        };
+        assert_eq!(u8_mono.silence(5), vec![0x80; 5]);
+
+        let u8_stereo = PcmFormat {
+            rate: 44_100,
+            channels: 2,
+            pacat_format: "u8",
+            frame_bytes: 2,
+        };
+        assert_eq!(u8_stereo.silence(5), vec![0x80; 4]);
+    }
+
+    #[tokio::test]
+    async fn multi_stream_playback_isolates_queues_and_caps_at_max_streams() {
+        let primary = PcmDropOldestQueue::new(PCM_QUEUE_CAPACITY);
+        let mut router =
+            AudioOutStreams::new(Arc::clone(&primary), false, PulseAudioTuning::default());
+
+        let fmt_48k = PcmFormat::default();
+        let fmt_44k = PcmFormat {
+            rate: 44_100,
+            channels: 2,
+            pacat_format: "s16le",
+            frame_bytes: 4,
+        };
+
+        // Stream 1 binds to primary queue; Stream 2 gets an isolated secondary queue.
+        router.init(1, Some(fmt_48k)).unwrap();
+        router.init(2, Some(fmt_44k)).unwrap();
+        assert_eq!(router.open.len(), 2);
+
+        router.write(1, vec![1, 2, 3, 4]);
+        router.write(2, vec![9, 8, 7, 6]);
+        assert_eq!(primary.pop().await.unwrap(), vec![1, 2, 3, 4]);
+        let sec_q = Arc::clone(&router.open.get(&2).unwrap().queue);
+        assert_eq!(*sec_q.subscribe_format().borrow(), fmt_44k);
+        assert_eq!(sec_q.pop().await.unwrap(), vec![9, 8, 7, 6]);
+
+        // Muting / disabling stream 1 does not silence stream 2.
+        router.set_volume(1, true);
+        router.write(1, vec![5, 5, 5, 5]);
+        router.write(2, vec![7, 7, 7, 7]);
+        assert_eq!(primary.queued_bytes(), 0);
+        assert_eq!(sec_q.pop().await.unwrap(), vec![7, 7, 7, 7]);
+
+        // Closing stream 2 leaves stream 1 intact and closes stream 2's queue.
+        router.fini(2);
+        assert_eq!(router.open.len(), 1);
+        assert!(sec_q.pop().await.is_none());
+
+        // Bounded at MAX_AUDIO_STREAMS (16); re-init of an open stream still succeeds.
+        for id in 10..(10 + (MAX_AUDIO_STREAMS as u64) - 1) {
+            router.init(id, Some(fmt_48k)).unwrap();
+        }
+        assert_eq!(router.open.len(), MAX_AUDIO_STREAMS);
+        assert!(router.init(999, Some(fmt_48k)).is_err());
+        assert!(router.init(1, Some(fmt_44k)).is_ok());
+    }
+
+    #[test]
+    fn multi_stream_capture_hands_over_mic_and_serves_silence_to_secondary() {
+        let ring = MicRingBuffer::new(64);
+        let mut streams = AudioInStreams::new(Arc::clone(&ring));
+        let f48 = PcmFormat {
+            rate: 48_000,
+            channels: 1,
+            pacat_format: "s16le",
+            frame_bytes: 2,
+        };
+        let f16 = PcmFormat {
+            rate: 16_000,
+            channels: 1,
+            pacat_format: "u8",
+            frame_bytes: 1,
+        };
+        streams.init(1, f48).unwrap();
+        streams.init(2, f16).unwrap();
+        streams.set_enabled(1, true);
+        streams.set_enabled(2, false);
+        assert_eq!(ring.format(), f48);
+
+        ring.push(&[1, 2]);
+        assert!(streams.read(2, 4).is_empty());
+        assert_eq!(streams.read(1, 2), vec![1, 2]);
+
+        // Enabling stream 2 hands over the mic; stream 1 gets aligned silence.
+        streams.set_enabled(2, true);
+        assert_eq!(ring.format(), f16);
+        assert_eq!(streams.read(1, 5), vec![0x00; 4]);
+        ring.push(&[0x42]);
+        assert_eq!(streams.read(2, 1), vec![0x42]);
+
+        // Muting stream 2 returns u8 silence (0x80).
+        streams.set_volume(2, true);
+        assert_eq!(streams.read(2, 3), vec![0x80; 3]);
+
+        // Closing stream 2 returns the mic to stream 1.
+        streams.fini(2);
+        assert_eq!(ring.format(), f48);
+        ring.push(&[3, 4]);
+        assert_eq!(streams.read(1, 2), vec![3, 4]);
     }
 }
