@@ -1,0 +1,66 @@
+name: Upstream Watch
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: true
+
+jobs:
+  check-upstream:
+    name: Check selkies-project/selkies for releases & QEMU fixes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Query upstream releases and crates/selkies-qemu commits
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/upstream_sync.py status \
+            --format markdown \
+            --out /tmp/upstream-digest.md \
+            --json-out /tmp/upstream-digest.json
+          cat /tmp/upstream-digest.md
+
+      - name: Create, update, or close rolling Upstream Sync Digest issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          LABEL="upstream-sync"
+          TITLE="Upstream Sync Digest (selkies-project/selkies)"
+          HAS_UPDATES="$(python3 -c 'import json; print("true" if json.load(open("/tmp/upstream-digest.json"))["has_updates"] else "false")')"
+
+          # Ensure label exists (idempotent).
+          gh label create "$LABEL" \
+            --description "Automated digest of upstream selkies-project/selkies releases and QEMU commits" \
+            --color "1D76DB" \
+            --force >/dev/null 2>&1 || true
+
+          EXISTING_ISSUE="$(gh issue list --state open --label "$LABEL" --json number --jq '.[0].number // empty')"
+
+          if [ "$HAS_UPDATES" = "true" ]; then
+            if [ -n "$EXISTING_ISSUE" ]; then
+              gh issue edit "$EXISTING_ISSUE" --title "$TITLE" --body-file /tmp/upstream-digest.md
+              echo "Updated rolling issue #${EXISTING_ISSUE}."
+            else
+              gh issue create --title "$TITLE" --label "$LABEL" --body-file /tmp/upstream-digest.md
+              echo "Created rolling Upstream Sync Digest issue."
+            fi
+          else
+            if [ -n "$EXISTING_ISSUE" ]; then
+              gh issue close "$EXISTING_ISSUE" --comment "All upstream releases and watched `crates/selkies-qemu` commits are now synced in `UPSTREAM_SYNC.toml`."
+              echo "Closed resolved issue #${EXISTING_ISSUE}."
+            else
+              echo "Upstream is up to date; no issue needed."
+            fi
+          fi

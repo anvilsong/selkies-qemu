@@ -1,0 +1,48 @@
+# Upstream tracking watermark for selkies-project/selkies.
+# Managed by `./scripts/upstream-sync.sh` and monitored daily by
+# `.github/workflows/upstream-watch.yml`.
+
+upstream_repo = "selkies-project/selkies"
+upstream_branch = "main"
+watched_paths = [
+  "crates/selkies-qemu",
+  "crates/selkies/src/commands/qemu.rs",
+]
+
+# Runtime Selkies binary bundle pinned in Dockerfile and Dockerfile.ocr.
+selkies_release = "2.3.0"
+
+# Last upstream `main` commit audited and synced into anvilsong/selkies-qemu.
+# 3b4b947d24 = feat(qemu): Give the guest the browser's camera (#857) (backported in v1.6.5).
+qemu_crate_commit = "3b4b947d241aa96a8bf83ddd89bb1da547c6478d"
+
+# Commits after `qemu_crate_commit` already ported into selkies-qemu.
+# Format: { sha = "<40-char>", note = "..." }
+ported = []
+
+# Commits after `qemu_crate_commit` intentionally not ported (e.g. monorepo-only).
+# Format: { sha = "<40-char>", reason = "..." }
+skipped = []
+
+[path_map]
+"crates/selkies-qemu/src/config.rs" = "src/config.rs"
+"crates/selkies-qemu/src/dbus/audio.rs" = "src/dbus/audio.rs"
+"crates/selkies-qemu/src/dbus/auth.rs" = "src/dbus/mod.rs"
+"crates/selkies-qemu/src/dbus/chardev.rs" = "src/dbus/chardev.rs"
+"crates/selkies-qemu/src/dbus/clipboard.rs" = "src/dbus/clipboard.rs"
+"crates/selkies-qemu/src/dbus/display.rs" = "src/dbus/display.rs"
+"crates/selkies-qemu/src/dbus/mod.rs" = "src/dbus/mod.rs"
+"crates/selkies-qemu/src/event.rs" = "src/types.rs"
+"crates/selkies-qemu/src/keymap.rs" = "src/keymap.rs"
+"crates/selkies-qemu/src/lib.rs" = "src/lib.rs"
+"crates/selkies-qemu/src/profile.rs" = "src/usbredir.rs"
+"crates/selkies-qemu/src/qmp.rs" = "src/qmp.rs"
+"crates/selkies-qemu/src/session.rs" = "src/main.rs"
+"crates/selkies-qemu/src/usbredir.rs" = "src/usbredir.rs"
+"crates/selkies-qemu/src/wayland/buffer.rs" = "src/wayland/surface.rs"
+"crates/selkies-qemu/src/wayland/clipboard.rs" = "src/wayland/surface.rs"
+"crates/selkies-qemu/src/wayland/mod.rs" = "src/wayland/mod.rs"
+"crates/selkies-qemu/src/wayland/seat.rs" = "src/wayland/seat.rs"
+"crates/selkies-qemu/src/wayland/surface.rs" = "src/wayland/surface.rs"
+"crates/selkies-qemu/src/webcam.rs" = "src/usbredir.rs"
+"crates/selkies/src/commands/qemu.rs" = "src/config.rs, src/selkies.rs"

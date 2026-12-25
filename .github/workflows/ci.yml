@@ -53,15 +53,18 @@ jobs:
 
       - name: Syntax-check shell scripts
         run: |
-          bash -n examples/qemu-launch.sh
+          bash -n examples/qemu-launch.sh scripts/upstream-sync.sh
 
       - name: Lint shell scripts (shellcheck)
         run: |
           if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck examples/qemu-launch.sh
+            shellcheck examples/qemu-launch.sh scripts/upstream-sync.sh
           else
             echo "shellcheck not installed on runner; skipping lint"
           fi
+
+      - name: Test upstream sync tracker
+        run: python3 -m unittest discover -s scripts -p "test_*.py" -v
 
       - name: Test zero-dep automation MCP & decision loop
         run: python3 -m unittest discover -s tools/automation-mcp -v
