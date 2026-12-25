@@ -21,6 +21,7 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
+COPY ui ./ui
 
 RUN if [ -f Cargo.lock ]; then \
       cargo test --locked && cargo build --release --locked --bin selkies-qemu; \

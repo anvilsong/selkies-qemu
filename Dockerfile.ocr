@@ -17,6 +17,7 @@ WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY ui ./ui
 
 RUN cargo test --locked --features automation-ocr \
  && cargo build --release --locked --features automation-ocr --bin selkies-qemu \
