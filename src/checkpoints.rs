@@ -14,7 +14,7 @@
 //!   HID key release before save, serial bootstrap reset on restore, and
 //!   bounded unpinned auto-pruning.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,11 +30,12 @@ use tracing::{info, warn};
 use crate::config::Config;
 use crate::dbus::serial::SerialConsoleManager;
 use crate::files_api::available_disk_bytes;
-use crate::qmp::QmpClient;
+use crate::qmp::{QMP_SNAPSHOT_CMD_TIMEOUT, QmpClient};
 use crate::types::InputEvent;
 
 const JOB_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const JOB_MAX_WAIT: Duration = Duration::from_secs(300);
+const MAX_RETAINED_JOBS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct CheckpointConfig {
@@ -166,7 +167,27 @@ struct PersistedManifest {
 struct CheckpointState {
     checkpoints: Vec<CheckpointRecord>,
     jobs: HashMap<String, CheckpointJobView>,
+    job_order: VecDeque<String>,
     active_job: Option<String>,
+    vmstate_storage_path: Option<PathBuf>,
+}
+
+impl CheckpointState {
+    fn insert_job(&mut self, job: CheckpointJobView) {
+        let jid = job.job_id.clone();
+        self.jobs.insert(jid.clone(), job);
+        self.job_order.push_back(jid);
+        while self.jobs.len() > MAX_RETAINED_JOBS {
+            let Some(oldest) = self.job_order.pop_front() else {
+                break;
+            };
+            if self.active_job.as_deref() == Some(oldest.as_str()) {
+                self.job_order.push_back(oldest);
+                break;
+            }
+            self.jobs.remove(&oldest);
+        }
+    }
 }
 
 pub struct CheckpointManager {
@@ -195,7 +216,9 @@ impl CheckpointManager {
             state: Mutex::new(CheckpointState {
                 checkpoints: persisted.checkpoints,
                 jobs: HashMap::new(),
+                job_order: VecDeque::new(),
                 active_job: None,
+                vmstate_storage_path: None,
             }),
         }
     }
@@ -224,8 +247,24 @@ impl CheckpointManager {
         }
     }
 
+    fn free_bytes_for_path(&self, path: Option<&Path>) -> Result<u64, String> {
+        let target = path
+            .and_then(|p| if p.is_dir() { Some(p) } else { p.parent() })
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(self.cfg.state_dir.as_path());
+        available_disk_bytes(target)
+            .ok_or_else(|| format!("statvfs unavailable for {}", target.display()))
+    }
+
     fn free_bytes(&self) -> u64 {
-        available_disk_bytes(&self.cfg.state_dir).unwrap_or(0)
+        let storage_path = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .vmstate_storage_path
+            .clone();
+        self.free_bytes_for_path(storage_path.as_deref())
+            .unwrap_or(0)
     }
 
     /// Queries QEMU live via QMP to discover writable `qcow2` nodes and any
@@ -263,6 +302,7 @@ impl CheckpointManager {
         let mut blockers = Vec::new();
         let mut devices = Vec::new();
         let mut vmstate: Option<String> = None;
+        let mut vmstate_file: Option<PathBuf> = None;
 
         // 1. Check snapshot-* QMP commands exist.
         let commands = qmp.cmd("query-commands", None).await.unwrap_or(Value::Null);
@@ -336,6 +376,18 @@ impl CheckpointManager {
                     }
                     if vmstate.is_none() && !is_pflash {
                         vmstate = Some(node_name.to_string());
+                        let file_path =
+                            inserted.get("file").and_then(Value::as_str).or_else(|| {
+                                inserted
+                                    .get("image")
+                                    .and_then(|img| img.get("filename"))
+                                    .and_then(Value::as_str)
+                            });
+                        if let Some(fp) = file_path
+                            && !fp.is_empty()
+                        {
+                            vmstate_file = Some(PathBuf::from(fp));
+                        }
                     }
                 } else if drv == "raw" {
                     let b = if is_pflash {
@@ -356,32 +408,40 @@ impl CheckpointManager {
             blockers.push("no_writable_qcow2_disk".to_string());
         }
 
-        // 3. Check QOM peripheral tree for known migration/snapshot blockers.
-        let mut qom_args = Map::new();
-        qom_args.insert(
-            "path".to_string(),
-            Value::String("/machine/peripheral".to_string()),
-        );
-        if let Ok(Value::Array(items)) = qmp.cmd("qom-list", Some(qom_args)).await {
-            for item in items {
-                let ty = item
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if ty.contains("ivshmem") && !blockers.iter().any(|b| b == "ivshmem_attached") {
-                    blockers.push("ivshmem_attached".to_string());
-                }
-                if ty.contains("vhost-user-fs")
-                    && !blockers.iter().any(|b| b == "virtiofs_attached")
-                {
-                    blockers.push("virtiofs_attached".to_string());
-                }
-                if ty.contains("vfio") && !blockers.iter().any(|b| b == "vfio_attached") {
-                    blockers.push("vfio_attached".to_string());
+        // 3. Check both `/machine/peripheral` and `/machine/peripheral-anon` QOM trees
+        //    so anonymous devices added without `id=` cannot bypass blocker checks (T2-07).
+        for qom_path in ["/machine/peripheral", "/machine/peripheral-anon"] {
+            let mut qom_args = Map::new();
+            qom_args.insert("path".to_string(), Value::String(qom_path.to_string()));
+            if let Ok(Value::Array(items)) = qmp.cmd("qom-list", Some(qom_args)).await {
+                for item in items {
+                    let ty = item
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if ty.contains("ivshmem") && !blockers.iter().any(|b| b == "ivshmem_attached") {
+                        blockers.push("ivshmem_attached".to_string());
+                    }
+                    if ty.contains("vhost-user-fs")
+                        && !blockers.iter().any(|b| b == "virtiofs_attached")
+                    {
+                        blockers.push("virtiofs_attached".to_string());
+                    }
+                    if ty.contains("vfio") && !blockers.iter().any(|b| b == "vfio_attached") {
+                        blockers.push("vfio_attached".to_string());
+                    }
                 }
             }
         }
+
+        if let Some(path) = vmstate_file.clone() {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.vmstate_storage_path = Some(path);
+        }
+        let free_bytes = self
+            .free_bytes_for_path(vmstate_file.as_deref())
+            .unwrap_or(free_bytes);
 
         let available = blockers.is_empty() && vmstate.is_some() && !devices.is_empty();
         CheckpointCapabilities {
@@ -403,13 +463,21 @@ impl CheckpointManager {
     }
 
     pub fn list(&self) -> CheckpointListResponse {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (checkpoints, storage_path) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.checkpoints.clone(),
+                guard.vmstate_storage_path.clone(),
+            )
+        };
         CheckpointListResponse {
             vm_generation: self.vm_generation(),
-            free_bytes: self.free_bytes(),
+            free_bytes: self
+                .free_bytes_for_path(storage_path.as_deref())
+                .unwrap_or(0),
             max_unpinned: self.cfg.max_unpinned,
             max_pinned: self.cfg.max_pinned,
-            checkpoints: guard.checkpoints.clone(),
+            checkpoints,
         }
     }
 
@@ -469,12 +537,27 @@ impl CheckpointManager {
                 caps.full.blockers.join(", ")
             )));
         }
-        let free = self.free_bytes();
-        if self.cfg.min_free_bytes > 0 && free > 0 && free < self.cfg.min_free_bytes {
-            return Err(CheckpointError::InsufficientStorage(format!(
-                "insufficient free space ({free} B < {} B)",
-                self.cfg.min_free_bytes
-            )));
+        if self.cfg.min_free_bytes > 0 {
+            let storage_path = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .vmstate_storage_path
+                .clone();
+            match self.free_bytes_for_path(storage_path.as_deref()) {
+                Ok(free) if free < self.cfg.min_free_bytes => {
+                    return Err(CheckpointError::InsufficientStorage(format!(
+                        "insufficient free space ({free} B < {} B)",
+                        self.cfg.min_free_bytes
+                    )));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(CheckpointError::InsufficientStorage(format!(
+                        "unable to verify checkpoint free space (fail-closed): {err}"
+                    )));
+                }
+            }
         }
         let qmp = self
             .qmp
@@ -516,18 +599,15 @@ impl CheckpointManager {
                 }
             }
             guard.active_job = Some(job_id.clone());
-            guard.jobs.insert(
-                job_id.clone(),
-                CheckpointJobView {
-                    job_id: job_id.clone(),
-                    kind: "save".to_string(),
-                    checkpoint_id: checkpoint_id.clone(),
-                    status: "running".to_string(),
-                    error: None,
-                    clock_sync: None,
-                    vm_generation: self.vm_generation(),
-                },
-            );
+            guard.insert_job(CheckpointJobView {
+                job_id: job_id.clone(),
+                kind: "save".to_string(),
+                checkpoint_id: checkpoint_id.clone(),
+                status: "running".to_string(),
+                error: None,
+                clock_sync: None,
+                vm_generation: self.vm_generation(),
+            });
         }
 
         let mgr = Arc::clone(self);
@@ -548,11 +628,13 @@ impl CheckpointManager {
             );
 
             let outcome = run_qmp_job(&qmp, "snapshot-save", args, &jid).await;
-            let mut prune_tags: Vec<(String, String)> = Vec::new();
+            let mut prune_candidates: Vec<(String, String, Vec<String>)> = Vec::new();
+            let mut save_succeeded = false;
             {
                 let mut guard = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
                 match outcome {
                     Ok(()) => {
+                        save_succeeded = true;
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -567,22 +649,22 @@ impl CheckpointManager {
                             devices: devices.clone(),
                             vm_generation: mgr.vm_generation(),
                         });
+                        mgr.persist_locked(&guard.checkpoints);
                         if mgr.cfg.auto_prune {
-                            while guard.checkpoints.iter().filter(|c| !c.pinned).count()
-                                > mgr.cfg.max_unpinned
-                            {
-                                if let Some(pos) = guard.checkpoints.iter().position(|c| !c.pinned)
+                            let unpinned_count =
+                                guard.checkpoints.iter().filter(|c| !c.pinned).count();
+                            let excess = unpinned_count.saturating_sub(mgr.cfg.max_unpinned);
+                            if excess > 0 {
+                                for rec in
+                                    guard.checkpoints.iter().filter(|c| !c.pinned).take(excess)
                                 {
-                                    let old = guard.checkpoints.remove(pos);
-                                    prune_tags.push((old.id, old.tag));
-                                } else {
-                                    break;
+                                    prune_candidates.push((
+                                        rec.id.clone(),
+                                        rec.tag.clone(),
+                                        rec.devices.clone(),
+                                    ));
                                 }
                             }
-                        }
-                        mgr.persist_locked(&guard.checkpoints);
-                        if let Some(job) = guard.jobs.get_mut(&jid) {
-                            job.status = "succeeded".to_string();
                         }
                         info!(target: "checkpoints", checkpoint_id = %cid, "saved VM checkpoint");
                     }
@@ -591,22 +673,45 @@ impl CheckpointManager {
                             job.status = status;
                             job.error = Some(err);
                         }
+                        guard.active_job = None;
                     }
                 }
-                guard.active_job = None;
             }
 
-            // Best-effort auto-prune deletion of displaced oldest unpinned snapshots.
-            for (old_id, old_tag) in prune_tags {
-                let del_jid = format!("job_prune_{old_id}");
-                let mut dargs = Map::new();
-                dargs.insert("job-id".into(), Value::String(del_jid.clone()));
-                dargs.insert("tag".into(), Value::String(old_tag));
-                dargs.insert(
-                    "devices".into(),
-                    Value::Array(devices.iter().cloned().map(Value::String).collect()),
-                );
-                let _ = run_qmp_job(&qmp, "snapshot-delete", dargs, &del_jid).await;
+            if save_succeeded {
+                // Run auto-prune INSIDE active_job lock using each pruned checkpoint's own
+                // `old_devices`, and remove from manifest ONLY after QMP delete succeeds (T2-06).
+                let mut deleted_ids = Vec::new();
+                for (old_id, old_tag, old_devices) in prune_candidates {
+                    let del_jid = format!("job_prune_{old_id}");
+                    let mut dargs = Map::new();
+                    dargs.insert("job-id".into(), Value::String(del_jid.clone()));
+                    dargs.insert("tag".into(), Value::String(old_tag));
+                    dargs.insert(
+                        "devices".into(),
+                        Value::Array(old_devices.into_iter().map(Value::String).collect()),
+                    );
+                    match run_qmp_job(&qmp, "snapshot-delete", dargs, &del_jid).await {
+                        Ok(()) => deleted_ids.push(old_id),
+                        Err((_, err)) => {
+                            warn!(
+                                target: "checkpoints",
+                                checkpoint_id = %old_id,
+                                err = %err,
+                                "auto-prune snapshot-delete failed; keeping record in manifest"
+                            );
+                        }
+                    }
+                }
+                let mut guard = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !deleted_ids.is_empty() {
+                    guard.checkpoints.retain(|c| !deleted_ids.contains(&c.id));
+                    mgr.persist_locked(&guard.checkpoints);
+                }
+                if let Some(job) = guard.jobs.get_mut(&jid) {
+                    job.status = "succeeded".to_string();
+                }
+                guard.active_job = None;
             }
         });
 
@@ -662,18 +767,15 @@ impl CheckpointManager {
                 )));
             };
             guard.active_job = Some(job_id.clone());
-            guard.jobs.insert(
-                job_id.clone(),
-                CheckpointJobView {
-                    job_id: job_id.clone(),
-                    kind: "restore".to_string(),
-                    checkpoint_id: rec.id.clone(),
-                    status: "running".to_string(),
-                    error: None,
-                    clock_sync: None,
-                    vm_generation: cur_gen,
-                },
-            );
+            guard.insert_job(CheckpointJobView {
+                job_id: job_id.clone(),
+                kind: "restore".to_string(),
+                checkpoint_id: rec.id.clone(),
+                status: "running".to_string(),
+                error: None,
+                clock_sync: None,
+                vm_generation: cur_gen,
+            });
             rec
         };
 
@@ -696,7 +798,8 @@ impl CheckpointManager {
                 Ok(()) => {
                     let new_gen = mgr.vm_generation.fetch_add(1, Ordering::AcqRel) + 1;
                     if let Some(serial) = mgr.serial.as_ref() {
-                        serial.set_bootstrapped_powershell(false);
+                        // Fence all active serial writer leases + bootstrap state on rollback (T2-09).
+                        serial.revoke_all_leases();
                     }
                     mgr.persist_locked(&guard.checkpoints);
                     if let Some(job) = guard.jobs.get_mut(&jid) {
@@ -735,14 +838,12 @@ impl CheckpointManager {
         confirm_checkpoint_id: Option<&str>,
         allow_irreversible: Option<bool>,
     ) -> Result<CheckpointJobAccepted, CheckpointError> {
-        if let Some(false) = allow_irreversible {
+        if allow_irreversible != Some(true) {
             return Err(CheckpointError::BadRequest(
                 "delete requires allow_irreversible=true".to_string(),
             ));
         }
-        if let Some(confirm) = confirm_checkpoint_id
-            && confirm != id
-        {
+        if confirm_checkpoint_id != Some(id) {
             return Err(CheckpointError::BadRequest(
                 "confirm_checkpoint_id must match checkpoint id".to_string(),
             ));
@@ -767,19 +868,21 @@ impl CheckpointManager {
                     "checkpoint {id:?} not found"
                 )));
             };
+            if rec.pinned {
+                return Err(CheckpointError::Conflict(format!(
+                    "checkpoint {id:?} is pinned; unpin via PATCH before deleting"
+                )));
+            }
             guard.active_job = Some(job_id.clone());
-            guard.jobs.insert(
-                job_id.clone(),
-                CheckpointJobView {
-                    job_id: job_id.clone(),
-                    kind: "delete".to_string(),
-                    checkpoint_id: rec.id.clone(),
-                    status: "running".to_string(),
-                    error: None,
-                    clock_sync: None,
-                    vm_generation: self.vm_generation(),
-                },
-            );
+            guard.insert_job(CheckpointJobView {
+                job_id: job_id.clone(),
+                kind: "delete".to_string(),
+                checkpoint_id: rec.id.clone(),
+                status: "running".to_string(),
+                error: None,
+                clock_sync: None,
+                vm_generation: self.vm_generation(),
+            });
             rec
         };
 
@@ -832,53 +935,63 @@ async fn run_qmp_job(
     args: Map<String, Value>,
     job_id: &str,
 ) -> Result<(), (String, String)> {
-    if let Err(err) = qmp.cmd(cmd, Some(args)).await {
+    if let Err(err) = qmp
+        .cmd_with_timeout(cmd, Some(args), QMP_SNAPSHOT_CMD_TIMEOUT)
+        .await
+    {
         return Err(("failed".to_string(), err));
     }
 
-    let deadline = tokio::time::Instant::now() + JOB_MAX_WAIT;
-    loop {
-        tokio::time::sleep(JOB_POLL_INTERVAL).await;
-        if tokio::time::Instant::now() >= deadline {
-            return Err((
-                "outcome_unknown".to_string(),
-                format!("timed out waiting for QMP job {job_id}"),
-            ));
-        }
-        let jobs = match qmp.cmd("query-jobs", None).await {
-            Ok(v) => v,
-            Err(err) => {
+    let poll_fut = async {
+        loop {
+            tokio::time::sleep(JOB_POLL_INTERVAL).await;
+            let jobs = match qmp.cmd("query-jobs", None).await {
+                Ok(v) => v,
+                Err(err) => {
+                    return Err((
+                        "outcome_unknown".to_string(),
+                        format!("QMP disconnected while polling {job_id}: {err}"),
+                    ));
+                }
+            };
+            let Some(entry) = jobs.as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|j| j.get("id").and_then(Value::as_str) == Some(job_id))
+            }) else {
+                // Never treat a vanished job as success; fail closed to outcome_unknown (T2-08).
                 return Err((
                     "outcome_unknown".to_string(),
-                    format!("QMP disconnected while polling {job_id}: {err}"),
+                    format!("QMP job {job_id} vanished before reaching concluded status"),
                 ));
-            }
-        };
-        let Some(entry) = jobs.as_array().and_then(|arr| {
-            arr.iter()
-                .find(|j| j.get("id").and_then(Value::as_str) == Some(job_id))
-        }) else {
-            // Job already vanished (already dismissed or completed).
-            return Ok(());
-        };
-        let status = entry
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("running");
-        if status == "concluded" {
-            let job_err = entry
-                .get("error")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let mut dismiss = Map::new();
-            dismiss.insert("id".into(), Value::String(job_id.to_string()));
-            let _ = qmp.cmd("job-dismiss", Some(dismiss)).await;
-            return match job_err {
-                None => Ok(()),
-                Some(e) => Err(("failed".to_string(), e)),
             };
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("running");
+            if status == "concluded" {
+                let job_err = entry
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let mut dismiss = Map::new();
+                dismiss.insert("id".into(), Value::String(job_id.to_string()));
+                let _ = qmp.cmd("job-dismiss", Some(dismiss)).await;
+                return match job_err {
+                    None => Ok(()),
+                    Some(e) => Err(("failed".to_string(), e)),
+                };
+            }
         }
-    }
+    };
+
+    tokio::time::timeout(JOB_MAX_WAIT, poll_fut)
+        .await
+        .unwrap_or_else(|_| {
+            Err((
+                "outcome_unknown".to_string(),
+                format!("timed out waiting for QMP job {job_id}"),
+            ))
+        })
 }
 
 fn load_manifest(state_dir: &Path) -> PersistedManifest {
@@ -1113,6 +1226,40 @@ mod tests {
         assert_eq!(r_job.vm_generation, 2);
         assert_eq!(r_job.clock_sync.as_deref(), Some("unverified"));
 
+        // Delete requires BOTH allow_irreversible=true AND confirm_checkpoint_id == id (T2-05).
+        assert_eq!(
+            mgr.start_delete(&last_id, None, None)
+                .await
+                .unwrap_err()
+                .status(),
+            400
+        );
+        assert_eq!(
+            mgr.start_delete(&last_id, Some(&last_id), None)
+                .await
+                .unwrap_err()
+                .status(),
+            400
+        );
+        assert_eq!(
+            mgr.start_delete(&last_id, None, Some(true))
+                .await
+                .unwrap_err()
+                .status(),
+            400
+        );
+
+        // Pinned checkpoints cannot be deleted until unpinned (T2-05).
+        mgr.update_checkpoint(&last_id, None, Some(true)).unwrap();
+        assert_eq!(
+            mgr.start_delete(&last_id, Some(&last_id), Some(true))
+                .await
+                .unwrap_err()
+                .status(),
+            409
+        );
+        mgr.update_checkpoint(&last_id, None, Some(false)).unwrap();
+
         // Delete remaining checkpoint
         let d_acc = mgr
             .start_delete(&last_id, Some(&last_id), Some(true))
@@ -1125,6 +1272,111 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(mgr.list().checkpoints.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn capabilities_detects_peripheral_anon_blockers_and_restore_revokes_serial_lease() {
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(server_sock);
+            let _ = reader
+                .get_mut()
+                .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                .await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let id = val.get("id").cloned().unwrap_or(Value::Null);
+                let exec = val.get("execute").and_then(Value::as_str).unwrap_or("");
+                let ret = match exec {
+                    "query-commands" => json!([
+                        {"name": "snapshot-save"},
+                        {"name": "snapshot-load"},
+                        {"name": "snapshot-delete"}
+                    ]),
+                    "query-block" => json!([{
+                        "device": "virtio0",
+                        "inserted": {"ro": false, "drv": "qcow2", "node-name": "drive0"}
+                    }]),
+                    "qom-list" => {
+                        let p = val
+                            .get("arguments")
+                            .and_then(|a| a.get("path"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if p == "/machine/peripheral-anon" {
+                            json!([{"name": "device[0]", "type": "child<ivshmem-plain>"}])
+                        } else {
+                            json!([])
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let mut out = serde_json::to_vec(&json!({"return": ret, "id": id})).unwrap();
+                out.push(b'\n');
+                if reader.get_mut().write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let dir = temp_state_dir("anon");
+        let serial = Arc::new(SerialConsoleManager::new(true));
+        let lease = serial
+            .acquire_or_renew_lease("agent-x", None, Some(30_000))
+            .unwrap();
+        let mgr = Arc::new(CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: dir.clone(),
+                max_unpinned: 3,
+                max_pinned: 5,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            None,
+            Some(Arc::clone(&serial)),
+        ));
+        mgr.set_qmp(Some(Arc::new(
+            QmpClient::from_stream(client_sock).await.unwrap(),
+        )))
+        .await;
+        let caps = mgr.discover_capabilities().await;
+        assert!(!caps.full.available);
+        assert!(caps.full.blockers.iter().any(|b| b == "ivshmem_attached"));
+
+        // Switch to clean mock QMP, save + restore -> active serial lease must be revoked (T2-09).
+        mgr.set_qmp(Some(spawn_mock_qmp(false).await)).await;
+        let acc = mgr
+            .start_create(Some("s1".to_string()), false)
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if mgr.get_job(&acc.job_id).unwrap().status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(serial.validate_lease(&lease.lease_id).is_ok());
+        let r_acc = mgr
+            .start_restore(&acc.checkpoint_id, &acc.checkpoint_id, 1, true)
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if mgr.get_job(&r_acc.job_id).unwrap().status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(serial.validate_lease(&lease.lease_id).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -36,6 +36,13 @@ pub const MAC_TABLET_DEVICE_ID: &str = "mac-tab0";
 /// Default handshake timeout for QMP greeting + `qmp_capabilities`.
 pub const QMP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default per-command QMP read/write timeout so a stalled QEMU monitor never
+/// deadlocks `QmpClient::inner` or leaves checkpoint jobs permanently `423 Locked`.
+pub const QMP_DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Extended timeout for heavy QMP snapshot operations (`snapshot-save`/`load`/`delete`).
+pub const QMP_SNAPSHOT_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Minimum BQL breathing gap slept *after* each synchronous `screendump`
 /// completes so QEMU's `usb-audio` 10 ms timer always has >75% BQL headroom
 /// even when a `1920x1080` PPM dump holds the BQL for 15–20 ms.
@@ -88,7 +95,7 @@ pub const NATIVE_PUSH_STREAK: u64 = 3;
 pub const NATIVE_PUSH_SUPPRESS_WINDOW: Duration = Duration::from_secs(2);
 
 struct QmpInner {
-    reader: BufReader<UnixStream>,
+    reader: Option<BufReader<UnixStream>>,
     next_id: u64,
 }
 
@@ -114,14 +121,18 @@ impl QmpClient {
     pub async fn from_stream(stream: UnixStream) -> Result<Self, String> {
         let client = Self {
             inner: Mutex::new(QmpInner {
-                reader: BufReader::new(stream),
+                reader: Some(BufReader::new(stream)),
                 next_id: 0,
             }),
         };
         timeout(QMP_HANDSHAKE_TIMEOUT, async {
             {
                 let mut g = client.inner.lock().await;
-                read_non_event_line(&mut g.reader)
+                let reader = g
+                    .reader
+                    .as_mut()
+                    .ok_or_else(|| "qmp stream closed".to_string())?;
+                read_non_event_line(reader)
                     .await
                     .map_err(|e| format!("qmp greeting: {e}"))?;
             }
@@ -134,13 +145,31 @@ impl QmpClient {
     }
 
     /// Executes one QMP command synchronously (strictly in-flight-1 via mutex)
-    /// and returns its `"return"` JSON value.
+    /// with the default [`QMP_DEFAULT_CMD_TIMEOUT`] and returns its `"return"` JSON value.
     pub async fn cmd(
         &self,
         execute: &str,
         arguments: Option<Map<String, Value>>,
     ) -> Result<Value, String> {
+        self.cmd_with_timeout(execute, arguments, QMP_DEFAULT_CMD_TIMEOUT)
+            .await
+    }
+
+    /// Executes one QMP command with an explicit per-command timeout. On timeout
+    /// or transport I/O error, drops the underlying socket so subsequent callers
+    /// fail fast instead of reading desynced replies or deadlocking.
+    pub async fn cmd_with_timeout(
+        &self,
+        execute: &str,
+        arguments: Option<Map<String, Value>>,
+        cmd_timeout: Duration,
+    ) -> Result<Value, String> {
         let mut g = self.inner.lock().await;
+        if g.reader.is_none() {
+            return Err(format!(
+                "qmp {execute}: socket closed after prior error/timeout"
+            ));
+        }
         g.next_id += 1;
         let id = g.next_id;
         let mut req = Map::new();
@@ -153,25 +182,48 @@ impl QmpClient {
             serde_json::to_vec(&Value::Object(req)).map_err(|e| format!("qmp encode: {e}"))?;
         line.push(b'\n');
 
-        g.reader
-            .get_mut()
-            .write_all(&line)
-            .await
-            .map_err(|e| format!("qmp write {execute}: {e}"))?;
+        let io_res = timeout(cmd_timeout, async {
+            let reader = g
+                .reader
+                .as_mut()
+                .ok_or_else(|| format!("qmp {execute}: socket closed"))?;
+            reader
+                .get_mut()
+                .write_all(&line)
+                .await
+                .map_err(|e| format!("qmp write {execute}: {e}"))?;
 
-        loop {
-            let msg = read_non_event_line(&mut g.reader).await?;
-            if msg.get("id").and_then(Value::as_u64) != Some(id) {
-                continue;
+            loop {
+                let msg = read_non_event_line(reader).await?;
+                if msg.get("id").and_then(Value::as_u64) != Some(id) {
+                    continue;
+                }
+                if let Some(err_obj) = msg.get("error").and_then(Value::as_object) {
+                    let desc = err_obj
+                        .get("desc")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    return Ok(Err(format!("qmp {execute}: {desc}")));
+                }
+                return Ok(Ok(msg.get("return").cloned().unwrap_or(Value::Null)));
             }
-            if let Some(err_obj) = msg.get("error").and_then(Value::as_object) {
-                let desc = err_obj
-                    .get("desc")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error");
-                return Err(format!("qmp {execute}: {desc}"));
+        })
+        .await;
+
+        match io_res {
+            Ok(Ok(cmd_result)) => cmd_result,
+            Ok(Err(transport_err)) => {
+                // Drop wedged/broken stream so callers reconnect cleanly.
+                g.reader = None;
+                Err(transport_err)
             }
-            return Ok(msg.get("return").cloned().unwrap_or(Value::Null));
+            Err(_) => {
+                g.reader = None;
+                Err(format!(
+                    "qmp {execute}: timed out after {}ms",
+                    cmd_timeout.as_millis()
+                ))
+            }
         }
     }
 
@@ -179,6 +231,9 @@ impl QmpClient {
     /// subsequent `add_client` call.
     pub async fn getfd(&self, name: &str, fd: BorrowedFd<'_>) -> Result<(), String> {
         let mut g = self.inner.lock().await;
+        if g.reader.is_none() {
+            return Err("qmp getfd: socket closed after prior error/timeout".to_string());
+        }
         g.next_id += 1;
         let id = g.next_id;
         let mut payload = serde_json::to_vec(&json!({
@@ -189,23 +244,45 @@ impl QmpClient {
         .map_err(|e| format!("qmp getfd encode: {e}"))?;
         payload.push(b'\n');
 
-        send_with_fd(g.reader.get_ref(), &payload, fd).await?;
+        let io_res = timeout(QMP_DEFAULT_CMD_TIMEOUT, async {
+            let reader = g
+                .reader
+                .as_mut()
+                .ok_or_else(|| "qmp getfd: socket closed".to_string())?;
+            send_with_fd(reader.get_ref(), &payload, fd).await?;
 
-        loop {
-            let msg = read_non_event_line(&mut g.reader).await?;
-            if let Some(resp_id) = msg.get("id").and_then(Value::as_u64)
-                && resp_id != id
-            {
-                continue;
+            loop {
+                let msg = read_non_event_line(reader).await?;
+                if let Some(resp_id) = msg.get("id").and_then(Value::as_u64)
+                    && resp_id != id
+                {
+                    continue;
+                }
+                if let Some(err_obj) = msg.get("error").and_then(Value::as_object) {
+                    let desc = err_obj
+                        .get("desc")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    return Ok(Err(format!("qmp getfd: {desc}")));
+                }
+                return Ok(Ok(()));
             }
-            if let Some(err_obj) = msg.get("error").and_then(Value::as_object) {
-                let desc = err_obj
-                    .get("desc")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown error");
-                return Err(format!("qmp getfd: {desc}"));
+        })
+        .await;
+
+        match io_res {
+            Ok(Ok(cmd_result)) => cmd_result,
+            Ok(Err(transport_err)) => {
+                g.reader = None;
+                Err(transport_err)
             }
-            return Ok(());
+            Err(_) => {
+                g.reader = None;
+                Err(format!(
+                    "qmp getfd: timed out after {}ms",
+                    QMP_DEFAULT_CMD_TIMEOUT.as_millis()
+                ))
+            }
         }
     }
 
@@ -1152,5 +1229,40 @@ mod tests {
             adaptive_breathing_gap(MAX_BQL_BREATHING_GAP, ms(0)),
             ms(250)
         );
+    }
+
+    #[tokio::test]
+    async fn cmd_with_timeout_drops_wedged_socket_and_fails_fast() {
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = server_sock
+                .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                .await;
+            let mut reader = BufReader::new(server_sock);
+            let mut line = String::new();
+            // Answer qmp_capabilities, then stay silent to simulate a hung QEMU monitor.
+            let _ = reader.read_line(&mut line).await;
+            let _ = reader
+                .get_mut()
+                .write_all(b"{\"return\":{},\"id\":1}\n")
+                .await;
+            sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = QmpClient::from_stream(client_sock).await.unwrap();
+        let err = client
+            .cmd_with_timeout("query-status", None, Duration::from_millis(60))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"), "unexpected err: {err}");
+
+        // Subsequent call must fail fast without waiting for another timeout.
+        let started = Instant::now();
+        let err2 = client
+            .cmd_with_timeout("query-status", None, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err2.contains("socket closed"), "unexpected err2: {err2}");
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 }

@@ -1413,8 +1413,21 @@ async fn run_dbus_input_loop(
                             break;
                         }
                         let (ack_tx, ack_rx) = oneshot::channel();
-                        if unified_clip_tx.send((clip_ev, ack_tx)).await.is_ok() {
-                            let _ = timeout(Duration::from_millis(250), ack_rx).await;
+                        tokio::select! {
+                            biased;
+                            _ = stop.changed() => {
+                                if *stop.borrow() {
+                                    break;
+                                }
+                            }
+                            send_res = timeout(
+                                Duration::from_secs(2),
+                                unified_clip_tx.send((clip_ev, ack_tx)),
+                            ) => {
+                                if let Ok(Ok(())) = send_res {
+                                    let _ = timeout(Duration::from_millis(250), ack_rx).await;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1997,17 +2010,55 @@ impl FrameReplayCache {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        // All values are bounded by the u32 geometry above and non-negative.
-        let row_bytes = ((x1 - x0) * 4) as usize;
+        // Use checked arithmetic so malformed QEMU geometry/strides can never
+        // overflow usize in debug or wrap in release.
+        let Some(row_bytes) = usize::try_from(x1 - x0).ok().and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
         let src_stride = src_stride as usize;
         let dst_stride = *stride as usize;
-        let src_base = (y0 - y) as usize * src_stride + ((x0 - x) * 4) as usize;
-        for row in 0..(y1 - y0) as usize {
-            let s = src_base + row * src_stride;
-            let d = (y0 as usize + row) * dst_stride + x0 as usize * 4;
-            let (Some(src_row), Some(dst_row)) =
-                (src.get(s..s + row_bytes), data.get_mut(d..d + row_bytes))
+        let Some(src_y_off) = usize::try_from(y0 - y)
+            .ok()
+            .and_then(|dy| dy.checked_mul(src_stride))
+        else {
+            return;
+        };
+        let Some(src_x_off) = usize::try_from(x0 - x)
+            .ok()
+            .and_then(|dx| dx.checked_mul(4))
+        else {
+            return;
+        };
+        let Some(src_base) = src_y_off.checked_add(src_x_off) else {
+            return;
+        };
+        let Some(dst_x_off) = usize::try_from(x0).ok().and_then(|dx| dx.checked_mul(4)) else {
+            return;
+        };
+        let Ok(rows) = usize::try_from(y1 - y0) else {
+            return;
+        };
+        for row in 0..rows {
+            let Some(s) = row
+                .checked_mul(src_stride)
+                .and_then(|off| src_base.checked_add(off))
             else {
+                break;
+            };
+            let Some(s_end) = s.checked_add(row_bytes) else {
+                break;
+            };
+            let Some(d) = (y0 as usize)
+                .checked_add(row)
+                .and_then(|ry| ry.checked_mul(dst_stride))
+                .and_then(|off| off.checked_add(dst_x_off))
+            else {
+                break;
+            };
+            let Some(d_end) = d.checked_add(row_bytes) else {
+                break;
+            };
+            let (Some(src_row), Some(dst_row)) = (src.get(s..s_end), data.get_mut(d..d_end)) else {
                 break;
             };
             dst_row.copy_from_slice(src_row);
@@ -4226,6 +4277,7 @@ fn parse_scanout_inline(body: Vec<u8>, console_idx: u32) -> Option<DisplayEvent>
         || height == 0
         || width > 16384
         || height > 16384
+        || u64::from(stride) < u64::from(width) * 4
     {
         return None;
     }
@@ -4254,7 +4306,11 @@ fn parse_update_inline(body: Vec<u8>, console_idx: u32) -> Option<DisplayEvent> 
     let stride = u32::from_le_bytes(body[16..20].try_into().ok()?);
     let pixman_format = u32::from_le_bytes(body[20..24].try_into().ok()?);
     let len = u32::from_le_bytes(body[24..28].try_into().ok()?) as usize;
-    if !is_native_xrgb_pixman(pixman_format) || width <= 0 || height <= 0 {
+    if !is_native_xrgb_pixman(pixman_format)
+        || width <= 0
+        || height <= 0
+        || u64::from(stride) < u64::from(width as u32) * 4
+    {
         return None;
     }
     let end = 28usize.checked_add(len)?;
@@ -6955,5 +7011,38 @@ mod tests {
 
         let _ = stop_tx.send(true);
         let _ = loop_task.await;
+    }
+
+    #[test]
+    fn parse_scanout_inline_rejects_undersized_stride_and_apply_update_handles_overflow() {
+        // Undersized stride (< width * 4) must be rejected in parse_scanout_inline.
+        let mut body = Vec::new();
+        body.extend_from_slice(&100u32.to_le_bytes()); // width
+        body.extend_from_slice(&10u32.to_le_bytes()); // height
+        body.extend_from_slice(&16u32.to_le_bytes()); // stride < 400
+        body.extend_from_slice(&crate::types::PIXMAN_X8R8G8B8.to_le_bytes());
+        body.extend_from_slice(&160u32.to_le_bytes());
+        body.resize(20 + 160, 0);
+        assert!(parse_scanout_inline(body, 0).is_none());
+
+        // Extreme negative y + u32::MAX src_stride must not panic or overflow in apply_inline_update.
+        let mut cache = FrameReplayCache::new(0);
+        cache.observe(&DisplayEvent::ScanoutInline {
+            console_idx: 0,
+            width: 4,
+            height: 4,
+            stride: 16,
+            pixman_format: crate::types::PIXMAN_X8R8G8B8,
+            data: vec![0xAA; 64],
+        });
+        cache.apply_inline_update(
+            0,
+            i32::MIN,
+            4,
+            i32::MAX,
+            u32::MAX,
+            crate::types::PIXMAN_X8R8G8B8,
+            &[0xBB; 64],
+        );
     }
 }

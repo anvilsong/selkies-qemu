@@ -3978,6 +3978,9 @@ fn drain_packets(sess: &mut Session<'_>, rbuf: &mut Vec<u8>, now: Instant) -> Re
         pos = start + len;
     }
     rbuf.drain(..pos);
+    if rbuf.is_empty() && rbuf.capacity() > 1024 * 1024 {
+        rbuf.shrink_to(64 * 1024);
+    }
     Ok(())
 }
 
@@ -4052,12 +4055,31 @@ where
     let mut chunk = vec![0u8; 64 * 1024];
     let mut deadline: Option<Instant> = None;
 
+    const USBREDIR_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
     loop {
         if !sess.wire.buf.is_empty() {
-            wr.write_all(&sess.wire.buf)
-                .await
-                .map_err(|e| format!("usbredir write: {e}"))?;
-            sess.wire.buf.clear();
+            let write_done = tokio::select! {
+                biased;
+                r = shutdown.changed() => {
+                    if r.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                    false
+                }
+                res = timeout(USBREDIR_WRITE_TIMEOUT, wr.write_all(&sess.wire.buf)) => {
+                    match res {
+                        Ok(Ok(())) => true,
+                        Ok(Err(e)) => return Err(format!("usbredir write: {e}")),
+                        Err(_) => return Err("usbredir write timed out".to_string()),
+                    }
+                }
+            };
+            if write_done {
+                sess.wire.buf.clear();
+                if sess.wire.buf.capacity() > 1024 * 1024 {
+                    sess.wire.buf.shrink_to(64 * 1024);
+                }
+            }
         }
         tokio::select! {
             r = rd.read(&mut chunk) => {
@@ -4098,9 +4120,11 @@ where
         return Ok(());
     }
     sess.wire.packet(PKT_DEVICE_DISCONNECT, 0, &[], &[]);
-    wr.write_all(&sess.wire.buf)
-        .await
-        .map_err(|e| format!("usbredir write: {e}"))?;
+    match timeout(USBREDIR_WRITE_TIMEOUT, wr.write_all(&sess.wire.buf)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("usbredir write: {e}")),
+        Err(_) => return Err("usbredir disconnect write timed out".to_string()),
+    }
     sess.wire.buf.clear();
     if sess.wire.neg.both(CAP_DEVICE_DISCONNECT_ACK) {
         let wait_ack = async {

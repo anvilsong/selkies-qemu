@@ -1440,6 +1440,46 @@ impl Config {
                     .to_string(),
             );
         }
+        if !self.selkies_auth_user.is_empty()
+            && (self.selkies_auth_user.contains(':')
+                || self.selkies_auth_user.contains('\r')
+                || self.selkies_auth_user.contains('\n')
+                || self.selkies_auth_user.contains('\0'))
+        {
+            return Err(
+                "SELKIES_AUTH_USER must not contain ':', CR, LF, or NUL characters".to_string(),
+            );
+        }
+        if !self.selkies_auth_password.is_empty()
+            && (self.selkies_auth_password.contains('\r')
+                || self.selkies_auth_password.contains('\n')
+                || self.selkies_auth_password.contains('\0'))
+        {
+            return Err(
+                "SELKIES_AUTH_PASSWORD must not contain CR, LF, or NUL characters".to_string(),
+            );
+        }
+        if !self.rdp_password.is_empty()
+            && (self.rdp_password.contains('\r')
+                || self.rdp_password.contains('\n')
+                || self.rdp_password.contains('\0'))
+        {
+            return Err("RDP_PASSWORD must not contain CR, LF, or NUL characters".to_string());
+        }
+        if !self.rdp_host.is_empty()
+            && (self.rdp_host.chars().any(char::is_whitespace)
+                || self.rdp_host.contains('\0')
+                || self.rdp_host.contains('/'))
+        {
+            return Err("RDP_HOST must not contain whitespace, '/', or NUL characters".to_string());
+        }
+        if !self.rdp_user.is_empty()
+            && (self.rdp_user.contains('\r')
+                || self.rdp_user.contains('\n')
+                || self.rdp_user.contains('\0'))
+        {
+            return Err("RDP_USER must not contain CR, LF, or NUL characters".to_string());
+        }
         if self.selkies_encoder.is_empty() {
             self.selkies_encoder = DEFAULT_SELKIES_ENCODER.to_string();
         } else {
@@ -2885,5 +2925,84 @@ mod tests {
             );
         }
         assert!(parse_usb_profile_json(r#"{"unknown_field": 1}"#).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_auth_and_rdp_credential_characters() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+
+        // SELKIES_AUTH_USER rejects ':', CR, LF, NUL.
+        for bad_user in ["alice:bob", "alice\rbob", "alice\nbob", "alice\0bob"] {
+            assert!(
+                Config::load_with_reader(
+                    map_env(&[
+                        qmp,
+                        ("SELKIES_AUTH_USER", bad_user),
+                        ("SELKIES_AUTH_PASSWORD", "secret"),
+                    ]),
+                    |_| Ok(Vec::new()),
+                )
+                .is_err(),
+                "expected SELKIES_AUTH_USER={bad_user:?} to be rejected"
+            );
+        }
+        // SELKIES_AUTH_PASSWORD allows ':' (RFC 7617) but rejects CR/LF/NUL.
+        assert!(
+            Config::load_with_reader(
+                map_env(&[
+                    qmp,
+                    ("SELKIES_AUTH_USER", "alice"),
+                    ("SELKIES_AUTH_PASSWORD", "p:ssword"),
+                ]),
+                |_| Ok(Vec::new()),
+            )
+            .is_ok()
+        );
+        for bad_pass in ["sec\rret", "sec\nret", "sec\0ret"] {
+            assert!(
+                Config::load_with_reader(
+                    map_env(&[
+                        qmp,
+                        ("SELKIES_AUTH_USER", "alice"),
+                        ("SELKIES_AUTH_PASSWORD", bad_pass),
+                    ]),
+                    |_| Ok(Vec::new()),
+                )
+                .is_err()
+            );
+        }
+
+        // RDP_PASSWORD rejects CR/LF/NUL (prevents /from-stdin injection).
+        for bad_rdp_pw in ["pw\nYES", "pw\rYES", "pw\0YES"] {
+            assert!(
+                Config::load_with_reader(
+                    map_env(&[("BACKEND", "rdp"), ("RDP_PASSWORD", bad_rdp_pw)]),
+                    |_| Ok(Vec::new()),
+                )
+                .is_err()
+            );
+        }
+
+        // RDP_HOST rejects whitespace, '/', NUL.
+        for bad_host in ["10.0.0.1 /u:evil", "10.0.0.1/path", "10.0.0.1\0"] {
+            assert!(
+                Config::load_with_reader(
+                    map_env(&[("BACKEND", "rdp"), ("RDP_HOST", bad_host)]),
+                    |_| Ok(Vec::new()),
+                )
+                .is_err()
+            );
+        }
+
+        // RDP_USER rejects CR/LF/NUL.
+        for bad_rdp_user in ["admin\n", "admin\r", "admin\0"] {
+            assert!(
+                Config::load_with_reader(
+                    map_env(&[("BACKEND", "rdp"), ("RDP_USER", bad_rdp_user)]),
+                    |_| Ok(Vec::new()),
+                )
+                .is_err()
+            );
+        }
     }
 }

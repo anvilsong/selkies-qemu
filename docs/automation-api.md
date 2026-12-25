@@ -534,9 +534,9 @@ The shared `TransferManager` engine (`64 KiB` streaming I/O buffers, private `.s
   - `POST /sq/files/uploads/{id}/commit` → `{ ok: true, path, size, sha256 }`
   - `DELETE /sq/files/uploads/{id}` → aborts and cleans `.sqpart` staging
 - **Streaming CLI / MCP `PUT` & `GET` (TCP + UDS)**:
-  - `PUT /api/v1/files/upload?path=<rel_dir>&overwrite=true` (`X-Filename` + raw stream) → `{ ok: true, path, size, sha256 }`
+  - `PUT /api/v1/files/upload?path=<rel_dir>&overwrite=false` (`X-Filename` + raw stream; `overwrite` defaults to `false` for no-clobber safety) → `{ ok: true, path, size, sha256 }`
   - `GET` / `HEAD /api/v1/files/download?path=<rel>` supports RFC 9110 `Range` (`206 Partial Content` / `416`), `ETag`, `If-Range`, `Accept-Ranges: bytes`, `Content-Disposition: attachment`, and `X-Content-Type-Options: nosniff`.
-  - MCP tools `files_upload_from_path` and `files_download_to_path` stream in `64 KiB` chunks directly between disk and `:9090` (honoring optional `MCP_FILES_ALLOWED_ROOTS`) with zero model-context bloat.
+  - MCP tools `files_upload_from_path` and `files_download_to_path` stream in `64 KiB` chunks directly between disk and `:9090` with zero model-context bloat. **Fail-closed**: `MCP_FILES_ALLOWED_ROOTS` must be explicitly configured (non-empty) to allow local host filesystem access.
 - **Native Streaming Browser Downloads (`0 MB` browser RAM)**:
   - `POST /sq/files/download-ticket` `{ "path": "<rel>" }` (Bearer auth) → `{ "ticket": "...", "url": "/sq/files/download?ticket=...", "expires_in": 60 }` (256-bit opaque single-use capability with 60 s redemption and active-stream Range lease; `Referrer-Policy: no-referrer`, `Cache-Control: private, no-store`; never logged).
 
@@ -554,6 +554,6 @@ Opt-in live VM checkpoints (RAM + CPU + devices + `qcow2` disks) via native QEMU
   - `GET .../checkpoints/jobs/{job_id}` → `{ job_id, kind, checkpoint_id, status, error, clock_sync?, vm_generation }`
   - `POST .../checkpoints/{id}/restore` (`{ confirm_checkpoint_id, expected_vm_generation, allow_irreversible: true }`) → `202` (`409` stale generation, `423` busy)
   - `PATCH .../checkpoints/{id}` (`{ label?, pinned? }`) → `200 { checkpoint }`
-  - `DELETE .../checkpoints/{id}` (`{ confirm_checkpoint_id?, allow_irreversible: true }`) → `202`
+  - `DELETE .../checkpoints/{id}` (`{ confirm_checkpoint_id, allow_irreversible: true }`) → `202` (`409` if `pinned: true` — unpin via `PATCH` first)
 - **MCP Tools (32 total)**: `vm_checkpoint_capabilities`, `vm_checkpoint_list`, `vm_checkpoint_create`, `vm_checkpoint_restore` (irreversible gate + generation guard), `vm_checkpoint_delete` (irreversible gate), `vm_checkpoint_update`, `vm_checkpoint_job`.
-- **Safety Notes**: Restoring increments `vm_generation` (invalidating stale plans/actions), releases held HID keys before save, resets serial backlog boundaries, auto-prunes oldest unpinned checkpoints after save, and reports `clock_sync: "unverified"` (resync guest clock after rollback for TLS/OAuth/JWT workloads).
+- **Safety Notes**: Restoring increments `vm_generation` (invalidating stale plans, paused `resume_token`s, and revoking active serial leases), releases held HID keys before save, resets serial backlog boundaries, auto-prunes oldest unpinned checkpoints after save inside the active job lock, and reports `clock_sync: "unverified"` (resync guest clock after rollback for TLS/OAuth/JWT workloads).

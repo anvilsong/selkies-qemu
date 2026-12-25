@@ -16,10 +16,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use rustix::fs::{Mode, OFlags, open as rustix_open};
 use serde::{Deserialize, Serialize};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
+use tracing::warn;
 
 use crate::config::{Config, FileTransferMode};
 
@@ -30,10 +32,22 @@ pub const MAX_FILES_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
 pub const STAGING_DIR_NAME: &str = ".sqpart";
 /// Fixed streaming copy buffer size (64 KiB -> < 1 MiB RSS even at 100 GB+).
 pub const STREAM_BUF_BYTES: usize = 64 * 1024;
-/// Default download capability ticket TTL (60 s).
+/// Default download capability ticket sliding TTL (60 s).
 pub const DOWNLOAD_TICKET_TTL_SECS: u64 = 60;
+/// Hard absolute maximum lifetime for any download capability ticket (600 s).
+pub const DOWNLOAD_TICKET_MAX_TTL_SECS: u64 = 600;
 /// Maximum in-memory opaque download tickets retained concurrently.
 const MAX_DOWNLOAD_TICKETS: usize = 256;
+/// Maximum concurrent resumable staging sessions in `.sqpart/`.
+pub const MAX_STAGING_SESSIONS: usize = 64;
+/// Maximum age of an idle staging session before the janitor reaps it (24 h).
+pub const STAGING_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Minimum interval between periodic janitor sweeps.
+const JANITOR_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// Per-read idle timeout for streaming uploads so stalled clients release permits.
+pub const UPLOAD_IO_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum entries returned by `JailedFiles::list`.
+pub const MAX_LIST_ENTRIES: usize = 10_000;
 
 /// Streaming SHA-256 hasher (FIPS 180-4, zero external crates) for upload
 /// integrity verification.
@@ -193,6 +207,7 @@ pub enum FilesError {
     Unauthorized(String),
     Forbidden(String),
     NotFound(String),
+    RequestTimeout(String),
     Conflict {
         message: String,
         expected_offset: Option<u64>,
@@ -212,6 +227,7 @@ impl FilesError {
             Self::Unauthorized(_) => 401,
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
+            Self::RequestTimeout(_) => 408,
             Self::Conflict { .. } => 409,
             Self::PayloadTooLarge(_) => 413,
             Self::RangeNotSatisfiable { .. } => 416,
@@ -226,6 +242,7 @@ impl FilesError {
             | Self::Unauthorized(m)
             | Self::Forbidden(m)
             | Self::NotFound(m)
+            | Self::RequestTimeout(m)
             | Self::Conflict { message: m, .. }
             | Self::PayloadTooLarge(m)
             | Self::InsufficientStorage(m)
@@ -385,13 +402,13 @@ impl JailedFiles {
         let mut candidate = root.clone();
         for seg in &parts {
             candidate.push(seg);
-        }
-        let sym_meta =
-            fs::symlink_metadata(&candidate).map_err(|e| map_io_err(e, "path not found"))?;
-        if sym_meta.file_type().is_symlink() {
-            return Err(FilesError::Forbidden(
-                "symlinks are not permitted in transfer jail".to_string(),
-            ));
+            let sym_meta =
+                fs::symlink_metadata(&candidate).map_err(|e| map_io_err(e, "path not found"))?;
+            if sym_meta.file_type().is_symlink() {
+                return Err(FilesError::Forbidden(
+                    "symlinks are not permitted in transfer jail".to_string(),
+                ));
+            }
         }
         let canon = fs::canonicalize(&candidate).map_err(|e| map_io_err(e, "path not found"))?;
         if !canon.starts_with(&root) {
@@ -469,6 +486,9 @@ impl JailedFiles {
                 size: if sym_meta.is_dir() { 0 } else { sym_meta.len() },
                 modified_ms,
             });
+            if entries.len() >= MAX_LIST_ENTRIES {
+                break;
+            }
         }
         entries.sort_by(|a, b| {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
@@ -661,9 +681,118 @@ pub struct DownloadTicketView {
 }
 
 struct TicketEntry {
-    file_path: PathBuf,
-    filename: String,
+    rel_path: String,
     expires_at: Instant,
+    hard_expires_at: Instant,
+}
+
+#[derive(Default)]
+struct ReservationLedger {
+    direct_reserved: u64,
+    session_reserved: HashMap<String, u64>,
+}
+
+impl ReservationLedger {
+    fn total(&self) -> u64 {
+        let sessions: u64 = self
+            .session_reserved
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        self.direct_reserved.saturating_add(sessions)
+    }
+}
+
+struct DirectReservationGuard {
+    ledger: Arc<Mutex<ReservationLedger>>,
+    bytes: u64,
+}
+
+impl Drop for DirectReservationGuard {
+    fn drop(&mut self) {
+        let mut guard = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        guard.direct_reserved = guard.direct_reserved.saturating_sub(self.bytes);
+    }
+}
+
+/// Opens a regular file strictly with `O_NOFOLLOW | O_CLOEXEC` and verifies via
+/// `fstat` that the opened descriptor is a regular file (eliminating symlink
+/// TOCTOU races between path validation and `open`).
+pub fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, FilesError> {
+    let owned_fd = rustix_open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|errno| {
+        if errno == rustix::io::Errno::LOOP {
+            FilesError::Forbidden("symlinks are not permitted in transfer jail".to_string())
+        } else {
+            map_io_err(std::io::Error::from(errno), "file not found")
+        }
+    })?;
+    let file = std::fs::File::from(owned_fd);
+    let meta = file
+        .metadata()
+        .map_err(|e| map_io_err(e, "file not found"))?;
+    if !meta.is_file() {
+        return Err(FilesError::BadRequest(
+            "download target must be a regular file".to_string(),
+        ));
+    }
+    Ok(file)
+}
+
+/// Atomically moves a staged upload `src` to `dst`, honoring `overwrite`:
+/// - When `overwrite == false`, uses atomic `fs::hard_link` + `remove_file`
+///   so an existing target file (or symlink) can never be clobbered.
+/// - When `overwrite == true`, verifies `dst` is not a symlink before renaming.
+fn finalize_upload_file(src: &Path, dst: &Path, overwrite: bool) -> Result<(), FilesError> {
+    if let Ok(meta) = fs::symlink_metadata(dst)
+        && meta.file_type().is_symlink()
+    {
+        return Err(FilesError::Forbidden(
+            "symlinks are not permitted in transfer jail".to_string(),
+        ));
+    }
+    if !overwrite {
+        match fs::hard_link(src, dst) {
+            Ok(()) => {
+                let _ = fs::remove_file(src);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(FilesError::Conflict {
+                    message: "target file already exists".to_string(),
+                    expected_offset: None,
+                });
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                // Filesystem does not support hard links; fall back to existence check + rename.
+                if fs::symlink_metadata(dst).is_ok() {
+                    return Err(FilesError::Conflict {
+                        message: "target file already exists".to_string(),
+                        expected_offset: None,
+                    });
+                }
+            }
+            Err(e) => {
+                warn!(target: "files_api", err = %e, "atomic link upload failed");
+                return Err(FilesError::Internal(
+                    "failed to finalize upload".to_string(),
+                ));
+            }
+        }
+    }
+    fs::rename(src, dst).map_err(|e| {
+        warn!(target: "files_api", err = %e, "atomic rename upload failed");
+        FilesError::Internal("failed to finalize upload".to_string())
+    })
 }
 
 /// Shared zero-OOM streaming transfer manager used by both `:8080 /sq/files/*`
@@ -673,19 +802,30 @@ pub struct TransferManager {
     cfg: TransferConfig,
     concurrency: Arc<Semaphore>,
     session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    reservations: Arc<Mutex<ReservationLedger>>,
     tickets: Mutex<HashMap<String, TicketEntry>>,
+    last_janitor: Mutex<Option<Instant>>,
+    io_timeout: Duration,
+    staging_ttl: Duration,
 }
 
 impl TransferManager {
     pub fn new(jail: JailedFiles, cfg: TransferConfig) -> Self {
         let permits = cfg.max_concurrent.max(1);
-        Self {
+        let mgr = Self {
             jail,
             cfg,
             concurrency: Arc::new(Semaphore::new(permits)),
             session_locks: Mutex::new(HashMap::new()),
+            reservations: Arc::new(Mutex::new(ReservationLedger::default())),
             tickets: Mutex::new(HashMap::new()),
-        }
+            last_janitor: Mutex::new(None),
+            io_timeout: UPLOAD_IO_IDLE_TIMEOUT,
+            staging_ttl: STAGING_SESSION_TTL,
+        };
+        // Startup sweep reaps orphaned `direct_*.part` and stale `.sqpart` sessions.
+        mgr.sweep_stale_staging(true);
+        mgr
     }
 
     pub fn jail(&self) -> &JailedFiles {
@@ -700,8 +840,10 @@ impl TransferManager {
         let root = self.jail.canonical_root()?;
         let dir = root.join(STAGING_DIR_NAME);
         if !dir.exists() {
-            fs::create_dir_all(&dir)
-                .map_err(|e| FilesError::Internal(format!("create staging dir: {e}")))?;
+            fs::create_dir_all(&dir).map_err(|e| {
+                warn!(target: "files_api", err = %e, "create staging dir failed");
+                FilesError::Internal("failed to initialize staging directory".to_string())
+            })?;
         }
         Ok(dir)
     }
@@ -721,7 +863,105 @@ impl TransferManager {
         )
     }
 
-    fn check_size_and_free_space(&self, needed_bytes: u64) -> Result<(), FilesError> {
+    fn remove_session_state(&self, id: &str) {
+        {
+            let mut map = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(id);
+        }
+        {
+            let mut ledger = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
+            ledger.session_reserved.remove(id);
+        }
+    }
+
+    /// Sweeps expired `.sqpart` staging sessions and orphaned `direct_*.part`
+    /// files, skipping any session currently holding its per-session lock.
+    pub fn sweep_stale_staging(&self, force: bool) {
+        if !self.jail.is_enabled() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut last = self.last_janitor.lock().unwrap_or_else(|e| e.into_inner());
+            if !force
+                && let Some(prev) = *last
+                && now.duration_since(prev) < JANITOR_SWEEP_INTERVAL
+            {
+                return;
+            }
+            *last = Some(now);
+        }
+        let Ok(root) = self.jail.canonical_root() else {
+            return;
+        };
+        let staging = root.join(STAGING_DIR_NAME);
+        let Ok(rd) = fs::read_dir(&staging) else {
+            return;
+        };
+        let now_sys = std::time::SystemTime::now();
+        let ttl = self.staging_ttl;
+
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let is_expired = |p: &Path| -> bool {
+                fs::metadata(p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| now_sys.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= ttl)
+            };
+
+            if name.starts_with("direct_") && name.ends_with(".part") {
+                if force || is_expired(&path) {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
+            if let Some(id) = name.strip_suffix(".json") {
+                if Self::validate_upload_id(id).is_err() {
+                    continue;
+                }
+                // Check if session is actively locked by an in-flight chunk/commit.
+                let is_active = {
+                    let map = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
+                    map.get(id).is_some_and(|lk| lk.try_lock().is_err())
+                };
+                if is_active {
+                    continue;
+                }
+                let part = Self::part_path(&staging, id);
+                let expired = is_expired(&path) && (!part.exists() || is_expired(&part));
+                if expired {
+                    let _ = fs::remove_file(&part);
+                    let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(staging.join(format!("{id}.json.tmp")));
+                    self.remove_session_state(id);
+                }
+                continue;
+            }
+            if let Some(id) = name.strip_suffix(".part") {
+                let manifest = Self::manifest_path(&staging, id);
+                if !manifest.exists() && is_expired(&path) {
+                    let _ = fs::remove_file(&path);
+                    self.remove_session_state(id);
+                }
+            }
+        }
+    }
+
+    fn count_staging_sessions(staging: &Path) -> usize {
+        let Ok(rd) = fs::read_dir(staging) else {
+            return 0;
+        };
+        rd.flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".json")))
+            .count()
+    }
+
+    fn reserve_session_space(&self, upload_id: &str, needed_bytes: u64) -> Result<(), FilesError> {
         if self.cfg.max_bytes > 0 && needed_bytes > self.cfg.max_bytes {
             return Err(FilesError::PayloadTooLarge(format!(
                 "file size {needed_bytes} exceeds FILE_TRANSFER_MAX_BYTES ({})",
@@ -729,8 +969,56 @@ impl TransferManager {
             )));
         }
         let root = self.jail.canonical_root()?;
+        let mut ledger = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(free) = available_disk_bytes(&root) {
-            let required = needed_bytes.saturating_add(self.cfg.min_free_bytes);
+            let required = needed_bytes
+                .saturating_add(ledger.total())
+                .saturating_add(self.cfg.min_free_bytes);
+            if free < required {
+                return Err(FilesError::InsufficientStorage(format!(
+                    "insufficient disk headroom: {free} bytes free, need {required} bytes"
+                )));
+            }
+        }
+        ledger
+            .session_reserved
+            .insert(upload_id.to_string(), needed_bytes);
+        Ok(())
+    }
+
+    fn reserve_direct_space(
+        &self,
+        needed_bytes: u64,
+    ) -> Result<DirectReservationGuard, FilesError> {
+        if self.cfg.max_bytes > 0 && needed_bytes > self.cfg.max_bytes {
+            return Err(FilesError::PayloadTooLarge(format!(
+                "file size {needed_bytes} exceeds FILE_TRANSFER_MAX_BYTES ({})",
+                self.cfg.max_bytes
+            )));
+        }
+        let root = self.jail.canonical_root()?;
+        let mut ledger = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(free) = available_disk_bytes(&root) {
+            let required = needed_bytes
+                .saturating_add(ledger.total())
+                .saturating_add(self.cfg.min_free_bytes);
+            if free < required {
+                return Err(FilesError::InsufficientStorage(format!(
+                    "insufficient disk headroom: {free} bytes free, need {required} bytes"
+                )));
+            }
+        }
+        ledger.direct_reserved = ledger.direct_reserved.saturating_add(needed_bytes);
+        Ok(DirectReservationGuard {
+            ledger: Arc::clone(&self.reservations),
+            bytes: needed_bytes,
+        })
+    }
+
+    fn check_chunk_free_space(&self, chunk_bytes: u64) -> Result<(), FilesError> {
+        let root = self.jail.canonical_root()?;
+        if let Some(free) = available_disk_bytes(&root) {
+            let required = chunk_bytes.saturating_add(self.cfg.min_free_bytes);
             if free < required {
                 return Err(FilesError::InsufficientStorage(format!(
                     "insufficient disk headroom: {free} bytes free, need {required} bytes"
@@ -782,12 +1070,23 @@ impl TransferManager {
                 expected_offset: None,
             });
         }
-        self.check_size_and_free_space(size)?;
+        self.sweep_stale_staging(false);
         let staging = self.staging_dir()?;
+        if Self::count_staging_sessions(&staging) >= MAX_STAGING_SESSIONS {
+            return Err(FilesError::InsufficientStorage(format!(
+                "maximum concurrent upload sessions ({MAX_STAGING_SESSIONS}) reached"
+            )));
+        }
         let upload_id = random_hex(16)?;
+        self.reserve_session_space(&upload_id, size)?;
         let part = Self::part_path(&staging, &upload_id);
-        fs::File::create(&part)
-            .map_err(|e| FilesError::Internal(format!("create part file: {e}")))?;
+        if let Err(e) = fs::File::create(&part) {
+            self.remove_session_state(&upload_id);
+            warn!(target: "files_api", err = %e, "create part file failed");
+            return Err(FilesError::Internal(
+                "failed to create staging file".to_string(),
+            ));
+        }
         let now_ms = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -802,7 +1101,11 @@ impl TransferManager {
             overwrite,
             created_ms: now_ms,
         };
-        Self::write_manifest(&staging, &manifest)?;
+        if let Err(e) = Self::write_manifest(&staging, &manifest) {
+            let _ = fs::remove_file(&part);
+            self.remove_session_state(&upload_id);
+            return Err(e);
+        }
         Ok(UploadSessionView {
             upload_id,
             path: target_rel,
@@ -849,6 +1152,10 @@ impl TransferManager {
                 self.cfg.chunk_bytes
             )));
         }
+        let staging = self.staging_dir()?;
+        if !Self::manifest_path(&staging, &id).exists() {
+            return Err(FilesError::NotFound("upload session not found".to_string()));
+        }
         let _permit = self
             .concurrency
             .clone()
@@ -858,7 +1165,6 @@ impl TransferManager {
         let lock = self.session_lock(&id);
         let _guard = lock.lock().await;
 
-        let staging = self.staging_dir()?;
         let mut manifest = Self::read_manifest(&staging, &id)?;
         if expected_offset != manifest.offset {
             return Err(FilesError::Conflict {
@@ -876,7 +1182,7 @@ impl TransferManager {
                 manifest.size
             )));
         }
-        self.check_size_and_free_space(chunk_len)?;
+        self.check_chunk_free_space(chunk_len)?;
 
         let part = Self::part_path(&staging, &id);
         let mut file = OpenOptions::new()
@@ -896,51 +1202,74 @@ impl TransferManager {
         if init_take > 0 {
             if let Err(e) = file.write_all(&initial[..init_take]).await {
                 let _ = file.set_len(manifest.offset).await;
-                return Err(FilesError::Internal(format!("write chunk: {e}")));
+                warn!(target: "files_api", err = %e, "write chunk failed");
+                return Err(FilesError::Internal(
+                    "failed to write upload chunk".to_string(),
+                ));
             }
             remaining -= init_take as u64;
         }
         let mut buf = vec![0u8; STREAM_BUF_BYTES];
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
-            match stream.read(&mut buf[..want]).await {
-                Ok(0) => {
+            match tokio::time::timeout(self.io_timeout, stream.read(&mut buf[..want])).await {
+                Err(_) => {
+                    let _ = file.set_len(manifest.offset).await;
+                    return Err(FilesError::RequestTimeout(
+                        "upload chunk read timed out".to_string(),
+                    ));
+                }
+                Ok(Ok(0)) => {
                     let _ = file.set_len(manifest.offset).await;
                     return Err(FilesError::BadRequest(
                         "connection closed before full chunk body".to_string(),
                     ));
                 }
-                Ok(n) => {
+                Ok(Ok(n)) => {
                     if let Err(e) = file.write_all(&buf[..n]).await {
                         let _ = file.set_len(manifest.offset).await;
-                        return Err(FilesError::Internal(format!("write chunk: {e}")));
+                        warn!(target: "files_api", err = %e, "write chunk failed");
+                        return Err(FilesError::Internal(
+                            "failed to write upload chunk".to_string(),
+                        ));
                     }
                     remaining -= n as u64;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let _ = file.set_len(manifest.offset).await;
-                    return Err(FilesError::BadRequest(format!("chunk read failed: {e}")));
+                    warn!(target: "files_api", err = %e, "chunk read failed");
+                    return Err(FilesError::BadRequest("chunk read failed".to_string()));
                 }
             }
         }
-        file.flush()
-            .await
-            .map_err(|e| FilesError::Internal(format!("flush chunk: {e}")))?;
+        file.flush().await.map_err(|e| {
+            warn!(target: "files_api", err = %e, "flush chunk failed");
+            FilesError::Internal("failed to flush upload chunk".to_string())
+        })?;
 
         manifest.offset = new_offset;
         Self::write_manifest(&staging, &manifest)?;
+        {
+            let mut ledger = self.reservations.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rem) = ledger.session_reserved.get_mut(&id) {
+                *rem = manifest.size.saturating_sub(new_offset);
+            }
+        }
         Ok(new_offset)
     }
 
     /// Commits a completed upload session (`POST .../uploads/{id}/commit`),
-    /// computing streaming SHA-256 in 64 KiB chunks and atomically renaming
+    /// computing streaming SHA-256 in 64 KiB chunks and atomically finalizing
     /// `.part` into the destination inside the canonicalized jail.
     pub async fn commit_upload(&self, id: &str) -> Result<UploadCommitResponse, FilesError> {
         let id = Self::validate_upload_id(id)?.to_string();
+        let staging = self.staging_dir()?;
+        if !Self::manifest_path(&staging, &id).exists() {
+            return Err(FilesError::NotFound("upload session not found".to_string()));
+        }
         let lock = self.session_lock(&id);
         let _guard = lock.lock().await;
 
-        let staging = self.staging_dir()?;
         let manifest = Self::read_manifest(&staging, &id)?;
         if manifest.offset != manifest.size {
             return Err(FilesError::Conflict {
@@ -951,7 +1280,7 @@ impl TransferManager {
                 expected_offset: Some(manifest.offset),
             });
         }
-        let (target_path, norm_path) = self
+        let (target_path, _norm_path) = self
             .jail
             .resolve_upload_target(&manifest.rel_dir, &manifest.filename)?;
         if !manifest.overwrite && target_path.exists() {
@@ -968,10 +1297,10 @@ impl TransferManager {
         let mut hasher = Sha256Hasher::new();
         let mut buf = vec![0u8; STREAM_BUF_BYTES];
         loop {
-            let n = f
-                .read(&mut buf)
-                .await
-                .map_err(|e| FilesError::Internal(format!("hash part file: {e}")))?;
+            let n = f.read(&mut buf).await.map_err(|e| {
+                warn!(target: "files_api", err = %e, "hash part file failed");
+                FilesError::Internal("failed to read staged upload".to_string())
+            })?;
             if n == 0 {
                 break;
             }
@@ -980,13 +1309,13 @@ impl TransferManager {
         let _ = f.sync_data().await;
         drop(f);
 
-        fs::rename(&part, &target_path)
-            .map_err(|e| FilesError::Internal(format!("atomic rename upload: {e}")))?;
+        // Re-validate destination containment immediately before finalization.
+        let (target_path, norm_path) = self
+            .jail
+            .resolve_upload_target(&manifest.rel_dir, &manifest.filename)?;
+        finalize_upload_file(&part, &target_path, manifest.overwrite)?;
         let _ = fs::remove_file(Self::manifest_path(&staging, &id));
-        {
-            let mut map = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(&id);
-        }
+        self.remove_session_state(&id);
 
         Ok(UploadCommitResponse {
             ok: true,
@@ -1002,16 +1331,13 @@ impl TransferManager {
         let staging = self.staging_dir()?;
         let _ = fs::remove_file(Self::part_path(&staging, id));
         let _ = fs::remove_file(Self::manifest_path(&staging, id));
-        {
-            let mut map = self.session_locks.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(id);
-        }
+        self.remove_session_state(id);
         Ok(())
     }
 
     /// Direct streaming upload (`PUT .../upload` or legacy `POST .../upload`):
     /// streams 64 KiB slices straight into `.sqpart/direct_*.part` with on-the-fly
-    /// SHA-256 and atomic `rename` (zero full-file RAM buffering!).
+    /// SHA-256 and atomic finalization (zero full-file RAM buffering!).
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_direct_upload<S: AsyncRead + Unpin>(
         &self,
@@ -1022,14 +1348,14 @@ impl TransferManager {
         initial: &[u8],
         stream: &mut S,
     ) -> Result<UploadCommitResponse, FilesError> {
-        let (target_path, norm_path) = self.jail.resolve_upload_target(rel_dir, filename)?;
+        let (target_path, _norm_path) = self.jail.resolve_upload_target(rel_dir, filename)?;
         if !overwrite && target_path.exists() {
             return Err(FilesError::Conflict {
                 message: "target file already exists".to_string(),
                 expected_offset: None,
             });
         }
-        self.check_size_and_free_space(content_len)?;
+        let _reservation = self.reserve_direct_space(content_len)?;
         let _permit = self
             .concurrency
             .clone()
@@ -1040,9 +1366,10 @@ impl TransferManager {
         let staging = self.staging_dir()?;
         let tmp_id = random_hex(12)?;
         let tmp_part = staging.join(format!("direct_{tmp_id}.part"));
-        let mut file = File::create(&tmp_part)
-            .await
-            .map_err(|e| FilesError::Internal(format!("create staging file: {e}")))?;
+        let mut file = File::create(&tmp_part).await.map_err(|e| {
+            warn!(target: "files_api", err = %e, "create staging file failed");
+            FilesError::Internal("failed to create staging file".to_string())
+        })?;
 
         let mut hasher = Sha256Hasher::new();
         let mut remaining = content_len;
@@ -1051,7 +1378,8 @@ impl TransferManager {
             if let Err(e) = file.write_all(&initial[..init_take]).await {
                 drop(file);
                 let _ = fs::remove_file(&tmp_part);
-                return Err(FilesError::Internal(format!("write upload: {e}")));
+                warn!(target: "files_api", err = %e, "write upload failed");
+                return Err(FilesError::Internal("failed to write upload".to_string()));
             }
             hasher.update(&initial[..init_take]);
             remaining -= init_take as u64;
@@ -1059,38 +1387,58 @@ impl TransferManager {
         let mut buf = vec![0u8; STREAM_BUF_BYTES];
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
-            match stream.read(&mut buf[..want]).await {
-                Ok(0) => {
+            match tokio::time::timeout(self.io_timeout, stream.read(&mut buf[..want])).await {
+                Err(_) => {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp_part);
+                    return Err(FilesError::RequestTimeout(
+                        "upload body read timed out".to_string(),
+                    ));
+                }
+                Ok(Ok(0)) => {
                     drop(file);
                     let _ = fs::remove_file(&tmp_part);
                     return Err(FilesError::BadRequest(
                         "connection closed before full upload body".to_string(),
                     ));
                 }
-                Ok(n) => {
+                Ok(Ok(n)) => {
                     if let Err(e) = file.write_all(&buf[..n]).await {
                         drop(file);
                         let _ = fs::remove_file(&tmp_part);
-                        return Err(FilesError::Internal(format!("write upload: {e}")));
+                        warn!(target: "files_api", err = %e, "write upload failed");
+                        return Err(FilesError::Internal("failed to write upload".to_string()));
                     }
                     hasher.update(&buf[..n]);
                     remaining -= n as u64;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     drop(file);
                     let _ = fs::remove_file(&tmp_part);
-                    return Err(FilesError::BadRequest(format!("upload read failed: {e}")));
+                    warn!(target: "files_api", err = %e, "upload read failed");
+                    return Err(FilesError::BadRequest("upload read failed".to_string()));
                 }
             }
         }
-        file.flush()
-            .await
-            .map_err(|e| FilesError::Internal(format!("flush upload: {e}")))?;
+        file.flush().await.map_err(|e| {
+            warn!(target: "files_api", err = %e, "flush upload failed");
+            FilesError::Internal("failed to flush upload".to_string())
+        })?;
         let _ = file.sync_data().await;
         drop(file);
 
-        fs::rename(&tmp_part, &target_path)
-            .map_err(|e| FilesError::Internal(format!("atomic rename upload: {e}")))?;
+        // Re-validate destination containment immediately before finalization.
+        let (target_path, norm_path) = match self.jail.resolve_upload_target(rel_dir, filename) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_part);
+                return Err(e);
+            }
+        };
+        if let Err(e) = finalize_upload_file(&tmp_part, &target_path, overwrite) {
+            let _ = fs::remove_file(&tmp_part);
+            return Err(e);
+        }
         Ok(UploadCommitResponse {
             ok: true,
             path: norm_path,
@@ -1111,16 +1459,18 @@ impl TransferManager {
         })
     }
 
-    /// Mints an opaque 256-bit capability ticket bound to `rel_file` (60 s TTL,
-    /// NEVER logged!).
+    /// Mints an opaque 256-bit capability ticket bound to `rel_file` (60 s
+    /// sliding TTL, 600 s hard absolute cap; NEVER logged!).
     pub fn mint_download_ticket(&self, rel_file: &str) -> Result<DownloadTicketView, FilesError> {
-        let target = self.resolve_download_info(rel_file)?;
+        let _target = self.resolve_download_info(rel_file)?;
+        let (_root, _canon, norm_rel) = self.jail.resolve_existing(rel_file)?;
         let ticket = random_hex(32)?;
         let now = Instant::now();
         let expires_at = now + Duration::from_secs(DOWNLOAD_TICKET_TTL_SECS);
+        let hard_expires_at = now + Duration::from_secs(DOWNLOAD_TICKET_MAX_TTL_SECS);
         {
             let mut map = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, v| v.expires_at > now);
+            map.retain(|_, v| v.expires_at > now && v.hard_expires_at > now);
             if map.len() >= MAX_DOWNLOAD_TICKETS
                 && let Some(oldest_k) = map
                     .iter()
@@ -1132,9 +1482,9 @@ impl TransferManager {
             map.insert(
                 ticket.clone(),
                 TicketEntry {
-                    file_path: target.file_path,
-                    filename: target.filename,
+                    rel_path: norm_rel,
                     expires_at,
+                    hard_expires_at,
                 },
             );
         }
@@ -1146,39 +1496,41 @@ impl TransferManager {
         })
     }
 
-    /// Redeems an opaque capability ticket (validates TTL and extends active
-    /// stream lease by 60 s for HTTP Range retries).
+    /// Redeems an opaque capability ticket (validates sliding + hard absolute
+    /// TTL, re-verifies `jail.mode()`, and re-validates symlink containment).
     pub fn resolve_download_ticket(&self, ticket: &str) -> Result<DownloadTarget, FilesError> {
         if ticket.len() != 64 || !ticket.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(FilesError::Unauthorized(
                 "invalid or expired download ticket".to_string(),
             ));
         }
+        if !matches!(
+            self.jail.mode(),
+            FileTransferMode::Download | FileTransferMode::Both
+        ) {
+            return Err(FilesError::Forbidden(
+                "file download is disabled by ENABLE_FILE_TRANSFERS".to_string(),
+            ));
+        }
         let now = Instant::now();
-        let (file_path, filename) = {
+        let rel_path = {
             let mut map = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, v| v.expires_at > now);
+            map.retain(|_, v| v.expires_at > now && v.hard_expires_at > now);
             let Some(entry) = map.get_mut(ticket) else {
                 return Err(FilesError::Unauthorized(
                     "invalid or expired download ticket".to_string(),
                 ));
             };
-            // Extend bounded lease so multi-range downloads can resume cleanly.
-            entry.expires_at = now + Duration::from_secs(DOWNLOAD_TICKET_TTL_SECS);
-            (entry.file_path.clone(), entry.filename.clone())
+            // Extend sliding lease for HTTP Range retries, strictly capped by hard_expires_at.
+            entry.expires_at =
+                (now + Duration::from_secs(DOWNLOAD_TICKET_TTL_SECS)).min(entry.hard_expires_at);
+            entry.rel_path.clone()
         };
-        let meta = fs::metadata(&file_path).map_err(|e| map_io_err(e, "file not found"))?;
-        if !meta.is_file() {
-            return Err(FilesError::NotFound("file no longer exists".to_string()));
-        }
-        let size = meta.len();
-        let etag = compute_etag(&file_path, size);
-        Ok(DownloadTarget {
-            file_path,
-            filename,
-            size,
-            etag,
-        })
+        // Re-resolve through JailedFiles (blocks symlinks swapped in after minting)
+        // and verify O_NOFOLLOW regular-file openability.
+        let target = self.resolve_download_info(&rel_path)?;
+        let _ = open_regular_nofollow(&target.file_path)?;
+        Ok(target)
     }
 }
 
@@ -1258,9 +1610,11 @@ fn map_io_err(err: std::io::Error, not_found_msg: &str) -> FilesError {
     if err.kind() == std::io::ErrorKind::NotFound {
         FilesError::NotFound(not_found_msg.to_string())
     } else if err.kind() == std::io::ErrorKind::PermissionDenied {
-        FilesError::Forbidden(format!("permission denied: {err}"))
+        warn!(target: "files_api", err = %err, "filesystem permission denied");
+        FilesError::Forbidden("permission denied".to_string())
     } else {
-        FilesError::Internal(format!("filesystem error: {err}"))
+        warn!(target: "files_api", err = %err, "filesystem error");
+        FilesError::Internal("filesystem error".to_string())
     }
 }
 
@@ -1497,5 +1851,138 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn hardening_staging_cap_reservation_symlink_ticket_and_idle_timeout() {
+        let root = temp_jail("harden");
+        let outside = temp_jail("harden-outside");
+        let secret = outside.join("secret.txt");
+        fs::write(&secret, b"outside-secret").unwrap();
+
+        // 1. F-05: Symlink swapped after download ticket mint is rejected (403).
+        let target = root.join("swap.txt");
+        fs::write(&target, b"legit").unwrap();
+        let mgr = TransferManager::new(
+            JailedFiles::new(root.clone(), FileTransferMode::Both),
+            TransferConfig {
+                max_bytes: 0,
+                chunk_bytes: 64 * 1024,
+                max_concurrent: 2,
+                min_free_bytes: 0,
+            },
+        );
+        let ticket = mgr.mint_download_ticket("swap.txt").unwrap();
+        fs::remove_file(&target).unwrap();
+        symlink(&secret, &target).unwrap();
+        assert_eq!(
+            mgr.resolve_download_ticket(&ticket.ticket)
+                .unwrap_err()
+                .status(),
+            403
+        );
+        fs::remove_file(&target).unwrap();
+
+        // 2. F-05: overwrite=false atomic no-clobber rejects existing file (409).
+        let existing = root.join("existing.txt");
+        fs::write(&existing, b"keep-me").unwrap();
+        let mut body = &b"clobber"[..];
+        assert_eq!(
+            mgr.stream_direct_upload("", "existing.txt", 7, false, &[], &mut body)
+                .await
+                .unwrap_err()
+                .status(),
+            409
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+        // 3. F-04: Nonexistent upload_id does NOT leak entries into session_locks.
+        let fake_id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(mgr.commit_upload(fake_id).await.unwrap_err().status(), 404);
+        assert!(
+            mgr.session_locks.lock().unwrap().is_empty(),
+            "nonexistent upload_id must not insert into session_locks"
+        );
+
+        // 4. F-04: Staging session cap (MAX_STAGING_SESSIONS) enforced.
+        let mut ids = Vec::new();
+        for i in 0..MAX_STAGING_SESSIONS {
+            let s = mgr
+                .create_upload("", &format!("f{i}.bin"), 10, true)
+                .unwrap();
+            ids.push(s.upload_id);
+        }
+        assert_eq!(
+            mgr.create_upload("", "overflow.bin", 10, true)
+                .unwrap_err()
+                .status(),
+            507
+        );
+        for id in ids {
+            mgr.abort_upload(&id).unwrap();
+        }
+        assert!(mgr.reservations.lock().unwrap().total() == 0);
+
+        // 5. F-04: Concurrent reservation ledger prevents oversubscribing disk.
+        let free_now = available_disk_bytes(&root).unwrap_or(0);
+        if free_now > 2048 {
+            let mgr_tight = TransferManager::new(
+                JailedFiles::new(root.clone(), FileTransferMode::Both),
+                TransferConfig {
+                    max_bytes: 0,
+                    chunk_bytes: 64 * 1024,
+                    max_concurrent: 2,
+                    min_free_bytes: free_now.saturating_sub(1500),
+                },
+            );
+            let s1 = mgr_tight.create_upload("", "r1.bin", 1000, true).unwrap();
+            // Second concurrent 1000-byte reservation exceeds remaining 500 bytes!
+            assert_eq!(
+                mgr_tight
+                    .create_upload("", "r2.bin", 1000, true)
+                    .unwrap_err()
+                    .status(),
+                507
+            );
+            mgr_tight.abort_upload(&s1.upload_id).unwrap();
+        }
+
+        // 6. F-03: Stalled upload triggers idle timeout (408) and releases semaphore.
+        let mut mgr_fast = TransferManager::new(
+            JailedFiles::new(root.clone(), FileTransferMode::Both),
+            TransferConfig {
+                max_bytes: 0,
+                chunk_bytes: 64 * 1024,
+                max_concurrent: 1,
+                min_free_bytes: 0,
+            },
+        );
+        mgr_fast.io_timeout = Duration::from_millis(40);
+        let (mut stalled_reader, _stalled_writer) = tokio::io::duplex(64);
+        let err = mgr_fast
+            .stream_direct_upload("", "stalled.bin", 1024, true, &[], &mut stalled_reader)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 408);
+        assert_eq!(mgr_fast.concurrency.available_permits(), 1);
+
+        // 7. F-08: Hard absolute expiry on download tickets cannot be extended past hard_expires_at.
+        let good = root.join("good.txt");
+        fs::write(&good, b"ok").unwrap();
+        let t2 = mgr.mint_download_ticket("good.txt").unwrap();
+        {
+            let mut map = mgr.tickets.lock().unwrap();
+            let entry = map.get_mut(&t2.ticket).unwrap();
+            entry.hard_expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(
+            mgr.resolve_download_ticket(&t2.ticket)
+                .unwrap_err()
+                .status(),
+            401
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

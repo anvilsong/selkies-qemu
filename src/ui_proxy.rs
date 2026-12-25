@@ -26,7 +26,7 @@ use sha1::{Digest, Sha1};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::automation::{FrameSnapshotHub, inject_serial_bootstrap_hid_raw};
@@ -39,14 +39,20 @@ use crate::dbus::serial::{
 };
 use crate::files_api::{
     DownloadTarget, FilesError, JailedFiles, STREAM_BUF_BYTES, TransferConfig, TransferManager,
-    parse_byte_range,
+    open_regular_nofollow, parse_byte_range,
 };
 use crate::types::InputEvent;
 
 const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTML_INJECT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PROXY_CONNECTIONS: usize = 256;
+const PROXY_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UPSTREAM_HTML_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_WS_FRAME_BYTES: usize = 256 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
+const MAX_WS_CONTROL_FRAME_BYTES: usize = 125;
 
 const DRAWER_CSS: &str = include_str!("../ui/drawer.css");
 const DRAWER_JS: &str = include_str!("../ui/drawer.js");
@@ -60,6 +66,7 @@ pub struct UiProxyConfig {
     pub upstream_addr: String,
     pub serial_enabled: bool,
     pub token: Option<String>,
+    pub basic_auth: Option<(String, String)>,
     pub files: JailedFiles,
 }
 
@@ -76,11 +83,20 @@ impl UiProxyConfig {
             format!("{host}:{}", cfg.selkies_port)
         };
         let upstream_addr = format!("127.0.0.1:{}", cfg.effective_selkies_internal_port());
+        let basic_auth = if cfg.auth_enabled() {
+            Some((
+                cfg.selkies_auth_user.clone(),
+                cfg.selkies_auth_password.clone(),
+            ))
+        } else {
+            None
+        };
         Self {
             listen_addr,
             upstream_addr,
             serial_enabled: cfg.automation_enable_serial,
             token: cfg.automation_token.clone(),
+            basic_auth,
             files: JailedFiles::new(PathBuf::from(&cfg.file_transfer_dir), cfg.file_transfers),
         }
     }
@@ -143,15 +159,25 @@ pub async fn run_ui_proxy_full(
         input_tx,
     });
 
+    let conn_sem = Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS));
+
     loop {
         tokio::select! {
             res = listener.accept() => {
                 match res {
-                    Ok((stream, _addr)) => {
+                    Ok((mut stream, _addr)) => {
+                        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                write_json(&mut stream, 503, json!({"error": "too many concurrent connections"})),
+                            ).await;
+                            continue;
+                        };
                         let _ = stream.set_nodelay(true);
                         let st = Arc::clone(&state);
                         let sd = shutdown.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(err) = handle_connection(stream, st, sd).await {
                                 debug!(target: "ui_proxy", err = %err, "ui_proxy connection closed");
                             }
@@ -214,21 +240,47 @@ async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Opti
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next().unwrap_or("");
     let mut parts = req_line.split_whitespace();
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "malformed HTTP request line",
         ));
     };
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported HTTP version",
+        ));
+    }
 
     let mut headers = HashMap::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        if line.is_empty() {
+            continue;
         }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed HTTP header line",
+            ));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "content-length" | "transfer-encoding" | "host" | "authorization" | "x-upload-offset"
+        ) && headers.contains_key(&key)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate sensitive HTTP header",
+            ));
+        }
+        headers.insert(key, v.trim().to_string());
     }
-    let (path, query) = parse_query(target);
+    let (path, query) =
+        parse_query(target).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     let raw_head = buf[..header_end].to_vec();
     let leftover = buf[header_end..].to_vec();
 
@@ -244,19 +296,62 @@ async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Opti
     }))
 }
 
+fn normalize_path_for_dispatch(raw_path: &str) -> String {
+    let decoded = percent_decode(raw_path);
+    let mut out = String::with_capacity(decoded.len());
+    let mut prev_slash = false;
+    for ch in decoded.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     state: Arc<UiProxyState>,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let Some(req) = tokio::time::timeout(Duration::from_secs(15), read_http_head(&mut stream))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "header timeout"))??
-    else {
-        return Ok(());
+    let req = match tokio::time::timeout(Duration::from_secs(15), read_http_head(&mut stream)).await
+    {
+        Ok(Ok(Some(r))) => r,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
+            let _ = write_json(&mut stream, 400, json!({"error": "bad HTTP request"})).await;
+            return Ok(());
+        }
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            let _ = write_json(&mut stream, 408, json!({"error": "request header timeout"})).await;
+            return Ok(());
+        }
     };
 
-    if req.path.starts_with("/sq/") {
+    let norm_path = normalize_path_for_dispatch(&req.path);
+    if norm_path == "/sq" || norm_path.starts_with("/sq/") {
+        if req.path != norm_path {
+            return write_json(
+                &mut stream,
+                400,
+                json!({"error": "non-canonical /sq/ request path rejected"}),
+            )
+            .await;
+        }
+        if req.headers.contains_key("transfer-encoding") {
+            return write_json(
+                &mut stream,
+                400,
+                json!({"error": "Transfer-Encoding is not supported on /sq/ endpoints"}),
+            )
+            .await;
+        }
         return handle_sq_route(stream, req, state, shutdown).await;
     }
 
@@ -270,8 +365,9 @@ async fn handle_connection(
     let mut upstream = match TcpStream::connect(&state.config.upstream_addr).await {
         Ok(s) => s,
         Err(err) => {
-            let body = format!("{{\"error\":\"upstream selkies unavailable: {err}\"}}");
-            write_simple_response(&mut stream, 502, "application/json", body.as_bytes()).await?;
+            warn!(target: "ui_proxy", err = %err, "upstream selkies connect failed");
+            let body = br#"{"error":"upstream selkies unavailable"}"#;
+            write_simple_response(&mut stream, 502, "application/json", body).await?;
             return Ok(());
         }
     };
@@ -315,7 +411,9 @@ async fn proxy_and_inject_root_html(
     let mut resp = Vec::with_capacity(16 * 1024);
     let mut tmp = [0u8; 8192];
     loop {
-        let n = upstream.read(&mut tmp).await?;
+        let n = tokio::time::timeout(UPSTREAM_HTML_READ_TIMEOUT, upstream.read(&mut tmp))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream html read timeout"))??;
         if n == 0 {
             break;
         }
@@ -359,14 +457,23 @@ async fn proxy_and_inject_root_html(
         kept_headers.push(line);
     }
 
-    if !is_html || is_encoded || !status_line.contains(" 200") {
+    let is_status_200 =
+        status_line.starts_with("HTTP/1.") && status_line.split_whitespace().nth(1) == Some("200");
+    if !is_html || is_encoded || !is_status_200 {
         client.write_all(&resp).await?;
         return Ok(());
     }
 
     let raw_body = &resp[hdr_end..];
     let decoded_body = if is_chunked {
-        dechunk(raw_body).unwrap_or_else(|| raw_body.to_vec())
+        match dechunk(raw_body) {
+            Some(decoded) => decoded,
+            None => {
+                // Malformed chunked encoding — forward original untouched response.
+                client.write_all(&resp).await?;
+                return Ok(());
+            }
+        }
     } else {
         raw_body.to_vec()
     };
@@ -419,7 +526,7 @@ fn dechunk(mut src: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if src.len() < size + 2 {
+        if src.len() < size.checked_add(2)? || &src[size..size + 2] != b"\r\n" {
             return None;
         }
         out.extend_from_slice(&src[..size]);
@@ -433,6 +540,60 @@ async fn handle_sq_route(
     state: Arc<UiProxyState>,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    // 1. F-01: Enforce Basic Auth on ALL `/sq/*` routes whenever configured
+    //    (except `GET|HEAD /sq/files/download?ticket=...`, which uses its 256-bit
+    //    opaque capability ticket). When `AUTOMATION_TOKEN` is also configured,
+    //    valid `Authorization: Bearer <token>` is accepted so API/drawer fetches
+    //    carrying Bearer auth succeed cleanly.
+    let is_ticket_download = matches!(req.method.as_str(), "GET" | "HEAD")
+        && req.path == "/sq/files/download"
+        && req.query.contains_key("ticket");
+
+    if !is_ticket_download && let Some((ref user, ref pass)) = state.config.basic_auth {
+        let basic_ok = check_basic_auth(&req.headers, user, pass);
+        let bearer_ok = state
+            .config
+            .token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .is_some_and(|tok| check_bearer(&req.headers, tok));
+        if !basic_ok && !bearer_ok {
+            let extra = vec![(
+                "WWW-Authenticate".to_string(),
+                "Basic realm=\"selkies\"".to_string(),
+            )];
+            let body = br#"{"error":"authentication required"}"#;
+            return write_response_with_headers(&mut stream, 401, "application/json", &extra, body)
+                .await;
+        }
+    }
+
+    // 2. F-02: Enforce same-origin `Origin` + CSRF header (`X-Selkies-CSRF: 1`
+    //    or `Authorization`) on all mutating `/sq/*` methods.
+    if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+        if !validate_same_origin(&req.headers) {
+            return write_json(
+                &mut stream,
+                403,
+                json!({"error": "cross-origin request rejected"}),
+            )
+            .await;
+        }
+        let has_csrf = req
+            .headers
+            .get("x-selkies-csrf")
+            .is_some_and(|v| v.trim() == "1");
+        let has_auth = req.headers.contains_key("authorization");
+        if !has_csrf && !has_auth {
+            return write_json(
+                &mut stream,
+                403,
+                json!({"error": "missing X-Selkies-CSRF: 1 or Authorization header"}),
+            )
+            .await;
+        }
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/sq/drawer.css") => {
             write_asset_response(
@@ -467,7 +628,11 @@ async fn handle_sq_route(
             .await
         }
         ("GET", "/sq/checkpoints")
-            if !req.headers.contains_key("authorization")
+            if state.checkpoints.as_ref().is_some_and(|c| c.is_enabled())
+                && !req
+                    .headers
+                    .get("authorization")
+                    .is_some_and(|v| v.trim_start().starts_with("Bearer "))
                 && req
                     .headers
                     .get("accept")
@@ -482,7 +647,8 @@ async fn handle_sq_route(
         }
         ("GET", "/sq/meta") => {
             let serial_attached = state.serial.as_ref().is_some_and(|s| s.status().attached);
-            let files_auth_required = state.config.token.as_deref().is_some_and(|t| !t.is_empty());
+            let files_auth_required = state.config.token.as_deref().is_some_and(|t| !t.is_empty())
+                || state.config.basic_auth.is_some();
             let checkpoints_enabled = state.checkpoints.as_ref().is_some_and(|c| c.is_enabled());
             let body = json!({
                 "ui_tools": true,
@@ -566,9 +732,32 @@ pub(crate) async fn stream_file_download_response<S: AsyncWrite + Unpin>(
         None => (200u16, "OK", 0, target.size, None),
     };
 
-    let safe_disp_name = target.filename.replace(['"', '\\', '\r', '\n'], "_");
+    // F-05: Open with O_NOFOLLOW before writing response headers so a symlink
+    // swapped in after path validation is rejected cleanly with 403/404.
+    let file = if head_only {
+        None
+    } else {
+        match open_regular_nofollow(&target.file_path) {
+            Ok(std_f) => Some(File::from_std(std_f)),
+            Err(e) => return write_files_error(stream, e).await,
+        }
+    };
+
+    // F-09: Sanitize ASCII filename="..." and emit RFC 5987 filename*=UTF-8''...
+    let safe_disp_name: String = target
+        .filename
+        .chars()
+        .map(|c| {
+            if !c.is_ascii() || c.is_ascii_control() || matches!(c, '"' | '\\' | ';') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let rfc5987_name = percent_encode_rfc5987(&target.filename);
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{safe_disp_name}\"\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: private, no-store\r\nAccept-Ranges: bytes\r\nETag: {}\r\nContent-Length: {length}\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{safe_disp_name}\"; filename*=UTF-8''{rfc5987_name}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: private, no-store\r\nAccept-Ranges: bytes\r\nETag: {}\r\nContent-Length: {length}\r\n",
         target.etag
     );
     if let Some(cr) = content_range {
@@ -580,7 +769,7 @@ pub(crate) async fn stream_file_download_response<S: AsyncWrite + Unpin>(
         return stream.flush().await;
     }
 
-    let mut file = File::open(&target.file_path).await?;
+    let mut file = file.expect("file opened for non-HEAD download");
     if start > 0 {
         file.seek(std::io::SeekFrom::Start(start)).await?;
     }
@@ -592,7 +781,9 @@ pub(crate) async fn stream_file_download_response<S: AsyncWrite + Unpin>(
         if n == 0 {
             break;
         }
-        stream.write_all(&buf[..n]).await?;
+        tokio::time::timeout(PROXY_BODY_IDLE_TIMEOUT, stream.write_all(&buf[..n]))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "download write timed out"))??;
         remaining -= n as u64;
     }
     stream.flush().await
@@ -1185,6 +1376,14 @@ async fn handle_serial_ws(
     state: Arc<UiProxyState>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    if !validate_same_origin(&req.headers) {
+        return write_json(
+            &mut stream,
+            403,
+            json!({"error": "cross-origin WebSocket upgrade rejected"}),
+        )
+        .await;
+    }
     if !state.config.serial_enabled {
         return write_json(
             &mut stream,
@@ -1234,7 +1433,7 @@ async fn handle_serial_ws(
     // 1. First text frame MUST authenticate (NEVER token in URL query string!).
     let mut leftover = req.leftover;
     let first = match tokio::time::timeout(
-        Duration::from_secs(10),
+        WS_AUTH_TIMEOUT,
         ws_read_frame(&mut stream, &mut leftover),
     )
     .await
@@ -1558,25 +1757,57 @@ async fn read_exact_buffered<S: AsyncRead + Unpin>(
     Ok(true)
 }
 
-async fn ws_read_frame<S: AsyncRead + Unpin>(
+async fn ws_read_single_frame<S: AsyncRead + Unpin>(
     stream: &mut S,
     leftover: &mut Vec<u8>,
-) -> io::Result<Option<WsFrame>> {
+    require_masked: bool,
+) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
     let mut hdr = [0u8; 2];
     if !read_exact_buffered(stream, leftover, &mut hdr).await? {
         return Ok(None);
     }
+    let fin = (hdr[0] & 0x80) != 0;
+    let rsv = hdr[0] & 0x70;
+    if rsv != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ws non-zero RSV bits rejected",
+        ));
+    }
     let opcode = hdr[0] & 0x0F;
     let masked = (hdr[1] & 0x80) != 0;
+    if require_masked && !masked {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unmasked client ws frame rejected",
+        ));
+    }
     let mut len = u64::from(hdr[1] & 0x7F);
     if len == 126 {
         let mut ext = [0u8; 2];
-        read_exact_buffered(stream, leftover, &mut ext).await?;
+        if !read_exact_buffered(stream, leftover, &mut ext).await? {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ws extended length",
+            ));
+        }
         len = u64::from(u16::from_be_bytes(ext));
     } else if len == 127 {
         let mut ext = [0u8; 8];
-        read_exact_buffered(stream, leftover, &mut ext).await?;
+        if !read_exact_buffered(stream, leftover, &mut ext).await? {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ws 64-bit length",
+            ));
+        }
         len = u64::from_be_bytes(ext);
+    }
+    let is_control = opcode >= 0x8;
+    if is_control && (!fin || len > MAX_WS_CONTROL_FRAME_BYTES as u64) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid ws control frame",
+        ));
     }
     if len > MAX_WS_FRAME_BYTES as u64 {
         return Err(io::Error::new(
@@ -1586,28 +1817,106 @@ async fn ws_read_frame<S: AsyncRead + Unpin>(
     }
     let mask = if masked {
         let mut m = [0u8; 4];
-        read_exact_buffered(stream, leftover, &mut m).await?;
+        if !read_exact_buffered(stream, leftover, &mut m).await? {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ws mask key",
+            ));
+        }
         Some(m)
     } else {
         None
     };
     let mut payload = vec![0u8; len as usize];
     if !payload.is_empty() {
-        read_exact_buffered(stream, leftover, &mut payload).await?;
+        if !read_exact_buffered(stream, leftover, &mut payload).await? {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated ws payload",
+            ));
+        }
         if let Some(m) = mask {
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= m[i & 3];
             }
         }
     }
-    match opcode {
-        0x1 => Ok(Some(WsFrame::Text(
-            String::from_utf8_lossy(&payload).into_owned(),
-        ))),
-        0x8 => Ok(Some(WsFrame::Close)),
-        0x9 => Ok(Some(WsFrame::Ping(payload))),
-        0xA => Ok(Some(WsFrame::Pong)),
-        _ => Ok(Some(WsFrame::Pong)),
+    Ok(Some((fin, opcode, payload)))
+}
+
+async fn ws_read_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    leftover: &mut Vec<u8>,
+) -> io::Result<Option<WsFrame>> {
+    ws_read_frame_inner(stream, leftover, true).await
+}
+
+async fn ws_read_frame_inner<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    leftover: &mut Vec<u8>,
+    require_masked: bool,
+) -> io::Result<Option<WsFrame>> {
+    let mut frag_buf: Option<Vec<u8>> = None;
+    loop {
+        let Some((fin, opcode, payload)) =
+            ws_read_single_frame(stream, leftover, require_masked).await?
+        else {
+            if frag_buf.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF mid-fragmented ws message",
+                ));
+            }
+            return Ok(None);
+        };
+        match opcode {
+            0x8 => return Ok(Some(WsFrame::Close)),
+            0x9 => return Ok(Some(WsFrame::Ping(payload))),
+            0xA => return Ok(Some(WsFrame::Pong)),
+            0x1 => {
+                if frag_buf.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected new text frame during fragmentation",
+                    ));
+                }
+                if fin {
+                    let s = String::from_utf8(payload).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in ws text")
+                    })?;
+                    return Ok(Some(WsFrame::Text(s)));
+                }
+                frag_buf = Some(payload);
+            }
+            0x0 => {
+                let Some(buf) = frag_buf.as_mut() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected ws continuation frame",
+                    ));
+                };
+                if buf.len().saturating_add(payload.len()) > MAX_WS_FRAME_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "fragmented ws message exceeds 64 KiB limit",
+                    ));
+                }
+                buf.extend_from_slice(&payload);
+                if fin {
+                    let assembled = frag_buf.take().unwrap_or_default();
+                    let s = String::from_utf8(assembled).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in ws text")
+                    })?;
+                    return Ok(Some(WsFrame::Text(s)));
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported ws opcode",
+                ));
+            }
+        }
     }
 }
 
@@ -1627,11 +1936,15 @@ async fn ws_write_raw<S: AsyncWrite + Unpin>(
         header.push(127);
         header.extend_from_slice(&(payload.len() as u64).to_be_bytes());
     }
-    stream.write_all(&header).await?;
-    if !payload.is_empty() {
-        stream.write_all(payload).await?;
-    }
-    stream.flush().await
+    tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+        stream.write_all(&header).await?;
+        if !payload.is_empty() {
+            stream.write_all(payload).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ws write timed out"))?
 }
 
 async fn ws_write_text<S: AsyncWrite + Unpin>(stream: &mut S, text: &str) -> io::Result<()> {
@@ -1668,7 +1981,11 @@ async fn read_bounded_body<S: AsyncRead + Unpin>(
     while body.len() < len {
         let mut buf = [0u8; 8192];
         let want = (len - body.len()).min(buf.len());
-        let n = stream.read(&mut buf[..want]).await?;
+        let n = tokio::time::timeout(PROXY_BODY_IDLE_TIMEOUT, stream.read(&mut buf[..want]))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "request body read timed out")
+            })??;
         if n == 0 {
             break;
         }
@@ -1682,8 +1999,13 @@ async fn write_asset_response(
     content_type: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    let csp = if content_type.starts_with("text/html") {
+        "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; base-uri 'none'; object-src 'none'; frame-ancestors 'self'\r\n"
+    } else {
+        ""
+    };
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\n{csp}Cache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -1722,6 +2044,7 @@ async fn write_response_with_headers<S: AsyncWrite + Unpin>(
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
@@ -1750,16 +2073,23 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn parse_query(target: &str) -> (String, HashMap<String, String>) {
+fn parse_query(target: &str) -> Result<(String, HashMap<String, String>), &'static str> {
     let (path, raw_q) = target.split_once('?').unwrap_or((target, ""));
     let mut map = HashMap::new();
     if !raw_q.is_empty() {
         for pair in raw_q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            map.insert(percent_decode(k), percent_decode(v));
+            let key = percent_decode(k);
+            if map.contains_key(&key) {
+                return Err("duplicate query parameter");
+            }
+            map.insert(key, percent_decode(v));
         }
     }
-    (path.to_string(), map)
+    Ok((path.to_string(), map))
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -1776,14 +2106,86 @@ fn percent_decode(raw: &str) -> String {
             i += 3;
             continue;
         }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
+        out.push(bytes[i]);
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_encode_rfc5987(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn normalize_authority(scheme_default_port: Option<u16>, authority: &str) -> String {
+    let lower = authority.trim().to_ascii_lowercase();
+    if let Some(def) = scheme_default_port {
+        let suffix = format!(":{def}");
+        if let Some(stripped) = lower.strip_suffix(&suffix) {
+            return stripped.to_string();
+        }
+    }
+    lower
+}
+
+fn validate_same_origin(headers: &HashMap<String, String>) -> bool {
+    let Some(origin) = headers.get("origin") else {
+        return true;
+    };
+    let origin = origin.trim();
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some(host) = headers
+        .get("host")
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty())
+    else {
+        return false;
+    };
+    let (default_port, rest) = if let Some(r) = origin.strip_prefix("http://") {
+        (Some(80u16), r)
+    } else if let Some(r) = origin.strip_prefix("https://") {
+        (Some(443u16), r)
+    } else {
+        return false;
+    };
+    let origin_auth = rest.split('/').next().unwrap_or("");
+    if origin_auth.is_empty() {
+        return false;
+    }
+    normalize_authority(default_port, origin_auth) == normalize_authority(default_port, host)
+}
+
+fn check_basic_auth(headers: &HashMap<String, String>, user: &str, pass: &str) -> bool {
+    let Some(actual) = headers.get("authorization") else {
+        return false;
+    };
+    let trimmed = actual.trim();
+    let Some(b64) = trimmed
+        .strip_prefix("Basic ")
+        .or_else(|| trimmed.strip_prefix("basic "))
+    else {
+        return false;
+    };
+    let Ok(decoded) = base64_decode(b64.trim()) else {
+        return false;
+    };
+    let Ok(creds) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let Some((u, p)) = creds.split_once(':') else {
+        return false;
+    };
+    constant_time_eq(u.as_bytes(), user.as_bytes())
+        && constant_time_eq(p.as_bytes(), pass.as_bytes())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1942,6 +2344,7 @@ mod tests {
             upstream_addr: up_addr.to_string(),
             serial_enabled: true,
             token: Some("ws-secret".to_string()),
+            basic_auth: None,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
         };
         let proxy_sd = sd_rx.clone();
@@ -1987,13 +2390,14 @@ mod tests {
         let h_end = find_bytes(&hdr_buf[..n], b"\r\n\r\n").unwrap() + 4;
         assert!(String::from_utf8_lossy(&hdr_buf[..h_end]).contains("101 Switching Protocols"));
         lo.extend_from_slice(&hdr_buf[h_end..n]);
-        ws_write_text(
+        ws_write_client_text(
             &mut ws_bad,
             &json!({"type":"auth","token":"wrong","owner":"web-drawer"}).to_string(),
         )
         .await
         .unwrap();
-        if let Ok(Some(WsFrame::Text(msg))) = ws_read_frame(&mut ws_bad, &mut lo).await {
+        if let Ok(Some(WsFrame::Text(msg))) = ws_read_frame_inner(&mut ws_bad, &mut lo, false).await
+        {
             let v: Value = serde_json::from_str(&msg).unwrap();
             assert_eq!(v["type"], "error");
             assert_eq!(v["code"], 401);
@@ -2012,19 +2416,22 @@ mod tests {
         let n2 = ws_ok.read(&mut hdr_buf).await.unwrap();
         let h_end2 = find_bytes(&hdr_buf[..n2], b"\r\n\r\n").unwrap() + 4;
         lo2.extend_from_slice(&hdr_buf[h_end2..n2]);
-        ws_write_text(
+        ws_write_client_text(
             &mut ws_ok,
             &json!({"type":"auth","token":"ws-secret","owner":"web-drawer"}).to_string(),
         )
         .await
         .unwrap();
-        let Some(WsFrame::Text(ok_msg)) = ws_read_frame(&mut ws_ok, &mut lo2).await.unwrap() else {
+        let Some(WsFrame::Text(ok_msg)) = ws_read_frame_inner(&mut ws_ok, &mut lo2, false)
+            .await
+            .unwrap()
+        else {
             panic!("expected auth_ok");
         };
         let ok_v: Value = serde_json::from_str(&ok_msg).unwrap();
         assert_eq!(ok_v["type"], "auth_ok");
 
-        ws_write_text(
+        ws_write_client_text(
             &mut ws_ok,
             &json!({"type":"input","data":"hi\n"}).to_string(),
         )
@@ -2035,7 +2442,9 @@ mod tests {
         assert_eq!(&gbuf[..gn], b"hi\n");
         guest_s.write_all(b"yo\n").await.unwrap();
 
-        let Some(WsFrame::Text(out_msg)) = ws_read_frame(&mut ws_ok, &mut lo2).await.unwrap()
+        let Some(WsFrame::Text(out_msg)) = ws_read_frame_inner(&mut ws_ok, &mut lo2, false)
+            .await
+            .unwrap()
         else {
             panic!("expected output frame");
         };
@@ -2047,11 +2456,219 @@ mod tests {
         );
 
         // Explicit release -> closes cleanly and frees lease.
-        ws_write_text(&mut ws_ok, &json!({"type":"release"}).to_string())
+        ws_write_client_text(&mut ws_ok, &json!({"type":"release"}).to_string())
             .await
             .unwrap();
         drop(ws_ok);
         tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let _ = sd_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    async fn ws_write_client_text<S: AsyncWrite + Unpin>(
+        stream: &mut S,
+        text: &str,
+    ) -> io::Result<()> {
+        let payload = text.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut header = Vec::with_capacity(14);
+        header.push(0x81); // FIN + Text
+        if payload.len() < 126 {
+            header.push(0x80 | (payload.len() as u8));
+        } else if payload.len() <= u16::MAX as usize {
+            header.push(0x80 | 126);
+            header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            header.push(0x80 | 127);
+            header.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        header.extend_from_slice(&mask);
+        let masked: Vec<u8> = payload
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i & 3])
+            .collect();
+        stream.write_all(&header).await?;
+        stream.write_all(&masked).await?;
+        stream.flush().await
+    }
+
+    async fn raw_http(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn hardening_basic_auth_csrf_origin_http_framing_and_ws_parser() {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let tmp_dir = std::env::temp_dir().join("selkies-ui-proxy-harden-test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("c++file.txt"), b"hello").unwrap();
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let cfg = UiProxyConfig {
+            listen_addr: proxy_addr.to_string(),
+            upstream_addr: "127.0.0.1:1".to_string(),
+            serial_enabled: true,
+            token: None,
+            basic_auth: Some(("admin".to_string(), "s3cr3t".to_string())),
+            files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
+        };
+        let transfers = Arc::new(TransferManager::new(
+            cfg.files.clone(),
+            TransferConfig::default(),
+        ));
+        let ticket = transfers.mint_download_ticket("c++file.txt").unwrap();
+        tokio::spawn(run_ui_proxy_full(
+            cfg,
+            None,
+            Arc::clone(&transfers),
+            None,
+            None,
+            None,
+            sd_rx.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let basic_hdr = format!("Basic {}", base64_encode(b"admin:s3cr3t"));
+
+        // 1. F-01: Unauthenticated /sq/meta, /sq/files/list, /sq/vm/cad -> 401 + WWW-Authenticate!
+        for req in [
+            "GET /sq/meta HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /sq/files/list HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /sq/vm/cad HTTP/1.1\r\nHost: localhost\r\nX-Selkies-CSRF: 1\r\n\r\n",
+        ] {
+            let resp = raw_http(proxy_addr, req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 401"),
+                "expected 401, got: {resp}"
+            );
+            assert!(resp.contains("WWW-Authenticate: Basic realm=\"selkies\""));
+        }
+
+        // Valid Basic Auth succeeds on /sq/meta and /sq/files/list.
+        let resp_ok = raw_http(
+            proxy_addr,
+            &format!(
+                "GET /sq/meta HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp_ok.starts_with("HTTP/1.1 200"));
+        assert!(resp_ok.contains("\"files_auth_required\":true"));
+
+        // Ticket download works without Basic Auth AND emits sanitized RFC 5987 Content-Disposition (F-09).
+        let resp_dl = raw_http(
+            proxy_addr,
+            &format!(
+                "GET /sq/files/download?ticket={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                ticket.ticket
+            ),
+        )
+        .await;
+        assert!(resp_dl.starts_with("HTTP/1.1 200"));
+        assert!(resp_dl.contains("filename*=UTF-8''c%2B%2Bfile.txt"));
+        assert!(resp_dl.ends_with("hello"));
+
+        // 2. F-02: Cross-origin POST -> 403; cross-origin WS upgrade -> 403; missing CSRF+Auth header -> 403.
+        let resp_xorig = raw_http(
+            proxy_addr,
+            &format!(
+                "POST /sq/vm/cad HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: https://evil.example\r\nAuthorization: {basic_hdr}\r\nX-Selkies-CSRF: 1\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp_xorig.starts_with("HTTP/1.1 403"));
+        assert!(!validate_same_origin(&HashMap::from([
+            ("origin".to_string(), "null".to_string()),
+            ("host".to_string(), "localhost:8080".to_string()),
+        ])));
+        assert!(validate_same_origin(&HashMap::from([
+            ("origin".to_string(), "http://localhost:8080".to_string()),
+            ("host".to_string(), "localhost:8080".to_string()),
+        ])));
+
+        let resp_ws_xorig = raw_http(
+            proxy_addr,
+            &format!(
+                "GET /sq/serial/ws HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: https://evil.example\r\nAuthorization: {basic_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp_ws_xorig.starts_with("HTTP/1.1 403"));
+
+        // 3. F-07: Duplicate Content-Length, Transfer-Encoding on /sq/*, non-canonical //sq/, duplicate query -> 400.
+        for bad_req in [
+            "GET /sq/meta HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n",
+            "POST /sq/vm/cad HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "GET //sq/meta HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /%73q/meta HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /sq/files/list?path=a&path=b HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ] {
+            let resp = raw_http(proxy_addr, bad_req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "expected 400 for {bad_req:?}, got: {resp}"
+            );
+        }
+
+        // 4. F-09: percent_decode preserves literal '+'.
+        assert_eq!(percent_decode("c++file%20name.txt"), "c++file name.txt");
+
+        // 5. F-12: /sq/serial HTML carries CSP; /sq/checkpoints disabled -> 404 even with Accept: text/html.
+        let resp_html = raw_http(
+            proxy_addr,
+            &format!(
+                "GET /sq/serial HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp_html.contains("Content-Security-Policy:"));
+        let resp_ckpt = raw_http(
+            proxy_addr,
+            &format!("GET /sq/checkpoints HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\nAuthorization: {basic_hdr}\r\n\r\n"),
+        )
+        .await;
+        assert!(resp_ckpt.starts_with("HTTP/1.1 404"));
+
+        // 6. F-06: ws_read_frame rejects truncated EOF, unmasked client frame, non-zero RSV, >125B control frame, and assembles valid fragments.
+        let mut lo = Vec::new();
+        let mut truncated = &b"\x81\x85"[..]; // claims 5-byte masked payload, EOF immediately
+        assert!(ws_read_frame(&mut truncated, &mut lo).await.is_err());
+
+        let mut unmasked = &b"\x81\x02hi"[..];
+        assert!(ws_read_frame(&mut unmasked, &mut lo).await.is_err());
+
+        let mut bad_rsv = &b"\xC1\x80\x00\x00\x00\x00"[..];
+        assert!(ws_read_frame(&mut bad_rsv, &mut lo).await.is_err());
+
+        let mut big_ping = vec![0x89u8, 0x80 | 126, 0x00, 126, 0, 0, 0, 0];
+        big_ping.extend(std::iter::repeat_n(b'a', 126));
+        let mut ping_slice = big_ping.as_slice();
+        assert!(ws_read_frame(&mut ping_slice, &mut lo).await.is_err());
+
+        // Valid 2-fragment masked text message ("he" + "llo" => "hello").
+        let frag1 = [0x01u8, 0x82, 0, 0, 0, 0, b'h', b'e'];
+        let frag2 = [0x80u8, 0x83, 0, 0, 0, 0, b'l', b'l', b'o'];
+        let mut frags = Vec::new();
+        frags.extend_from_slice(&frag1);
+        frags.extend_from_slice(&frag2);
+        let mut frag_slice = frags.as_slice();
+        match ws_read_frame(&mut frag_slice, &mut lo).await.unwrap() {
+            Some(WsFrame::Text(s)) => assert_eq!(s, "hello"),
+            _ => panic!("expected assembled fragmented text frame"),
+        }
+
+        // 7. F-12: dechunk rejects missing trailing CRLF.
+        assert!(dechunk(b"4\r\nWikiXX0\r\n\r\n").is_none());
+        assert_eq!(dechunk(b"4\r\nWiki\r\n0\r\n\r\n").unwrap(), b"Wiki");
 
         let _ = sd_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);

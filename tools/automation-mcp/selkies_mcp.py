@@ -24,7 +24,7 @@ except ImportError:  # Direct script execution: python3 tools/automation-mcp/sel
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "selkies-qemu-automation"
-SERVER_VERSION = "1.7.1"
+SERVER_VERSION = "1.7.2"
 MAX_INLINE_DOWNLOAD_BYTES = 4 * 1024 * 1024
 SERVER_INSTRUCTIONS = (
     "Hybrid VM automation strategy: (1) Call desktop_capabilities first to inspect enabled "
@@ -967,13 +967,15 @@ class McpServer:
             raise ValueError("files_download requires a non-empty path")
         as_text = bool(args.get("as_text", False))
         max_bytes = min(MAX_INLINE_DOWNLOAD_BYTES, max(1, int(args.get("max_bytes", 262144))))
-        raw, headers = self._client.files_download(path)
-        sha256 = hashlib.sha256(raw).hexdigest()
+        raw, headers = self._client.files_download(path, max_bytes=max_bytes)
         truncated = len(raw) > max_bytes
         chunk = raw[:max_bytes]
+        sha256 = hashlib.sha256(chunk).hexdigest()
+        total_size_hdr = headers.get("content-length")
+        reported_size = int(total_size_hdr) if (total_size_hdr and total_size_hdr.isdigit()) else len(chunk)
         payload: dict[str, Any] = {
             "path": path,
-            "size": len(raw),
+            "size": reported_size,
             "sha256": sha256,
             "content_type": headers.get("content-type", "application/octet-stream").split(";")[0].strip(),
             "truncated": truncated,

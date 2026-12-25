@@ -152,10 +152,7 @@ pub async fn run_selkies_stack(
         ensure_runtime_dir(&cfg.wayland_runtime_dir, mode)?;
     }
     if cfg.enable_printing {
-        fs::create_dir_all(PRINT_SPOOL_DIR)
-            .map_err(|e| format!("create PRINT_SPOOL_DIR {PRINT_SPOOL_DIR:?}: {e}"))?;
-        fs::set_permissions(PRINT_SPOOL_DIR, fs::Permissions::from_mode(0o1777))
-            .map_err(|e| format!("chmod 1777 PRINT_SPOOL_DIR {PRINT_SPOOL_DIR:?}: {e}"))?;
+        ensure_print_spool_dir(Path::new(PRINT_SPOOL_DIR))?;
     }
     if cfg.file_transfers.is_enabled() {
         fs::create_dir_all(&cfg.file_transfer_dir)
@@ -209,6 +206,39 @@ fn ensure_runtime_dir(dir: &str, mode: u32) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| format!("create XDG_RUNTIME_DIR {dir:?}: {e}"))?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .map_err(|e| format!("chmod {mode:04o} XDG_RUNTIME_DIR {dir:?}: {e}"))?;
+    Ok(())
+}
+
+/// Safely creates and sets sticky `0o1777` permissions on the print spool
+/// directory, refusing symlinks or non-directories at the target path.
+pub(crate) fn ensure_print_spool_dir(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "PRINT_SPOOL_DIR {path:?} must not be a symbolic link"
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(format!("PRINT_SPOOL_DIR {path:?} must be a directory"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)
+                .map_err(|e| format!("create PRINT_SPOOL_DIR {path:?}: {e}"))?;
+        }
+        Err(e) => {
+            return Err(format!("stat PRINT_SPOOL_DIR {path:?}: {e}"));
+        }
+    }
+    // Re-check immediately before chmod to narrow any race.
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| format!("stat PRINT_SPOOL_DIR {path:?}: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!("PRINT_SPOOL_DIR {path:?} must be a real directory"));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o1777))
+        .map_err(|e| format!("chmod 1777 PRINT_SPOOL_DIR {path:?}: {e}"))?;
     Ok(())
 }
 
@@ -555,9 +585,15 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     }
 
     let mut strip: HashSet<String> = [
+        "AUTOMATION_TOKEN",
+        "RDP_PASSWORD",
+        "RDP_PASSWORD_FILE",
+        "SELKIES_AUTH_USER",
+        "SELKIES_AUTH_PASSWORD",
         "SELKIES_BASIC_AUTH_USER",
         "SELKIES_BASIC_AUTH_PASSWORD",
         "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD",
+        "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE",
         "SELKIES_MASTER_TOKEN",
     ]
     .into_iter()
@@ -2079,5 +2115,52 @@ mod tests {
                 .map(String::as_str),
             Some("/custom/cam")
         );
+    }
+
+    #[test]
+    fn selkies_env_strips_sensitive_host_secrets_and_print_spool_rejects_symlink() {
+        let cfg = Config::load_with_reader(
+            |k| match k {
+                "QMP_SOCKET" => Some("/run/shm/qmp.sock".to_string()),
+                _ => None,
+            },
+            |_| Ok(Vec::new()),
+        )
+        .unwrap();
+        let base = vec![
+            ("AUTOMATION_TOKEN".into(), "super-secret-token".into()),
+            ("RDP_PASSWORD".into(), "rdp-secret".into()),
+            ("RDP_PASSWORD_FILE".into(), "/run/secrets/rdp".into()),
+            ("SELKIES_AUTH_USER".into(), "admin".into()),
+            ("SELKIES_AUTH_PASSWORD".into(), "basic-secret".into()),
+            (
+                "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE".into(),
+                "/run/secrets/vo".into(),
+            ),
+        ];
+        let env = env_map(&selkies_env(&cfg, &base));
+        for stripped in [
+            "AUTOMATION_TOKEN",
+            "RDP_PASSWORD",
+            "RDP_PASSWORD_FILE",
+            "SELKIES_AUTH_USER",
+            "SELKIES_AUTH_PASSWORD",
+            "SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD_FILE",
+        ] {
+            assert!(
+                !env.contains_key(stripped),
+                "expected {stripped} to be stripped from selkies child env"
+            );
+        }
+
+        let tmp = std::env::temp_dir().join("selkies-print-spool-symlink-test");
+        let target = std::env::temp_dir().join("selkies-print-spool-target");
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::create_dir_all(&target);
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        assert!(ensure_print_spool_dir(&tmp).is_err());
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_dir_all(&target);
     }
 }

@@ -158,18 +158,20 @@ def _parse_allowed_roots(
 def _validate_local_path(local_path: str, allowed_roots: Sequence[str]) -> str:
     if not local_path or "\x00" in local_path:
         raise ValueError("local_path must be a non-empty path without NUL bytes")
-    resolved = os.path.realpath(local_path)
-    if allowed_roots:
-        for root in allowed_roots:
-            try:
-                if os.path.commonpath([root, resolved]) == root:
-                    return resolved
-            except ValueError:
-                continue
+    if not allowed_roots:
         raise ValueError(
-            f"local_path {local_path!r} is outside MCP_FILES_ALLOWED_ROOTS"
+            "MCP_FILES_ALLOWED_ROOTS must be configured (non-empty) to allow local filesystem access"
         )
-    return resolved
+    resolved = os.path.realpath(local_path)
+    for root in allowed_roots:
+        try:
+            if os.path.commonpath([root, resolved]) == root:
+                return resolved
+        except ValueError:
+            continue
+    raise ValueError(
+        f"local_path {local_path!r} is outside MCP_FILES_ALLOWED_ROOTS"
+    )
 
 
 class AutomationClient:
@@ -1097,32 +1099,94 @@ class AutomationClient:
             )
         return parsed
 
-    def files_download(self, path: str) -> tuple[bytes, dict[str, str]]:
+    def files_download(
+        self,
+        path: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> tuple[bytes, dict[str, str]]:
         if not path:
             raise ValueError("files_download requires a non-empty relative path")
-        status, headers, raw_body = self.request_raw(
-            "GET",
-            f"{FILES_PATH_PREFIX}/download",
-            query={"path": path},
-        )
-        if status >= 400:
-            parsed: Any = None
+        if max_bytes is None:
+            status, headers, raw_body = self.request_raw(
+                "GET",
+                f"{FILES_PATH_PREFIX}/download",
+                query={"path": path},
+            )
+            if status >= 400:
+                parsed: Any = None
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    parsed = raw_body.decode("utf-8", errors="replace")
+                safe_body = self._redact_body(parsed)
+                detail = (
+                    safe_body.get("error")
+                    if isinstance(safe_body, dict) and "error" in safe_body
+                    else safe_body or f"HTTP {status}"
+                )
+                raise AutomationError(
+                    self._redact_text(f"GET {FILES_PATH_PREFIX}/download failed ({status}): {detail}"),
+                    status=status,
+                    body=safe_body,
+                )
+            return raw_body, headers
+
+        # Bounded incremental read (T2-03): never buffer more than max_bytes + 1 in Python RAM.
+        limit = max(1, int(max_bytes)) + 1
+        full_path = f"{self._prefix}{FILES_PATH_PREFIX}/download?{urllib.parse.urlencode([('path', path)])}"
+        req_headers: dict[str, str] = {
+            "Host": self._host_header,
+            "Connection": "keep-alive",
+            "Accept": "*/*",
+        }
+        if self._token:
+            req_headers["Authorization"] = f"Bearer {self._token}"
+
+        with self._lock:
+            conn = self._ensure_conn()
             try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                parsed = raw_body.decode("utf-8", errors="replace")
-            safe_body = self._redact_body(parsed)
-            detail = (
-                safe_body.get("error")
-                if isinstance(safe_body, dict) and "error" in safe_body
-                else safe_body or f"HTTP {status}"
-            )
-            raise AutomationError(
-                self._redact_text(f"GET {FILES_PATH_PREFIX}/download failed ({status}): {detail}"),
-                status=status,
-                body=safe_body,
-            )
-        return raw_body, headers
+                conn.request("GET", full_path, headers=req_headers)
+                resp = conn.getresponse()
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                status = resp.status
+                if status >= 400:
+                    raw_err = resp.read(65536)
+                    self._reset_conn()
+                    parsed_err: Any = None
+                    try:
+                        parsed_err = json.loads(raw_err.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        parsed_err = raw_err.decode("utf-8", errors="replace")
+                    safe_body = self._redact_body(parsed_err)
+                    detail = (
+                        safe_body.get("error")
+                        if isinstance(safe_body, dict) and "error" in safe_body
+                        else safe_body or f"HTTP {status}"
+                    )
+                    raise AutomationError(
+                        self._redact_text(f"GET {FILES_PATH_PREFIX}/download failed ({status}): {detail}"),
+                        status=status,
+                        body=safe_body,
+                    )
+                buf = bytearray()
+                while len(buf) < limit:
+                    need = min(STREAM_CHUNK_BYTES, limit - len(buf))
+                    chunk = resp.read(need)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                # If we stopped early (truncated) or server closes, reset keep-alive socket cleanly.
+                if len(buf) >= limit or resp.will_close or resp_headers.get("connection", "").lower() == "close":
+                    self._reset_conn()
+                return bytes(buf), resp_headers
+            except AutomationError:
+                raise
+            except OSError as exc:
+                self._reset_conn()
+                raise AutomationError(
+                    self._redact_text(f"bounded download error on GET {FILES_PATH_PREFIX}/download: {exc}")
+                ) from exc
 
     def files_mkdir(self, path: str) -> dict[str, Any]:
         if not path:
@@ -1155,8 +1219,7 @@ class AutomationClient:
         query_items: list[tuple[str, str]] = []
         if path:
             query_items.append(("path", path))
-        if overwrite:
-            query_items.append(("overwrite", "true"))
+        query_items.append(("overwrite", "true" if overwrite else "false"))
         full_path = f"{self._prefix}{FILES_PATH_PREFIX}/upload"
         if query_items:
             full_path = f"{full_path}?{urllib.parse.urlencode(query_items)}"
@@ -1185,11 +1248,16 @@ class AutomationClient:
                     conn.putheader(k, v)
                 conn.endheaders()
                 with open(resolved, "rb") as fh:
-                    while True:
-                        chunk = fh.read(STREAM_CHUNK_BYTES)
+                    remaining = file_size
+                    while remaining > 0:
+                        chunk = fh.read(min(STREAM_CHUNK_BYTES, remaining))
                         if not chunk:
-                            break
+                            self._reset_conn()
+                            raise AutomationError(
+                                f"local file shrank during streaming upload ({remaining} bytes short)"
+                            )
                         conn.send(chunk)
+                        remaining -= len(chunk)
                 resp = conn.getresponse()
                 raw_body = resp.read()
                 resp_headers = {k.lower(): v for k, v in resp.getheaders()}
@@ -1293,7 +1361,9 @@ class AutomationClient:
                         status=status,
                         body=safe_body,
                     )
-                with open(tmp_path, "wb") as out_fh:
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                tmp_fd = os.open(tmp_path, open_flags, 0o600)
+                with os.fdopen(tmp_fd, "wb") as out_fh:
                     while True:
                         chunk = resp.read(STREAM_CHUNK_BYTES)
                         if not chunk:

@@ -1256,15 +1256,18 @@ pub fn parse_message_into(raw: &[u8], m: &mut DBusMessage) -> Result<(), String>
         off = align(off, dbus_type_align(vsig0));
         match vsig0 {
             b's' | b'o' => {
-                if off + 4 > end {
+                if off.checked_add(4).is_none_or(|o| o > end) {
                     return Err("truncated dbus header string".to_string());
                 }
                 let n = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
-                let str_end = off + 4 + n;
-                if str_end + 1 > end {
+                let str_start = off + 4;
+                let Some(str_end) = str_start.checked_add(n) else {
+                    return Err("dbus header string length overflow".to_string());
+                };
+                if str_end.checked_add(1).is_none_or(|o| o > end) {
                     return Err("truncated dbus header string body".to_string());
                 }
-                let bytes = &raw[off + 4..str_end];
+                let bytes = &raw[str_start..str_end];
                 off = str_end + 1;
                 match code {
                     DBUS_FIELD_PATH => assign_lossy_utf8(&mut m.path, bytes),
@@ -1309,6 +1312,9 @@ pub fn parse_message_into(raw: &[u8], m: &mut DBusMessage) -> Result<(), String>
                 off += 8;
             }
             b'y' => {
+                if off.checked_add(1).is_none_or(|o| o > end) {
+                    return Err("truncated dbus header byte".to_string());
+                }
                 off += 1;
             }
             _ => break,

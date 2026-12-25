@@ -3694,11 +3694,11 @@ impl Dispatch<ExtDataControlOfferV1, ()> for WaylandState {
         _qh: &QueueHandle<Self>,
     ) {
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
-            state
-                .data_offers
-                .entry(offer.id())
-                .or_default()
-                .push(mime_type);
+            const MAX_DATA_OFFER_MIMES: usize = 64;
+            let entry = state.data_offers.entry(offer.id()).or_default();
+            if entry.len() < MAX_DATA_OFFER_MIMES {
+                entry.push(mime_type);
+            }
         }
     }
 }

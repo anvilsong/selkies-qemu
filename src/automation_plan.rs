@@ -208,6 +208,11 @@ pub struct HostUploadResult {
 ///
 /// All methods are strictly typed and never invoke a shell or external command.
 pub trait AutomationHost: Send + Sync {
+    /// Current monotonic VM checkpoint generation (0 when checkpoints are disabled).
+    fn vm_generation(&self) -> u64 {
+        0
+    }
+
     fn ui_tree<'a>(
         &'a self,
         console_idx: u32,
@@ -640,6 +645,8 @@ pub struct PlanRequest {
     #[serde(default)]
     pub idempotency_key: Option<String>,
     #[serde(default)]
+    pub expected_vm_generation: Option<u64>,
+    #[serde(default)]
     pub console_idx: u32,
     #[serde(default = "default_deadline_ms")]
     pub deadline_ms: u64,
@@ -664,6 +671,8 @@ pub struct ResumePlanRequest {
     pub resume_token: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub expected_vm_generation: Option<u64>,
     pub decision: DecisionAction,
 }
 
@@ -837,6 +846,7 @@ struct PausedPlan {
     epoch: String,
     rev: u64,
     state_hash: String,
+    vm_generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -914,6 +924,18 @@ impl PlanEngine {
         req: PlanRequest,
     ) -> Result<PlanResponse, PlanApiError> {
         validate_plan_request(&req)?;
+
+        if let Some(expected_gen) = req.expected_vm_generation {
+            let current_gen = host.vm_generation();
+            if expected_gen != current_gen {
+                return Err(PlanApiError::conflict(
+                    "vm_generation_mismatch",
+                    format!(
+                        "stale expected_vm_generation {expected_gen} (current is {current_gen})"
+                    ),
+                ));
+            }
+        }
 
         let session_id = req.session_id.clone().unwrap_or_default();
 
@@ -1001,6 +1023,16 @@ impl PlanEngine {
         }
         let caller_session = req.session_id.unwrap_or_default();
 
+        let current_gen = host.vm_generation();
+        if let Some(expected_gen) = req.expected_vm_generation
+            && expected_gen != current_gen
+        {
+            return Err(PlanApiError::conflict(
+                "vm_generation_mismatch",
+                format!("stale expected_vm_generation {expected_gen} (current is {current_gen})"),
+            ));
+        }
+
         let (paused, now) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -1026,6 +1058,16 @@ impl PlanEngine {
             }
             // Single-use: consume immediately before performing any async I/O.
             let paused = st.paused.remove(idx).expect("matched index must exist");
+            if paused.vm_generation != current_gen {
+                st.in_flight.retain(|f| f.exec_id != paused.exec_id);
+                return Err(PlanApiError::conflict(
+                    "vm_generation_mismatch",
+                    format!(
+                        "VM checkpoint generation changed since plan paused (paused={}, current={current_gen})",
+                        paused.vm_generation
+                    ),
+                ));
+            }
             // P0-5: renew active in-flight reservation TTL on resume.
             if let Some(ref idem_key) = paused.idempotency_key {
                 let new_exp =
@@ -1543,6 +1585,7 @@ impl PlanEngine {
                         epoch: tree.epoch.clone(),
                         rev: tree.rev,
                         state_hash: tree.state_hash.clone(),
+                        vm_generation: host.vm_generation(),
                     };
 
                     {
@@ -1728,6 +1771,7 @@ impl PlanEngine {
                                 epoch: tree.epoch.clone(),
                                 rev: tree.rev,
                                 state_hash: tree.state_hash.clone(),
+                                vm_generation: host.vm_generation(),
                             };
 
                             {
@@ -2961,6 +3005,7 @@ mod tests {
         fail_next_click: Option<HostError>,
         click_delay_ms: u64,
         template_matches: Vec<HostTemplateMatch>,
+        vm_generation: u64,
     }
 
     struct MockHost {
@@ -2987,6 +3032,10 @@ mod tests {
     }
 
     impl AutomationHost for MockHost {
+        fn vm_generation(&self) -> u64 {
+            self.st.lock().unwrap().vm_generation
+        }
+
         fn ui_tree<'a>(
             &'a self,
             _console_idx: u32,
@@ -3237,6 +3286,7 @@ mod tests {
         ));
         let engine = PlanEngine::new();
         let req = PlanRequest {
+            expected_vm_generation: None,
             plan_id: Some("p-happy".to_string()),
             session_id: Some("sess-1".to_string()),
             idempotency_key: Some("idem-1".to_string()),
@@ -3299,6 +3349,7 @@ mod tests {
         ));
         let engine = PlanEngine::new();
         let req = PlanRequest {
+            expected_vm_generation: None,
             plan_id: None,
             session_id: Some("s1".to_string()),
             idempotency_key: None,
@@ -3336,6 +3387,7 @@ mod tests {
             .resume_plan(
                 &host,
                 ResumePlanRequest {
+                    expected_vm_generation: None,
                     resume_token: token.clone(),
                     session_id: Some("s1".to_string()),
                     decision: DecisionAction::ChooseId {
@@ -3355,6 +3407,7 @@ mod tests {
             .resume_plan(
                 &host,
                 ResumePlanRequest {
+                    expected_vm_generation: None,
                     resume_token: token,
                     session_id: Some("s1".to_string()),
                     decision: DecisionAction::Skip,
@@ -3379,6 +3432,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: None,
                     idempotency_key: None,
@@ -3407,6 +3461,7 @@ mod tests {
             .resume_plan(
                 &host,
                 ResumePlanRequest {
+                    expected_vm_generation: None,
                     resume_token: token,
                     session_id: None,
                     decision: DecisionAction::ChooseId {
@@ -3429,6 +3484,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: None,
                     idempotency_key: None,
@@ -3450,6 +3506,7 @@ mod tests {
             .resume_plan(
                 &host,
                 ResumePlanRequest {
+                    expected_vm_generation: None,
                     resume_token: token,
                     session_id: None,
                     decision: DecisionAction::Skip,
@@ -3473,6 +3530,7 @@ mod tests {
         s0.on_fail = Some(OnFail::Jump { step: 2 });
 
         let req = PlanRequest {
+            expected_vm_generation: None,
             plan_id: None,
             session_id: None,
             idempotency_key: None,
@@ -3520,6 +3578,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: None,
                     idempotency_key: None,
@@ -3554,6 +3613,7 @@ mod tests {
             .execute_plan(
                 host.as_ref(),
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: None,
                     idempotency_key: None,
@@ -3571,6 +3631,7 @@ mod tests {
             .execute_plan(
                 host.as_ref(),
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: None,
                     idempotency_key: None,
@@ -3588,6 +3649,7 @@ mod tests {
             .execute_plan(
                 host.as_ref(),
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: None,
                     idempotency_key: None,
@@ -3620,6 +3682,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: Some("sess-A".to_string()),
                     idempotency_key: None,
@@ -3647,6 +3710,7 @@ mod tests {
             .resume_plan(
                 &host,
                 ResumePlanRequest {
+                    expected_vm_generation: None,
                     resume_token: token.clone(),
                     session_id: Some("sess-B".to_string()),
                     decision: DecisionAction::ChoosePoint { x: 70, y: 55 },
@@ -3661,6 +3725,7 @@ mod tests {
             .resume_plan(
                 &host,
                 ResumePlanRequest {
+                    expected_vm_generation: None,
                     resume_token: token,
                     session_id: Some("sess-A".to_string()),
                     decision: DecisionAction::ChoosePoint { x: 70, y: 55 },
@@ -3683,6 +3748,7 @@ mod tests {
                 .execute_plan(
                     &host,
                     PlanRequest {
+                        expected_vm_generation: None,
                         plan_id: None,
                         session_id: None,
                         idempotency_key: None,
@@ -3706,6 +3772,7 @@ mod tests {
             .resume_plan(
                 &host,
                 ResumePlanRequest {
+                    expected_vm_generation: None,
                     resume_token: tokens[0].clone(),
                     session_id: None,
                     decision: DecisionAction::Abort,
@@ -3719,6 +3786,7 @@ mod tests {
             .resume_plan(
                 &host,
                 ResumePlanRequest {
+                    expected_vm_generation: None,
                     resume_token: tokens.last().unwrap().clone(),
                     session_id: None,
                     decision: DecisionAction::Abort,
@@ -3741,6 +3809,7 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abcd"));
 
         let bad_upload = PlanRequest {
+            expected_vm_generation: None,
             plan_id: None,
             session_id: None,
             idempotency_key: None,
@@ -3778,6 +3847,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: None,
                     idempotency_key: None,
@@ -3803,6 +3873,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: None,
                     idempotency_key: None,
@@ -3821,6 +3892,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: Some("p-idem-pause".to_string()),
                     session_id: Some("s-idem".to_string()),
                     idempotency_key: Some("k-idem-1".to_string()),
@@ -3842,6 +3914,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: Some("s-idem".to_string()),
                     idempotency_key: Some("k-idem-1".to_string()),
@@ -3862,6 +3935,7 @@ mod tests {
             .resume_plan(
                 &host,
                 ResumePlanRequest {
+                    expected_vm_generation: None,
                     resume_token: token,
                     session_id: Some("s-idem".to_string()),
                     decision: DecisionAction::OverrideStep {
@@ -3901,6 +3975,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: Some("p-irrev-jump".to_string()),
                     session_id: Some("s1".to_string()),
                     idempotency_key: None,
@@ -3939,6 +4014,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: None,
                     session_id: Some("s-cap".to_string()),
                     idempotency_key: Some("k-overflow".to_string()),
@@ -3967,6 +4043,7 @@ mod tests {
             .execute_plan(
                 &host,
                 PlanRequest {
+                    expected_vm_generation: None,
                     plan_id: Some("p-big-clip".to_string()),
                     session_id: Some("s-clip".to_string()),
                     idempotency_key: Some("k-big-clip".to_string()),
@@ -3982,5 +4059,83 @@ mod tests {
         assert_eq!(detail.get("truncated").and_then(Value::as_bool), Some(true));
         let st = engine.state.lock().unwrap();
         assert!(st.idempotency_bytes <= MAX_IDEMPOTENCY_CACHE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn vm_generation_mismatch_rejects_stale_plan_and_resume() {
+        let host = MockHost::new(sample_tree(
+            "h-gen",
+            vec![
+                el("b1", "button", "OK", [10, 10, 60, 30], 990),
+                el("b2", "button", "OK", [90, 10, 60, 30], 990),
+            ],
+        ));
+        host.st.lock().unwrap().vm_generation = 1;
+        let engine = PlanEngine::new();
+
+        // 1. Stale expected_vm_generation on execute_plan -> 409 Conflict
+        let stale_exec = engine
+            .execute_plan(
+                &host,
+                PlanRequest {
+                    plan_id: None,
+                    session_id: None,
+                    idempotency_key: None,
+                    expected_vm_generation: Some(99),
+                    console_idx: 0,
+                    deadline_ms: 5_000,
+                    steps: vec![step(StepAction::ClipboardGet)],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale_exec.status_code, 409);
+        assert_eq!(stale_exec.code, "vm_generation_mismatch");
+
+        // 2. Pause a plan at vm_generation=1, simulate Time Machine rollback -> gen=2,
+        //    then resume_plan MUST fail with 409 even when expected_vm_generation is omitted (T2-09).
+        let paused = engine
+            .execute_plan(
+                &host,
+                PlanRequest {
+                    plan_id: Some("p-gen".to_string()),
+                    session_id: Some("s-gen".to_string()),
+                    idempotency_key: None,
+                    expected_vm_generation: Some(1),
+                    console_idx: 0,
+                    deadline_ms: 5_000,
+                    steps: vec![step(StepAction::ClickText {
+                        text: "OK".to_string(),
+                        role: None,
+                        match_mode: TextMatchMode::Exact,
+                        button: "left".to_string(),
+                        count: 1,
+                        ambiguity_policy: AmbiguityPolicy::NeedsDecision,
+                        min_confidence: None,
+                    })],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(paused.status, PlanStatus::NeedsDecision);
+        let token = paused.resume_token.unwrap();
+
+        host.st.lock().unwrap().vm_generation = 2;
+        let stale_resume = engine
+            .resume_plan(
+                &host,
+                ResumePlanRequest {
+                    resume_token: token,
+                    session_id: Some("s-gen".to_string()),
+                    expected_vm_generation: None,
+                    decision: DecisionAction::ChooseId {
+                        element_id: "b1".to_string(),
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale_resume.status_code, 409);
+        assert_eq!(stale_resume.code, "vm_generation_mismatch");
     }
 }

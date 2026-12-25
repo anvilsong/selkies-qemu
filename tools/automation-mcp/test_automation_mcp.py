@@ -1557,9 +1557,23 @@ class FilesCapabilitiesAndAuthTests(unittest.TestCase):
             with open(dst_path, "rb") as fh:
                 self.assertEqual(fh.read(), raw_data)
 
-            # Enforce allowed_roots rejection
+            # Enforce allowed_roots rejection (outside root AND fail-closed when unset/empty: T2-04)
             with self.assertRaises(ValueError):
                 self.client.files_upload_from_path(src_path, allowed_roots=["/nonexistent_jail_root"])
+            with self.assertRaises(ValueError):
+                self.client.files_upload_from_path(src_path, allowed_roots=[])
+            with self.assertRaises(ValueError):
+                self.client.files_download_to_path("stream/big.bin", dst_path, allowed_roots=[])
+
+            # Bounded inline files_download stops reading at max_bytes + 1 (T2-03)
+            bounded_raw, _hdrs = self.client.files_download("stream/big.bin", max_bytes=32)
+            self.assertEqual(len(bounded_raw), 33)
+
+            # Explicit overwrite=false is always transmitted on PUT /api/v1/files/upload (T2-11)
+            self.state.requests.clear()
+            self.client.files_upload_from_path(src_path, path="stream", overwrite=False, allowed_roots=[td])
+            put_reqs = [p for m, p in self.state.requests if m == "PUT" and "/files/upload" in p]
+            self.assertTrue(put_reqs and "overwrite=false" in put_reqs[-1])
 
         # 4. Tier 1 Checkpoints MCP end-to-end (capabilities, create, job, update, 409 stale gen, restore, delete)
         ccaps, is_err = call(20, "vm_checkpoint_capabilities", {})

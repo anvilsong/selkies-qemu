@@ -77,12 +77,19 @@ const IPP_TAG_LANGUAGE: u8 = 0x48;
 const IPP_PSTATE_IDLE: u32 = 3;
 const DEFAULT_SELKIES_DEVICE_URI: &str = "selkies:/tmp/selkies-print";
 
-fn push_ipp_attr(buf: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
+const MAX_CUPS_IPP_RESPONSE_BYTES: u64 = 64 * 1024;
+
+fn push_ipp_attr(buf: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) -> Result<(), String> {
+    let name_len =
+        u16::try_from(name.len()).map_err(|_| format!("IPP attribute name too long: {name}"))?;
+    let val_len = u16::try_from(value.len())
+        .map_err(|_| format!("IPP attribute value too long for {name}"))?;
     buf.push(tag);
-    buf.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&name_len.to_be_bytes());
     buf.extend_from_slice(name.as_bytes());
-    buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    buf.extend_from_slice(&val_len.to_be_bytes());
     buf.extend_from_slice(value);
+    Ok(())
 }
 
 fn extract_selkies_device_uri(printers_conf: &str) -> Option<String> {
@@ -101,46 +108,46 @@ fn encode_cups_add_modify_printer_ipp(
     printer_name: &str,
     device_uri: &str,
     ppd_bytes: Option<&[u8]>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut buf = Vec::with_capacity(256 + ppd_bytes.map_or(0, <[u8]>::len));
     buf.extend_from_slice(&[0x01, 0x01]); // IPP 1.1
     buf.extend_from_slice(&IPP_OP_CUPS_ADD_MODIFY_PRINTER.to_be_bytes());
     buf.extend_from_slice(&1u32.to_be_bytes()); // request-id
 
     buf.push(IPP_TAG_OPERATION);
-    push_ipp_attr(&mut buf, IPP_TAG_CHARSET, "attributes-charset", b"utf-8");
+    push_ipp_attr(&mut buf, IPP_TAG_CHARSET, "attributes-charset", b"utf-8")?;
     push_ipp_attr(
         &mut buf,
         IPP_TAG_LANGUAGE,
         "attributes-natural-language",
         b"en",
-    );
+    )?;
     let printer_uri = format!("ipp://localhost/printers/{printer_name}");
-    push_ipp_attr(&mut buf, IPP_TAG_URI, "printer-uri", printer_uri.as_bytes());
-    push_ipp_attr(&mut buf, IPP_TAG_NAME, "requesting-user-name", b"root");
+    push_ipp_attr(&mut buf, IPP_TAG_URI, "printer-uri", printer_uri.as_bytes())?;
+    push_ipp_attr(&mut buf, IPP_TAG_NAME, "requesting-user-name", b"root")?;
 
     buf.push(IPP_TAG_PRINTER);
-    push_ipp_attr(&mut buf, IPP_TAG_URI, "device-uri", device_uri.as_bytes());
+    push_ipp_attr(&mut buf, IPP_TAG_URI, "device-uri", device_uri.as_bytes())?;
     push_ipp_attr(
         &mut buf,
         IPP_TAG_TEXT,
         "printer-info",
         printer_name.as_bytes(),
-    );
-    push_ipp_attr(&mut buf, IPP_TAG_BOOLEAN, "printer-is-accepting-jobs", &[1]);
+    )?;
+    push_ipp_attr(&mut buf, IPP_TAG_BOOLEAN, "printer-is-accepting-jobs", &[1])?;
     push_ipp_attr(
         &mut buf,
         IPP_TAG_ENUM,
         "printer-state",
         &IPP_PSTATE_IDLE.to_be_bytes(),
-    );
-    push_ipp_attr(&mut buf, IPP_TAG_BOOLEAN, "printer-is-shared", &[0]);
+    )?;
+    push_ipp_attr(&mut buf, IPP_TAG_BOOLEAN, "printer-is-shared", &[0])?;
 
     buf.push(IPP_TAG_END);
     if let Some(ppd) = ppd_bytes {
         buf.extend_from_slice(ppd);
     }
-    buf
+    Ok(buf)
 }
 
 /// Idempotently registers `printer_name` in Selkies' live bundled `cupsd` via
@@ -162,7 +169,7 @@ pub(crate) async fn ensure_cups_printer_alias(
         .unwrap_or_else(|| DEFAULT_SELKIES_DEVICE_URI.to_string());
     let ppd_bytes = std::fs::read(cups_dir.join("ppd").join("Selkies.ppd")).ok();
     let ipp_body =
-        encode_cups_add_modify_printer_ipp(printer_name, &device_uri, ppd_bytes.as_deref());
+        encode_cups_add_modify_printer_ipp(printer_name, &device_uri, ppd_bytes.as_deref())?;
 
     let http_req = format!(
         "POST /admin/ HTTP/1.1\r\n\
@@ -192,10 +199,14 @@ pub(crate) async fn ensure_cups_printer_alias(
             .map_err(|e| format!("flush IPP request: {e}"))?;
 
         let mut resp = Vec::new();
-        stream
+        (&mut stream)
+            .take(MAX_CUPS_IPP_RESPONSE_BYTES + 1)
             .read_to_end(&mut resp)
             .await
             .map_err(|e| format!("read IPP HTTP response: {e}"))?;
+        if resp.len() as u64 > MAX_CUPS_IPP_RESPONSE_BYTES {
+            return Err("cupsd HTTP response exceeded 64 KiB cap".to_string());
+        }
 
         // Skip any interim 1xx headers (e.g. `HTTP/1.1 100 Continue`) emitted by cupsd.
         let mut slice = resp.as_slice();
@@ -373,11 +384,19 @@ async fn run_rdp_supervisor(
         };
 
         if let Some(mut stdin) = child.stdin.take() {
-            let mut payload = String::with_capacity(cfg.rdp_password.len() + 1);
-            payload.push_str(&cfg.rdp_password);
-            payload.push('\n');
-            if let Err(e) = stdin.write_all(payload.as_bytes()).await {
-                warn!(target: "rdp", err = %e, "freerdp stdin password write failed");
+            if cfg.rdp_password.contains(['\r', '\n', '\0']) {
+                warn!(
+                    target: "rdp",
+                    "refusing to pipe RDP password containing CR/LF/NUL into /from-stdin"
+                );
+            } else {
+                let mut payload = Vec::with_capacity(cfg.rdp_password.len() + 1);
+                payload.extend_from_slice(cfg.rdp_password.as_bytes());
+                payload.push(b'\n');
+                if let Err(e) = stdin.write_all(&payload).await {
+                    warn!(target: "rdp", err = %e, "freerdp stdin password write failed");
+                }
+                payload.fill(0);
             }
             let _ = stdin.shutdown().await;
             drop(stdin);
@@ -931,5 +950,13 @@ mod tests {
             .unwrap();
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn push_ipp_attr_rejects_lengths_over_u16_max() {
+        let mut buf = Vec::new();
+        let huge = vec![b'a'; usize::from(u16::MAX) + 1];
+        assert!(push_ipp_attr(&mut buf, IPP_TAG_URI, "device-uri", &huge).is_err());
+        assert!(buf.is_empty());
     }
 }

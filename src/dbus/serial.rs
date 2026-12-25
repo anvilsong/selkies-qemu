@@ -440,6 +440,47 @@ impl SerialConsoleManager {
         guard.bootstrapped_powershell = active;
     }
 
+    /// Revokes any active writer lease (used on VM checkpoint rollback so stale
+    /// pre-rollback sessions cannot execute commands against the restored state).
+    pub fn revoke_all_leases(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = guard.lease.take() {
+            info!(
+                target: "serial",
+                owner = %old.owner,
+                "revoked serial console lease on VM state change"
+            );
+        }
+        guard.bootstrapped_powershell = false;
+    }
+
+    /// Extends the active lease so an in-flight `exec` never expires mid-command.
+    fn extend_lease_for_exec(
+        &self,
+        lease_id: &str,
+        min_remaining: Duration,
+    ) -> Result<(), SerialError> {
+        let now = Instant::now();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.prune_expired_lease(now);
+        match guard.lease.as_mut() {
+            Some(cur) if cur.lease_id == lease_id => {
+                let target = now + min_remaining.min(Duration::from_millis(MAX_LEASE_TTL_MS));
+                if cur.expires_at < target {
+                    cur.expires_at = target;
+                }
+                Ok(())
+            }
+            Some(cur) => Err(SerialError::Conflict(format!(
+                "serial console lease held by another owner {:?}",
+                cur.owner
+            ))),
+            None => Err(SerialError::Conflict(
+                "no active serial console lease; acquire via POST /v1/serial/lease".to_string(),
+            )),
+        }
+    }
+
     /// Acquires a new exclusive writer lease or renews the active lease when
     /// `lease_id` matches the current holder. Returns `409 Conflict` if another
     /// non-expired lease is active.
@@ -734,7 +775,33 @@ impl SerialConsoleManager {
 
         let offset = (start_cursor - ring_start) as usize;
         let avail = guard.ring.len().saturating_sub(offset);
-        let take = avail.min(max_bytes);
+        let mut take = avail.min(max_bytes);
+        // Preserve multi-byte UTF-8 boundaries when slicing mid-stream (T2-13).
+        if take < avail && take > 4 {
+            let mut back = 0usize;
+            while back < 3 && back < take {
+                let b = guard.ring[offset + take - 1 - back];
+                if (b & 0xC0) != 0x80 {
+                    // Found a UTF-8 lead byte (or ASCII); check if its sequence is complete.
+                    let expected_len = if b < 0x80 {
+                        1
+                    } else if (b & 0xE0) == 0xC0 {
+                        2
+                    } else if (b & 0xF0) == 0xE0 {
+                        3
+                    } else if (b & 0xF8) == 0xF0 {
+                        4
+                    } else {
+                        1
+                    };
+                    if back + 1 < expected_len {
+                        take -= back + 1;
+                    }
+                    break;
+                }
+                back += 1;
+            }
+        }
         let mut bytes = Vec::with_capacity(take);
         for &b in guard.ring.iter().skip(offset).take(take) {
             bytes.push(b);
@@ -792,9 +859,20 @@ impl SerialConsoleManager {
                 "command must be non-empty".to_string(),
             ));
         }
+        if command.contains('\0') || command.contains('\r') || command.contains('\n') {
+            return Err(SerialError::BadRequest(
+                "command must be a single line without CR, LF, or NUL characters".to_string(),
+            ));
+        }
         let timeout_ms = timeout_ms
             .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
             .clamp(100, MAX_EXEC_TIMEOUT_MS);
+        // Pin/extend active lease for the full exec window so another writer cannot
+        // interleave commands if a long exec outlives the initial 60 s lease TTL (T2-10).
+        self.extend_lease_for_exec(
+            lease_id,
+            Duration::from_millis(timeout_ms.saturating_add(5_000)),
+        )?;
         let nonce = random_hex(8)?;
         let start_marker = format!("__SQB_{nonce}__");
         let end_prefix = format!("__SQE_{nonce}_");
@@ -859,9 +937,12 @@ impl SerialConsoleManager {
             cursor = chunk.cursor;
             if !chunk.bytes.is_empty() {
                 acc.extend_from_slice(&chunk.bytes);
-                // Keep memory bounded while preserving sentinel detection.
+                // Keep memory bounded while preserving sentinel detection & UTF-8 boundaries (T2-13).
                 if acc.len() > SERIAL_RING_CAPACITY * 2 {
-                    let drop_n = acc.len() - SERIAL_RING_CAPACITY * 2;
+                    let mut drop_n = acc.len() - SERIAL_RING_CAPACITY * 2;
+                    while drop_n < acc.len() && (acc[drop_n] & 0xC0) == 0x80 {
+                        drop_n += 1;
+                    }
                     acc.drain(..drop_n);
                 }
             }
@@ -880,14 +961,17 @@ pub fn build_exec_wire_command(
     match shell {
         SerialShell::Posix => {
             // Split literal via printf format so terminal echo never matches start/end markers.
-            // Subshell `( ... )` catches `exit N` without terminating the parent shell/bridge.
+            // Subshell `( eval '...' )` catches `exit N` AND isolates `#` comments from closing `)`.
+            let escaped = command.replace('\'', "'\\''");
             format!(
-                "printf '__SQB_%s__\\n' '{nonce}'; ( {command} ) 2>&1; printf '\\n__SQE_%s_%d__\\n' '{nonce}' \"$?\"\n"
+                "printf '__SQB_%s__\\n' '{nonce}'; ( eval '{escaped}' ) 2>&1; printf '\\n__SQE_%s_%d__\\n' '{nonce}' \"$?\"\n"
             )
         }
         SerialShell::Powershell => {
+            // Single-quoted ScriptBlock prevents `}` or quotes in `command` from breaking `try { ... }`.
+            let escaped = command.replace('\'', "''");
             format!(
-                "Write-Output ('__SQB_' + '{nonce}__'); $global:LASTEXITCODE = 0; try {{ {command} }} catch {{ Write-Output $_; if (-not $global:LASTEXITCODE) {{ $global:LASTEXITCODE = 1 }} }}; $__sq_rc = if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }}; Write-Output ('__SQE_' + '{nonce}_' + $__sq_rc + '__')\r\n"
+                "Write-Output ('__SQB_' + '{nonce}__'); $global:LASTEXITCODE = 0; try {{ & ([ScriptBlock]::Create('{escaped}')) }} catch {{ Write-Output $_; if (-not $global:LASTEXITCODE) {{ $global:LASTEXITCODE = 1 }} }}; $__sq_rc = if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }}; Write-Output ('__SQE_' + '{nonce}_' + $__sq_rc + '__')\r\n"
             )
         }
         SerialShell::Cmd => {
@@ -1224,5 +1308,49 @@ mod tests {
                 "wire cmd for {shell:?} leaked end sentinel"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn exec_rejects_multiline_and_preserves_utf8_boundaries() {
+        let mgr = SerialConsoleManager::new(true);
+        let lease = mgr
+            .acquire_or_renew_lease("tester", None, Some(5_000))
+            .unwrap();
+        let err = mgr
+            .exec(&lease.lease_id, "echo a\necho b", SerialShell::Posix, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), 400);
+
+        // POSIX eval isolates `# comment`, PowerShell ScriptBlock isolates `}`.
+        let posix = build_exec_wire_command(
+            "echo hi # comment",
+            SerialShell::Posix,
+            "0123456789abcdef",
+            false,
+        );
+        assert!(posix.contains("eval 'echo hi # comment'"));
+        let ps = build_exec_wire_command(
+            "Write-Output '}'",
+            SerialShell::Powershell,
+            "0123456789abcdef",
+            true,
+        );
+        assert!(ps.contains("[ScriptBlock]::Create('Write-Output ''}''')"));
+
+        // UTF-8 boundary preservation on read(max_bytes) (T2-13).
+        {
+            let mut guard = mgr.state.lock().unwrap();
+            // "aaaa" (4 bytes) + "€" (3 bytes: E2 82 AC) + "z" (1 byte)
+            guard.append_rx("aaaa€z".as_bytes());
+        }
+        let r1 = mgr.read(0, 0, 5).await; // 5 bytes would split "€" -> backs off to 4
+        assert_eq!(std::str::from_utf8(&r1.bytes).unwrap(), "aaaa");
+        let r2 = mgr.read(r1.cursor, 0, 10).await;
+        assert_eq!(std::str::from_utf8(&r2.bytes).unwrap(), "€z");
+
+        // revoke_all_leases clears active lease (T2-09).
+        mgr.revoke_all_leases();
+        assert!(mgr.validate_lease(&lease.lease_id).is_err());
     }
 }

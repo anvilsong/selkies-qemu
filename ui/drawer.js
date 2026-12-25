@@ -7,6 +7,8 @@
   const SESSION_TOKEN_KEY = "sq.serial.token";
   const STORAGE_HEIGHT_KEY = "sq.drawer.heightVh";
   const MAX_TERM_LINES = 2000;
+  const MAX_TERM_COLS = 512;
+  const MAX_LINE_LEN = 2048;
   const COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
   function el(tag, attrs, text) {
@@ -215,16 +217,20 @@
 
     _putChar(ch) {
       const line = this.lines[this.curLine];
+      if (this.curCol >= MAX_LINE_LEN) {
+        return;
+      }
       const key = this._styleKey();
-      while (line.length < this.curCol) {
+      const targetCol = Math.min(this.curCol, MAX_LINE_LEN - 1);
+      while (line.length < targetCol) {
         line.push({ ch: " ", key: "|||0" });
       }
-      if (this.curCol < line.length) {
-        line[this.curCol] = { ch, key };
+      if (targetCol < line.length) {
+        line[targetCol] = { ch, key };
       } else {
         line.push({ ch, key });
       }
-      this.curCol += 1;
+      this.curCol = Math.min(MAX_LINE_LEN, targetCol + 1);
     }
 
     _newline() {
@@ -319,11 +325,11 @@
           this.curCol = 0;
         }
       } else if (cmd === "D") {
-        this.curCol = Math.max(0, this.curCol - Math.max(1, p0));
+        this.curCol = Math.max(0, this.curCol - Math.min(MAX_TERM_COLS, Math.max(1, p0)));
       } else if (cmd === "C") {
-        this.curCol += Math.max(1, p0);
+        this.curCol = Math.min(MAX_TERM_COLS, this.curCol + Math.min(MAX_TERM_COLS, Math.max(1, p0)));
       } else if (cmd === "G") {
-        this.curCol = Math.max(0, (p0 || 1) - 1);
+        this.curCol = Math.min(MAX_TERM_COLS, Math.max(0, (p0 || 1) - 1));
       } else if (cmd === "H" || cmd === "f") {
         if (parts.length === 0 || (p0 <= 1 && (parts[1] || 1) <= 1)) {
           this.curCol = 0;
@@ -890,7 +896,9 @@
 
     function authHeaders() {
       const token = getStoredToken();
-      return token ? { Authorization: `Bearer ${token}` } : {};
+      return token
+        ? { Authorization: `Bearer ${token}`, "X-Selkies-CSRF": "1" }
+        : { "X-Selkies-CSRF": "1" };
     }
 
     function joinRel(base, name) {
@@ -1185,6 +1193,7 @@
         xhr.open("PATCH", `/sq/files/uploads/${encodeURIComponent(sessionId)}`, true);
         const token = getStoredToken();
         if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+        xhr.setRequestHeader("X-Selkies-CSRF", "1");
         xhr.setRequestHeader("Content-Type", "application/octet-stream");
         xhr.setRequestHeader("X-Upload-Offset", String(offset));
 
@@ -1599,7 +1608,9 @@
 
     function authHeaders() {
       const token = getStoredToken();
-      return token ? { Authorization: `Bearer ${token}` } : {};
+      return token
+        ? { Authorization: `Bearer ${token}`, "X-Selkies-CSRF": "1" }
+        : { "X-Selkies-CSRF": "1" };
     }
 
     function stopPolling() {
@@ -2058,8 +2069,8 @@
       cadBtn.disabled = true;
       const orig = "Ctrl+Alt+Del";
       try {
-        const headers = {};
-        const tok = getToken();
+        const headers = { "X-Selkies-CSRF": "1" };
+        const tok = getStoredToken();
         if (tok) headers.Authorization = "Bearer " + tok;
         const r = await fetch("/sq/vm/cad", { method: "POST", headers });
         if (r.status === 401) {

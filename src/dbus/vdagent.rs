@@ -860,12 +860,15 @@ struct ActiveTransfer {
     chunk_buf: Vec<u8>,
 }
 
+const VDAGENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn send_vdi_msg(stream: &mut UnixStream, msg_type: u32, body: &[u8]) -> Result<(), String> {
     let framed = frame_vdi_message(VDP_CLIENT_PORT, msg_type, 0, body);
-    stream
-        .write_all(&framed)
-        .await
-        .map_err(|err| format!("vdagent stream write: {err}"))
+    match tokio::time::timeout(VDAGENT_WRITE_TIMEOUT, stream.write_all(&framed)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(format!("vdagent stream write: {err}")),
+        Err(_) => Err("vdagent stream write timed out".to_string()),
+    }
 }
 
 /// Opens a regular file safely with `O_NOFOLLOW | O_CLOEXEC` and returns the

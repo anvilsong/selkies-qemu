@@ -3233,10 +3233,15 @@ where
     // never cap at `MAX_UPLOAD_BODY_BYTES` or buffer the file in `Vec<u8>`.
     if is_streaming_files_route(method, &path) {
         let content_length = match headers.get("content-length") {
-            Some(raw) => Some(
-                raw.parse::<u64>()
-                    .map_err(|_| ApiError::bad_request("invalid Content-Length"))?,
-            ),
+            Some(raw) => {
+                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ApiError::bad_request("invalid Content-Length"));
+                }
+                Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| ApiError::bad_request("invalid Content-Length"))?,
+                )
+            }
             None => None,
         };
         let method = method.to_string();
@@ -3358,11 +3363,12 @@ where
                 .map(String::as_str)
                 .or_else(|| req.query.get("filename").map(String::as_str))
                 .unwrap_or("");
+            let default_overwrite = req.method != "PUT";
             let overwrite = req
                 .query
                 .get("overwrite")
-                .map(|v| v != "false" && v != "0")
-                .unwrap_or(true);
+                .map(|v| matches!(v.as_str(), "true" | "1" | "yes"))
+                .unwrap_or(default_overwrite);
             let init = std::mem::take(leftover);
             let resp = match mgr
                 .stream_direct_upload(rel_dir, filename, len, overwrite, &init, stream)
@@ -4125,6 +4131,15 @@ async fn route_serial(
                 cursor = chunk.cursor;
                 if !chunk.bytes.is_empty() {
                     acc.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                    // Cap bootstrap accumulator at 64 KiB on UTF-8 char boundaries (T2-12).
+                    const MAX_BOOTSTRAP_ACC: usize = 65_536;
+                    if acc.len() > MAX_BOOTSTRAP_ACC {
+                        let mut cut = acc.len() - MAX_BOOTSTRAP_ACC;
+                        while cut < acc.len() && !acc.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        acc.drain(..cut);
+                    }
                     if !stage2_sent
                         && acc.contains(BOOTSTRAP_STAGE1_SENTINEL)
                         && let Some(stage2) = spec.stage2_serial_line.as_deref()
@@ -5415,6 +5430,13 @@ async fn handle_find_template(
 }
 
 impl AutomationHost for ServerState {
+    fn vm_generation(&self) -> u64 {
+        self.checkpoints
+            .as_ref()
+            .map(|c| c.vm_generation())
+            .unwrap_or(0)
+    }
+
     fn acquire_console_lock<'a>(
         &'a self,
         console_idx: u32,
