@@ -24,7 +24,7 @@ except ImportError:  # Direct script execution: python3 tools/automation-mcp/sel
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "selkies-qemu-automation"
-SERVER_VERSION = "1.7.2"
+SERVER_VERSION = "1.7.3"
 MAX_INLINE_DOWNLOAD_BYTES = 4 * 1024 * 1024
 SERVER_INSTRUCTIONS = (
     "Hybrid VM automation strategy: (1) Call desktop_capabilities first to inspect enabled "

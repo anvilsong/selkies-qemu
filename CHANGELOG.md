@@ -4,6 +4,31 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.7.3] - 2026-12-25
+
+**Selkies 2.3.1 Upgrade, Upstream QEMU Backports & Automated Upstream Tracker** — upgrades the embedded Selkies runtime to **2.3.1** (SHA-256 verified for `linux/amd64` + `linux/arm64`), backports multi-stream guest audio, Wayland physical DPI & QEMU 11.2 refresh-rate propagation, browser IME/media-player isolation, and adds automated daily upstream tracking against `selkies-project/selkies` — with **zero new Rust crates**. (`380/380` Rust tests + `19/19` MCP tests + `4/4` upstream-sync tests passing on Linux `rust:1-trixie`, `0` clippy warnings on both default and `--features automation-ocr`.)
+
+### Added
+
+- **Automated Upstream Sync Tracker (`UPSTREAM_SYNC.toml`, `scripts/upstream_sync.py`, `scripts/upstream-sync.sh`, `.github/workflows/upstream-watch.yml`)**:
+  - Tracks both upstream `selkies-project/selkies` releases and commits touching `crates/selkies-qemu/**` or `crates/selkies/src/commands/qemu.rs` with zero external dependencies, local path mapping, filtered unified diffs, and a daily GitHub Actions workflow maintaining a single rolling `upstream-sync` issue that auto-closes when synced.
+- **Wayland Physical DPI & QEMU 11.2 Refresh-Rate Propagation (`src/types.rs`, `src/wayland/surface.rs`, `src/dbus/display.rs`)**:
+  - Backported upstream `71198f4765`: tracks `wl_output` scale, physical dimensions (`width_mm`/`height_mm`, `50..=600` DPI sanity gate), and refresh rate (`refresh_mhz`); probes `org.qemu.Display1.UIInfo` via `Introspectable` to invoke `UIInfo.Apply` on QEMU 11.2+ with automatic fallback to `Console.SetUIInfo` on QEMU `<= 11.1`.
+- **QMP Reset & Powerdown Helpers (`src/qmp.rs`)**:
+  - Added `QmpClient::system_reset()` and `QmpClient::system_powerdown()` helpers with unit tests.
+
+### Changed
+
+- **Selkies 2.3.1 Runtime Upgrade (`Dockerfile`, `Dockerfile.ocr`, `README.md`)**:
+  - Bumped pinned official glibc bundles from `2.3.0` to **`2.3.1`** (bringing in starved-bandwidth WebSocket audio/video interleaving `#776` and improved congestion control).
+- **Guest IME, Media Player & Standalone VM Controls Isolation (`src/selkies.rs`)**:
+  - Backported upstream `0263f7100b`, `756e131e9f`, and `185223c146`: sets `SELKIES_KEYBOARD_KEYS_ONLY=true|locked` on D-Bus sessions (keeping browser IME out of the guest), `SELKIES_MEDIA_PLAYER=false` (hiding host media players), and `SELKIES_VM_CONTROLS=false` (standalone sidecar uses `:8080` drawer `POST /sq/vm/cad`).
+
+### Fixed
+
+- **Multi-Stream Guest Audio (`src/dbus/audio.rs`)**:
+  - Backported upstream `31c851fb5f`: keyed `AudioOutStreams` (`MAX_AUDIO_STREAMS=16`) by QEMU `AudioOutListener` stream `id` so simultaneous guest playback streams each get their own queue and `pacat` sink (mixed by PulseAudio) while preserving the eagerly-primed primary stream's 3-state safe-Rust ASRC and `/run/shm/audio.sock` fallback; added `AudioInStreams` mic handoff and frame-aligned `PcmFormat::silence()` (`0x80` midpoint for `u8`, `0x00` for signed/float).
+
 ## [1.7.2] - 2026-12-25
 
 **Full-Stack Security Hardening Release** — closes all **32/32 findings** (1 P0 Critical, 11 P1 High, 15 P2 Medium, 5 P3 Low) from an end-to-end defensive red-team audit covering the `:8080` UI proxy, 100 GB+ file transfer API, QMP checkpoints, D-Bus serial console, `:9090` automation API, MCP client, and core QEMU/Wayland/USBRedir/FreeRDP bridges — with **zero new Rust crates**. (`372/372` Rust tests + `19/19` MCP tests passing on Linux `rust:1-trixie`, `0` clippy warnings on both default and `--features automation-ocr`.)

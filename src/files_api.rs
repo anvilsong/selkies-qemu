@@ -1925,21 +1925,23 @@ mod tests {
 
         // 5. F-04: Concurrent reservation ledger prevents oversubscribing disk.
         let free_now = available_disk_bytes(&root).unwrap_or(0);
-        if free_now > 2048 {
+        let budget = 96 * 1024 * 1024;
+        let part = 64 * 1024 * 1024;
+        if free_now > budget * 2 {
             let mgr_tight = TransferManager::new(
                 JailedFiles::new(root.clone(), FileTransferMode::Both),
                 TransferConfig {
                     max_bytes: 0,
                     chunk_bytes: 64 * 1024,
                     max_concurrent: 2,
-                    min_free_bytes: free_now.saturating_sub(1500),
+                    min_free_bytes: free_now.saturating_sub(budget),
                 },
             );
-            let s1 = mgr_tight.create_upload("", "r1.bin", 1000, true).unwrap();
-            // Second concurrent 1000-byte reservation exceeds remaining 500 bytes!
+            let s1 = mgr_tight.create_upload("", "r1.bin", part, true).unwrap();
+            // Second concurrent 64 MiB reservation exceeds remaining 32 MiB budget!
             assert_eq!(
                 mgr_tight
-                    .create_upload("", "r2.bin", 1000, true)
+                    .create_upload("", "r2.bin", part, true)
                     .unwrap_err()
                     .status(),
                 507
