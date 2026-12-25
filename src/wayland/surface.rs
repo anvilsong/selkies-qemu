@@ -2507,14 +2507,15 @@ impl WaylandState {
             );
             return;
         };
-        // A frame starting within a row (`offset % stride != 0`) is part of a
-        // wider shared multi-screen framebuffer (e.g. Xorg side-by-side screens).
-        // Cover whole backing rows in `wl_shm_pool` and crop via `wp_viewport`,
-        // staying 100% zero-copy without over-reading past the backing file.
+        // A frame starting within a wider row (`stride > width * 4` and
+        // `offset % stride != 0`) is part of a shared multi-screen framebuffer
+        // (e.g. Xorg side-by-side screens): cover whole backing rows in
+        // `wl_shm_pool` and crop via `wp_viewport`. Packed rows (`width * 4 == stride`)
+        // keep the full `offset` as a byte prefix into the pool.
         if stride == 0 {
             return;
         }
-        let left = offset % stride;
+        let left = crate::types::scanout_left_bytes(offset, width, stride);
         if !offset.is_multiple_of(4)
             || (left != 0 && !stride.is_multiple_of(4))
             || u64::from(left) + u64::from(width) * 4 > u64::from(stride)
@@ -5866,6 +5867,16 @@ mod tests {
         assert_eq!(
             cropped.map_damage_rect((10, 20, 100, 50)),
             (1290, 20, 100, 50)
+        );
+        assert_eq!(
+            crate::types::scanout_left_bytes(4096, 1920, 1920 * 4),
+            0,
+            "packed rows treat a 4096-byte header as a pool prefix, not a horizontal crop"
+        );
+        assert_eq!(
+            crate::types::scanout_left_bytes(1280 * 4, 1280, 2560 * 4),
+            1280 * 4,
+            "wider multi-screen rows preserve horizontal crop offset"
         );
 
         st.secondary = Some(DisplaySurface {

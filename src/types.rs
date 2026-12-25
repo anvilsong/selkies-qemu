@@ -52,6 +52,23 @@ impl TouchKind {
 
 /// Clipboard event exchanged between Wayland (`ext_data_control_manager_v1`
 /// / `zwlr_data_control_manager_v1`) and QEMU (`org.qemu.Display1.Clipboard`).
+/// Bytes to the left of the console in a shared framebuffer row.
+///
+/// A packed 32-bit image fills the row (`width * 4 == stride`), so its byte
+/// offset starts the first row even when a header prefix takes up only part of
+/// a stride. Wider rows keep `offset % stride` as a horizontal pixel crop
+/// (e.g. Xorg side-by-side dual-screen framebuffers).
+#[inline]
+pub const fn scanout_left_bytes(offset: u32, width: u32, stride: u32) -> u32 {
+    if stride == 0 {
+        return 0;
+    }
+    match width.checked_mul(4) {
+        Some(row_bytes) if row_bytes == stride => 0,
+        _ => offset % stride,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardEvent {
     /// Peer claims clipboard ownership with UTF-8 text payload.

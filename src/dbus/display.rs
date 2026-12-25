@@ -3981,11 +3981,12 @@ pub fn parse_and_validate_scanout_map(
 
     // A console may occupy part of a wider shared framebuffer (e.g. Xorg placing
     // two side-by-side screens in one backing buffer, where Console_1 starts at
-    // `offset = left_w * 4` within row 0). Validate that each row stays within
-    // `stride` and that the whole-row backing spans up to the last displayed row;
-    // refusing this causes QEMU 10.x `ddl_scanout` inline fallback to over-read
-    // past the end of the framebuffer and segfault.
-    let left = offset % stride;
+    // `offset = left_w * 4` within row 0), or a packed image (`width * 4 == stride`)
+    // may start after a byte header prefix (e.g. `offset = 4096`). Validate that
+    // each row stays within `stride` and that the backing file covers the prefix
+    // plus all displayed rows; refusing valid layouts causes QEMU 10.x `ddl_scanout`
+    // inline fallback to over-read past the end of the framebuffer and segfault.
+    let left = crate::types::scanout_left_bytes(offset, width, stride);
     if !offset.is_multiple_of(4)
         || (left != 0 && !stride.is_multiple_of(4))
         || u64::from(left) + u64::from(width) * 4 > u64::from(stride)
@@ -3994,9 +3995,9 @@ pub fn parse_and_validate_scanout_map(
             "scanout map row overflow: offset={offset} width={width} stride={stride}"
         ));
     }
-    let end = u64::from(offset / stride)
-        .checked_add(u64::from(height))
-        .and_then(|rows| rows.checked_mul(u64::from(stride)))
+    let end = u64::from(height)
+        .checked_mul(u64::from(stride))
+        .and_then(|rows| rows.checked_add(u64::from(offset - left)))
         .ok_or_else(|| "scanout map offset+size overflow".to_string())?;
     let file_size = st.len();
     if end > file_size || end > i32::MAX as u64 {
@@ -6612,6 +6613,36 @@ mod tests {
         assert!(
             parse_and_validate_scanout_map(&mut mk_msg(2, 1280, 720, stride, fb_len), 1).is_err(),
             "unaligned pixel offset must be rejected"
+        );
+
+        // Packed 1920x1080 image following a 4096-byte header prefix:
+        // offset is a byte prefix (not a horizontal crop), exact fit succeeds,
+        // 1-byte truncation and unaligned prefix fail.
+        let packed_stride = 1920 * 4;
+        let packed_end = 4096u64 + u64::from(packed_stride) * 1080;
+        assert!(
+            parse_and_validate_scanout_map(
+                &mut mk_msg(4096, 1920, 1080, packed_stride, packed_end),
+                0
+            )
+            .is_ok(),
+            "packed scanout with 4-byte-aligned header prefix must be accepted"
+        );
+        assert!(
+            parse_and_validate_scanout_map(
+                &mut mk_msg(4096, 1920, 1080, packed_stride, packed_end - 1),
+                0
+            )
+            .is_err(),
+            "packed scanout truncated by 1 byte must be rejected"
+        );
+        assert!(
+            parse_and_validate_scanout_map(
+                &mut mk_msg(4095, 1920, 1080, packed_stride, packed_end),
+                0
+            )
+            .is_err(),
+            "unaligned packed scanout prefix must be rejected"
         );
     }
 
