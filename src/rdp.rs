@@ -649,6 +649,20 @@ mod tests {
                 .any(|a| a == "/sound:sys:pulse,dev:sq_audio,format:1,quality:high,latency:30")
         );
 
+        // Verify default zero-config RDP enables jailed shared drive + mic,
+        // while explicit opt-out removes them and trap/password flags never appear.
+        assert!(args.iter().any(|a| a == "/drive:Shared,/transfer"));
+        assert!(args.iter().any(|a| a.starts_with("/microphone:")));
+
+        let opted_out = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "10.0.0.5"),
+            ("RDP_PASSWORD", "ultra-secret-password"),
+            ("ENABLE_FILE_TRANSFERS", "none"),
+            ("ENABLE_MICROPHONE", "false"),
+        ]);
+        let opted_out_args = rdp_full_args(&opted_out);
+
         for forbidden in [
             "/p:",
             "ultra-secret-password",
@@ -668,8 +682,8 @@ mod tests {
             "+multitouch",
         ] {
             assert!(
-                !args.iter().any(|a| a.contains(forbidden)),
-                "forbidden arg {forbidden:?} found in {args:?}"
+                !opted_out_args.iter().any(|a| a.contains(forbidden)),
+                "forbidden arg {forbidden:?} found in {opted_out_args:?}"
             );
         }
     }

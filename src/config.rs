@@ -1132,9 +1132,13 @@ impl Config {
             enable_microphone: parse_bool_env(
                 "ENABLE_MICROPHONE",
                 &get("ENABLE_MICROPHONE"),
-                false,
+                true,
             )?,
-            enable_webcam: parse_bool_env("ENABLE_WEBCAM", &get("ENABLE_WEBCAM"), false)?,
+            enable_webcam: parse_bool_env(
+                "ENABLE_WEBCAM",
+                &get("ENABLE_WEBCAM"),
+                backend == Backend::DBus,
+            )?,
             enable_printing: parse_bool_env("ENABLE_PRINTING", &get("ENABLE_PRINTING"), false)?,
             enable_multitouch: parse_bool_env(
                 "ENABLE_MULTITOUCH",
@@ -1267,7 +1271,7 @@ impl Config {
                 &get("CHECKPOINT_AUTO_PRUNE"),
                 true,
             )?,
-            enable_ui_tools: parse_bool_env("ENABLE_UI_TOOLS", &get("ENABLE_UI_TOOLS"), false)?,
+            enable_ui_tools: parse_bool_env("ENABLE_UI_TOOLS", &get("ENABLE_UI_TOOLS"), true)?,
             selkies_internal_port: match getenv("SELKIES_INTERNAL_PORT")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
@@ -1854,10 +1858,10 @@ fn validate_rdp_client_hostname(name: &str) -> Result<(), String> {
 fn parse_file_transfer_mode(raw: &str) -> Result<FileTransferMode, String> {
     let trimmed = raw.trim().to_ascii_lowercase();
     match trimmed.as_str() {
-        "" | "none" | "0" | "false" | "no" | "off" => Ok(FileTransferMode::None),
+        "none" | "0" | "false" | "no" | "off" => Ok(FileTransferMode::None),
         "upload" => Ok(FileTransferMode::Upload),
         "download" => Ok(FileTransferMode::Download),
-        "upload,download" | "download,upload" | "both" | "all" | "1" | "true" | "yes" => {
+        "" | "upload,download" | "download,upload" | "both" | "all" | "1" | "true" | "yes" => {
             Ok(FileTransferMode::Both)
         }
         other => Err(format!(
@@ -2256,10 +2260,11 @@ mod tests {
         assert!(!def.enable_shared);
         assert!(!def.enable_collab);
         assert!(def.viewonly_password.is_empty());
-        assert_eq!(def.file_transfers, FileTransferMode::None);
+        assert_eq!(def.file_transfers, FileTransferMode::Both);
         assert_eq!(def.file_transfer_dir, "/transfer");
-        assert!(!def.enable_microphone);
-        assert!(!def.enable_webcam);
+        assert!(def.enable_microphone);
+        assert!(def.enable_webcam);
+        assert!(def.enable_ui_tools);
         assert!(!def.enable_printing);
         assert!(!def.enable_multitouch);
         assert!(!def.enable_gamepad);
@@ -2271,6 +2276,23 @@ mod tests {
         assert!(def.raw_pointer_pci_bus.is_empty());
         assert!(!def.qemu_dbus_resize);
         assert!(!def.qemu_dbus_clipboard);
+
+        // Explicit opt-out of zero-config UI defaults.
+        let opted_out = Config::load_with_reader(
+            map_env(&[
+                ("QMP_SOCKET", "/tmp/qmp.sock"),
+                ("ENABLE_UI_TOOLS", "false"),
+                ("ENABLE_MICROPHONE", "false"),
+                ("ENABLE_WEBCAM", "false"),
+                ("ENABLE_FILE_TRANSFERS", "none"),
+            ]),
+            |_| Ok(vec![]),
+        )
+        .unwrap();
+        assert!(!opted_out.enable_ui_tools);
+        assert!(!opted_out.enable_microphone);
+        assert!(!opted_out.enable_webcam);
+        assert_eq!(opted_out.file_transfers, FileTransferMode::None);
 
         // Opt-ins + viewonly password file redaction.
         let enabled = Config::load_with_reader(
@@ -2552,8 +2574,14 @@ mod tests {
             |pairs: &[(&str, &str)]| Config::load_with_reader(map_env(pairs), |_| Ok(Vec::new()));
 
         let defaults = load(&[qmp]).unwrap();
-        assert!(defaults.usbredir_webcam_source.is_empty());
+        assert_eq!(
+            defaults.usbredir_webcam_source,
+            "/tmp/selkies-runtime/selkies_webcam0.sock"
+        );
         assert!(defaults.usbredir_rumble_socket.is_empty());
+
+        let opted_out = load(&[qmp, ("ENABLE_WEBCAM", "0")]).unwrap();
+        assert!(opted_out.usbredir_webcam_source.is_empty());
 
         let explicit = load(&[
             qmp,

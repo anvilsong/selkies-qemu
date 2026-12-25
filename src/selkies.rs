@@ -1161,10 +1161,9 @@ mod tests {
             ("SELKIES_AUTH_USER", "alice"),
             ("SELKIES_AUTH_PASSWORD", "secret-pw"),
         ]);
-        assert_eq!(
-            selkies_args(&cfg),
-            vec!["--wayland", "--public", "--port", "8080"]
-        );
+        // Default zero-config D-Bus mode enables UI tools (:8080 proxy fronting
+        // loopback selkies on :8081), mic, webcam, and jailed file transfers.
+        assert_eq!(selkies_args(&cfg), vec!["--wayland", "--port", "8081"]);
 
         let base = vec![
             ("DISPLAY".into(), ":99".into()),
@@ -1177,7 +1176,18 @@ mod tests {
         ];
         let env = env_map(&selkies_env(&cfg, &base));
         assert!(!env.contains_key("DISPLAY"));
-        assert!(!env.contains_key("SELKIES_FILE_MANAGER_PATH"));
+        assert_eq!(
+            env.get("SELKIES_FILE_MANAGER_PATH").map(String::as_str),
+            Some("/transfer")
+        );
+        assert_eq!(
+            env.get("SELKIES_UI_SIDEBAR_SHOW_APPS").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_UI_SIDEBAR_SHOW_FILES").map(String::as_str),
+            Some("false|locked")
+        );
         assert_eq!(
             env.get("XDG_RUNTIME_DIR").map(String::as_str),
             Some("/tmp/selkies-runtime")
@@ -1209,15 +1219,15 @@ mod tests {
         );
         assert_eq!(
             env.get("SELKIES_FILE_TRANSFERS").map(String::as_str),
-            Some("none")
+            Some("upload,download")
         );
         assert_eq!(
             env.get("SELKIES_MICROPHONE_ENABLED").map(String::as_str),
-            Some("false|locked")
+            Some("true")
         );
         assert_eq!(
             env.get("SELKIES_WEBCAM_ENABLED").map(String::as_str),
-            Some("false|locked")
+            Some("true")
         );
         assert_eq!(
             env.get("SELKIES_PRINTING_ENABLED").map(String::as_str),
@@ -1229,6 +1239,35 @@ mod tests {
         );
         assert_eq!(
             env.get("SELKIES_COMMAND_ENABLED").map(String::as_str),
+            Some("false|locked")
+        );
+
+        // Explicit opt-out restores direct selkies binding and locks peripherals off.
+        let opted_out = load_cfg(&[
+            ("QMP_SOCKET", "/run/shm/qmp.sock"),
+            ("ENABLE_UI_TOOLS", "false"),
+            ("ENABLE_MICROPHONE", "false"),
+            ("ENABLE_WEBCAM", "false"),
+            ("ENABLE_FILE_TRANSFERS", "none"),
+        ]);
+        assert_eq!(
+            selkies_args(&opted_out),
+            vec!["--wayland", "--public", "--port", "8080"]
+        );
+        let out_env = env_map(&selkies_env(&opted_out, &base));
+        assert!(!out_env.contains_key("SELKIES_FILE_MANAGER_PATH"));
+        assert_eq!(
+            out_env.get("SELKIES_FILE_TRANSFERS").map(String::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            out_env
+                .get("SELKIES_MICROPHONE_ENABLED")
+                .map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            out_env.get("SELKIES_WEBCAM_ENABLED").map(String::as_str),
             Some("false|locked")
         );
         assert_eq!(
@@ -1425,7 +1464,7 @@ mod tests {
             ("SELKIES_BIND_HOST", "127.0.0.1"),
             ("SELKIES_PORT", "18080"),
         ]);
-        assert_eq!(selkies_args(&cfg), vec!["--port", "18080"]);
+        assert_eq!(selkies_args(&cfg), vec!["--port", "18081"]);
 
         let base = vec![
             ("SELKIES_MANUAL_WIDTH".into(), "1920".into()),

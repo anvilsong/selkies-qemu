@@ -4,6 +4,19 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.7.1] - 2026-12-25
+
+**Zero-Config Smart UI Defaults** — eliminates tedious boilerplate flags so safe, expected browser UI features work out of the box while keeping privileged planes (`AUTOMATION_ENABLE_SERIAL`, `CHECKPOINTS_ENABLED`) strictly opt-in + token-gated.
+
+### Changed
+
+- **Enabled Safe UI Controls by Default (`src/config.rs`)**:
+  - `ENABLE_UI_TOOLS`: defaults to **`true`** (surfaces the `:8080` resizable bottom drawer, `Ctrl+Alt+Del`, inline `Files`, and auto-shows `>_ Shell` / `Time Machine` the instant they are opted in; set `ENABLE_UI_TOOLS=false` to disable).
+  - `ENABLE_MICROPHONE`: defaults to **`true`** (matches stock Selkies; browser still gates capture behind user click + permission; set `ENABLE_MICROPHONE=false` to disable).
+  - `ENABLE_WEBCAM`: defaults to **`true`** on `BACKEND=dbus` (`false` on `BACKEND=rdp`; 0% idle CPU via on-demand `SKWC` 1-byte handshake; set `ENABLE_WEBCAM=false` to disable).
+  - `ENABLE_FILE_TRANSFERS`: defaults to **`both`** (jailed inside `FILE_TRANSFER_DIR` `/transfer`, replacing stock Selkies' duplicate popup with our 100 GB+ zero-OOM inline `Files` drawer; set `ENABLE_FILE_TRANSFERS=none` to disable).
+- **Security-Sensitive Features Remain Strictly Opt-In**: `AUTOMATION_ENABLE_SERIAL=false` (+ mandatory `AUTOMATION_TOKEN`), `CHECKPOINTS_ENABLED=false` (+ mandatory `AUTOMATION_TOKEN`), `SELKIES_ENABLE_SHARED=false`, `SELKIES_ENABLE_COLLAB=false`, `ENABLE_PRINTING=false`, `ENABLE_GAMEPAD=false`, and `ENABLE_SECOND_SCREEN=false`.
+
 ## [1.7.0] - 2026-12-25
 
 **Zero-Install Shell, 100 GB+ Zero-OOM Files, Agent Time Machine & `:8080` Drawer UI Release** — adds an opt-in native QEMU D-Bus serial shell plane (Linux headless pre-login via SMBIOS Type 11 + Windows `COM1` 2-stage / macOS `/dev/cu.serial1` unlocked bootstrap), a zero-upstream-fork `:8080` resizable bottom drawer & standalone new-tab UI (`>_ Shell`, `Files`, `Time Machine`, `Ctrl+Alt+Del`), a `64 KiB` streaming `TransferManager` supporting uncapped 100 GB+ resumable uploads & native capability-ticket downloads with `0.0 MiB` RSS growth, Tier 1 incremental `qcow2` QMP checkpoints (`snapshot-save`/`load`/`delete`), and an expanded 32-tool hybrid Shell+Files+Vision+Checkpoints MCP server — all with **zero new Rust crates**. (`362/362` Rust tests + `19/19` MCP tests passing on Linux `rust:1-trixie`, `0` clippy warnings on default & `--features automation-ocr`.)
