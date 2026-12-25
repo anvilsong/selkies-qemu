@@ -22,6 +22,7 @@ use selkies_qemu::dbus::display::{
     DbusClipboardChannels, FastFrameActivity, FastFrameLink, run_dbus_display_loop,
     run_fastframe_display_forwarder,
 };
+use selkies_qemu::dbus::serial::SerialConsoleManager;
 use selkies_qemu::fastframe::{
     FastFrameChannels, FastFrameConfig, FastFrameError, FastFrameHooks, run_fastframe,
     run_ivshmem_poller_with_hooks_and_automation,
@@ -98,6 +99,10 @@ where
             "heal-xhci-tablet" => {
                 let b = parse_bool_flag(inline_val)?;
                 out.overrides.insert("QEMU_HEAL_XHCI_TABLET", b.to_string());
+            }
+            "enable-ui-tools" => {
+                let b = parse_bool_flag(inline_val)?;
+                out.overrides.insert("ENABLE_UI_TOOLS", b.to_string());
             }
             "backend" => {
                 out.overrides
@@ -428,18 +433,48 @@ async fn run_dbus_backend(
 
     let mut handles = Vec::new();
 
+    let serial_manager =
+        if (cfg.automation_enabled() || cfg.enable_ui_tools) && cfg.automation_enable_serial {
+            Some(Arc::new(SerialConsoleManager::new(true)))
+        } else {
+            None
+        };
+
+    if cfg.enable_ui_tools {
+        let proxy_cfg = selkies_qemu::ui_proxy::UiProxyConfig::from_config(&cfg);
+        let proxy_serial = serial_manager.clone();
+        let proxy_hub = automation_hub.clone();
+        let proxy_input = Some(input_tx.clone());
+        let proxy_sd = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = selkies_qemu::ui_proxy::run_ui_proxy(
+                proxy_cfg,
+                proxy_serial,
+                proxy_hub,
+                proxy_input,
+                proxy_sd,
+            )
+            .await
+            {
+                error!(err = %err, "UI tools proxy stopped");
+            }
+        }));
+    }
+
     if let Some(hub) = automation_hub.as_ref() {
         let server_cfg = AutomationServerConfig::from_config(&cfg);
         let server_hub = Arc::clone(hub);
         let server_input = input_tx.clone();
         let server_usb = usb_input.clone();
+        let server_serial = serial_manager.clone();
         let server_shutdown = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
-            if let Err(err) = selkies_qemu::automation::run_server(
+            if let Err(err) = selkies_qemu::automation::run_server_with_serial(
                 server_cfg,
                 server_hub,
                 server_input,
                 server_usb,
+                server_serial,
                 server_shutdown,
             )
             .await
@@ -590,6 +625,7 @@ async fn run_dbus_backend(
             usb_input,
             fastframe_link,
             automation_dbus,
+            serial_manager,
             dmabuf_dbus,
             sd_dbus,
         )

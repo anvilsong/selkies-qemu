@@ -135,6 +135,10 @@ def _validate_filename(filename: str) -> str:
     return filename
 
 
+SERIAL_PATH_PREFIX = "/v1/serial"
+FILES_PATH_PREFIX = "/api/v1/files"
+
+
 class AutomationClient:
     """Thread-safe persistent HTTP/1.1 keep-alive client for selkies-qemu ``:9090``."""
 
@@ -203,7 +207,7 @@ class AutomationClient:
         timeout_raw = (source.get("AUTOMATION_TIMEOUT") or "").strip()
         timeout = float(timeout_raw) if timeout_raw else 35.0
         if sock:
-            return cls(socket_path=sock, token=None, timeout=timeout)
+            return cls(socket_path=sock, token=token, timeout=timeout)
         return cls(base_url=url or "http://127.0.0.1:9090", token=token, timeout=timeout)
 
     def close(self) -> None:
@@ -271,6 +275,7 @@ class AutomationClient:
         body: bytes | None = None,
         content_type: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         """Issue an HTTP/1.1 request reusing the persistent keep-alive socket."""
         full_path = f"{self._prefix}{path}"
@@ -288,7 +293,7 @@ class AutomationClient:
             "Connection": "keep-alive",
             "Accept": "*/*",
         }
-        if self._token and self._socket_path is None:
+        if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         if content_type is not None:
             headers["Content-Type"] = content_type
@@ -300,11 +305,16 @@ class AutomationClient:
 
         # Restrict stale keep-alive EOF retries strictly to GET requests.
         max_attempts = 2 if method == "GET" else 1
+        req_timeout = self._timeout if timeout is None else max(float(timeout), self._timeout)
 
         with self._lock:
             last_exc: Exception | None = None
             for attempt in range(max_attempts):
                 conn = self._ensure_conn()
+                prev_timeout = conn.timeout
+                if conn.sock is not None and req_timeout != prev_timeout:
+                    conn.sock.settimeout(req_timeout)
+                conn.timeout = req_timeout
                 try:
                     conn.request(method, full_path, body=body, headers=headers)
                     resp = conn.getresponse()
@@ -313,6 +323,10 @@ class AutomationClient:
                     status = resp.status
                     if resp.will_close or resp_headers.get("connection", "").lower() == "close":
                         self._reset_conn()
+                    elif self._conn is not None and req_timeout != prev_timeout:
+                        self._conn.timeout = prev_timeout
+                        if self._conn.sock is not None:
+                            self._conn.sock.settimeout(prev_timeout)
                     return status, resp_headers, raw_body
                 except (
                     http.client.RemoteDisconnected,
@@ -345,6 +359,7 @@ class AutomationClient:
         *,
         query: Mapping[str, Any] | None = None,
         payload: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         raw_payload = (
             None
@@ -357,6 +372,7 @@ class AutomationClient:
             query=query,
             body=raw_payload,
             content_type="application/json" if raw_payload is not None else None,
+            timeout=timeout,
         )
         parsed: Any = None
         if raw_body:
@@ -429,6 +445,12 @@ class AutomationClient:
 
     def info(self) -> dict[str, Any]:
         return self.request_json("GET", "/api/v1/info")
+
+    def health(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/v1/health")
+
+    def capabilities(self) -> dict[str, Any]:
+        return self.request_json("GET", "/api/v1/capabilities")
 
     def screenshot(
         self,
@@ -811,3 +833,270 @@ class AutomationClient:
         if session_id is not None:
             payload["session_id"] = session_id
         return self.request_json("POST", "/api/v1/plan/resume", payload=payload)
+
+    # ---- Opt-in native QEMU D-Bus serial console & zero-install shell -------
+
+    def serial_status(self) -> dict[str, Any]:
+        return self.request_json("GET", f"{SERIAL_PATH_PREFIX}/status")
+
+    def serial_lease_acquire(
+        self,
+        *,
+        owner: str = "selkies-mcp",
+        ttl_ms: int = 60000,
+        lease_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"owner": owner, "ttl_ms": int(ttl_ms)}
+        if lease_id is not None:
+            payload["lease_id"] = lease_id
+        return self.request_json("POST", f"{SERIAL_PATH_PREFIX}/lease", payload=payload)
+
+    def serial_lease_release(self, lease_id: str) -> dict[str, Any]:
+        if not lease_id:
+            raise ValueError("lease_id must be non-empty")
+        return self.request_json(
+            "DELETE",
+            f"{SERIAL_PATH_PREFIX}/lease",
+            payload={"lease_id": lease_id},
+        )
+
+    def serial_read(
+        self,
+        *,
+        since: int = 0,
+        wait_ms: int = 0,
+        max_bytes: int = 65536,
+    ) -> dict[str, Any]:
+        query = {
+            "since": int(since),
+            "wait_ms": int(wait_ms),
+            "max_bytes": int(max_bytes),
+        }
+        return self.request_json(
+            "GET",
+            f"{SERIAL_PATH_PREFIX}/read",
+            query=query,
+            timeout=max(self._timeout, (int(wait_ms) / 1000.0) + 10.0),
+        )
+
+    def serial_write(
+        self,
+        *,
+        lease_id: str | None = None,
+        text: str | None = None,
+        base64_data: str | None = None,
+        owner: str = "selkies-mcp",
+    ) -> dict[str, Any]:
+        if (text is None) == (base64_data is None):
+            raise ValueError("provide exactly one of text or base64_data")
+        ephemeral_lease: str | None = None
+        active_lease = lease_id
+        if not active_lease:
+            acquired = self.serial_lease_acquire(owner=owner, ttl_ms=30000)
+            ephemeral_lease = str(acquired["lease_id"])
+            active_lease = ephemeral_lease
+        try:
+            payload: dict[str, Any] = {"lease_id": active_lease}
+            if text is not None:
+                payload["text"] = text
+            else:
+                payload["base64"] = base64_data
+            return self.request_json("POST", f"{SERIAL_PATH_PREFIX}/write", payload=payload)
+        finally:
+            if ephemeral_lease is not None:
+                try:
+                    self.serial_lease_release(ephemeral_lease)
+                except AutomationError:
+                    pass
+
+    def serial_break(
+        self,
+        *,
+        lease_id: str | None = None,
+        owner: str = "selkies-mcp",
+    ) -> dict[str, Any]:
+        ephemeral_lease: str | None = None
+        active_lease = lease_id
+        if not active_lease:
+            acquired = self.serial_lease_acquire(owner=owner, ttl_ms=30000)
+            ephemeral_lease = str(acquired["lease_id"])
+            active_lease = ephemeral_lease
+        try:
+            return self.request_json(
+                "POST",
+                f"{SERIAL_PATH_PREFIX}/break",
+                payload={"lease_id": active_lease},
+            )
+        finally:
+            if ephemeral_lease is not None:
+                try:
+                    self.serial_lease_release(ephemeral_lease)
+                except AutomationError:
+                    pass
+
+    def serial_exec(
+        self,
+        command: str,
+        *,
+        lease_id: str | None = None,
+        shell: str = "posix",
+        timeout_ms: int = 15000,
+        owner: str = "selkies-mcp",
+    ) -> dict[str, Any]:
+        if not command:
+            raise ValueError("command must be non-empty")
+        ephemeral_lease: str | None = None
+        active_lease = lease_id
+        if not active_lease:
+            ttl_ms = min(300000, max(30000, int(timeout_ms) + 15000))
+            acquired = self.serial_lease_acquire(owner=owner, ttl_ms=ttl_ms)
+            ephemeral_lease = str(acquired["lease_id"])
+            active_lease = ephemeral_lease
+        try:
+            payload: dict[str, Any] = {
+                "lease_id": active_lease,
+                "command": command,
+                "shell": shell,
+                "timeout_ms": int(timeout_ms),
+            }
+            return self.request_json(
+                "POST",
+                f"{SERIAL_PATH_PREFIX}/exec",
+                payload=payload,
+                timeout=max(self._timeout, (int(timeout_ms) / 1000.0) + 15.0),
+            )
+        finally:
+            if ephemeral_lease is not None:
+                try:
+                    self.serial_lease_release(ephemeral_lease)
+                except AutomationError:
+                    pass
+
+    def serial_bootstrap(
+        self,
+        os_name: str,
+        *,
+        lease_id: str | None = None,
+        shell: str | None = None,
+        idle_timeout_secs: int = 300,
+        ready_timeout_ms: int = 15000,
+        owner: str = "selkies-mcp",
+    ) -> dict[str, Any]:
+        if not os_name:
+            raise ValueError("os_name must be non-empty")
+        ephemeral_lease: str | None = None
+        active_lease = lease_id
+        if not active_lease:
+            ttl_ms = min(300000, max(30000, int(ready_timeout_ms) + 15000))
+            acquired = self.serial_lease_acquire(owner=owner, ttl_ms=ttl_ms)
+            ephemeral_lease = str(acquired["lease_id"])
+            active_lease = ephemeral_lease
+        try:
+            payload: dict[str, Any] = {
+                "lease_id": active_lease,
+                "os": os_name,
+                "idle_timeout_secs": int(idle_timeout_secs),
+                "ready_timeout_ms": int(ready_timeout_ms),
+            }
+            if shell is not None:
+                payload["shell"] = shell
+            return self.request_json(
+                "POST",
+                f"{SERIAL_PATH_PREFIX}/bootstrap",
+                payload=payload,
+                timeout=max(self._timeout, (int(ready_timeout_ms) / 1000.0) + 15.0),
+            )
+        finally:
+            if ephemeral_lease is not None:
+                try:
+                    self.serial_lease_release(ephemeral_lease)
+                except AutomationError:
+                    pass
+
+    # ---- Jailed Files API (/api/v1/files/*) ---------------------------------
+
+    def files_list(self, path: str = "") -> dict[str, Any]:
+        query = {"path": path} if path else None
+        return self.request_json("GET", f"{FILES_PATH_PREFIX}/list", query=query)
+
+    def files_upload(
+        self,
+        filename: str,
+        content: bytes,
+        *,
+        path: str = "",
+    ) -> dict[str, Any]:
+        safe_name = _validate_filename(filename)
+        query = {"path": path} if path else None
+        status, headers, raw_body = self.request_raw(
+            "POST",
+            f"{FILES_PATH_PREFIX}/upload",
+            query=query,
+            body=content,
+            content_type="application/octet-stream",
+            extra_headers={"X-Filename": safe_name},
+        )
+        parsed: Any = None
+        if raw_body:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = raw_body.decode("utf-8", errors="replace")
+        if status >= 400:
+            safe_body = self._redact_body(parsed)
+            detail = (
+                safe_body.get("error")
+                if isinstance(safe_body, dict) and "error" in safe_body
+                else safe_body or f"HTTP {status}"
+            )
+            raise AutomationError(
+                self._redact_text(f"POST {FILES_PATH_PREFIX}/upload failed ({status}): {detail}"),
+                status=status,
+                body=safe_body,
+            )
+        if not isinstance(parsed, dict):
+            raise AutomationError(
+                self._redact_text(
+                    f"POST {FILES_PATH_PREFIX}/upload returned unexpected JSON type ({headers.get('content-type', '')})"
+                ),
+                status=status,
+                body=self._redact_body(parsed),
+            )
+        return parsed
+
+    def files_download(self, path: str) -> tuple[bytes, dict[str, str]]:
+        if not path:
+            raise ValueError("files_download requires a non-empty relative path")
+        status, headers, raw_body = self.request_raw(
+            "GET",
+            f"{FILES_PATH_PREFIX}/download",
+            query={"path": path},
+        )
+        if status >= 400:
+            parsed: Any = None
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed = raw_body.decode("utf-8", errors="replace")
+            safe_body = self._redact_body(parsed)
+            detail = (
+                safe_body.get("error")
+                if isinstance(safe_body, dict) and "error" in safe_body
+                else safe_body or f"HTTP {status}"
+            )
+            raise AutomationError(
+                self._redact_text(f"GET {FILES_PATH_PREFIX}/download failed ({status}): {detail}"),
+                status=status,
+                body=safe_body,
+            )
+        return raw_body, headers
+
+    def files_mkdir(self, path: str) -> dict[str, Any]:
+        if not path:
+            raise ValueError("files_mkdir requires a non-empty relative path")
+        return self.request_json("POST", f"{FILES_PATH_PREFIX}/mkdir", payload={"path": path})
+
+    def files_delete(self, path: str) -> dict[str, Any]:
+        if not path:
+            raise ValueError("files_delete requires a non-empty relative path")
+        return self.request_json("DELETE", f"{FILES_PATH_PREFIX}/item", query={"path": path})

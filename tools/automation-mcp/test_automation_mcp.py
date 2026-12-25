@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.server
 import io
 import json
@@ -48,6 +49,23 @@ class _MockAutomationState:
         self.crop_calls: list[str] = []
         self.omit_label_map: bool = False
         self.echo_token_on_401: bool = False
+        # Mock serial console state
+        self.serial_enabled: bool = True
+        self.serial_attached: bool = True
+        self.serial_chardev: str = "org.qemu.console.serial.0"
+        self.serial_rx_buf: bytearray = bytearray(b"login: ")
+        self.serial_tx_bytes: int = 0
+        self.serial_lease: dict[str, Any] | None = None
+        self.serial_lease_counter: int = 0
+        self.serial_writes: list[bytes] = []
+        self.serial_breaks: int = 0
+        self.serial_execs: list[dict[str, Any]] = []
+        self.serial_bootstraps: list[dict[str, Any]] = []
+        self.serial_fail_next_exec: bool = False
+        # Mock jailed files state (rel_path -> bytes for files, None for dirs)
+        self.files: dict[str, bytes | None] = {}
+        self.files_mode: str = "both"
+        self.last_auth_header: str | None = None
 
 
 def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPRequestHandler]:
@@ -68,6 +86,7 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
             self.wfile.write(raw)
 
         def _check_auth(self) -> bool:
+            state.last_auth_header = self.headers.get("Authorization")
             if not state.require_auth:
                 return True
             auth = self.headers.get("Authorization")
@@ -85,6 +104,22 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
         def _read_body(self) -> bytes:
             length = int(self.headers.get("Content-Length") or "0")
             return self.rfile.read(length) if length > 0 else b""
+
+        def _serial_subpath(self, path: str) -> str | None:
+            for prefix in ("/v1/serial/", "/api/v1/serial/"):
+                if path.startswith(prefix):
+                    return path[len(prefix) :]
+            return None
+
+        def _require_serial_lease(self, body: dict[str, Any]) -> bool:
+            if not state.serial_enabled:
+                self._send_json(403, {"error": "serial console disabled"})
+                return False
+            lid = body.get("lease_id")
+            if state.serial_lease is None or lid != state.serial_lease["lease_id"]:
+                self._send_json(409, {"error": "invalid or missing serial lease_id"})
+                return False
+            return True
 
         def do_GET(self) -> None:  # noqa: N802
             self._record_conn()
@@ -106,6 +141,49 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                         "version": "1.6.1",
                     },
                 )
+            elif parsed.path == "/api/v1/health":
+                self._send_json(200, {"ok": True})
+            elif parsed.path == "/api/v1/capabilities":
+                self._send_json(
+                    200,
+                    {
+                        "serial_enabled": state.serial_enabled,
+                        "serial_attached": state.serial_attached,
+                        "files_enabled": state.files_mode != "none",
+                        "files_mode": state.files_mode,
+                        "ui_tools_enabled": True,
+                        "supported_shells": ["posix", "powershell", "cmd"],
+                        "max_upload_bytes": 268435456,
+                    },
+                )
+            elif parsed.path == "/api/v1/files/list":
+                rel = qs.get("path", [""])[0].strip("/")
+                entries = []
+                for k, v in sorted(state.files.items()):
+                    parent = k.rsplit("/", 1)[0] if "/" in k else ""
+                    if parent == rel:
+                        name = k.rsplit("/", 1)[-1]
+                        entries.append(
+                            {
+                                "name": name,
+                                "is_dir": v is None,
+                                "size": 0 if v is None else len(v),
+                                "modified_ms": 1700000000000,
+                            }
+                        )
+                self._send_json(200, {"path": rel, "mode": state.files_mode, "entries": entries})
+            elif parsed.path == "/api/v1/files/download":
+                rel = qs.get("path", [""])[0].strip("/")
+                data = state.files.get(rel)
+                if data is None:
+                    self._send_json(404, {"error": "file not found"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(data)
             elif parsed.path == "/api/v1/ui-tree":
                 since = qs.get("since", [None])[0]
                 if since is not None:
@@ -176,6 +254,35 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                         "seq": state.clipboard_seq,
                     },
                 )
+            elif self._serial_subpath(parsed.path) == "status":
+                self._send_json(
+                    200,
+                    {
+                        "enabled": state.serial_enabled,
+                        "attached": state.serial_attached,
+                        "chardev": state.serial_chardev if state.serial_attached else None,
+                        "rx_cursor": len(state.serial_rx_buf),
+                        "tx_bytes": state.serial_tx_bytes,
+                        "rx_bytes": len(state.serial_rx_buf),
+                        "lease": state.serial_lease,
+                    },
+                )
+            elif self._serial_subpath(parsed.path) == "read":
+                if not state.serial_enabled:
+                    self._send_json(403, {"error": "serial console disabled"})
+                    return
+                since = int(qs.get("since", ["0"])[0])
+                max_bytes = int(qs.get("max_bytes", ["65536"])[0])
+                chunk = bytes(state.serial_rx_buf[since : since + max_bytes])
+                self._send_json(
+                    200,
+                    {
+                        "cursor": since + len(chunk),
+                        "text": chunk.decode("utf-8", errors="replace"),
+                        "base64": base64.b64encode(chunk).decode("ascii"),
+                        "dropped_bytes": 0,
+                    },
+                )
             else:
                 self._send_json(404, {"error": "not found"})
 
@@ -185,7 +292,28 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                 return
             raw = self._read_body()
             parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/api/v1/files/upload":
+                fname = self.headers.get("X-Filename") or ""
+                rel_dir = qs.get("path", [""])[0].strip("/")
+                rel = f"{rel_dir}/{fname}" if rel_dir else fname
+                state.files[rel] = raw
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "path": rel,
+                        "size": len(raw),
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                    },
+                )
+                return
             body = json.loads(raw.decode("utf-8")) if raw else {}
+            if parsed.path == "/api/v1/files/mkdir":
+                rel = str(body.get("path", "")).strip("/")
+                state.files[rel] = None
+                self._send_json(200, {"ok": True, "path": rel})
+                return
             if parsed.path == "/api/v1/clipboard":
                 state.clipboard_text = body.get("text", "")
                 state.clipboard_seq += 1
@@ -229,6 +357,90 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                 else:
                     reply = {"status": "completed", "plan_id": "p1"}
                 self._send_json(200, reply)
+            elif self._serial_subpath(parsed.path) == "lease":
+                if not state.serial_enabled:
+                    self._send_json(403, {"error": "serial console disabled"})
+                    return
+                owner = str(body.get("owner") or "unknown")
+                ttl_ms = min(300000, max(1000, int(body.get("ttl_ms", 60000))))
+                req_id = body.get("lease_id")
+                if state.serial_lease is not None:
+                    if req_id and req_id == state.serial_lease["lease_id"]:
+                        state.serial_lease["expires_in_ms"] = ttl_ms
+                        self._send_json(200, dict(state.serial_lease))
+                        return
+                    self._send_json(
+                        409,
+                        {"error": f"serial lease already held by {state.serial_lease['owner']}"},
+                    )
+                    return
+                state.serial_lease_counter += 1
+                state.serial_lease = {
+                    "lease_id": f"lease-{state.serial_lease_counter}",
+                    "owner": owner,
+                    "expires_in_ms": ttl_ms,
+                }
+                self._send_json(200, dict(state.serial_lease))
+            elif self._serial_subpath(parsed.path) == "write":
+                if not self._require_serial_lease(body):
+                    return
+                if "text" in body:
+                    data = str(body["text"]).encode("utf-8")
+                elif "base64" in body:
+                    data = base64.b64decode(body["base64"])
+                else:
+                    self._send_json(400, {"error": "missing text or base64"})
+                    return
+                state.serial_writes.append(data)
+                state.serial_tx_bytes += len(data)
+                state.serial_rx_buf.extend(data)
+                self._send_json(
+                    200,
+                    {"written": len(data), "rx_cursor": len(state.serial_rx_buf)},
+                )
+            elif self._serial_subpath(parsed.path) == "break":
+                if not self._require_serial_lease(body):
+                    return
+                state.serial_breaks += 1
+                self._send_json(200, {"sent": True})
+            elif self._serial_subpath(parsed.path) == "exec":
+                if not self._require_serial_lease(body):
+                    return
+                state.serial_execs.append(dict(body))
+                if state.serial_fail_next_exec:
+                    state.serial_fail_next_exec = False
+                    self._send_json(500, {"error": "simulated serial exec failure"})
+                    return
+                cmd = str(body.get("command", ""))
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "exit_code": 0,
+                        "output": f"ran:{cmd}\n",
+                        "duration_ms": 12,
+                        "timed_out": False,
+                    },
+                )
+            elif self._serial_subpath(parsed.path) == "bootstrap":
+                if not self._require_serial_lease(body):
+                    return
+                state.serial_bootstraps.append(dict(body))
+                os_name = str(body.get("os", "linux"))
+                shell = str(
+                    body.get("shell")
+                    or ("powershell" if os_name == "windows" else "zsh" if os_name == "macos" else "sh")
+                )
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "os": os_name,
+                        "shell": shell,
+                        "ready": True,
+                        "detail": "__SQ_READY__",
+                    },
+                )
             else:
                 self._send_json(404, {"error": "not found"})
 
@@ -242,6 +454,22 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                 tid = qs.get("id", [""])[0]
                 state.templates.pop(tid, None)
                 self._send_json(200, {"ok": True, "id": tid})
+            elif parsed.path == "/api/v1/files/item":
+                rel = qs.get("path", [""])[0].strip("/")
+                if rel in state.files:
+                    del state.files[rel]
+                    self._send_json(200, {"ok": True})
+                else:
+                    self._send_json(404, {"error": "not found"})
+            elif self._serial_subpath(parsed.path) == "lease":
+                raw = self._read_body()
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                lid = body.get("lease_id") or qs.get("lease_id", [""])[0]
+                if state.serial_lease is not None and state.serial_lease["lease_id"] == lid:
+                    state.serial_lease = None
+                    self._send_json(200, {"released": True})
+                else:
+                    self._send_json(200, {"released": False})
             else:
                 self._send_json(404, {"error": "not found"})
 
@@ -403,6 +631,7 @@ class McpServerTests(unittest.TestCase):
             tool_names,
             {
                 "desktop_info",
+                "desktop_capabilities",
                 "desktop_ui_tree",
                 "desktop_crop",
                 "desktop_plan",
@@ -413,6 +642,17 @@ class McpServerTests(unittest.TestCase):
                 "desktop_upload",
                 "desktop_wait_stable",
                 "desktop_find_template",
+                "serial_status",
+                "serial_lease",
+                "serial_read",
+                "serial_write",
+                "serial_exec",
+                "serial_bootstrap",
+                "files_list",
+                "files_upload",
+                "files_download",
+                "files_mkdir",
+                "files_delete",
             },
         )
         info_payload = json.loads(responses[3]["result"]["content"][0]["text"])
@@ -851,6 +1091,306 @@ class DecisionLoopTests(unittest.TestCase):
         self.assertEqual(out2.crop_escalations, 1)
         self.assertEqual(len(low_conf_model.calls), 1)  # never called model on mismatched crop
         self.assertEqual(self.state.resume_calls[-1]["decision"], {"action": "abort"})
+
+
+class SerialConsoleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = _MockAutomationState(require_auth=True)
+        self.server = _ThreadedHTTPServer(("127.0.0.1", 0), _make_handler(self.state))
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.client = AutomationClient(
+            base_url=f"http://127.0.0.1:{self.port}",
+            token=TEST_TOKEN,
+        )
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_client_serial_lease_lifecycle_and_409_contention(self) -> None:
+        status = self.client.serial_status()
+        self.assertTrue(status["enabled"])
+        self.assertTrue(status["attached"])
+        self.assertEqual(status["chardev"], "org.qemu.console.serial.0")
+        self.assertIsNone(status["lease"])
+
+        lease = self.client.serial_lease_acquire(owner="agent-a", ttl_ms=30000)
+        lid = lease["lease_id"]
+        self.assertEqual(lease["owner"], "agent-a")
+
+        # Renewing with the active lease_id succeeds
+        renewed = self.client.serial_lease_acquire(owner="agent-a", ttl_ms=45000, lease_id=lid)
+        self.assertEqual(renewed["lease_id"], lid)
+        self.assertEqual(renewed["expires_in_ms"], 45000)
+
+        # Competing owner gets 409 Conflict
+        with self.assertRaises(AutomationError) as ctx:
+            self.client.serial_lease_acquire(owner="agent-b", ttl_ms=30000)
+        self.assertEqual(ctx.exception.status, 409)
+
+        # Releasing clears the lease
+        rel = self.client.serial_lease_release(lid)
+        self.assertTrue(rel["released"])
+        self.assertIsNone(self.state.serial_lease)
+
+    def test_client_serial_read_write_break_exec_and_bootstrap_auto_lease(self) -> None:
+        # 1. Read initial UART prompt
+        r0 = self.client.serial_read(since=0, wait_ms=0, max_bytes=1024)
+        self.assertEqual(r0["text"], "login: ")
+        self.assertEqual(r0["cursor"], 7)
+
+        # 2. Write text and base64 with auto-lease (lease is released automatically)
+        w1 = self.client.serial_write(text="root\n")
+        self.assertEqual(w1["written"], 5)
+        self.assertIsNone(self.state.serial_lease)
+
+        w2 = self.client.serial_write(base64_data=base64.b64encode(b"\x03").decode("ascii"))
+        self.assertEqual(w2["written"], 1)
+        self.assertIsNone(self.state.serial_lease)
+        self.assertEqual(self.state.serial_writes, [b"root\n", b"\x03"])
+
+        with self.assertRaises(ValueError):
+            self.client.serial_write()
+        with self.assertRaises(ValueError):
+            self.client.serial_write(text="a", base64_data="YQ==")
+
+        # 3. Break with auto-lease
+        brk = self.client.serial_break()
+        self.assertTrue(brk["sent"])
+        self.assertEqual(self.state.serial_breaks, 1)
+        self.assertIsNone(self.state.serial_lease)
+
+        # 4. One-call serial_exec auto-acquires and releases lease
+        ex = self.client.serial_exec("uname -a", shell="posix", timeout_ms=5000)
+        self.assertTrue(ex["ok"])
+        self.assertEqual(ex["exit_code"], 0)
+        self.assertEqual(ex["output"], "ran:uname -a\n")
+        self.assertIsNone(self.state.serial_lease)
+
+        # 5. Auto-acquired lease is STILL released when exec fails with HTTP 500
+        self.state.serial_fail_next_exec = True
+        with self.assertRaises(AutomationError) as ctx:
+            self.client.serial_exec("boom")
+        self.assertEqual(ctx.exception.status, 500)
+        self.assertIsNone(self.state.serial_lease)
+
+        # 6. Explicit lease_id is preserved across serial_bootstrap and serial_exec
+        explicit = self.client.serial_lease_acquire(owner="sticky-agent", ttl_ms=60000)["lease_id"]
+        boot = self.client.serial_bootstrap(
+            "windows",
+            lease_id=explicit,
+            shell="powershell",
+            idle_timeout_secs=180,
+            ready_timeout_ms=10000,
+        )
+        self.assertTrue(boot["ok"])
+        self.assertTrue(boot["ready"])
+        self.assertEqual(boot["shell"], "powershell")
+        self.assertIsNotNone(self.state.serial_lease)
+        self.assertEqual(self.state.serial_lease["lease_id"], explicit)
+
+        ex2 = self.client.serial_exec("whoami", lease_id=explicit, shell="powershell")
+        self.assertEqual(ex2["output"], "ran:whoami\n")
+        self.assertEqual(self.state.serial_lease["lease_id"], explicit)
+        self.client.serial_lease_release(explicit)
+        self.assertIsNone(self.state.serial_lease)
+
+    def test_mcp_serial_tools_end_to_end_and_validation(self) -> None:
+        mcp = McpServer(self.client, stderr=io.StringIO())
+
+        def call(req_id: int, name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            resp = mcp.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }
+            )
+            assert resp is not None
+            result = resp["result"]
+            payload = json.loads(result["content"][0]["text"])
+            return payload, bool(result.get("isError", False))
+
+        # 1. serial_status
+        st, is_err = call(1, "serial_status", {})
+        self.assertFalse(is_err)
+        self.assertTrue(st["enabled"])
+        self.assertTrue(st["attached"])
+
+        # 2. serial_exec one-call (auto-acquires and releases lease)
+        ex, is_err = call(2, "serial_exec", {"command": "id -u", "shell": "posix", "timeout_ms": 5000})
+        self.assertFalse(is_err)
+        self.assertEqual(ex["exit_code"], 0)
+        self.assertEqual(ex["output"], "ran:id -u\n")
+        self.assertIsNone(self.state.serial_lease)
+
+        # 3. serial_bootstrap one-call (macos -> default zsh)
+        boot, is_err = call(3, "serial_bootstrap", {"os": "macos", "idle_timeout_secs": 120})
+        self.assertFalse(is_err)
+        self.assertTrue(boot["ready"])
+        self.assertEqual(boot["os"], "macos")
+        self.assertEqual(boot["shell"], "zsh")
+        self.assertIsNone(self.state.serial_lease)
+
+        # 4. serial_lease acquire + 409 contention + serial_write (text + send_break) + release
+        acq, is_err = call(4, "serial_lease", {"action": "acquire", "owner": "mcp-1", "ttl_ms": 30000})
+        self.assertFalse(is_err)
+        lid = acq["lease_id"]
+
+        conflict, is_err = call(5, "serial_lease", {"action": "acquire", "owner": "mcp-2"})
+        self.assertTrue(is_err)
+        self.assertIn("409", conflict["error"])
+
+        wr, is_err = call(6, "serial_write", {"lease_id": lid, "text": "echo hi\n"})
+        self.assertFalse(is_err)
+        self.assertEqual(wr["written"], 8)
+
+        brk, is_err = call(7, "serial_write", {"lease_id": lid, "send_break": True})
+        self.assertFalse(is_err)
+        self.assertTrue(brk["sent"])
+
+        rd, is_err = call(8, "serial_read", {"since": 0, "wait_ms": 0, "max_bytes": 1024})
+        self.assertFalse(is_err)
+        self.assertIn("echo hi\n", rd["text"])
+
+        rel, is_err = call(9, "serial_lease", {"action": "release", "lease_id": lid})
+        self.assertFalse(is_err)
+        self.assertTrue(rel["released"])
+
+        # 5. Validation errors return isError=True cleanly
+        _, err_bad_action = call(10, "serial_lease", {"action": "explode"})
+        self.assertTrue(err_bad_action)
+        _, err_bad_write = call(11, "serial_write", {"send_break": True, "text": "nope"})
+        self.assertTrue(err_bad_write)
+        _, err_empty_cmd = call(12, "serial_exec", {"command": ""})
+        self.assertTrue(err_empty_cmd)
+        _, err_missing_os = call(13, "serial_bootstrap", {})
+        self.assertTrue(err_missing_os)
+
+        # 6. Verify canonical /v1/serial/* paths were used by AutomationClient
+        serial_paths = [p for _m, p in self.state.requests if "/serial/" in p]
+        self.assertTrue(serial_paths)
+        self.assertTrue(all(p.startswith("/v1/serial/") for p in serial_paths))
+
+
+class FilesCapabilitiesAndAuthTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = _MockAutomationState(require_auth=True)
+        self.server = _ThreadedHTTPServer(("127.0.0.1", 0), _make_handler(self.state))
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.client = AutomationClient(
+            base_url=f"http://127.0.0.1:{self.port}",
+            token=TEST_TOKEN,
+            timeout=5.0,
+        )
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2.0)
+
+    def test_mcp_initialize_includes_hybrid_instructions_and_files_tools(self) -> None:
+        mcp = McpServer(self.client, stderr=io.StringIO())
+        init = mcp.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert init is not None
+        self.assertIn("desktop_capabilities", init["result"]["instructions"])
+        self.assertIn("serial_exec", init["result"]["instructions"])
+
+        tools_resp = mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert tools_resp is not None
+        names = {t["name"] for t in tools_resp["result"]["tools"]}
+        for expected in (
+            "desktop_capabilities",
+            "files_list",
+            "files_upload",
+            "files_download",
+            "files_mkdir",
+            "files_delete",
+        ):
+            self.assertIn(expected, names)
+
+    def test_mcp_capabilities_and_files_crud_roundtrip(self) -> None:
+        mcp = McpServer(self.client, stderr=io.StringIO())
+
+        def call(req_id: int, name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            resp = mcp.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }
+            )
+            assert resp is not None
+            result = resp["result"]
+            return json.loads(result["content"][0]["text"]), bool(result.get("isError", False))
+
+        # Health + Capabilities
+        self.assertTrue(self.client.health()["ok"])
+        caps, is_err = call(1, "desktop_capabilities", {})
+        self.assertFalse(is_err)
+        self.assertTrue(caps["serial_enabled"])
+        self.assertEqual(caps["files_mode"], "both")
+
+        # mkdir -> upload -> list -> download (text + base64 + sha256) -> delete
+        mk, is_err = call(2, "files_mkdir", {"path": "docs"})
+        self.assertFalse(is_err)
+        self.assertTrue(mk["ok"])
+
+        up, is_err = call(3, "files_upload", {"filename": "hello.txt", "path": "docs", "content_text": "hello world"})
+        self.assertFalse(is_err)
+        self.assertEqual(up["path"], "docs/hello.txt")
+        self.assertEqual(up["size"], 11)
+        self.assertEqual(up["sha256"], hashlib.sha256(b"hello world").hexdigest())
+
+        ls, is_err = call(4, "files_list", {"path": "docs"})
+        self.assertFalse(is_err)
+        self.assertEqual(len(ls["entries"]), 1)
+        self.assertEqual(ls["entries"][0]["name"], "hello.txt")
+
+        dl_txt, is_err = call(5, "files_download", {"path": "docs/hello.txt", "as_text": True})
+        self.assertFalse(is_err)
+        self.assertEqual(dl_txt["text"], "hello world")
+        self.assertEqual(dl_txt["sha256"], hashlib.sha256(b"hello world").hexdigest())
+        self.assertFalse(dl_txt["truncated"])
+
+        dl_b64, is_err = call(6, "files_download", {"path": "docs/hello.txt", "max_bytes": 5})
+        self.assertFalse(is_err)
+        self.assertTrue(dl_b64["truncated"])
+        self.assertEqual(base64.b64decode(dl_b64["base64"]), b"hello")
+
+        rm, is_err = call(7, "files_delete", {"path": "docs/hello.txt"})
+        self.assertFalse(is_err)
+        self.assertTrue(rm["ok"])
+
+    def test_unix_socket_forwards_bearer_token_when_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sock_path = os.path.join(td, "auto.sock")
+            unix_state = _MockAutomationState(require_auth=True)
+            srv = _UnixStreamHTTPServer(sock_path, _make_handler(unix_state))
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                client = AutomationClient.from_env(
+                    {"AUTOMATION_SOCKET": sock_path, "AUTOMATION_TOKEN": TEST_TOKEN}
+                )
+                try:
+                    st = client.serial_status()
+                    self.assertTrue(st["enabled"])
+                    self.assertEqual(unix_state.last_auth_header, f"Bearer {TEST_TOKEN}")
+                finally:
+                    client.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2.0)
 
 
 if __name__ == "__main__":

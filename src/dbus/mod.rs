@@ -4,5 +4,6 @@ pub mod audio;
 pub mod chardev;
 pub mod clipboard;
 pub mod display;
+pub mod serial;
 pub mod vdagent;
 pub mod wire;

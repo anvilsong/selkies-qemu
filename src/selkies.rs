@@ -251,11 +251,16 @@ pub(crate) fn selkies_args(cfg: &Config) -> Vec<String> {
     if cfg.uses_wayland() {
         args.push("--wayland".to_string());
     }
-    if !is_loopback_host(&cfg.selkies_bind_host) {
+    if !cfg.enable_ui_tools && !is_loopback_host(&cfg.selkies_bind_host) {
         args.push("--public".to_string());
     }
     args.push("--port".to_string());
-    args.push(cfg.selkies_port.to_string());
+    let port = if cfg.enable_ui_tools {
+        cfg.effective_selkies_internal_port()
+    } else {
+        cfg.selkies_port
+    };
+    args.push(port.to_string());
     args
 }
 
@@ -292,7 +297,9 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     } else {
         normalize_selkies_encoder(&cfg.selkies_encoder)
     };
-    let bind_host = if cfg.selkies_bind_host.is_empty() {
+    let bind_host = if cfg.enable_ui_tools {
+        "127.0.0.1"
+    } else if cfg.selkies_bind_host.is_empty() {
         "0.0.0.0"
     } else {
         cfg.selkies_bind_host.as_str()

@@ -43,7 +43,13 @@ use crate::automation_plan::{
     HostUiTree, HostUploadResult, HostWaitChange, HostWaitStable, PlanEngine, PlanRequest,
     ResumePlanRequest,
 };
-use crate::config::{Backend, Config};
+use crate::config::{Backend, Config, FileTransferMode};
+use crate::dbus::serial::{
+    BOOTSTRAP_READY_SENTINEL, BOOTSTRAP_STAGE1_SENTINEL, BootstrapOs, DEFAULT_BOOTSTRAP_IDLE_SECS,
+    DEFAULT_BOOTSTRAP_READY_TIMEOUT_MS, MAX_EXEC_TIMEOUT_MS, MAX_READ_BYTES, MAX_WRITE_BYTES,
+    SERIAL_RING_CAPACITY, SerialConsoleManager, SerialError, SerialShell, build_bootstrap_spec,
+};
+use crate::files_api::{JailedFiles, MAX_FILES_UPLOAD_BYTES, files_mode_name};
 use crate::types::{
     CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, InputEvent,
     MAX_CLIPBOARD_PNG_BYTES, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
@@ -2547,6 +2553,15 @@ pub struct AutomationServerConfig {
     pub upload_dir: Option<PathBuf>,
     /// Optional OCR model directory (`AUTOMATION_OCR_MODEL_DIR`).
     pub ocr_model_dir: Option<PathBuf>,
+    /// Opt-in native QEMU D-Bus serial console & zero-install shell plane
+    /// (`AUTOMATION_ENABLE_SERIAL`, fail-closed without non-empty `token`).
+    pub enable_serial: bool,
+    /// Opt-in `:8080` UI tools proxy (`ENABLE_UI_TOOLS`).
+    pub enable_ui_tools: bool,
+    /// Jailed file-transfer direction (`ENABLE_FILE_TRANSFERS`).
+    pub file_transfers: FileTransferMode,
+    /// Jailed file-transfer root directory (`FILE_TRANSFER_DIR`).
+    pub file_transfer_dir: PathBuf,
 }
 
 impl AutomationServerConfig {
@@ -2565,6 +2580,10 @@ impl AutomationServerConfig {
             display_height: config.display_height,
             upload_dir: config.vdagent_file_xfer_dir.as_ref().map(PathBuf::from),
             ocr_model_dir: config.automation_ocr_model_dir.clone(),
+            enable_serial: config.automation_enable_serial,
+            enable_ui_tools: config.enable_ui_tools,
+            file_transfers: config.file_transfers,
+            file_transfer_dir: PathBuf::from(&config.file_transfer_dir),
         }
     }
 }
@@ -2586,6 +2605,7 @@ struct ServerState {
     hub: Arc<FrameSnapshotHub>,
     input: InputController,
     usb_input: Option<Arc<UsbRedirInput>>,
+    serial: Option<Arc<SerialConsoleManager>>,
     perception: Arc<Mutex<PerceptionEngine>>,
     templates: Arc<Mutex<TemplateRegistry>>,
     plans: PlanEngine,
@@ -2601,6 +2621,7 @@ impl ServerState {
         hub: Arc<FrameSnapshotHub>,
         input_tx: mpsc::Sender<InputEvent>,
         usb_input: Option<Arc<UsbRedirInput>>,
+        serial: Option<Arc<SerialConsoleManager>>,
     ) -> Self {
         #[cfg(feature = "automation-ocr")]
         let ocr_backend: Option<Arc<dyn crate::automation_perception::OcrBackend>> =
@@ -2623,6 +2644,7 @@ impl ServerState {
                 fallback_height: display_height,
             },
             usb_input,
+            serial,
             perception: Arc::new(Mutex::new(PerceptionEngine::new(ocr_backend))),
             templates: Arc::new(Mutex::new(TemplateRegistry::new())),
             plans: PlanEngine::new(),
@@ -2714,6 +2736,7 @@ impl std::fmt::Debug for AutomationServerConfig {
             .field("display_height", &self.display_height)
             .field("upload_dir", &self.upload_dir)
             .field("ocr_model_dir", &self.ocr_model_dir)
+            .field("enable_serial", &self.enable_serial)
             .finish()
     }
 }
@@ -2727,13 +2750,30 @@ pub async fn run_server(
     usb_input: Option<Arc<UsbRedirInput>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    run_server_with_serial(config, hub, input_tx, usb_input, None, shutdown).await
+}
+
+/// Runs all configured listeners with an optional opt-in [`SerialConsoleManager`].
+pub async fn run_server_with_serial(
+    config: AutomationServerConfig,
+    hub: Arc<FrameSnapshotHub>,
+    input_tx: mpsc::Sender<InputEvent>,
+    usb_input: Option<Arc<UsbRedirInput>>,
+    serial: Option<Arc<SerialConsoleManager>>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
     if config.socket.is_none() && config.listen.is_none() {
         return Ok(());
     }
     if config.listen.is_some() && config.token.as_deref().is_none_or(|token| token.is_empty()) {
         return Err("automation TCP requires a non-empty bearer token".to_string());
     }
-    let state = Arc::new(ServerState::new(config, hub, input_tx, usb_input));
+    if config.enable_serial && config.token.as_deref().is_none_or(|token| token.is_empty()) {
+        return Err(
+            "AUTOMATION_ENABLE_SERIAL=true requires a non-empty AUTOMATION_TOKEN".to_string(),
+        );
+    }
+    let state = Arc::new(ServerState::new(config, hub, input_tx, usb_input, serial));
 
     let unix = async {
         if let Some(path) = state.config.socket.as_deref() {
@@ -3101,7 +3141,10 @@ where
         });
     }
     let (path, query) = parse_target(target)?;
-    let max_body = if matches!(path.as_str(), "/api/v1/upload" | "/api/v1/clipboard") {
+    let max_body = if matches!(
+        path.as_str(),
+        "/api/v1/upload" | "/api/v1/clipboard" | "/api/v1/files/upload"
+    ) {
         MAX_UPLOAD_BODY_BYTES
     } else {
         MAX_BODY_BYTES
@@ -3363,7 +3406,37 @@ async fn route_inner(
 ) -> Result<HttpResponse, ApiError> {
     let method = request.method.as_str();
     let path = request.path.as_str();
+    // Canonical `/v1/serial/*` plus `/api/v1/serial/*` alias for consistency with existing routes.
+    let serial_path = path.strip_prefix("/api").unwrap_or(path);
+    if serial_path.starts_with("/v1/serial/") {
+        return route_serial(request, state, method, serial_path).await;
+    }
+    if path.starts_with("/api/v1/files/") {
+        return route_files(request, state, method, path).await;
+    }
     match (method, path) {
+        ("GET", "/api/v1/health") => Ok(json_response(200, json!({"ok": true}))),
+        ("GET", "/api/v1/capabilities") => {
+            let serial_attached = state.serial.as_ref().is_some_and(|s| s.status().attached);
+            Ok(json_response(
+                200,
+                json!({
+                    "serial_enabled": state.config.enable_serial,
+                    "serial_attached": serial_attached,
+                    "files_enabled": state.config.file_transfers.is_enabled(),
+                    "files_mode": files_mode_name(state.config.file_transfers),
+                    "ui_tools_enabled": state.config.enable_ui_tools,
+                    "supported_shells": ["posix", "powershell", "cmd"],
+                    "limits": {
+                        "serial_ring_bytes": SERIAL_RING_CAPACITY,
+                        "serial_max_read_bytes": MAX_READ_BYTES,
+                        "serial_max_write_bytes": MAX_WRITE_BYTES,
+                        "serial_max_exec_timeout_ms": MAX_EXEC_TIMEOUT_MS,
+                        "files_max_upload_bytes": MAX_FILES_UPLOAD_BYTES,
+                    }
+                }),
+            ))
+        }
         ("GET", "/api/v1/info") => {
             let ready = state
                 .usb_input
@@ -3597,10 +3670,520 @@ async fn route_inner(
     }
 }
 
+fn api_error_from_serial(err: SerialError) -> ApiError {
+    ApiError {
+        status: err.status(),
+        message: err.message().to_string(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SerialLeaseRequest {
+    owner: String,
+    #[serde(default)]
+    lease_id: Option<String>,
+    #[serde(default)]
+    ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SerialLeaseIdRequest {
+    lease_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SerialWriteRequest {
+    lease_id: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    base64: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SerialExecRequest {
+    lease_id: String,
+    command: String,
+    #[serde(default)]
+    shell: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SerialBootstrapRequest {
+    lease_id: String,
+    os: String,
+    #[serde(default)]
+    shell: Option<String>,
+    #[serde(default)]
+    idle_timeout_secs: Option<u64>,
+    #[serde(default)]
+    ready_timeout_ms: Option<u64>,
+}
+
+async fn route_serial(
+    request: &Request,
+    state: &Arc<ServerState>,
+    method: &str,
+    serial_path: &str,
+) -> Result<HttpResponse, ApiError> {
+    if !state.config.enable_serial {
+        return Err(ApiError {
+            status: 404,
+            message: "serial console API is disabled (set AUTOMATION_ENABLE_SERIAL=true)"
+                .to_string(),
+        });
+    }
+    let Some(token) = state.config.token.as_deref().filter(|tok| !tok.is_empty()) else {
+        return Err(ApiError {
+            status: 401,
+            message: "serial console API requires non-empty AUTOMATION_TOKEN".to_string(),
+        });
+    };
+    if !authorized_headers(&request.headers, Some(token)) {
+        return Err(ApiError {
+            status: 401,
+            message: "missing or invalid Authorization: Bearer token".to_string(),
+        });
+    }
+    let Some(serial) = state.serial.as_ref() else {
+        return Err(ApiError::unavailable(
+            "serial console manager is not initialized",
+        ));
+    };
+
+    match (method, serial_path) {
+        ("GET", "/v1/serial/status") => {
+            let st = serial.status();
+            Ok(json_response(
+                200,
+                serde_json::to_value(st).unwrap_or_else(|_| json!({"enabled": true})),
+            ))
+        }
+        ("POST", "/v1/serial/lease") => {
+            let req: SerialLeaseRequest = request.json()?;
+            let view = serial
+                .acquire_or_renew_lease(&req.owner, req.lease_id.as_deref(), req.ttl_ms)
+                .map_err(api_error_from_serial)?;
+            Ok(json_response(
+                200,
+                serde_json::to_value(view).unwrap_or_else(|_| json!({})),
+            ))
+        }
+        ("DELETE", "/v1/serial/lease") => {
+            let req: SerialLeaseIdRequest = request.json()?;
+            let released = serial.release_lease(&req.lease_id);
+            Ok(json_response(200, json!({"released": released})))
+        }
+        ("POST", "/v1/serial/write") => {
+            let req: SerialWriteRequest = request.json()?;
+            let payload = match (req.text, req.base64) {
+                (Some(text), None) => text.into_bytes(),
+                (None, Some(b64)) => base64_decode(&b64).map_err(ApiError::bad_request)?,
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "provide exactly one of text or base64",
+                    ));
+                }
+            };
+            let (written, rx_cursor) = serial
+                .write(&req.lease_id, &payload)
+                .await
+                .map_err(api_error_from_serial)?;
+            Ok(json_response(
+                200,
+                json!({"written": written, "rx_cursor": rx_cursor}),
+            ))
+        }
+        ("GET", "/v1/serial/read") => {
+            let since = match request.query.get("since") {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| ApiError::bad_request("invalid since query parameter"))?,
+                None => 0,
+            };
+            let wait_ms = match request.query.get("wait_ms") {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| ApiError::bad_request("invalid wait_ms query parameter"))?,
+                None => 0,
+            };
+            let max_bytes = match request.query.get("max_bytes") {
+                Some(raw) => raw
+                    .parse::<usize>()
+                    .map_err(|_| ApiError::bad_request("invalid max_bytes query parameter"))?,
+                None => MAX_READ_BYTES,
+            };
+            let res = serial.read(since, wait_ms, max_bytes).await;
+            let text = String::from_utf8_lossy(&res.bytes).into_owned();
+            let b64 = base64_encode(&res.bytes);
+            Ok(json_response(
+                200,
+                json!({
+                    "cursor": res.cursor,
+                    "text": text,
+                    "base64": b64,
+                    "dropped_bytes": res.dropped_bytes,
+                }),
+            ))
+        }
+        ("POST", "/v1/serial/break") => {
+            let req: SerialLeaseIdRequest = request.json()?;
+            let sent = serial
+                .send_break(&req.lease_id)
+                .await
+                .map_err(api_error_from_serial)?;
+            Ok(json_response(200, json!({"sent": sent})))
+        }
+        ("POST", "/v1/serial/exec") => {
+            let req: SerialExecRequest = request.json()?;
+            let shell = match req.shell.as_deref() {
+                Some(raw) => SerialShell::parse(raw).map_err(ApiError::bad_request)?,
+                None => SerialShell::Posix,
+            };
+            let res = serial
+                .exec(&req.lease_id, &req.command, shell, req.timeout_ms)
+                .await
+                .map_err(api_error_from_serial)?;
+            Ok(json_response(
+                200,
+                serde_json::to_value(res).unwrap_or_else(|_| json!({"ok": false})),
+            ))
+        }
+        ("POST", "/v1/serial/bootstrap") => {
+            let req: SerialBootstrapRequest = request.json()?;
+            serial
+                .validate_lease(&req.lease_id)
+                .map_err(api_error_from_serial)?;
+            if !serial.status().attached {
+                return Err(ApiError::unavailable("serial console is not attached"));
+            }
+            let os = BootstrapOs::parse(&req.os).map_err(ApiError::bad_request)?;
+            let idle_secs = req.idle_timeout_secs.unwrap_or(DEFAULT_BOOTSTRAP_IDLE_SECS);
+            let ready_timeout_ms = req
+                .ready_timeout_ms
+                .unwrap_or(DEFAULT_BOOTSTRAP_READY_TIMEOUT_MS)
+                .clamp(500, 60_000);
+            let spec = build_bootstrap_spec(os, req.shell.as_deref(), idle_secs)
+                .map_err(ApiError::bad_request)?;
+
+            let mut cursor = serial.status().rx_cursor;
+            inject_serial_bootstrap_hid(state, &spec).await?;
+
+            let deadline = Instant::now() + Duration::from_millis(ready_timeout_ms);
+            let mut acc = String::new();
+            let mut stage2_sent = spec.stage2_serial_line.is_none();
+            let mut ready = false;
+            while Instant::now() < deadline {
+                let rem_ms = u64::try_from(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(1)
+                .clamp(1, 500);
+                let chunk = serial.read(cursor, rem_ms, MAX_READ_BYTES).await;
+                cursor = chunk.cursor;
+                if !chunk.bytes.is_empty() {
+                    acc.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                    if !stage2_sent
+                        && acc.contains(BOOTSTRAP_STAGE1_SENTINEL)
+                        && let Some(stage2) = spec.stage2_serial_line.as_deref()
+                    {
+                        let (_, next_cursor) = serial
+                            .write(&req.lease_id, stage2.as_bytes())
+                            .await
+                            .map_err(api_error_from_serial)?;
+                        cursor = cursor.max(next_cursor);
+                        stage2_sent = true;
+                    }
+                    if stage2_sent && acc.contains(BOOTSTRAP_READY_SENTINEL) {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+            if ready && spec.os == BootstrapOs::Windows {
+                serial.set_bootstrapped_powershell(true);
+            }
+            let detail = if ready {
+                format!(
+                    "received {BOOTSTRAP_READY_SENTINEL} from {} {} serial bridge",
+                    spec.os.as_str(),
+                    spec.shell
+                )
+            } else {
+                format!(
+                    "timed out after {ready_timeout_ms}ms waiting for {BOOTSTRAP_READY_SENTINEL}"
+                )
+            };
+            Ok(json_response(
+                200,
+                json!({
+                    "ok": ready,
+                    "os": spec.os.as_str(),
+                    "shell": spec.shell,
+                    "ready": ready,
+                    "detail": detail,
+                }),
+            ))
+        }
+        (
+            _,
+            "/v1/serial/status"
+            | "/v1/serial/lease"
+            | "/v1/serial/write"
+            | "/v1/serial/read"
+            | "/v1/serial/break"
+            | "/v1/serial/exec"
+            | "/v1/serial/bootstrap",
+        ) => Err(ApiError {
+            status: 405,
+            message: "method not allowed for this endpoint".to_string(),
+        }),
+        _ => Err(ApiError {
+            status: 404,
+            message: "endpoint not found".to_string(),
+        }),
+    }
+}
+
+async fn route_files(
+    request: &Request,
+    state: &Arc<ServerState>,
+    method: &str,
+    path: &str,
+) -> Result<HttpResponse, ApiError> {
+    if let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
+        && !authorized_headers(&request.headers, Some(tok))
+    {
+        return Err(ApiError {
+            status: 401,
+            message: "missing or invalid Authorization: Bearer token".to_string(),
+        });
+    }
+    let jail = JailedFiles::new(
+        state.config.file_transfer_dir.clone(),
+        state.config.file_transfers,
+    );
+    let map_err = |e: crate::files_api::FilesError| ApiError {
+        status: e.status(),
+        message: e.message().to_string(),
+    };
+    match (method, path) {
+        ("GET", "/api/v1/files/list") => {
+            let rel = request.query.get("path").map(String::as_str).unwrap_or("");
+            let listed = jail.list(rel).map_err(map_err)?;
+            Ok(json_response(
+                200,
+                serde_json::to_value(listed).unwrap_or_else(|_| json!({})),
+            ))
+        }
+        ("POST", "/api/v1/files/upload") => {
+            let rel_dir = request.query.get("path").map(String::as_str).unwrap_or("");
+            let filename = request
+                .headers
+                .get("x-filename")
+                .map(String::as_str)
+                .or_else(|| request.query.get("filename").map(String::as_str))
+                .unwrap_or("");
+            let (target_path, norm_path) = jail
+                .resolve_upload_target(rel_dir, filename)
+                .map_err(map_err)?;
+            tokio::fs::write(&target_path, &request.body)
+                .await
+                .map_err(|e| ApiError {
+                    status: 500,
+                    message: format!("write uploaded file: {e}"),
+                })?;
+            let size = request.body.len() as u64;
+            let sha256 = sha256_hex(&request.body);
+            Ok(json_response(
+                200,
+                json!({
+                    "ok": true,
+                    "path": norm_path,
+                    "size": size,
+                    "sha256": sha256,
+                }),
+            ))
+        }
+        ("GET", "/api/v1/files/download") => {
+            let rel = request.query.get("path").map(String::as_str).unwrap_or("");
+            let (file_path, filename, _size) =
+                jail.resolve_download_target(rel).map_err(map_err)?;
+            let data = tokio::fs::read(&file_path).await.map_err(|e| ApiError {
+                status: 500,
+                message: format!("read download file: {e}"),
+            })?;
+            let safe_name = filename.replace(['"', '\\', '\r', '\n'], "_");
+            Ok(HttpResponse {
+                status: 200,
+                content_type: "application/octet-stream",
+                body: ResponseBody::Owned(data),
+                extra_headers: vec![
+                    (
+                        "Content-Disposition".to_string(),
+                        format!("attachment; filename=\"{safe_name}\""),
+                    ),
+                    ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                ],
+            })
+        }
+        ("POST", "/api/v1/files/mkdir") => {
+            #[derive(Deserialize)]
+            struct MkdirReq {
+                path: String,
+            }
+            let req: MkdirReq = request.json()?;
+            let norm = jail.mkdir(&req.path).map_err(map_err)?;
+            Ok(json_response(200, json!({"ok": true, "path": norm})))
+        }
+        ("DELETE", "/api/v1/files/item") => {
+            let rel = request.query.get("path").map(String::as_str).unwrap_or("");
+            jail.delete(rel).map_err(map_err)?;
+            Ok(json_response(200, json!({"ok": true})))
+        }
+        (
+            _,
+            "/api/v1/files/list"
+            | "/api/v1/files/upload"
+            | "/api/v1/files/download"
+            | "/api/v1/files/mkdir"
+            | "/api/v1/files/item",
+        ) => Err(ApiError {
+            status: 405,
+            message: "method not allowed for this endpoint".to_string(),
+        }),
+        _ => Err(ApiError {
+            status: 404,
+            message: "endpoint not found".to_string(),
+        }),
+    }
+}
+
+/// Shared HID bootstrap injector used by both `:9090` `POST /v1/serial/bootstrap`
+/// and `:8080` `/sq/serial/ws` `bootstrap` frames.
+pub(crate) async fn inject_serial_bootstrap_hid_raw(
+    input_tx: &mpsc::Sender<InputEvent>,
+    hub: &Arc<FrameSnapshotHub>,
+    spec: &crate::dbus::serial::BootstrapSpec,
+) -> Result<(), String> {
+    let controller = InputController {
+        tx: input_tx.clone(),
+        cursor: Mutex::new(CursorState { x: 0.0, y: 0.0 }),
+        fallback_width: 1920,
+        fallback_height: 1080,
+    };
+    let mut cursor = controller.cursor.lock().await;
+    inject_serial_bootstrap_with_controller(&controller, &mut cursor, hub, spec)
+        .await
+        .map_err(|e| e.message)
+}
+
+async fn inject_serial_bootstrap_hid(
+    state: &Arc<ServerState>,
+    spec: &crate::dbus::serial::BootstrapSpec,
+) -> Result<(), ApiError> {
+    let lock = state.console_lock(0)?;
+    let _console_guard = lock.lock().await;
+    let mut cursor = state.input.cursor.lock().await;
+    inject_serial_bootstrap_with_controller(&state.input, &mut cursor, &state.hub, spec).await
+}
+
+async fn inject_serial_bootstrap_with_controller(
+    input: &InputController,
+    cursor: &mut CursorState,
+    hub: &Arc<FrameSnapshotHub>,
+    spec: &crate::dbus::serial::BootstrapSpec,
+) -> Result<(), ApiError> {
+    let tap_key = |key: &str, modifiers: Vec<&str>| {
+        Action::Key(KeyboardKeyRequest {
+            key: key.to_string(),
+            action: "tap".to_string(),
+            modifiers: modifiers.into_iter().map(str::to_string).collect(),
+            hold_ms: 40,
+            console_idx: 0,
+        })
+    };
+    let type_str = |text: &str, paste: bool, key_delay_ms: u64| {
+        Action::Type(KeyboardTypeRequest {
+            text: text.to_string(),
+            key_delay_ms,
+            paste,
+            paste_shortcut: None,
+            console_idx: 0,
+        })
+    };
+
+    match spec.os {
+        BootstrapOs::Windows => {
+            input
+                .execute(cursor, hub, tap_key("r", vec!["meta"]))
+                .await?;
+            input.execute(cursor, hub, Action::Sleep(500)).await?;
+            input
+                .execute(
+                    cursor,
+                    hub,
+                    type_str(&spec.command_line, hub.has_clipboard(), 4),
+                )
+                .await?;
+            input.execute(cursor, hub, Action::Sleep(100)).await?;
+            input
+                .execute(cursor, hub, tap_key("Return", vec![]))
+                .await?;
+        }
+        BootstrapOs::Macos => {
+            // Spotlight -> Terminal -> pure-ASCII /bin/zsh serial bridge (no clipboard required).
+            input
+                .execute(cursor, hub, tap_key("space", vec!["meta"]))
+                .await?;
+            input.execute(cursor, hub, Action::Sleep(450)).await?;
+            input
+                .execute(cursor, hub, type_str("Terminal", false, 15))
+                .await?;
+            input.execute(cursor, hub, Action::Sleep(250)).await?;
+            input
+                .execute(cursor, hub, tap_key("Return", vec![]))
+                .await?;
+            input.execute(cursor, hub, Action::Sleep(1200)).await?;
+            input
+                .execute(cursor, hub, type_str(&spec.command_line, false, 4))
+                .await?;
+            input.execute(cursor, hub, Action::Sleep(100)).await?;
+            input
+                .execute(cursor, hub, tap_key("Return", vec![]))
+                .await?;
+        }
+        BootstrapOs::Linux => {
+            input
+                .execute(cursor, hub, tap_key("t", vec!["ctrl", "alt"]))
+                .await?;
+            input.execute(cursor, hub, Action::Sleep(900)).await?;
+            input
+                .execute(
+                    cursor,
+                    hub,
+                    type_str(&spec.command_line, hub.has_clipboard(), 4),
+                )
+                .await?;
+            input.execute(cursor, hub, Action::Sleep(100)).await?;
+            input
+                .execute(cursor, hub, tap_key("Return", vec![]))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 fn is_api_path(path: &str) -> bool {
     matches!(
         path,
         "/api/v1/info"
+            | "/api/v1/health"
+            | "/api/v1/capabilities"
             | "/api/v1/screenshot"
             | "/api/v1/clipboard"
             | "/api/v1/upload"
@@ -5354,6 +5937,10 @@ mod tests {
             display_height: 4,
             upload_dir: None,
             ocr_model_dir: None,
+            enable_serial: false,
+            enable_ui_tools: false,
+            file_transfers: FileTransferMode::None,
+            file_transfer_dir: PathBuf::from("/transfer"),
         }
     }
 
@@ -5363,9 +5950,240 @@ mod tests {
     ) -> (Arc<ServerState>, mpsc::Receiver<InputEvent>) {
         let (input_tx, input_rx) = mpsc::channel(256);
         (
-            Arc::new(ServerState::new(config, hub, input_tx, None)),
+            Arc::new(ServerState::new(config, hub, input_tx, None, None)),
             input_rx,
         )
+    }
+
+    #[tokio::test]
+    async fn serial_routes_are_disabled_by_default_and_fail_closed_without_token() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (state_disabled, _rx) = test_state(test_config(None, Some("tok")), Arc::clone(&hub));
+        let req = Request {
+            method: "GET".to_string(),
+            path: "/v1/serial/status".to_string(),
+            query: HashMap::new(),
+            headers: HashMap::from([("authorization".to_string(), "Bearer tok".to_string())]),
+            body: Vec::new(),
+            keep_alive: false,
+        };
+        let resp = route_request(req, &state_disabled).await;
+        assert_eq!(resp.status, 404);
+
+        // Enabled but missing Bearer header -> 401 Unauthorized.
+        let mut cfg = test_config(None, Some("secret-token"));
+        cfg.enable_serial = true;
+        let serial = Arc::new(SerialConsoleManager::new(true));
+        let (input_tx, _rx2) = mpsc::channel(16);
+        let state = Arc::new(ServerState::new(cfg, hub, input_tx, None, Some(serial)));
+        let unauth = Request {
+            method: "GET".to_string(),
+            path: "/v1/serial/status".to_string(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            keep_alive: false,
+        };
+        let resp = route_request(unauth, &state).await;
+        assert_eq!(resp.status, 401);
+    }
+
+    #[tokio::test]
+    async fn serial_http_lifecycle_lease_read_write_break_and_alias() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut cfg = test_config(None, Some("serial-tok"));
+        cfg.enable_serial = true;
+        let serial = Arc::new(SerialConsoleManager::new(true));
+        let (host_stream, mut guest_stream) = tokio::net::UnixStream::pair().unwrap();
+        let (sd_tx, mut sd_rx) = watch::channel(false);
+        let (break_tx, mut break_rx) = mpsc::channel(4);
+
+        let s_clone = Arc::clone(&serial);
+        let session = tokio::spawn(async move {
+            let _ = s_clone
+                .run_session(
+                    "org.qemu.console.serial.0".to_string(),
+                    host_stream,
+                    Some(break_tx),
+                    &mut sd_rx,
+                )
+                .await;
+        });
+        for _ in 0..50 {
+            if serial.status().attached {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (input_tx, _rx) = mpsc::channel(32);
+        let state = Arc::new(ServerState::new(cfg, hub, input_tx, None, Some(serial)));
+        let auth_hdr =
+            || HashMap::from([("authorization".to_string(), "Bearer serial-tok".to_string())]);
+
+        // 1. GET /api/v1/serial/status (alias check)
+        let st_resp = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/serial/status".to_string(),
+                query: HashMap::new(),
+                headers: auth_hdr(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(st_resp.status, 200);
+        let st_json: Value = serde_json::from_slice(&st_resp.body).unwrap();
+        assert_eq!(st_json["attached"], true);
+        assert_eq!(st_json["chardev"], "org.qemu.console.serial.0");
+
+        // 1b. GET /api/v1/health & /api/v1/capabilities
+        let cap_resp = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/capabilities".to_string(),
+                query: HashMap::new(),
+                headers: auth_hdr(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(cap_resp.status, 200);
+        let cap_json: Value = serde_json::from_slice(&cap_resp.body).unwrap();
+        assert_eq!(cap_json["serial_enabled"], true);
+        assert_eq!(cap_json["serial_attached"], true);
+        assert_eq!(cap_json["files_enabled"], false);
+
+        // 2. POST /v1/serial/lease + conflict check
+        let lease_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/v1/serial/lease".to_string(),
+                query: HashMap::new(),
+                headers: auth_hdr(),
+                body: serde_json::to_vec(&json!({"owner": "agent-1", "ttl_ms": 30000})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(lease_resp.status, 200);
+        let lease_json: Value = serde_json::from_slice(&lease_resp.body).unwrap();
+        let lease_id = lease_json["lease_id"].as_str().unwrap().to_string();
+
+        // Status must NOT leak lease_id (security invariant).
+        let st2_resp = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/v1/serial/status".to_string(),
+                query: HashMap::new(),
+                headers: auth_hdr(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        let st2_json: Value = serde_json::from_slice(&st2_resp.body).unwrap();
+        assert_eq!(st2_json["lease"]["owner"], "agent-1");
+        assert!(st2_json["lease"].get("lease_id").is_none());
+
+        let conflict = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/v1/serial/lease".to_string(),
+                query: HashMap::new(),
+                headers: auth_hdr(),
+                body: serde_json::to_vec(&json!({"owner": "agent-2"})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(conflict.status, 409);
+
+        // 3. POST /v1/serial/write + guest receives + replies -> GET /v1/serial/read
+        let w_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/v1/serial/write".to_string(),
+                query: HashMap::new(),
+                headers: auth_hdr(),
+                body: serde_json::to_vec(&json!({"lease_id": lease_id, "text": "ping\n"})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(w_resp.status, 200);
+        let mut gbuf = [0u8; 32];
+        let gn = guest_stream.read(&mut gbuf).await.unwrap();
+        assert_eq!(&gbuf[..gn], b"ping\n");
+        guest_stream.write_all(b"pong\n").await.unwrap();
+
+        let r_resp = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/v1/serial/read".to_string(),
+                query: HashMap::from([
+                    ("since".to_string(), "0".to_string()),
+                    ("wait_ms".to_string(), "2000".to_string()),
+                ]),
+                headers: auth_hdr(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_resp.status, 200);
+        let r_json: Value = serde_json::from_slice(&r_resp.body).unwrap();
+        assert_eq!(r_json["text"], "pong\n");
+
+        // 4. POST /v1/serial/break
+        let brk_responder = tokio::spawn(async move {
+            if let Some(reply) = break_rx.recv().await {
+                let _ = reply.send(Ok(()));
+            }
+        });
+        let brk_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/v1/serial/break".to_string(),
+                query: HashMap::new(),
+                headers: auth_hdr(),
+                body: serde_json::to_vec(&json!({"lease_id": lease_id})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(brk_resp.status, 200);
+        brk_responder.await.unwrap();
+
+        // 5. DELETE /v1/serial/lease
+        let del_resp = route_request(
+            Request {
+                method: "DELETE".to_string(),
+                path: "/v1/serial/lease".to_string(),
+                query: HashMap::new(),
+                headers: auth_hdr(),
+                body: serde_json::to_vec(&json!({"lease_id": lease_id})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(del_resp.status, 200);
+        let del_json: Value = serde_json::from_slice(&del_resp.body).unwrap();
+        assert_eq!(del_json["released"], true);
+
+        let _ = sd_tx.send(true);
+        let _ = session.await;
     }
 
     fn drain_events(rx: &mut mpsc::Receiver<InputEvent>) -> Vec<InputEvent> {

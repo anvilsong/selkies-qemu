@@ -613,7 +613,13 @@ pub struct Config {
     /// Per-message `SQFF` frame payload cap (`FASTFRAME_MAX_FRAME_BYTES`).
     pub fastframe_max_frame_bytes: usize,
 
-    // Opt-in zero-guest-agent automation API (both empty = disabled).
+    /// Opt-in transparent `:8080` UI proxy injecting the unified Shell Drawer
+    /// + inline Files UI (`/sq/*`, default `false`).
+    pub enable_ui_tools: bool,
+    /// Optional loopback port for supervised `selkies` when `enable_ui_tools`
+    /// is enabled (`SELKIES_INTERNAL_PORT`, default `selkies_port + 1`).
+    pub selkies_internal_port: Option<u16>,
+    /// Opt-in zero-guest-agent automation API (both empty = disabled).
     /// Unix HTTP socket protected by mode `0600` (`AUTOMATION_SOCKET`).
     pub automation_socket: Option<PathBuf>,
     /// TCP HTTP listen address (`AUTOMATION_LISTEN`, loopback-only by default).
@@ -622,6 +628,10 @@ pub struct Config {
     pub automation_token: Option<String>,
     /// Explicitly permits a non-loopback automation TCP bind.
     pub automation_allow_remote: bool,
+    /// Explicitly opts into the native QEMU D-Bus serial console & zero-install
+    /// shell plane (`/v1/serial/*`, default `false`; fail-closed without
+    /// non-empty `AUTOMATION_TOKEN`).
+    pub automation_enable_serial: bool,
     /// Optional directory containing pinned OCR model weights + `SHA256SUMS`
     /// (`AUTOMATION_OCR_MODEL_DIR`, lazy-loaded only when `--features automation-ocr` is built).
     pub automation_ocr_model_dir: Option<PathBuf>,
@@ -729,6 +739,8 @@ impl fmt::Debug for Config {
             .field("fastframe_shm_path", &self.fastframe_shm_path)
             .field("fastframe_shm_poll_ms", &self.fastframe_shm_poll_ms)
             .field("fastframe_max_frame_bytes", &self.fastframe_max_frame_bytes)
+            .field("enable_ui_tools", &self.enable_ui_tools)
+            .field("selkies_internal_port", &self.selkies_internal_port)
             .field("automation_socket", &self.automation_socket)
             .field("automation_listen", &self.automation_listen)
             .field(
@@ -736,6 +748,7 @@ impl fmt::Debug for Config {
                 &self.automation_token.as_ref().map(|_| "<redacted>"),
             )
             .field("automation_allow_remote", &self.automation_allow_remote)
+            .field("automation_enable_serial", &self.automation_enable_serial)
             .field("automation_ocr_model_dir", &self.automation_ocr_model_dir)
             .field("log_level", &self.log_level)
             .finish()
@@ -1143,6 +1156,14 @@ impl Config {
                 FASTFRAME_MAX_FRAME_BYTES_MIN as u64,
                 FASTFRAME_MAX_FRAME_BYTES_MAX as u64,
             )? as usize,
+            enable_ui_tools: parse_bool_env("ENABLE_UI_TOOLS", &get("ENABLE_UI_TOOLS"), false)?,
+            selkies_internal_port: match getenv("SELKIES_INTERNAL_PORT")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                Some(raw) => Some(parse_port_env("SELKIES_INTERNAL_PORT", &raw)?),
+                None => None,
+            },
             automation_socket: parse_automation_socket(getenv("AUTOMATION_SOCKET"))?,
             automation_listen: getenv("AUTOMATION_LISTEN")
                 .map(|v| v.trim().to_string())
@@ -1153,6 +1174,11 @@ impl Config {
             automation_allow_remote: parse_bool_env(
                 "AUTOMATION_ALLOW_REMOTE",
                 &get("AUTOMATION_ALLOW_REMOTE"),
+                false,
+            )?,
+            automation_enable_serial: parse_bool_env(
+                "AUTOMATION_ENABLE_SERIAL",
+                &get("AUTOMATION_ENABLE_SERIAL"),
                 false,
             )?,
             automation_ocr_model_dir: parse_optional_abs_path(
@@ -1364,7 +1390,36 @@ impl Config {
                 );
             }
         }
+        if self.enable_ui_tools && self.effective_selkies_internal_port() == self.selkies_port {
+            return Err(
+                "SELKIES_INTERNAL_PORT must differ from SELKIES_PORT when ENABLE_UI_TOOLS=true"
+                    .to_string(),
+            );
+        }
+        if self.automation_enable_serial
+            && self
+                .automation_token
+                .as_deref()
+                .is_none_or(|token| token.is_empty())
+        {
+            return Err(
+                "AUTOMATION_ENABLE_SERIAL=true requires a non-empty AUTOMATION_TOKEN".to_string(),
+            );
+        }
         Ok(())
+    }
+
+    /// Loopback port where `selkies` listens when `enable_ui_tools` fronts
+    /// `selkies_port` with the transparent `/sq/*` proxy.
+    pub fn effective_selkies_internal_port(&self) -> u16 {
+        if let Some(p) = self.selkies_internal_port {
+            return p;
+        }
+        if self.selkies_port < u16::MAX {
+            self.selkies_port + 1
+        } else {
+            self.selkies_port - 1
+        }
     }
 
     /// True when the host-side automation HTTP API is explicitly enabled.
@@ -2409,8 +2464,23 @@ mod tests {
         assert_eq!(defaults.automation_listen, None);
         assert_eq!(defaults.automation_token, None);
         assert!(!defaults.automation_allow_remote);
+        assert!(!defaults.automation_enable_serial);
         assert_eq!(defaults.automation_ocr_model_dir, None);
         assert!(!defaults.automation_enabled());
+
+        // Fail-closed: AUTOMATION_ENABLE_SERIAL=true without AUTOMATION_TOKEN must fail.
+        assert!(
+            load(&[qmp, ("AUTOMATION_ENABLE_SERIAL", "true")])
+                .unwrap_err()
+                .contains("AUTOMATION_TOKEN")
+        );
+        let serial_ok = load(&[
+            qmp,
+            ("AUTOMATION_ENABLE_SERIAL", "true"),
+            ("AUTOMATION_TOKEN", "serial-secret"),
+        ])
+        .unwrap();
+        assert!(serial_ok.automation_enable_serial);
 
         let with_ocr =
             load(&[qmp, ("AUTOMATION_OCR_MODEL_DIR", "/opt/selkies/models/ocr")]).unwrap();

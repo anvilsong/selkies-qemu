@@ -28,8 +28,10 @@ use crate::dbus::audio::{
 use crate::dbus::chardev::{
     DBUS_CHARDEV_IFACE, attach_usbredir_chardevs_into, discover_managed_chardevs,
     infer_usbredir_device, is_usbredir_chardev, register_chardev_stream,
+    select_serial_console_chardev,
 };
 use crate::dbus::clipboard::DBusClipboard;
+use crate::dbus::serial::{BreakSender, SerialConsoleManager};
 use crate::dbus::vdagent::{
     CAPS_REANNOUNCE_INTERVAL, DBUS_SPICE_VDAGENT_NAME, VdAgentClipboardChannels,
     VdAgentClipboardState, VdAgentMonitorConfig, VdAgentSessionConfig,
@@ -2257,6 +2259,7 @@ pub async fn run_dbus_display_loop(
     usb_input: Option<Arc<UsbRedirInput>>,
     fastframe: Option<FastFrameLink>,
     automation_hub: Option<Arc<FrameSnapshotHub>>,
+    serial_manager: Option<Arc<SerialConsoleManager>>,
     dmabuf_available: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -2276,6 +2279,7 @@ pub async fn run_dbus_display_loop(
             usb_input.clone(),
             fastframe.as_ref(),
             automation_hub.clone(),
+            serial_manager.clone(),
             &dmabuf_available,
             shutdown.clone(),
         )
@@ -2370,6 +2374,7 @@ async fn run_dbus_session(
     usb_input: Option<Arc<UsbRedirInput>>,
     fastframe: Option<&FastFrameLink>,
     automation_hub: Option<Arc<FrameSnapshotHub>>,
+    serial_manager: Option<Arc<SerialConsoleManager>>,
     dmabuf_available: &Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (Result<(), String>, mpsc::Receiver<InputEvent>) {
@@ -2454,6 +2459,10 @@ async fn run_dbus_session(
             oneshot::Sender<Result<tokio::net::UnixStream, String>>,
         ),
     > = HashMap::new();
+    type ChardevBreakReq = (String, oneshot::Sender<Result<(), String>>);
+    let (chardev_break_tx, mut chardev_break_rx) = mpsc::channel::<ChardevBreakReq>(4);
+    let mut pending_chardev_breaks: HashMap<u32, oneshot::Sender<Result<(), String>>> =
+        HashMap::new();
     let mut vdagent_fallback_rx: Option<oneshot::Receiver<()>> = None;
 
     let mut dbus_usb_attached = 0usize;
@@ -2657,6 +2666,140 @@ async fn run_dbus_session(
                             object_path = %spice_info.object_path,
                             err = %err,
                             "failed to register com.redhat.spice.0 D-Bus chardev"
+                        );
+                    }
+                }
+            }
+            if let Some(serial_mgr) = serial_manager.as_ref()
+                && let Some(serial_info) = select_serial_console_chardev(&chardevs)
+            {
+                match register_chardev_stream(
+                    &mut client,
+                    &serial_info.object_path,
+                    Duration::from_secs(1),
+                )
+                .await
+                {
+                    Ok(stream) => {
+                        let serial_mgr = Arc::clone(serial_mgr);
+                        let serial_obj_path = serial_info.object_path.clone();
+                        let serial_name = serial_info.name.clone();
+                        let reg_tx = chardev_reg_tx.clone();
+                        let raw_break_tx = chardev_break_tx.clone();
+                        let mut sd = session_stop_rx.clone();
+                        dbus_usb_rt.tasks.push(tokio::spawn(async move {
+                            let (break_tx, mut break_rx): (
+                                BreakSender,
+                                mpsc::Receiver<oneshot::Sender<Result<(), String>>>,
+                            ) = mpsc::channel(4);
+                            let break_obj = serial_obj_path.clone();
+                            let break_fwd = tokio::spawn(async move {
+                                while let Some(reply_tx) = break_rx.recv().await {
+                                    if raw_break_tx.send((break_obj.clone(), reply_tx)).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            });
+                            let mut cur_stream = Some(stream);
+                            let mut backoff = Duration::from_millis(250);
+                            while let Some(active_stream) = cur_stream.take() {
+                                let res = serial_mgr
+                                    .run_session(
+                                        serial_name.clone(),
+                                        active_stream,
+                                        Some(break_tx.clone()),
+                                        &mut sd,
+                                    )
+                                    .await;
+                                if *sd.borrow() {
+                                    break;
+                                }
+                                warn!(
+                                    object_path = %serial_obj_path,
+                                    name = %serial_name,
+                                    result = ?res,
+                                    backoff_ms = backoff.as_millis(),
+                                    "D-Bus serial console stream closed — reconnecting"
+                                );
+                                loop {
+                                    tokio::select! {
+                                        _ = sleep(backoff) => {}
+                                        _ = sd.changed() => {
+                                            if *sd.borrow() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if *sd.borrow() {
+                                        break;
+                                    }
+                                    let (reply_tx, reply_rx) = oneshot::channel();
+                                    if reg_tx.send((serial_obj_path.clone(), reply_tx)).await.is_err()
+                                    {
+                                        break_fwd.abort();
+                                        return;
+                                    }
+                                    let reg_res = tokio::select! {
+                                        r = timeout(Duration::from_secs(5), reply_rx) => match r {
+                                            Ok(Ok(inner)) => inner,
+                                            Ok(Err(_)) => Err("chardev register responder dropped".into()),
+                                            Err(_) => Err("chardev register timed out".into()),
+                                        },
+                                        _ = sd.changed() => {
+                                            if *sd.borrow() {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    match reg_res {
+                                        Ok(next_stream) => {
+                                            info!(
+                                                object_path = %serial_obj_path,
+                                                name = %serial_name,
+                                                "D-Bus serial console stream reconnected"
+                                            );
+                                            cur_stream = Some(next_stream);
+                                            backoff = Duration::from_millis(250);
+                                            break;
+                                        }
+                                        Err(err)
+                                            if err.contains("UnknownObject")
+                                                || err.contains("UnknownMethod") =>
+                                        {
+                                            warn!(
+                                                object_path = %serial_obj_path,
+                                                err = %err,
+                                                "D-Bus serial chardev disappeared"
+                                            );
+                                            break_fwd.abort();
+                                            return;
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                object_path = %serial_obj_path,
+                                                err = %err,
+                                                backoff_ms = backoff.as_millis(),
+                                                "D-Bus serial reconnect failed — retrying"
+                                            );
+                                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                                        }
+                                    }
+                                }
+                                if *sd.borrow() {
+                                    break;
+                                }
+                            }
+                            break_fwd.abort();
+                        }));
+                    }
+                    Err(err) => {
+                        warn!(
+                            object_path = %serial_info.object_path,
+                            name = %serial_info.name,
+                            err = %err,
+                            "failed to register QEMU D-Bus serial console chardev"
                         );
                     }
                 }
@@ -3066,6 +3209,21 @@ async fn run_dbus_session(
                             }
                             continue;
                         }
+                        if matches!(msg.msg_type, DBUS_TYPE_METHOD_RETURN | DBUS_TYPE_ERROR)
+                            && let Some(reply_tx) =
+                                pending_chardev_breaks.remove(&msg.reply_serial)
+                        {
+                            if msg.msg_type == DBUS_TYPE_METHOD_RETURN {
+                                let _ = reply_tx.send(Ok(()));
+                            } else {
+                                let detail = parse_dbus_string(&msg.body, 0)
+                                    .map(|(s, _)| s)
+                                    .unwrap_or_default();
+                                let _ = reply_tx
+                                    .send(Err(format!("{}: {}", msg.error_name, detail)));
+                            }
+                            continue;
+                        }
                         if let Some(ref mut st) = clip_state {
                             if let Err(err) = st.handle_dbus_message(msg).await {
                                 warn!(err = %err, "dbus clipboard dispatch failed");
@@ -3119,6 +3277,21 @@ async fn run_dbus_session(
                                 let _ = reply_tx.send(Err(err));
                             }
                         }
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(Err(err));
+                    }
+                }
+            }
+            Some((obj_path, reply_tx)) = chardev_break_rx.recv() => {
+                let call_res = {
+                    let mut w = client.lock().await;
+                    w.call(&obj_path, DBUS_CHARDEV_IFACE, "SendBreak", "", &[], None)
+                        .await
+                };
+                match call_res {
+                    Ok(serial) => {
+                        pending_chardev_breaks.insert(serial, reply_tx);
                     }
                     Err(err) => {
                         let _ = reply_tx.send(Err(err));

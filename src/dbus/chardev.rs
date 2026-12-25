@@ -38,6 +38,10 @@ pub const DBUS_CHARDEV_IFACE: &str = "org.qemu.Display1.Chardev";
 pub const DBUS_CHARDEV_OBJ_PREFIX: &str = "/org/qemu/Display1/Chardev_";
 /// QEMU `org.qemu.usbredir` chardev FQDN prefix.
 pub const DBUS_USBREDIR_NAME_PREFIX: &str = "org.qemu.usbredir";
+/// QEMU `org.qemu.console.serial` chardev FQDN prefix (ISA UART / COM1).
+pub const DBUS_SERIAL_CONSOLE_PREFIX: &str = "org.qemu.console.serial";
+/// QEMU `org.qemu.console.hvc` chardev FQDN prefix (virtio-console / hvc).
+pub const DBUS_HVC_CONSOLE_PREFIX: &str = "org.qemu.console.hvc";
 
 /// Maximum nesting depth permitted when skipping unknown D-Bus variant values.
 const MAX_VARIANT_DEPTH: usize = 16;
@@ -67,6 +71,35 @@ pub fn is_usbredir_chardev(name: &str) -> bool {
         || name
             .strip_prefix(DBUS_USBREDIR_NAME_PREFIX)
             .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Returns `true` when `name` identifies a QEMU serial or virtio-console D-Bus
+/// chardev (`org.qemu.console.serial.*` or `org.qemu.console.hvc.*`).
+pub fn is_serial_console_chardev(name: &str) -> bool {
+    name == DBUS_SERIAL_CONSOLE_PREFIX
+        || name
+            .strip_prefix(DBUS_SERIAL_CONSOLE_PREFIX)
+            .is_some_and(|rest| rest.starts_with('.'))
+        || name == DBUS_HVC_CONSOLE_PREFIX
+        || name
+            .strip_prefix(DBUS_HVC_CONSOLE_PREFIX)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Selects the highest-priority unowned serial/hvc chardev from `chardevs`,
+/// preferring `org.qemu.console.serial.0`, then any `org.qemu.console.serial.*`,
+/// then any `org.qemu.console.hvc.*`.
+pub fn select_serial_console_chardev(chardevs: &[DBusChardevInfo]) -> Option<&DBusChardevInfo> {
+    let eligible = |c: &&DBusChardevInfo| is_serial_console_chardev(&c.name) && c.owner.is_empty();
+    chardevs
+        .iter()
+        .find(|c| eligible(c) && c.name == "org.qemu.console.serial.0")
+        .or_else(|| {
+            chardevs
+                .iter()
+                .find(|c| eligible(c) && c.name.starts_with(DBUS_SERIAL_CONSOLE_PREFIX))
+        })
+        .or_else(|| chardevs.iter().find(eligible))
 }
 
 /// Infers which virtual [`UsbRedirDevice`] profile to attach to a discovered
@@ -284,6 +317,55 @@ pub async fn discover_usbredir_chardevs(
         .into_iter()
         .filter(|c| is_usbredir_chardev(&c.name))
         .collect())
+}
+
+/// Queries `/org/qemu/Display1` via `ObjectManager.GetManagedObjects` and
+/// returns all discovered `org.qemu.console.serial.*` / `org.qemu.console.hvc.*`
+/// chardevs.
+pub async fn discover_serial_console_chardevs(
+    client: &mut DBusConn,
+    call_timeout: Duration,
+) -> Result<Vec<DBusChardevInfo>, String> {
+    let all = discover_managed_chardevs(client, call_timeout).await?;
+    Ok(all
+        .into_iter()
+        .filter(|c| is_serial_console_chardev(&c.name))
+        .collect())
+}
+
+/// Sends a serial line break to a QEMU D-Bus chardev via
+/// `org.qemu.Display1.Chardev.SendBreak()`.
+pub async fn send_chardev_break(
+    client: &mut DBusConn,
+    object_path: &str,
+    call_timeout: Duration,
+) -> Result<(), String> {
+    let serial = client
+        .call(object_path, DBUS_CHARDEV_IFACE, "SendBreak", "", &[], None)
+        .await?;
+    let reply = timeout(call_timeout, async {
+        loop {
+            let msg = client.read_message().await?;
+            if msg.reply_serial == serial {
+                return Ok::<_, String>(msg);
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("timed out waiting for Chardev.SendBreak reply on {object_path}"))??;
+    if reply.msg_type == DBUS_TYPE_ERROR {
+        return Err(format!(
+            "Chardev.SendBreak({object_path}) returned D-Bus error: {}",
+            reply.error_name
+        ));
+    }
+    if reply.msg_type != DBUS_TYPE_METHOD_RETURN {
+        return Err(format!(
+            "unexpected D-Bus reply type {} for Chardev.SendBreak({object_path})",
+            reply.msg_type
+        ));
+    }
+    Ok(())
 }
 
 /// Creates a Unix socketpair, hands the peer end to QEMU via
@@ -844,5 +926,68 @@ mod tests {
         server_task.await.unwrap();
         let _ = shutdown_tx.send(true);
         runtime.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn discover_serial_console_chardev_register_and_send_break() {
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut srv = DBusConn::from_authenticated_stream(server_sock);
+
+            // 1. GetManagedObjects with serial.0 and usbredir.
+            let call = srv.read_message().await.unwrap();
+            assert_eq!(call.member, "GetManagedObjects");
+            let body = build_sample_managed_objects();
+            srv.reply_method_return(call.serial, "a{oa{sa{sv}}}", &body)
+                .await
+                .unwrap();
+
+            // 2. Expect Register(h) on /org/qemu/Display1/Chardev_serial0.
+            let reg = srv.read_message().await.unwrap();
+            assert_eq!(reg.path, "/org/qemu/Display1/Chardev_serial0");
+            assert_eq!(reg.iface, DBUS_CHARDEV_IFACE);
+            assert_eq!(reg.member, "Register");
+            assert_eq!(reg.fds.len(), 1);
+            srv.reply_method_return(reg.serial, "", &[]).await.unwrap();
+            let fd = reg.fds.into_iter().next().unwrap();
+            let std_stream = std::os::unix::net::UnixStream::from(fd);
+            std_stream.set_nonblocking(true).unwrap();
+            let mut stream = UnixStream::from_std(std_stream).unwrap();
+            stream.write_all(b"login: ").await.unwrap();
+
+            // 3. Expect SendBreak() on /org/qemu/Display1/Chardev_serial0.
+            let brk = srv.read_message().await.unwrap();
+            assert_eq!(brk.path, "/org/qemu/Display1/Chardev_serial0");
+            assert_eq!(brk.iface, DBUS_CHARDEV_IFACE);
+            assert_eq!(brk.member, "SendBreak");
+            srv.reply_method_return(brk.serial, "", &[]).await.unwrap();
+        });
+
+        let mut client = DBusConn::from_authenticated_stream(client_sock);
+        let serials = discover_serial_console_chardevs(&mut client, Duration::from_secs(2))
+            .await
+            .expect("discover serial chardevs");
+        assert_eq!(serials.len(), 1);
+
+        let chosen = select_serial_console_chardev(&serials).expect("select serial.0");
+        assert_eq!(chosen.name, "org.qemu.console.serial.0");
+
+        let mut local =
+            register_chardev_stream(&mut client, &chosen.object_path, Duration::from_secs(2))
+                .await
+                .expect("register serial stream");
+        let mut buf = [0u8; 32];
+        let n = timeout(Duration::from_secs(2), local.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"login: ");
+
+        send_chardev_break(&mut client, &chosen.object_path, Duration::from_secs(2))
+            .await
+            .expect("send break");
+
+        server_task.await.unwrap();
     }
 }
