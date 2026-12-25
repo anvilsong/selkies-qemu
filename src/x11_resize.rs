@@ -1114,7 +1114,8 @@ impl XTestTracker {
             }
             InputEvent::Touch { .. }
             | InputEvent::Resize { .. }
-            | InputEvent::OutputDisable { .. } => {}
+            | InputEvent::OutputDisable { .. }
+            | InputEvent::Clipboard(_) => {}
         }
         out
     }
@@ -1228,8 +1229,10 @@ fn dispatch_usb_input(usb: &UsbRedirInput, event: &InputEvent) {
         InputEvent::ReleaseAll => {
             usb.release_all();
         }
-        InputEvent::Touch { .. } | InputEvent::Resize { .. } | InputEvent::OutputDisable { .. } => {
-        }
+        InputEvent::Touch { .. }
+        | InputEvent::Resize { .. }
+        | InputEvent::OutputDisable { .. }
+        | InputEvent::Clipboard(_) => {}
     }
 }
 

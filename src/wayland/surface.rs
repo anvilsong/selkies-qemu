@@ -91,16 +91,7 @@ const CLIPBOARD_IO_TIMEOUT: Duration = Duration::from_secs(2);
 /// Short debounce for Wayland `Selection(None)` before propagating `Release` to
 /// QEMU so compositor selection swaps never wipe the guest clipboard mid-swap.
 pub(crate) const CLIPBOARD_RELEASE_DEBOUNCE: Duration = Duration::from_millis(50);
-/// Hard upper bound on deferring `Ctrl+V` / `Cmd+V` while a host clipboard read
-/// or QEMU `Grab` flush is in flight.
-pub(crate) const CLIPBOARD_PASTE_GATE_MAX_WAIT: Duration = Duration::from_millis(80);
 const MAX_RETIRING_CLIPBOARD_SOURCES: usize = 4;
-const MAX_DEFERRED_PASTE_KEYS: usize = 32;
-const EVDEV_KEY_LEFTCTRL: u32 = 29;
-const EVDEV_KEY_RIGHTCTRL: u32 = 97;
-const EVDEV_KEY_LEFTMETA: u32 = 125;
-const EVDEV_KEY_RIGHTMETA: u32 = 126;
-const EVDEV_KEY_V: u32 = 47;
 
 /// Immutable payload attached directly to each `ExtDataControlSourceV1` proxy
 /// so concurrent or rapid clipboard overwrites/releases never race with an
@@ -1227,16 +1218,9 @@ pub(crate) struct WaylandState {
     expected_self_release_echoes: HashMap<u32, u32>,
     /// Debounced `Selection(None)` deadlines per selection.
     pending_clipboard_releases: HashMap<u32, Instant>,
-    /// In-flight async host clipboard read task per selection, aborted whenever
-    /// a newer host or guest selection supersedes it.
-    reading_clipboard: HashMap<u32, tokio::task::AbortHandle>,
-    /// Bitmask of currently held Ctrl/Meta modifiers for `Ctrl+V` / `Cmd+V`
-    /// paste-ordering detection.
-    held_paste_modifiers: u8,
-    /// FIFO queue of key events deferred while a paste (`Ctrl+V` / `Cmd+V`)
-    /// waits briefly (`<= 80 ms`) for an in-flight host clipboard `Grab` flush.
-    deferred_paste_keys: VecDeque<InputEvent>,
-    deferred_paste_deadline: Option<Instant>,
+    /// In-flight async host clipboard read task, polled in the Wayland loop
+    /// and aborted whenever a newer host or guest selection supersedes it.
+    pub(crate) reading_clipboard: Option<(u32, tokio::task::JoinHandle<Option<ClipboardEvent>>)>,
 }
 
 impl WaylandState {
@@ -1334,10 +1318,7 @@ impl WaylandState {
             expected_self_selection_echoes: HashMap::new(),
             expected_self_release_echoes: HashMap::new(),
             pending_clipboard_releases: HashMap::new(),
-            reading_clipboard: HashMap::new(),
-            held_paste_modifiers: 0,
-            deferred_paste_keys: VecDeque::new(),
-            deferred_paste_deadline: None,
+            reading_clipboard: None,
         }
     }
 
@@ -1745,97 +1726,12 @@ impl WaylandState {
             .flatten()
             .filter_map(|ds| ds.resize_debounce.deadline())
             .chain(self.primary_disable_hold.deadline())
-            .chain(self.deferred_paste_deadline)
+            .chain(self.input_outbox.hold_deadline())
             .chain(self.pending_clipboard_releases.values().copied())
             .min()
     }
 
-    pub(crate) fn has_deferred_paste_keys(&self) -> bool {
-        !self.deferred_paste_keys.is_empty()
-    }
-
-    pub(crate) fn is_clipboard_sync_busy(&self) -> bool {
-        self.reading_clipboard
-            .values()
-            .any(|handle| !handle.is_finished())
-            || self
-                .clipboard_sync_gate
-                .as_ref()
-                .is_some_and(|gate| gate.is_busy())
-    }
-
-    fn flush_deferred_paste_now(&mut self) {
-        self.deferred_paste_deadline = None;
-        while let Some(ev) = self.deferred_paste_keys.pop_front() {
-            self.emit_input(ev);
-        }
-    }
-
-    pub(crate) fn flush_deferred_paste_if_ready(&mut self, now: Instant) {
-        if self.deferred_paste_keys.is_empty() {
-            self.deferred_paste_deadline = None;
-            return;
-        }
-        let expired = self.deferred_paste_deadline.is_some_and(|d| now >= d);
-        if expired || !self.is_clipboard_sync_busy() {
-            debug!(
-                target: "wayland",
-                expired,
-                queued = self.deferred_paste_keys.len(),
-                "flushing deferred paste key events"
-            );
-            self.flush_deferred_paste_now();
-        }
-    }
-
-    pub(crate) fn handle_keyboard_key(&mut self, evdev_code: u32, pressed: bool, now: Instant) {
-        let mod_bit = match evdev_code {
-            EVDEV_KEY_LEFTCTRL => 1 << 0,
-            EVDEV_KEY_RIGHTCTRL => 1 << 1,
-            EVDEV_KEY_LEFTMETA => 1 << 2,
-            EVDEV_KEY_RIGHTMETA => 1 << 3,
-            _ => 0,
-        };
-        if mod_bit != 0 {
-            if pressed {
-                self.held_paste_modifiers |= mod_bit;
-            } else {
-                self.held_paste_modifiers &= !mod_bit;
-            }
-        }
-
-        if !self.deferred_paste_keys.is_empty() {
-            self.flush_deferred_paste_if_ready(now);
-            if !self.deferred_paste_keys.is_empty() {
-                self.deferred_paste_keys.push_back(InputEvent::Key {
-                    evdev_code,
-                    pressed,
-                });
-                if self.deferred_paste_keys.len() >= MAX_DEFERRED_PASTE_KEYS {
-                    self.flush_deferred_paste_now();
-                }
-                return;
-            }
-        }
-
-        if pressed
-            && evdev_code == EVDEV_KEY_V
-            && self.held_paste_modifiers != 0
-            && self.is_clipboard_sync_busy()
-        {
-            self.deferred_paste_keys.push_back(InputEvent::Key {
-                evdev_code,
-                pressed: true,
-            });
-            self.deferred_paste_deadline = Some(now + CLIPBOARD_PASTE_GATE_MAX_WAIT);
-            debug!(
-                target: "wayland",
-                max_wait_ms = CLIPBOARD_PASTE_GATE_MAX_WAIT.as_millis(),
-                "deferring Ctrl/Cmd+V press until host clipboard grab flushes"
-            );
-            return;
-        }
-
+    pub(crate) fn handle_keyboard_key(&mut self, evdev_code: u32, pressed: bool, _now: Instant) {
         self.emit_input(InputEvent::Key {
             evdev_code,
             pressed,
@@ -1843,9 +1739,20 @@ impl WaylandState {
     }
 
     pub(crate) fn handle_keyboard_leave(&mut self) {
-        self.held_paste_modifiers = 0;
-        self.flush_deferred_paste_now();
+        self.input_outbox.release(None);
         self.emit_input(InputEvent::ReleaseAll);
+    }
+
+    /// Completes an in-flight host clipboard pipe read and releases any held
+    /// input behind the clipboard update in exact FIFO order. An unreadable or
+    /// oversized host copy clears the guest clipboard so a paste never returns
+    /// stale text.
+    pub(crate) fn finish_clipboard_read(&mut self, selection: u32, ev: Option<ClipboardEvent>) {
+        self.reading_clipboard = None;
+        let clip_ev = ev.unwrap_or(ClipboardEvent::Release { selection });
+        self.input_outbox
+            .release(Some(InputEvent::Clipboard(clip_ev)));
+        self.flush_input();
     }
 
     pub(crate) fn flush_due_clipboard_releases(&mut self, now: Instant) {
@@ -1856,15 +1763,15 @@ impl WaylandState {
             .collect();
         for sel in due {
             self.pending_clipboard_releases.remove(&sel);
-            if !self.owned_sources.contains_key(&sel)
-                && let Some(ref clip_tx) = self.clipboard_tx
-            {
+            if !self.owned_sources.contains_key(&sel) && self.clipboard_tx.is_some() {
                 debug!(
                     target: "wayland",
                     selection = sel,
                     "forwarding debounced Wayland clipboard Release to guest"
                 );
-                let _ = clip_tx.try_send(ClipboardEvent::Release { selection: sel });
+                self.emit_input(InputEvent::Clipboard(ClipboardEvent::Release {
+                    selection: sel,
+                }));
             }
         }
     }
@@ -1895,8 +1802,12 @@ impl WaylandState {
     }
 
     fn abort_clipboard_read(&mut self, selection: u32) {
-        if let Some(handle) = self.reading_clipboard.remove(&selection) {
-            handle.abort();
+        if let Some((sel, handle)) = self.reading_clipboard.take() {
+            if sel == selection {
+                handle.abort();
+            } else {
+                self.reading_clipboard = Some((sel, handle));
+            }
         }
     }
 
@@ -2013,13 +1924,13 @@ impl WaylandState {
         // Drop any slow in-flight read for a superseded host selection so it
         // cannot overwrite the newer host or guest selection later.
         self.abort_clipboard_read(selection);
-        let Some(ref clip_tx) = self.clipboard_tx else {
+        if self.clipboard_tx.is_none() {
             if let Some(o) = offer {
                 self.data_offers.remove(&o.id());
                 o.destroy();
             }
             return;
-        };
+        }
 
         let Some(offer) = offer else {
             if let Some(prev) = self.active_offers.remove(&selection) {
@@ -2029,8 +1940,10 @@ impl WaylandState {
                 && *cnt > 0
             {
                 *cnt -= 1;
+                self.input_outbox.release(None);
                 return;
             }
+            self.input_outbox.release(None);
             if !self.owned_sources.contains_key(&selection) {
                 self.pending_clipboard_releases
                     .insert(selection, Instant::now() + CLIPBOARD_RELEASE_DEBOUNCE);
@@ -2053,6 +1966,7 @@ impl WaylandState {
             if let Some(prev) = self.active_offers.insert(selection, offer) {
                 prev.destroy();
             }
+            self.input_outbox.release(None);
             debug!(
                 target: "wayland",
                 selection,
@@ -2064,17 +1978,22 @@ impl WaylandState {
         let mimes = self.data_offers.remove(&offer.id()).unwrap_or_default();
         let Some(mime) = pick_clipboard_mime(&mimes) else {
             offer.destroy();
+            // A copy without readable text/PNG clears the guest clipboard so a
+            // paste does not return stale text from an earlier copy.
+            self.finish_clipboard_read(selection, None);
             return;
         };
 
         let Ok((read_pipe, write_pipe)) = std::io::pipe() else {
             offer.destroy();
+            self.finish_clipboard_read(selection, None);
             return;
         };
         let Ok(mut read_stream) =
             tokio::net::unix::pipe::Receiver::from_owned_fd(OwnedFd::from(read_pipe))
         else {
             offer.destroy();
+            self.finish_clipboard_read(selection, None);
             return;
         };
         let (mime, is_png) = match mime {
@@ -2093,43 +2012,25 @@ impl WaylandState {
             prev.destroy();
         }
 
-        let tx = clip_tx.clone();
-        let read_guard = self
-            .clipboard_sync_gate
-            .as_ref()
-            .map(ClipboardSyncGate::begin_read);
-        let gate_bg = self.clipboard_sync_gate.clone();
         let handle = tokio::spawn(async move {
-            let _read_guard = read_guard;
             let cap = if is_png {
                 MAX_CLIPBOARD_PNG_BYTES
             } else {
                 MAX_CLIPBOARD_BYTES
             };
-            let Some(buf) = read_clipboard_payload(&mut read_stream, cap).await else {
-                return;
-            };
-            if let Some(ref gate) = gate_bg {
-                gate.note_grab_queued();
-            }
-            let send_res = if is_png {
-                tx.send(ClipboardEvent::GrabPng {
+            let buf = read_clipboard_payload(&mut read_stream, cap).await?;
+            if is_png {
+                Some(ClipboardEvent::GrabPng {
                     selection,
                     png: buf,
                 })
-                .await
             } else {
                 let text = String::from_utf8_lossy(&buf).into_owned();
-                tx.send(ClipboardEvent::Grab { selection, text }).await
-            };
-            if send_res.is_err()
-                && let Some(ref gate) = gate_bg
-            {
-                gate.note_grab_flushed();
+                Some(ClipboardEvent::Grab { selection, text })
             }
         });
-        self.reading_clipboard
-            .insert(selection, handle.abort_handle());
+        self.reading_clipboard = Some((selection, handle));
+        self.input_outbox.hold(Instant::now());
     }
 
     pub(crate) fn apply_cursor(&self) {
@@ -3762,9 +3663,10 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WaylandState {
                 offer.destroy();
             }
             ext_data_control_device_v1::Event::Finished => {
-                for (_, handle) in state.reading_clipboard.drain() {
+                if let Some((_, handle)) = state.reading_clipboard.take() {
                     handle.abort();
                 }
+                state.input_outbox.release(None);
                 for (_, offer) in state.active_offers.drain() {
                     offer.destroy();
                 }
@@ -6026,23 +5928,21 @@ mod tests {
         );
 
         let (mut slow_reader, _slow_writer) = tokio::net::UnixStream::pair().unwrap();
-        let tx_bg = clip_tx.clone();
         let handle = tokio::spawn(async move {
-            if let Some(buf) = read_clipboard_payload(&mut slow_reader, MAX_CLIPBOARD_BYTES).await {
-                let _ = tx_bg
-                    .send(ClipboardEvent::Grab {
-                        selection: CLIPBOARD_SELECTION_CLIPBOARD,
-                        text: String::from_utf8_lossy(&buf).into_owned(),
-                    })
-                    .await;
-            }
+            let buf = read_clipboard_payload(&mut slow_reader, MAX_CLIPBOARD_BYTES).await?;
+            Some(ClipboardEvent::Grab {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                text: String::from_utf8_lossy(&buf).into_owned(),
+            })
         });
-        st.reading_clipboard
-            .insert(CLIPBOARD_SELECTION_CLIPBOARD, handle.abort_handle());
+        let abort_check = handle.abort_handle();
+        st.reading_clipboard = Some((CLIPBOARD_SELECTION_CLIPBOARD, handle));
 
         // Superseding selection aborts the slow read task cleanly.
         st.abort_clipboard_read(CLIPBOARD_SELECTION_CLIPBOARD);
-        assert!(handle.await.unwrap_err().is_cancelled());
+        tokio::task::yield_now().await;
+        assert!(st.reading_clipboard.is_none());
+        assert!(abort_check.is_finished());
         assert!(clip_rx.try_recv().is_err());
     }
 
@@ -6053,7 +5953,7 @@ mod tests {
         let queue = conn.new_event_queue::<WaylandState>();
         let qh = queue.handle();
         let weak = conn.backend().downgrade();
-        let (input_tx, _input_rx) = mpsc::channel(8);
+        let (input_tx, mut input_rx) = mpsc::channel(8);
         let (clip_tx, mut clip_rx) = mpsc::channel(8);
         let mut st = WaylandState::new(
             1280,
@@ -6081,7 +5981,7 @@ mod tests {
             &qh,
         );
         assert!(st.data_offers.is_empty());
-        assert!(st.reading_clipboard.is_empty());
+        assert!(st.reading_clipboard.is_none());
         assert!(clip_rx.try_recv().is_err());
 
         // 2. Guest Grab("A") sets owned source; compositor self-echo is skipped without reading.
@@ -6102,7 +6002,7 @@ mod tests {
         st.data_offers
             .insert(echo_offer.id(), vec![CLIPBOARD_MIME_UTF8.to_string()]);
         st.handle_wayland_selection(CLIPBOARD_SELECTION_CLIPBOARD, Some(echo_offer));
-        assert!(st.reading_clipboard.is_empty());
+        assert!(st.reading_clipboard.is_none());
         assert!(
             st.active_offers
                 .contains_key(&CLIPBOARD_SELECTION_CLIPBOARD)
@@ -6146,39 +6046,32 @@ mod tests {
         reader.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, b"alpha");
 
-        // 4. Selection(None) debounces for CLIPBOARD_RELEASE_DEBOUNCE before emitting Release.
+        // 4. Selection(None) debounces for CLIPBOARD_RELEASE_DEBOUNCE before emitting Release
+        //    through the unified input channel.
         st.owned_sources.clear();
         st.expected_self_release_echoes.clear();
         let t0 = Instant::now();
         st.handle_wayland_selection(CLIPBOARD_SELECTION_CLIPBOARD, None);
-        assert!(clip_rx.try_recv().is_err());
+        assert!(input_rx.try_recv().is_err());
         st.flush_due_clipboard_releases(t0 + CLIPBOARD_RELEASE_DEBOUNCE - Duration::from_millis(5));
-        assert!(clip_rx.try_recv().is_err());
+        assert!(input_rx.try_recv().is_err());
         st.flush_due_clipboard_releases(t0 + CLIPBOARD_RELEASE_DEBOUNCE + Duration::from_millis(5));
         assert_eq!(
-            clip_rx.try_recv().unwrap(),
-            ClipboardEvent::Release {
+            input_rx.try_recv().unwrap(),
+            InputEvent::Clipboard(ClipboardEvent::Release {
                 selection: CLIPBOARD_SELECTION_CLIPBOARD,
-            }
+            })
         );
     }
 
     #[test]
-    fn ctrl_v_paste_gate_waits_for_grab_flush_preserves_fifo_and_caps_at_80ms() {
+    fn unified_clipboard_hold_orders_grab_ahead_of_any_paste_and_caps_at_80ms() {
         let (input_tx, mut input_rx) = mpsc::channel(32);
-        let gate = ClipboardSyncGate::new();
         let mut st = WaylandState::new(1280, 720, input_tx, None, WaylandOptions::default());
-        st.set_clipboard_sync_gate(Some(Arc::clone(&gate)));
 
         let t0 = Instant::now();
-        // Start an in-flight host clipboard read + queued grab.
-        let read_guard = gate.begin_read();
-        gate.note_grab_queued();
-
-        // Unrelated keys and bare V pass through immediately with zero delay.
-        st.handle_keyboard_key(30, true, t0); // KEY_A
-        st.handle_keyboard_key(EVDEV_KEY_V, true, t0);
-        st.handle_keyboard_key(EVDEV_KEY_V, false, t0);
+        // Ordinary keys pass through immediately when no clipboard read is active.
+        st.handle_keyboard_key(30, true, t0);
         assert_eq!(
             input_rx.try_recv().unwrap(),
             InputEvent::Key {
@@ -6186,89 +6079,80 @@ mod tests {
                 pressed: true,
             }
         );
-        assert_eq!(
-            input_rx.try_recv().unwrap(),
-            InputEvent::Key {
-                evdev_code: EVDEV_KEY_V,
-                pressed: true,
-            }
-        );
-        assert_eq!(
-            input_rx.try_recv().unwrap(),
-            InputEvent::Key {
-                evdev_code: EVDEV_KEY_V,
-                pressed: false,
-            }
-        );
 
-        // Ctrl down passes through; Ctrl+V press + V release + Ctrl release defer in FIFO order.
-        st.handle_keyboard_key(EVDEV_KEY_LEFTCTRL, true, t0);
-        assert_eq!(
-            input_rx.try_recv().unwrap(),
-            InputEvent::Key {
-                evdev_code: EVDEV_KEY_LEFTCTRL,
-                pressed: true,
-            }
-        );
-        st.handle_keyboard_key(EVDEV_KEY_V, true, t0);
-        st.handle_keyboard_key(EVDEV_KEY_V, false, t0 + Duration::from_millis(5));
-        st.handle_keyboard_key(EVDEV_KEY_LEFTCTRL, false, t0 + Duration::from_millis(10));
-        assert!(st.has_deferred_paste_keys());
+        // Hold input while a host clipboard read is in flight; both keyboard
+        // shortcuts (Ctrl+V, Shift+Insert, non-QWERTY) and right-click menu
+        // pastes wait behind the clipboard grab in exact FIFO order.
+        st.input_outbox.hold(t0);
+        st.handle_keyboard_key(29, true, t0); // KEY_LEFTCTRL
+        st.handle_keyboard_key(47, true, t0); // KEY_V
+        st.emit_input(InputEvent::PointerButton {
+            console_idx: 0,
+            linux_button: 0x111,
+            pressed: true,
+        });
+        assert!(st.input_outbox.is_holding());
         assert!(input_rx.try_recv().is_err());
 
-        // Dropping read_guard alone is not enough while Grab hasn't flushed to QEMU.
-        drop(read_guard);
-        st.flush_deferred_paste_if_ready(t0 + Duration::from_millis(12));
-        assert!(st.has_deferred_paste_keys());
-        assert!(input_rx.try_recv().is_err());
-
-        // The instant QEMU Grab flushes, all deferred keys release in exact FIFO order!
-        gate.note_grab_flushed();
-        st.flush_deferred_paste_if_ready(t0 + Duration::from_millis(13));
-        assert!(!st.has_deferred_paste_keys());
+        // Completing the read puts Clipboard(Grab) strictly ahead of all held input.
+        st.finish_clipboard_read(
+            CLIPBOARD_SELECTION_CLIPBOARD,
+            Some(ClipboardEvent::Grab {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                text: "fresh".into(),
+            }),
+        );
+        assert!(!st.input_outbox.is_holding());
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            InputEvent::Clipboard(ClipboardEvent::Grab {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                text: "fresh".into(),
+            })
+        );
         assert_eq!(
             input_rx.try_recv().unwrap(),
             InputEvent::Key {
-                evdev_code: EVDEV_KEY_V,
+                evdev_code: 29,
                 pressed: true,
             }
         );
         assert_eq!(
             input_rx.try_recv().unwrap(),
             InputEvent::Key {
-                evdev_code: EVDEV_KEY_V,
-                pressed: false,
+                evdev_code: 47,
+                pressed: true,
             }
         );
         assert_eq!(
             input_rx.try_recv().unwrap(),
-            InputEvent::Key {
-                evdev_code: EVDEV_KEY_LEFTCTRL,
-                pressed: false,
+            InputEvent::PointerButton {
+                console_idx: 0,
+                linux_button: 0x111,
+                pressed: true,
             }
         );
 
-        // Cmd+V while gate stays busy times out cleanly at CLIPBOARD_PASTE_GATE_MAX_WAIT (80 ms).
+        // A stalled clipboard read expires cleanly at CLIPBOARD_HOLD_MAX (80 ms).
         let t1 = t0 + Duration::from_millis(100);
-        gate.note_grab_queued();
-        st.handle_keyboard_key(EVDEV_KEY_LEFTMETA, true, t1);
-        let _ = input_rx.try_recv().unwrap();
-        st.handle_keyboard_key(EVDEV_KEY_V, true, t1);
-        assert!(st.has_deferred_paste_keys());
+        st.input_outbox.hold(t1);
+        st.handle_keyboard_key(47, true, t1);
         assert_eq!(
             st.next_timer_deadline(),
-            Some(t1 + CLIPBOARD_PASTE_GATE_MAX_WAIT)
+            Some(t1 + crate::wayland::seat::CLIPBOARD_HOLD_MAX)
         );
-        st.flush_deferred_paste_if_ready(
-            t1 + CLIPBOARD_PASTE_GATE_MAX_WAIT - Duration::from_millis(1),
+        st.input_outbox.flush_at(
+            &st.input_tx,
+            t1 + crate::wayland::seat::CLIPBOARD_HOLD_MAX - Duration::from_millis(1),
         );
-        assert!(st.has_deferred_paste_keys());
-        st.flush_deferred_paste_if_ready(t1 + CLIPBOARD_PASTE_GATE_MAX_WAIT);
-        assert!(!st.has_deferred_paste_keys());
+        assert!(st.input_outbox.is_holding());
+        st.input_outbox
+            .flush_at(&st.input_tx, t1 + crate::wayland::seat::CLIPBOARD_HOLD_MAX);
+        assert!(!st.input_outbox.is_holding());
         assert_eq!(
             input_rx.try_recv().unwrap(),
             InputEvent::Key {
-                evdev_code: EVDEV_KEY_V,
+                evdev_code: 47,
                 pressed: true,
             }
         );

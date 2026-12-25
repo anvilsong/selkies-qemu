@@ -2217,6 +2217,7 @@ pub const MAX_MJPEG_FRAME_BYTES: usize = 4 * 1024 * 1024;
 struct WebcamShared {
     tx: watch::Sender<FrameSlot>,
     streaming: AtomicBool,
+    streaming_tx: watch::Sender<bool>,
     resolution: AtomicU32,
 }
 
@@ -2257,6 +2258,13 @@ impl UsbRedirWebcamHandle {
     /// Returns `true` while the guest has a committed, running stream.
     pub fn is_streaming(&self) -> bool {
         self.shared.streaming.load(Ordering::Acquire)
+    }
+
+    /// Subscribes to guest streaming on/off transitions so an `SKWC` webcam
+    /// feeder can send the 1-byte reader handshake on demand and close the
+    /// reader socket when the guest stops streaming.
+    pub fn subscribe_streaming(&self) -> watch::Receiver<bool> {
+        self.shared.streaming_tx.subscribe()
     }
 
     /// Returns the `(width, height)` committed by the guest, if streaming.
@@ -2703,6 +2711,7 @@ struct UvcSession {
     probe: UvcProbe,
     commit: UvcProbe,
     vc_error: u8,
+    committed: bool,
     streaming: bool,
     fid: bool,
     chunks: VecDeque<Vec<u8>>,
@@ -2802,6 +2811,14 @@ impl DeviceRuntime {
         if let Some(w) = &self.webcam {
             w.streaming.store(false, Ordering::Release);
             w.resolution.store(0, Ordering::Release);
+            let _ = w.streaming_tx.send_if_modified(|cur| {
+                if *cur {
+                    *cur = false;
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 }
@@ -2901,6 +2918,7 @@ impl<'a> Session<'a> {
                         probe: UvcProbe::for_frame(1),
                         commit: UvcProbe::for_frame(1),
                         vc_error: UVC_REQUEST_ERROR_NONE,
+                        committed: false,
                         streaming: false,
                         fid: false,
                         chunks: VecDeque::new(),
@@ -3031,14 +3049,33 @@ impl<'a> Session<'a> {
             u.next_frame_at = now;
         } else {
             u.stop();
+            u.last_frame = None;
+        }
+        if !on {
+            self.cancel_pending_bulk();
         }
         if let Some(w) = &self.rt.webcam {
-            let (width, height) = u.commit.resolution();
+            let (width, height) = self
+                .uvc
+                .as_ref()
+                .map_or((0, 0), |uvc| uvc.commit.resolution());
             w.resolution.store(
-                (u32::from(width) << 16) | u32::from(height),
+                if on {
+                    (u32::from(width) << 16) | u32::from(height)
+                } else {
+                    0
+                },
                 Ordering::Release,
             );
             w.streaming.store(on, Ordering::Release);
+            let _ = w.streaming_tx.send_if_modified(|cur| {
+                if *cur != on {
+                    *cur = on;
+                    true
+                } else {
+                    false
+                }
+            });
         }
     }
 
@@ -3137,6 +3174,7 @@ impl<'a> Session<'a> {
                     u.probe = UvcProbe::for_frame(1);
                     u.commit = UvcProbe::for_frame(1);
                     u.vc_error = UVC_REQUEST_ERROR_NONE;
+                    u.committed = false;
                     u.reset_transfer(now);
                 }
                 self.set_uvc_streaming(false, now);
@@ -3263,7 +3301,7 @@ impl<'a> Session<'a> {
                 );
             }
             PKT_CONTROL_PACKET => self.on_control(id, p, now),
-            PKT_BULK_PACKET => self.on_bulk(id, p),
+            PKT_BULK_PACKET => self.on_bulk(id, p, now),
             PKT_ISO_PACKET => debug!("iso packet ignored (no iso endpoints)"),
             PKT_INTERRUPT_PACKET => self.on_interrupt(id, p),
             other => debug!(ptype = other, "unhandled usbredir packet ignored"),
@@ -3326,12 +3364,14 @@ impl<'a> Session<'a> {
             (0, 0x06) if dir_in => self.get_descriptor(recipient, s.value, s.index),
             (0, 0x00) if dir_in => Ctrl::In(vec![0, 0]),
             (0, 0x01) => {
-                if recipient == 2
+                // Bulk UVC cameras have no alternate setting to switch to on
+                // stop, so Linux (uvcvideo) and Windows (usbvideo.sys) send
+                // CLEAR_FEATURE(ENDPOINT_HALT) on BULK IN when closing the stream.
+                let is_uvc_ep = recipient == 2
                     && s.value == 0
-                    && let Some(u) = &mut self.uvc
-                    && u.ep_in == s.index as u8
-                {
-                    u.reset_transfer(now);
+                    && self.uvc.as_ref().is_some_and(|u| u.ep_in == s.index as u8);
+                if is_uvc_ep {
+                    self.set_uvc_streaming(false, now);
                 }
                 Ctrl::Out
             }
@@ -3578,6 +3618,7 @@ impl<'a> Session<'a> {
                     u.commit = UvcProbe::negotiate(&proposed);
                     u.probe = u.commit;
                     u.vc_error = UVC_REQUEST_ERROR_NONE;
+                    u.committed = true;
                     self.set_uvc_streaming(true, now);
                     Ctrl::Out
                 }
@@ -3629,7 +3670,7 @@ impl<'a> Session<'a> {
         self.wire.interrupt(id, ep, status, len, &[]);
     }
 
-    fn on_bulk(&mut self, id: u64, p: &[u8]) {
+    fn on_bulk(&mut self, id: u64, p: &[u8], now: Instant) {
         if p.len() < 8 {
             warn!(len = p.len(), "short usbredir bulk packet ignored");
             return;
@@ -3641,6 +3682,13 @@ impl<'a> Session<'a> {
         }
         let is_uvc = self.uvc.as_ref().is_some_and(|u| u.ep_in == ep);
         if is_uvc && self.pending_bulk.len() < MAX_PENDING_BULK {
+            if self
+                .uvc
+                .as_ref()
+                .is_some_and(|u| !u.streaming && u.committed)
+            {
+                self.set_uvc_streaming(true, now);
+            }
             self.pending_bulk.push_back(BulkRequest { id, ep, len });
         } else {
             self.wire.bulk(id, ep, STATUS_STALL, 0, &[]);
@@ -4231,6 +4279,7 @@ pub(crate) fn build_device_runtime(
         Arc::new(WebcamShared {
             tx: watch::channel(None).0,
             streaming: AtomicBool::new(false),
+            streaming_tx: watch::channel(false).0,
             resolution: AtomicU32::new(0),
         })
     });
@@ -4751,11 +4800,25 @@ where
     feed_mjpeg_reader_with_parser(reader, MjpegStreamParser::new(), handle, shutdown).await
 }
 
+fn read_skwc_latest_seq(file: &std::fs::File) -> u64 {
+    let mut seq = [0u8; 8];
+    if file.read_exact_at(&mut seq, 56).is_ok() {
+        u64::from_le_bytes(seq)
+    } else {
+        0
+    }
+}
+
+enum WebcamSocketExit {
+    Disconnected,
+    GuestStopped,
+}
+
 async fn feed_unix_webcam_socket(
     mut stream: UnixStream,
     handle: &UsbRedirWebcamHandle,
     shutdown: &mut watch::Receiver<bool>,
-) -> Result<(), String> {
+) -> Result<WebcamSocketExit, String> {
     let mut initial = vec![0u8; 64 * 1024];
     let mut n = 0usize;
     let mut shm_fd: Option<OwnedFd> = None;
@@ -4764,14 +4827,14 @@ async fn feed_unix_webcam_socket(
             res = recv_unix_with_fds(&stream, &mut initial[n..]) => {
                 res.map_err(|err| format!("webcam socket initial read: {err}"))?
             }
-            _ = shutdown.changed() => return Ok(()),
+            _ = shutdown.changed() => return Ok(WebcamSocketExit::Disconnected),
         };
         if shm_fd.is_none() {
             shm_fd = fds.into_iter().next();
         }
         if got == 0 {
             if n == 0 {
-                return Ok(());
+                return Ok(WebcamSocketExit::Disconnected);
             }
             break;
         }
@@ -4797,29 +4860,48 @@ async fn feed_unix_webcam_socket(
             slot_size = cfg.slot_size,
             "usbredir Selkies SKWC webcam shared memory attached"
         );
-        let mut last_frame_seq = 0u64;
+        // Pass over any stale picture left in the ring from a prior session,
+        // and send the 1-byte reader handshake only while the guest streams so
+        // Selkies `demand` mode activates/releases the browser camera on demand.
+        let mut last_frame_seq = read_skwc_latest_seq(&shm_file);
         let mut scratch = Vec::new();
-        if n > SKWC_CONFIG_SIZE
-            && let Some(frame) =
-                read_skwc_latest_frame(&shm_file, &cfg, &mut last_frame_seq, &mut scratch)?
-        {
-            handle.push_mjpeg_frame(frame);
-        }
+        let mut streaming_rx = handle.subscribe_streaming();
+        let mut reading = false;
         let mut doorbell = [0u8; 64];
         loop {
-            let k = tokio::select! {
-                res = stream.read(&mut doorbell) => {
-                    res.map_err(|err| format!("SKWC doorbell read: {err}"))?
-                }
-                _ = shutdown.changed() => return Ok(()),
-            };
-            if k == 0 {
-                return Ok(());
+            let want_read = *streaming_rx.borrow_and_update();
+            if want_read && !reading {
+                last_frame_seq = read_skwc_latest_seq(&shm_file);
+                stream
+                    .write_all(&[1u8])
+                    .await
+                    .map_err(|err| format!("SKWC reader handshake write: {err}"))?;
+                reading = true;
+                debug!("usbredir SKWC reader handshake sent (guest streaming started)");
+            } else if !want_read && reading {
+                debug!("usbredir SKWC reader closed (guest streaming stopped)");
+                return Ok(WebcamSocketExit::GuestStopped);
             }
-            if let Some(frame) =
-                read_skwc_latest_frame(&shm_file, &cfg, &mut last_frame_seq, &mut scratch)?
-            {
-                handle.push_mjpeg_frame(frame);
+
+            tokio::select! {
+                res = stream.read(&mut doorbell) => {
+                    let k = res.map_err(|err| format!("SKWC doorbell read: {err}"))?;
+                    if k == 0 {
+                        return Ok(WebcamSocketExit::Disconnected);
+                    }
+                    if reading
+                        && let Some(frame) =
+                            read_skwc_latest_frame(&shm_file, &cfg, &mut last_frame_seq, &mut scratch)?
+                    {
+                        handle.push_mjpeg_frame(frame);
+                    }
+                }
+                changed = streaming_rx.changed() => {
+                    if changed.is_err() {
+                        return Ok(WebcamSocketExit::Disconnected);
+                    }
+                }
+                _ = shutdown.changed() => return Ok(WebcamSocketExit::Disconnected),
             }
         }
     }
@@ -4829,12 +4911,15 @@ async fn feed_unix_webcam_socket(
     for frame in parser.push(&initial[..n]) {
         handle.push_mjpeg_frame(frame);
     }
-    feed_mjpeg_reader_with_parser(stream, parser, handle, shutdown).await
+    feed_mjpeg_reader_with_parser(stream, parser, handle, shutdown)
+        .await
+        .map(|()| WebcamSocketExit::Disconnected)
 }
 
 /// Reads live webcam frames from a Selkies `SKWC` (`SCM_RIGHTS` `memfd` +
-/// doorbell) Unix socket or raw MJPEG socket/FIFO/file until shutdown,
-/// reconnecting with bounded backoff on EOF and source failures.
+/// 1-byte on-demand reader handshake + doorbell) Unix socket or raw MJPEG
+/// socket/FIFO/file until shutdown, reconnecting with bounded backoff on EOF
+/// and source failures.
 pub async fn run_webcam_mjpeg_feeder(
     path: PathBuf,
     handle: UsbRedirWebcamHandle,
@@ -4857,11 +4942,20 @@ pub async fn run_webcam_mjpeg_feeder(
                         feed_unix_webcam_socket(stream, &handle, &mut shutdown).await
                     }
                     OpenedWebcamSource::File(file) => {
-                        feed_mjpeg_reader(file, &handle, &mut shutdown).await
+                        feed_mjpeg_reader(file, &handle, &mut shutdown)
+                            .await
+                            .map(|()| WebcamSocketExit::Disconnected)
                     }
                 };
-                if let Err(err) = res {
-                    debug!(source = %path.display(), err = %err, "usbredir MJPEG source disconnected");
+                match res {
+                    Ok(WebcamSocketExit::GuestStopped) => {
+                        backoff = MJPEG_SOURCE_RETRY_INITIAL;
+                        continue;
+                    }
+                    Ok(WebcamSocketExit::Disconnected) => {}
+                    Err(err) => {
+                        debug!(source = %path.display(), err = %err, "usbredir MJPEG source disconnected");
+                    }
                 }
                 if *shutdown.borrow() {
                     return;
@@ -5036,6 +5130,7 @@ mod tests {
                 Arc::new(WebcamShared {
                     tx: watch::channel(None).0,
                     streaming: AtomicBool::new(false),
+                    streaming_tx: watch::channel(false).0,
                     resolution: AtomicU32::new(0),
                 })
             }),
@@ -6355,12 +6450,14 @@ mod tests {
         assert_eq!(pkts.len(), 1);
         assert_eq!((pkts[0].1, pkts[0].2[1]), (103, STATUS_CANCELLED));
 
-        // CLEAR_FEATURE(ENDPOINT_HALT) resets transfer state, not the committed stream.
+        // CLEAR_FEATURE(ENDPOINT_HALT) stops bulk streaming (releasing on-demand
+        // SKWC camera) while keeping `committed == true` so the next bulk read
+        // can resume cleanly without a fresh VS_COMMIT.
         assert_eq!(control(&mut s, 9, 0x02, 0x01, 0, 0x81, 0, &[], t0).0, 0);
-        assert!(cam.is_streaming());
+        assert!(!cam.is_streaming());
         let uvc = s.uvc.as_ref().unwrap();
-        assert!(uvc.streaming);
-        assert!(!uvc.fid);
+        assert!(uvc.committed);
+        assert!(!uvc.streaming);
         assert!(uvc.chunks.is_empty());
         assert_eq!(uvc.offset, 0);
     }
@@ -7463,6 +7560,7 @@ mod tests {
         let shared = Arc::new(WebcamShared {
             tx: watch::channel(None).0,
             streaming: AtomicBool::new(false),
+            streaming_tx: watch::channel(false).0,
             resolution: AtomicU32::new(0),
         });
         let handle = UsbRedirWebcamHandle {
@@ -7474,8 +7572,33 @@ mod tests {
         let feeder = tokio::spawn(async move {
             feed_unix_webcam_socket(client_sock, &handle, &mut sd_rx)
                 .await
-                .unwrap();
+                .unwrap()
         });
+
+        let mut server_sock = server_sock;
+        // Connecting alone must NOT send the 1-byte reader handshake while guest is idle.
+        let mut handshake = [0u8; 1];
+        assert!(
+            timeout(
+                Duration::from_millis(40),
+                server_sock.read_exact(&mut handshake)
+            )
+            .await
+            .is_err(),
+            "feeder must not become a reader while guest is not streaming"
+        );
+
+        // Guest starts streaming -> feeder sends 1-byte handshake to activate SKWC reader.
+        shared.streaming.store(true, Ordering::Release);
+        let _ = shared.streaming_tx.send(true);
+        timeout(
+            Duration::from_secs(2),
+            server_sock.read_exact(&mut handshake),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(handshake, [1u8]);
 
         // Write a valid JPEG frame into slot 1 with even seqlock + header, then ring doorbell.
         let jpeg = placeholder_mjpeg(640, 480);
@@ -7491,7 +7614,6 @@ mod tests {
         shm_file.write_all_at(&slot.to_le_bytes(), 48).unwrap();
         shm_file.write_all_at(&7u64.to_le_bytes(), 56).unwrap();
 
-        let mut server_sock = server_sock;
         server_sock.write_all(&[1u8]).await.unwrap();
 
         timeout(Duration::from_secs(2), rx.changed())
@@ -7501,9 +7623,70 @@ mod tests {
         let got = rx.borrow().clone().expect("expected SKWC JPEG frame");
         assert_eq!(got.as_ref(), jpeg.as_slice());
 
+        // Guest stops streaming -> feeder closes reader socket cleanly with GuestStopped.
+        shared.streaming.store(false, Ordering::Release);
+        let _ = shared.streaming_tx.send(false);
+        let exit = timeout(Duration::from_secs(2), feeder)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(exit, WebcamSocketExit::GuestStopped));
         let _ = sd_tx.send(true);
-        feeder.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uvc_clear_feature_endpoint_halt_stops_streaming_and_bulk_wakes_it() {
+        let (rt, _rx) = rt_for(UsbRedirDevice::Webcam);
+        let webcam = UsbRedirWebcamHandle {
+            shared: Arc::clone(rt.webcam.as_ref().unwrap()),
+        };
+        let mut streaming_rx = webcam.subscribe_streaming();
+        let now = Instant::now();
+        let mut sess = Session::new(&rt, now);
+        sess.wire.neg = Negotiated {
+            peer_caps: HOST_CAPS,
+        };
+        sess.hello_done = true;
+        sess.wire.buf.clear();
+
+        // Commit once, then CLEAR_FEATURE(ENDPOINT_HALT) on EP 0x81 stops
+        // streaming and cancels pending bulk; a subsequent BULK_PACKET wakes it.
+        let commit_payload = UvcProbe::for_frame(1).encode();
+        let (st, _) = control(
+            &mut sess,
+            40,
+            0x21,
+            0x01,
+            0x0200,
+            1,
+            commit_payload.len() as u16,
+            &commit_payload,
+            now,
+        );
+        assert_eq!(st, STATUS_SUCCESS);
+        assert!(webcam.is_streaming());
+        assert!(*streaming_rx.borrow_and_update());
+
+        let bulk_hdr = [0x81, 0, 0, 0x40, 0, 0, 0, 0, 0, 0];
+        sess.handle_packet(PKT_BULK_PACKET, 41, &bulk_hdr, now)
+            .unwrap();
+        assert_eq!(sess.pending_bulk.len(), 1);
+
+        // CLEAR_FEATURE(ENDPOINT_HALT) on EP 0x81 stops streaming and cancels pending bulk.
+        let clear_halt = [0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00, 0x00];
+        sess.handle_packet(PKT_CONTROL_PACKET, 42, &clear_halt, now)
+            .unwrap();
+        assert!(!webcam.is_streaming());
+        assert!(!*streaming_rx.borrow_and_update());
+        assert!(sess.pending_bulk.is_empty());
+
+        // Subsequent bulk IN transfer after commit wakes on-demand streaming again.
+        sess.handle_packet(PKT_BULK_PACKET, 43, &bulk_hdr, now)
+            .unwrap();
+        assert!(webcam.is_streaming());
+        assert!(*streaming_rx.borrow_and_update());
+        assert_eq!(sess.pending_bulk.len(), 1);
     }
 
     #[test]

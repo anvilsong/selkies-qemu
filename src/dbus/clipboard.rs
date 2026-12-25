@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, warn};
@@ -30,6 +31,11 @@ use crate::types::{
 
 pub const DBUS_CLIPBOARD_OBJ: &str = "/org/qemu/Display1/Clipboard";
 pub const DBUS_CLIPBOARD_IFACE: &str = "org.qemu.Display1.Clipboard";
+
+/// How long the guest's clipboard agent is given to claim ownership after QEMU
+/// receives a host `Grab` before subsequent input (such as a paste shortcut or
+/// menu click) is delivered.
+pub const GUEST_CLIPBOARD_SETTLE: Duration = Duration::from_millis(20);
 
 /// Maximum outstanding guest `Request` calls tracked at once. QEMU replies
 /// normally clear entries immediately; the cap guarantees replies dropped by
@@ -228,6 +234,7 @@ impl DBusClipboard {
                     bytes,
                     "qemu dbus clipboard host->guest Grab sent"
                 );
+                tokio::time::sleep(GUEST_CLIPBOARD_SETTLE).await;
                 Ok(())
             }
             ClipboardEvent::GrabPng { selection, png } => {
@@ -269,6 +276,7 @@ impl DBusClipboard {
                     bytes,
                     "qemu dbus clipboard host->guest Grab sent"
                 );
+                tokio::time::sleep(GUEST_CLIPBOARD_SETTLE).await;
                 Ok(())
             }
             ClipboardEvent::Release { selection } => {

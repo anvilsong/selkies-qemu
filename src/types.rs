@@ -337,6 +337,9 @@ pub enum InputEvent {
     /// Secondary Wayland output removed (`wl_registry::global_remove` or secondary
     /// `xdg_toplevel::close`) — unplugs `Console_{console_idx}` via zero-sized `SetUIInfo`.
     OutputDisable { console_idx: u32 },
+    /// Host clipboard update ordered in-band with input events so any paste
+    /// shortcut or menu click following a copy arrives after the guest grab.
+    Clipboard(ClipboardEvent),
     /// Release all held keys and pointer buttons (e.g. pointer leave / disconnect).
     ReleaseAll,
 }

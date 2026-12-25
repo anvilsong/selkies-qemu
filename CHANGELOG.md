@@ -4,6 +4,23 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.6.5] - 2026-12-24
+
+**Upstream `#856` & `#857` Backport Release** — pulls `@ehfd`'s merged upstream improvements into `selkies-qemu` while preserving all `selkies-qemu`-exclusive capabilities (`:9090` automation + OCR, OEM stealth USB profiles, 1000 Hz HID + DS4 gamepad, FreeRDP, `SQSH v2`, ASRC, `vdagent.rs`). (`345/345` Rust tests passing on Linux `rust:1-trixie` `rustc 1.100.1`, `0` clippy warnings on both default and `--features automation-ocr`.)
+
+### Fixed
+
+- **On-Demand `SKWC` Webcam 1-Byte Reader Handshake & UVC Bulk Stop/Reopen (`src/usbredir.rs`)**:
+  - Updated `feed_unix_webcam_socket` / `run_webcam_mjpeg_feeder` to connect passively to `selkies_webcam0.sock`, skip stale pre-existing ring frames, send the `0x01` reader handshake byte only when the guest actively streams (enabling Selkies demand-mode browser webcam activation), and close/reconnect cleanly as a passive probe on guest stop (with zero backoff).
+  - Updated UVC `CLEAR_FEATURE(ENDPOINT_HALT)` on bulk IN (`0x81`) to stop streaming, cancel pending bulk URBs, clear stale cached frames, and resume cleanly on subsequent guest open/reopen (verified live against Windows 11 `usbvideo.sys` + WinRT `MediaCapture`).
+- **Unified Input + Clipboard Queue Ordering & `20 ms` Guest Agent Settle (`src/types.rs`, `src/wayland/{mod,seat,surface}.rs`, `src/dbus/{clipboard,display}.rs`, `src/x11_resize.rs`)**:
+  - Replaced the QWERTY-only `Ctrl+V` / `Cmd+V` deferred-paste gate with a unified `InputEvent::Clipboard` queue + `InputOutbox::hold()` (`80 ms` cap) so **every** paste path (`Ctrl+V`, `Cmd+V`, `Shift+Insert`, non-QWERTY keymaps, and right-click → Paste) orders strictly behind the host clipboard grab and clears the guest clipboard on unreadable/oversized copies instead of pasting stale text.
+  - Added a `20 ms` guest agent settle barrier after D-Bus / `vdagent` `Grab` so the guest agent claims the clipboard before following keystrokes arrive on either QEMU D-Bus input or 1000 Hz `usbredir` HID.
+
+### Docs
+
+- Updated `README.md` to reflect that upstream `selkies-project/selkies` PRs `#846`, `#854`, `#856`, and `#857` have all been merged into `main`.
+
 ## [1.6.4] - 2026-12-24
 
 **Seamless Bidirectional Clipboard Release** — eliminates the `Ctrl+V` / `Cmd+V` 6-hop paste-ordering race (first paste is always fresh), self-read echo loops, `A → B → A` repeat-copy swallowing, `PrimarySelection` double-grabs, silent `DBUS_TYPE_ERROR` drops, and permanent `vdagent` EOF death across guest reboots. Live-verified **`44/44` PASS** across both Linux KVM clipboard transports (`com.redhat.spice.0` `vdagent.rs` `22/22` + `qemu-vdagent` `22/22`, `3–4 ms` G→H push, `1 ms` `Ctrl+V` paste-ordering PASS) and live in-guest Windows 11 E2E (`5/5` Host→Win11 `Get-Clipboard -Raw` exact UTF-8 bytes, live `1 ms` `Ctrl+V` paste-ordering PASS, `440 Hz` D-Bus mic WAV RMS `0.3453`, and `19 KB` WinRT UVC webcam JPEG capture). (`343/343` Rust tests + `13/13` MCP tests passing, `0` clippy warnings on both default and `--features automation-ocr`.)

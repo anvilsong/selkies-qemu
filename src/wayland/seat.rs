@@ -6,6 +6,7 @@
 //! `Motion`, `Up`, `Cancel`) events directly into [`crate::types::InputEvent`].
 
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::debug;
@@ -27,11 +28,17 @@ use crate::wayland::surface::WaylandState;
 /// motion coalesces, so the backlog normally holds only a handful of events.
 pub(crate) const INPUT_BACKLOG_MAX: usize = 512;
 
+/// Maximum time input is held back while a host Wayland clipboard pipe read is
+/// in flight so any following paste (keyboard shortcut or menu click) orders
+/// strictly after the freshly copied selection.
+pub(crate) const CLIPBOARD_HOLD_MAX: Duration = Duration::from_millis(80);
+
 /// Ordered overflow staging for `InputEvent`s when the bounded input channel is
-/// full, guaranteeing discrete events are never silently dropped.
+/// full or while a host clipboard read is in flight, guaranteeing discrete
+/// events are never silently dropped or reordered ahead of a copy.
 ///
-/// - Preserves exact chronological order (a button press is never reordered
-///   relative to the motion that positioned it).
+/// - Preserves exact chronological order (a button press or paste key is never
+///   reordered relative to the motion or clipboard grab that preceded it).
 /// - Coalesces consecutive same-console motion while staged
 ///   (`PointerMotionAbs` keeps the latest position, `PointerMotionRel` sums
 ///   deltas), so a 1000 Hz mouse burst cannot grow the backlog.
@@ -40,6 +47,7 @@ pub(crate) const INPUT_BACKLOG_MAX: usize = 512;
 #[derive(Debug, Default)]
 pub(crate) struct InputOutbox {
     backlog: VecDeque<InputEvent>,
+    held: Option<(VecDeque<InputEvent>, Instant)>,
 }
 
 impl InputOutbox {
@@ -48,30 +56,81 @@ impl InputOutbox {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    pub(crate) fn hold_deadline(&self) -> Option<Instant> {
+        self.held.as_ref().map(|(_, until)| *until)
+    }
+
+    /// Holds subsequent input events for up to [`CLIPBOARD_HOLD_MAX`] while a
+    /// host Wayland clipboard read is in flight.
+    pub(crate) fn hold(&mut self, now: Instant) {
+        let until = now + CLIPBOARD_HOLD_MAX;
+        match &mut self.held {
+            Some((_, deadline)) => *deadline = until,
+            None => self.held = Some((VecDeque::new(), until)),
+        }
+    }
+
+    /// Releases any held input events into the outgoing backlog, optionally
+    /// placing `front` (a completed `InputEvent::Clipboard`) ahead of them.
+    pub(crate) fn release(&mut self, front: Option<InputEvent>) {
+        if let Some(ev) = front {
+            stage_into(&mut self.backlog, ev);
+        }
+        if let Some((held, _)) = self.held.take() {
+            for ev in held {
+                stage_into(&mut self.backlog, ev);
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.backlog.len()
     }
 
-    /// Sends `ev` immediately when nothing is staged and the channel has room;
-    /// otherwise stages it (in order) for a later [`Self::flush`].
+    /// Sends `ev` immediately when nothing is held or staged and the channel
+    /// has room; otherwise stages it (in order) for a later [`Self::flush`].
     pub(crate) fn emit(&mut self, tx: &mpsc::Sender<InputEvent>, ev: InputEvent) {
+        if let Some((held, until)) = &mut self.held {
+            if held.len() >= INPUT_BACKLOG_MAX / 2 || Instant::now() >= *until {
+                self.release(None);
+            } else {
+                stage_into(held, ev);
+                return;
+            }
+        }
         self.flush(tx);
         if self.backlog.is_empty() {
             match tx.try_send(ev) {
                 Ok(()) => return,
                 Err(TrySendError::Closed(_)) => return,
                 Err(TrySendError::Full(ev)) => {
-                    self.stage(ev);
+                    stage_into(&mut self.backlog, ev);
                     return;
                 }
             }
         }
-        self.stage(ev);
+        stage_into(&mut self.backlog, ev);
     }
 
-    /// Flushes staged events in order until the channel is full. Returns the
-    /// number of events forwarded.
+    /// Flushes staged events in order until the channel is full. Releases any
+    /// expired or oversized clipboard hold first.
     pub(crate) fn flush(&mut self, tx: &mpsc::Sender<InputEvent>) -> usize {
+        self.flush_at(tx, Instant::now())
+    }
+
+    pub(crate) fn flush_at(&mut self, tx: &mpsc::Sender<InputEvent>, now: Instant) -> usize {
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|(held, until)| held.len() >= INPUT_BACKLOG_MAX / 2 || now >= *until)
+        {
+            self.release(None);
+        }
         let mut sent = 0;
         while let Some(ev) = self.backlog.pop_front() {
             match tx.try_send(ev) {
@@ -101,23 +160,27 @@ impl InputOutbox {
         }
         self.flush(tx);
     }
+}
 
-    fn stage(&mut self, ev: InputEvent) {
-        if let Some(last) = self.backlog.back_mut()
-            && merge_motion(last, &ev)
-        {
+fn stage_into(events: &mut VecDeque<InputEvent>, ev: InputEvent) {
+    if let Some(last) = events.back_mut()
+        && merge_motion(last, &ev)
+    {
+        return;
+    }
+    if events.len() >= INPUT_BACKLOG_MAX {
+        if is_motion(&ev) {
+            debug!(target: "wayland", "input backlog full — dropping motion event");
             return;
         }
-        if self.backlog.len() >= INPUT_BACKLOG_MAX {
-            if is_motion(&ev) {
-                debug!(target: "wayland", "input backlog full — dropping motion event");
-                return;
-            }
+        if let Some(pos) = events.iter().position(is_motion) {
+            events.remove(pos);
+        } else {
             debug!(target: "wayland", "input backlog full — dropping oldest staged event");
-            self.backlog.pop_front();
+            events.pop_front();
         }
-        self.backlog.push_back(ev);
     }
+    events.push_back(ev);
 }
 
 fn is_motion(ev: &InputEvent) -> bool {

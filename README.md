@@ -1,7 +1,7 @@
 # selkies-qemu
 
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.6.4-2EA043)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v1.6.5-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.0](https://img.shields.io/badge/Selkies-2.3.0-6E56CF)](https://github.com/selkies-project/selkies)
@@ -59,7 +59,7 @@ flowchart LR
 
 ## Relationship to Upstream `selkies qemu`
 
-Core QEMU D-Bus streaming (zero-copy `ScanoutMap` / `ScanoutDMABUF2`, Wayland input, multi-head, clipboard, and audio) was upstreamed into [`selkies-project/selkies`](https://github.com/selkies-project/selkies) via [`selkies-project/selkies#753`](https://github.com/selkies-project/selkies/pull/753) (`selkies qemu`), and we continue contributing generic core improvements upstream (such as [`#846`](https://github.com/selkies-project/selkies/pull/846), [`#854`](https://github.com/selkies-project/selkies/pull/854), and [`#856`](https://github.com/selkies-project/selkies/pull/856)).
+Core QEMU D-Bus streaming (zero-copy `ScanoutMap` / `ScanoutDMABUF2`, Wayland input, multi-head, clipboard, and audio) was upstreamed into [`selkies-project/selkies`](https://github.com/selkies-project/selkies) via [`selkies-project/selkies#753`](https://github.com/selkies-project/selkies/pull/753) (`selkies qemu`), and we continue contributing generic core improvements upstream — including [`#846`](https://github.com/selkies-project/selkies/pull/846), [`#854`](https://github.com/selkies-project/selkies/pull/854), [`#856`](https://github.com/selkies-project/selkies/pull/856), and [`#857`](https://github.com/selkies-project/selkies/pull/857) (all merged into `selkies-project/selkies:main`).
 
 Use **`selkies-qemu`** when you want a turnkey, standalone **Apache-2.0** VM sidecar and prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container image consuming official SHA-256-pinned Selkies releases with features outside upstream `selkies`' scope:
 
@@ -72,11 +72,11 @@ Use **`selkies-qemu`** when you want a turnkey, standalone **Apache-2.0** VM sid
 
 ## Quick Start
 
-Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.6.4` release notes:
+Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.6.5` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.6.4      # weight-free default (or :latest)
-docker pull ghcr.io/anvilsong/selkies-qemu:1.6.4-ocr  # opt-in pure-Rust OCR (or :ocr)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.6.5      # weight-free default (or :latest)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.6.5-ocr  # opt-in pure-Rust OCR (or :ocr)
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)

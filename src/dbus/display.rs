@@ -1127,6 +1127,7 @@ impl DBusInputState {
                 self.publish_vdagent_monitors();
                 Ok(false)
             }
+            InputEvent::Clipboard(_) => Ok(false),
             InputEvent::ReleaseAll => {
                 if let Some(input) = &self.usb_input {
                     input.release_all();
@@ -1359,6 +1360,7 @@ async fn wait_for_key_deadline(deadline: Option<Instant>) {
 async fn run_dbus_input_loop(
     mut input_state: DBusInputState,
     mut input_rx: mpsc::Receiver<InputEvent>,
+    unified_clip_tx: mpsc::Sender<(ClipboardEvent, oneshot::Sender<()>)>,
     gate: Arc<RefreshPumpGate>,
     mut stop: watch::Receiver<bool>,
     err_tx: oneshot::Sender<Result<(), String>>,
@@ -1386,6 +1388,33 @@ async fn run_dbus_input_loop(
                 let mut kick_pump = false;
                 let mut fatal = None;
                 for ev in batch.drain(..) {
+                    if let InputEvent::Clipboard(clip_ev) = ev {
+                        // Drain any paced keys queued before this copy so they
+                        // never reorder after the clipboard update.
+                        while !pending_keys.is_empty() {
+                            if let Some(at) = next_key_at {
+                                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                            }
+                            match input_state.flush_one_pending_key(&mut pending_keys).await {
+                                Ok((kicked, wake_at)) => {
+                                    kick_pump |= kicked;
+                                    next_key_at = wake_at;
+                                }
+                                Err(err) => {
+                                    fatal = Some(format!("dbus input: {err}"));
+                                    break;
+                                }
+                            }
+                        }
+                        if fatal.is_some() {
+                            break;
+                        }
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        if unified_clip_tx.send((clip_ev, ack_tx)).await.is_ok() {
+                            let _ = timeout(Duration::from_millis(250), ack_rx).await;
+                        }
+                        continue;
+                    }
                     match input_state.handle_event_nonblocking(ev, &mut pending_keys).await {
                         Ok((kicked, wake_at)) => {
                             kick_pump |= kicked;
@@ -2904,10 +2933,13 @@ async fn run_dbus_session(
 
     // 6. Spawn dedicated input task so mouse/keyboard events never block behind
     //    `display_tx.send().await` or stall D-Bus frame reception on `HID_KEY_GAP`.
+    let (unified_clip_tx, mut unified_clip_rx) =
+        mpsc::channel::<(ClipboardEvent, oneshot::Sender<()>)>(16);
     let (input_err_tx, mut input_err_rx) = oneshot::channel::<Result<(), String>>();
     let input_task = tokio::spawn(run_dbus_input_loop(
         input_state,
         input_rx,
+        unified_clip_tx,
         Arc::clone(&gate),
         session_stop_rx.clone(),
         input_err_tx,
@@ -3124,6 +3156,34 @@ async fn run_dbus_session(
                             warn!(err = %err, "fallback dbus clipboard register failed");
                         }
                     }
+                }
+            }
+            unified_clip = unified_clip_rx.recv() => {
+                if let Some((ev, ack)) = unified_clip {
+                    let is_grab = matches!(
+                        ev,
+                        ClipboardEvent::Grab { .. } | ClipboardEvent::GrabPng { .. }
+                    );
+                    if let Some(ref mut st) = clip_state {
+                        if let Err(err) = st.handle_wayland_event(ev).await {
+                            warn!(err = %err, "dbus clipboard wayland->qemu failed");
+                        }
+                    } else if let Some(ref tx) = vdagent_clip_tx {
+                        match tx.try_send(ev) {
+                            Ok(()) => {
+                                if is_grab {
+                                    sleep(crate::dbus::clipboard::GUEST_CLIPBOARD_SETTLE).await;
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                debug!("vdagent clipboard queue full; dropping stale event");
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                vdagent_clip_tx = None;
+                            }
+                        }
+                    }
+                    let _ = ack.send(());
                 }
             }
             wl_clip = async {
@@ -6438,10 +6498,18 @@ mod tests {
         // followed immediately by a PointerMotionAbs — the pointer move must arrive BEFORE
         // the paced trailing keys without waiting on HID_KEY_GAP!
         let (input_tx, input_rx) = mpsc::channel(32);
+        let (unified_clip_tx, _unified_clip_rx) = mpsc::channel(4);
         let (stop_tx, stop_rx) = watch::channel(false);
         let (err_tx, _err_rx) = oneshot::channel();
         let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
-        let loop_task = tokio::spawn(run_dbus_input_loop(state, input_rx, gate, stop_rx, err_tx));
+        let loop_task = tokio::spawn(run_dbus_input_loop(
+            state,
+            input_rx,
+            unified_clip_tx,
+            gate,
+            stop_rx,
+            err_tx,
+        ));
 
         for i in 0..(HID_KEY_BURST + 3) {
             input_tx
@@ -6599,5 +6667,79 @@ mod tests {
         assert_eq!(m2.member, "RelMotion");
         assert_eq!(i32::from_le_bytes(m2.body[0..4].try_into().unwrap()), 10);
         assert_eq!(i32::from_le_bytes(m2.body[4..8].try_into().unwrap()), -5);
+    }
+
+    #[tokio::test]
+    async fn unified_clipboard_barrier_blocks_following_key_until_ack() {
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let gw = Arc::new(AtomicU32::new(1920));
+        let gh = Arc::new(AtomicU32::new(1080));
+        let state = DBusInputState::new_with_consoles(
+            Arc::new(Mutex::new(writer)),
+            [(0, gw, gh)],
+            true,
+            None,
+        );
+
+        let (input_tx, input_rx) = mpsc::channel(16);
+        let (unified_clip_tx, mut unified_clip_rx) = mpsc::channel(4);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (err_tx, _err_rx) = oneshot::channel();
+        let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
+        let loop_task = tokio::spawn(run_dbus_input_loop(
+            state,
+            input_rx,
+            unified_clip_tx,
+            gate,
+            stop_rx,
+            err_tx,
+        ));
+
+        input_tx
+            .send(InputEvent::Clipboard(ClipboardEvent::Grab {
+                selection: 0,
+                text: "fresh".into(),
+            }))
+            .await
+            .unwrap();
+        input_tx
+            .send(InputEvent::Key {
+                evdev_code: 47, // KEY_V
+                pressed: true,
+            })
+            .await
+            .unwrap();
+
+        let (clip_ev, ack) = timeout(Duration::from_secs(1), unified_clip_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            clip_ev,
+            ClipboardEvent::Grab {
+                selection: 0,
+                text: "fresh".into(),
+            }
+        );
+
+        // KEY_V must NOT reach QEMU while the clipboard grab/settle ack is pending.
+        assert!(
+            timeout(Duration::from_millis(30), qemu.read_message())
+                .await
+                .is_err(),
+            "key must wait until clipboard grab + guest settle ack completes"
+        );
+
+        let _ = ack.send(());
+        let msg = timeout(Duration::from_secs(1), qemu.read_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(msg.member, "Press");
+
+        let _ = stop_tx.send(true);
+        let _ = loop_task.await;
     }
 }

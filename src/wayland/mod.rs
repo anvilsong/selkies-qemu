@@ -28,9 +28,7 @@ use wayland_client::backend::WaylandError;
 use crate::automation::FrameSnapshotHub;
 use crate::config::Config;
 use crate::selkies::{sleep_or_shutdown, wayland_socket_path};
-use crate::types::{
-    ClipboardEndpoints, ClipboardEvent, ClipboardSyncGate, DisplayEvent, DisplayMailbox, InputEvent,
-};
+use crate::types::{ClipboardEndpoints, ClipboardEvent, DisplayEvent, DisplayMailbox, InputEvent};
 use crate::wayland::surface::{WaylandOptions, WaylandState};
 
 /// Connects to Selkies' embedded Smithay Wayland socket and runs the
@@ -175,18 +173,17 @@ async fn recv_guest_clipboard(
     }
 }
 
-async fn wait_for_clipboard_sync(gate: Option<&ClipboardSyncGate>) {
-    let Some(gate) = gate else {
-        std::future::pending::<()>().await;
-        return;
-    };
-    let notified = gate.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if !gate.is_busy() {
-        return;
+async fn poll_clipboard_read(
+    reading: &mut Option<(u32, tokio::task::JoinHandle<Option<ClipboardEvent>>)>,
+) -> (u32, Option<ClipboardEvent>) {
+    match reading {
+        Some((sel, handle)) => {
+            let selection = *sel;
+            let res = handle.await.ok().flatten();
+            (selection, res)
+        }
+        None => std::future::pending().await,
     }
-    notified.await;
 }
 
 fn is_blocking_dmabuf_update(ev: &DisplayEvent) -> bool {
@@ -404,7 +401,6 @@ async fn run_session(
 
         state.sync_fastframe_cursor();
         let now_tick = Instant::now();
-        state.flush_deferred_paste_if_ready(now_tick);
         state.flush_due_clipboard_releases(now_tick);
         if dispatched > 0 || needs_flush {
             conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
@@ -529,11 +525,10 @@ async fn run_session(
                     state.notify_frames_flushed();
                 }
             }
-            _ = wait_for_clipboard_sync(clipboard_sync_gate.as_deref()), if state.has_deferred_paste_keys() => {
+            (selection, clip_ev) = poll_clipboard_read(&mut state.reading_clipboard) => {
                 drop(read_guard);
                 readable_streak = 0;
-                state.flush_deferred_paste_if_ready(Instant::now());
-                state.flush_input();
+                state.finish_clipboard_read(selection, clip_ev);
             }
             _ = wait_for_timer(timer_deadline) => {
                 drop(read_guard);
@@ -541,7 +536,6 @@ async fn run_session(
                 let now = Instant::now();
                 state.flush_due_resizes(now);
                 state.flush_expired_disable(now);
-                state.flush_deferred_paste_if_ready(now);
                 state.flush_due_clipboard_releases(now);
                 state.flush_input();
                 needs_flush = true;
