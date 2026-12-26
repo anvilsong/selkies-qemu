@@ -268,6 +268,7 @@ All configuration is environment-first for container deployments.
 | `SELKIES_VIDEO_FULLCOLOR` | _(empty)_ | No | Optional H.264 4:4:4 chroma override (`true` enables full-color chroma when supported by the encoder). |
 | `SELKIES_AUDIO_FRAME_DURATION_MS` | `5` | No | Opus audio packet duration in milliseconds passed to Selkies (`5` ms default for sub-15 ms A/V sync; caller env overrides). |
 | `SELKIES_CLIPBOARD_CRLF` | `true` | No | Overridable default passed to Selkies for clipboard CRLF handling (`true` by default for Windows/guest compatibility; set `false` to override). |
+| `SELKIES_MAC_CMD_AS_CTRL` | *(Selkies default)* | No | Pass `SELKIES_MAC_CMD_AS_CTRL=false` when connecting from a macOS browser to a macOS guest so the Command (`Meta`) key is forwarded natively instead of remapped to Control. |
 | `LOG_LEVEL` | `info` | No | Log verbosity: `debug`, `info`, `warn`, or `error`. |
 
 ---

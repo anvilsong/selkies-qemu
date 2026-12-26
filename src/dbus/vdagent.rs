@@ -679,10 +679,62 @@ pub struct VdAgentMessage {
 /// headroom for `C:\Users\<user>\Desktop\` plus ` (1)` dedup suffixes.
 pub const MAX_VDAGENT_FILENAME_BYTES: usize = 200;
 
+/// Maximum extension byte length preserved when truncating an overly long filename.
+const MAX_PRESERVED_EXT_BYTES: usize = 32;
+
+/// Splits `(stem, extension)` for extension-preserving truncation, supporting
+/// both single extensions (`.pdf`, `.png`) and common `.tar.<ext>` compounds
+/// up to [`MAX_PRESERVED_EXT_BYTES`].
+fn split_xfer_extension(name: &str) -> (&str, &str) {
+    let Some(last_dot) = name.rfind('.') else {
+        return (name, "");
+    };
+    if last_dot == 0 || name.len() - last_dot > MAX_PRESERVED_EXT_BYTES {
+        return (name, "");
+    }
+    let before_last = &name[..last_dot];
+    if let Some(prev_dot) = before_last.rfind('.')
+        && prev_dot > 0
+        && before_last[prev_dot..].eq_ignore_ascii_case(".tar")
+        && name.len() - prev_dot <= MAX_PRESERVED_EXT_BYTES
+    {
+        return name.split_at(prev_dot);
+    }
+    name.split_at(last_dot)
+}
+
+/// Truncates a validated single-component filename to at most `max_bytes` UTF-8
+/// bytes on a valid character boundary while preserving its file extension.
+pub fn truncate_xfer_filename(raw: &str, max_bytes: usize) -> Option<String> {
+    if raw.len() <= max_bytes {
+        return Some(raw.to_string());
+    }
+    let (stem, ext) = split_xfer_extension(raw);
+    let max_stem_bytes = max_bytes.checked_sub(ext.len())?;
+    let mut end = 0usize;
+    for ch in stem.chars() {
+        let next = end + ch.len_utf8();
+        if next > max_stem_bytes {
+            break;
+        }
+        end = next;
+    }
+    let cut_stem = if ext.is_empty() {
+        stem[..end].trim_end_matches([' ', '.'])
+    } else {
+        stem[..end].trim_end_matches(' ')
+    };
+    if cut_stem.is_empty() || cut_stem.starts_with('.') {
+        return None;
+    }
+    Some(format!("{cut_stem}{ext}"))
+}
+
 /// Sanitizes a host filename into a safe single-component basename suitable for
-/// `[vdagent-file-xfer]`.
+/// `[vdagent-file-xfer]`, truncating names over [`MAX_VDAGENT_FILENAME_BYTES`]
+/// on a UTF-8 char boundary while preserving the extension.
 pub fn sanitize_xfer_filename(raw: &str) -> Option<String> {
-    if raw.is_empty() || raw.len() > MAX_VDAGENT_FILENAME_BYTES {
+    if raw.is_empty() {
         return None;
     }
     if raw.starts_with('.')
@@ -698,7 +750,7 @@ pub fn sanitize_xfer_filename(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(raw.to_string())
+    truncate_xfer_filename(raw, MAX_VDAGENT_FILENAME_BYTES)
 }
 
 /// Builds the UTF-8 `[vdagent-file-xfer]` INI metadata payload for
@@ -2013,16 +2065,51 @@ mod tests {
         assert_eq!(sanitize_xfer_filename("bad\nname.txt"), None);
         assert_eq!(sanitize_xfer_filename("bad\0name.txt"), None);
 
-        // Windows MAX_PATH budget: <= 200 bytes accepted, > 200 bytes (e.g. 236/240 B) rejected.
+        // Windows MAX_PATH budget: <= 200 bytes preserved verbatim; > 200 bytes truncated
+        // on a valid UTF-8 char boundary while preserving extension (.pdf, .tar.gz, etc.).
         let exact_200 = format!("{}.txt", "a".repeat(MAX_VDAGENT_FILENAME_BYTES - 4));
         assert_eq!(exact_200.len(), MAX_VDAGENT_FILENAME_BYTES);
         assert_eq!(sanitize_xfer_filename(&exact_200), Some(exact_200));
-        let over_236 = format!("{}.txt", "a".repeat(232));
-        assert_eq!(over_236.len(), 236);
-        assert_eq!(sanitize_xfer_filename(&over_236), None);
-        let over_240 = "b".repeat(240);
-        assert_eq!(sanitize_xfer_filename(&over_240), None);
-        assert!(encode_file_xfer_start(1, &over_240, 10).is_err());
+
+        let long_pdf = format!("foo_{}_bar.pdf", "x".repeat(230));
+        let cut_pdf = sanitize_xfer_filename(&long_pdf).unwrap();
+        assert_eq!(cut_pdf.len(), MAX_VDAGENT_FILENAME_BYTES);
+        assert!(cut_pdf.starts_with("foo_"));
+        assert!(cut_pdf.ends_with(".pdf"));
+
+        let long_tar = format!("{}.tar.gz", "y".repeat(230));
+        let cut_tar = sanitize_xfer_filename(&long_tar).unwrap();
+        assert_eq!(cut_tar.len(), MAX_VDAGENT_FILENAME_BYTES);
+        assert!(cut_tar.ends_with(".tar.gz"));
+
+        // Multi-byte UTF-8 (3-byte CJK & 4-byte emoji) truncated cleanly on char boundaries.
+        let cjk = format!("{}.png", "日".repeat(100));
+        let cut_cjk = sanitize_xfer_filename(&cjk).unwrap();
+        assert!(cut_cjk.len() <= MAX_VDAGENT_FILENAME_BYTES);
+        assert!(cut_cjk.ends_with("日.png"));
+
+        let emoji = format!("{}.txt", "🎉".repeat(80));
+        let cut_emoji = sanitize_xfer_filename(&emoji).unwrap();
+        assert!(cut_emoji.len() <= MAX_VDAGENT_FILENAME_BYTES);
+        assert!(cut_emoji.ends_with("🎉.txt"));
+
+        // Giant extension (> 32 bytes) is treated as part of stem and truncated cleanly.
+        let giant_ext = format!("report.{}", "z".repeat(240));
+        let cut_giant = sanitize_xfer_filename(&giant_ext).unwrap();
+        assert_eq!(cut_giant.len(), MAX_VDAGENT_FILENAME_BYTES);
+        assert!(cut_giant.starts_with("report."));
+
+        // Trailing spaces/dots trimmed when no extension; dotfile/empty-stem rejected.
+        let trailing_spaces = format!("{}{}", "a".repeat(190), " ".repeat(30));
+        assert_eq!(
+            sanitize_xfer_filename(&trailing_spaces),
+            Some("a".repeat(190))
+        );
+        assert_eq!(
+            sanitize_xfer_filename(&format!(".{}.pdf", "a".repeat(220))),
+            None
+        );
+        assert!(encode_file_xfer_start(1, &long_pdf, 10).is_ok());
     }
 
     #[test]
