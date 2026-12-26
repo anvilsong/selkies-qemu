@@ -424,6 +424,10 @@ async fn handle_connection(
         return proxy_and_inject_root_html(&mut stream, &mut upstream, &req, inject_drawer).await;
     }
 
+    if !is_upgrade {
+        return proxy_single_http_request(&mut stream, &mut upstream, &req).await;
+    }
+
     upstream.write_all(&req.raw_head).await?;
     if !req.leftover.is_empty() {
         upstream.write_all(&req.leftover).await?;
@@ -433,6 +437,212 @@ async fn handle_connection(
     Ok(())
 }
 
+fn rewrite_request_head_connection_close(
+    req: &ParsedHead,
+    force_identity_encoding: bool,
+) -> Vec<u8> {
+    let mut forwarded = format!("{} {} {}\r\n", req.method, req.target, req.version);
+    let head_text = std::str::from_utf8(&req.raw_head[..req.raw_head.len() - 4]).unwrap_or("");
+    for line in head_text.split("\r\n").skip(1) {
+        if let Some((k, _)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            if kl == "connection"
+                || kl == "keep-alive"
+                || kl == "proxy-connection"
+                || (force_identity_encoding && kl == "accept-encoding")
+            {
+                continue;
+            }
+        }
+        forwarded.push_str(line);
+        forwarded.push_str("\r\n");
+    }
+    if force_identity_encoding {
+        forwarded.push_str("Accept-Encoding: identity\r\n");
+    }
+    forwarded.push_str("Connection: close\r\n\r\n");
+    forwarded.into_bytes()
+}
+
+/// Proxies a single non-upgrade HTTP request to loopback `selkies` with
+/// `Connection: close` forced on both the forwarded request and the returned
+/// response so upstream closes after one exchange and HTTP/1.1 reverse proxies
+/// never reuse the socket to bypass `ui_proxy` (`/sq/*`, `GET /` injection).
+async fn proxy_single_http_request(
+    stream: &mut TcpStream,
+    upstream: &mut TcpStream,
+    req: &ParsedHead,
+) -> io::Result<()> {
+    let forwarded = rewrite_request_head_connection_close(req, false);
+    upstream.write_all(&forwarded).await?;
+
+    let is_chunked_req = req.headers.contains_key("transfer-encoding");
+    let remaining_body = if is_chunked_req {
+        if !req.leftover.is_empty() {
+            upstream.write_all(&req.leftover).await?;
+        }
+        None
+    } else if let Some(cl) = req
+        .headers
+        .get("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        let take = usize::try_from(cl)
+            .map(|n| n.min(req.leftover.len()))
+            .unwrap_or(req.leftover.len());
+        if take > 0 {
+            upstream.write_all(&req.leftover[..take]).await?;
+        }
+        Some(cl.saturating_sub(take as u64))
+    } else {
+        // No Content-Length or Transfer-Encoding => request has no body.
+        // Never forward pipelined leftover bytes past the first request.
+        Some(0)
+    };
+    upstream.flush().await?;
+
+    let (mut client_read, mut client_write) = stream.split();
+    let (mut up_read, mut up_write) = upstream.split();
+    let req_is_head = req.method.eq_ignore_ascii_case("HEAD");
+
+    let up_to_client =
+        forward_upstream_response_close(&mut up_read, &mut client_write, req_is_head);
+    let client_to_up = async {
+        if let Some(rem) = remaining_body {
+            if rem > 0 {
+                let mut limited = (&mut client_read).take(rem);
+                let _ = tokio::io::copy(&mut limited, &mut up_write).await;
+                let _ = up_write.flush().await;
+            }
+        } else if is_chunked_req {
+            let _ = tokio::io::copy(&mut client_read, &mut up_write).await;
+            let _ = up_write.flush().await;
+        }
+        std::future::pending::<()>().await;
+    };
+
+    tokio::select! {
+        res = up_to_client => res,
+        () = client_to_up => Ok(()),
+    }
+}
+
+async fn forward_upstream_response_close<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    up_read: &mut R,
+    client_write: &mut W,
+    req_is_head: bool,
+) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        let hdr_end_rel = loop {
+            if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+                break Some(pos);
+            }
+            if buf.len() >= MAX_PROXY_HEADER_BYTES {
+                break None;
+            }
+            let n = up_read.read(&mut tmp).await?;
+            if n == 0 {
+                break None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let Some(hdr_end_rel) = hdr_end_rel else {
+            if !buf.is_empty() {
+                client_write.write_all(&buf).await?;
+            }
+            let _ = tokio::io::copy(up_read, client_write).await;
+            let _ = client_write.flush().await;
+            return Ok(());
+        };
+
+        let hdr_end = hdr_end_rel + 4;
+        let hdr_str = String::from_utf8_lossy(&buf[..hdr_end_rel]);
+        let mut lines = hdr_str.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+
+        // Forward interim 1xx responses (e.g. 100 Continue) verbatim and read
+        // the final response head that follows.
+        if status_line.starts_with("HTTP/1.")
+            && status_code.len() == 3
+            && status_code.starts_with('1')
+        {
+            client_write.write_all(&buf[..hdr_end]).await?;
+            client_write.flush().await?;
+            buf.drain(..hdr_end);
+            continue;
+        }
+
+        if !status_line.starts_with("HTTP/1.") {
+            client_write.write_all(&buf).await?;
+            let _ = tokio::io::copy(up_read, client_write).await;
+            let _ = client_write.flush().await;
+            return Ok(());
+        }
+
+        let mut out = format!("{status_line}\r\n");
+        let mut has_te = false;
+        let mut content_length: Option<u64> = None;
+        let mut multiple_cl = false;
+
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "connection" || kl == "keep-alive" || kl == "proxy-connection" {
+                    continue;
+                }
+                if kl == "transfer-encoding" {
+                    has_te = true;
+                } else if kl == "content-length" {
+                    if content_length.is_some() {
+                        multiple_cl = true;
+                    } else if let Ok(n) = v.trim().parse::<u64>() {
+                        content_length = Some(n);
+                    }
+                }
+            }
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+        out.push_str("Connection: close\r\n\r\n");
+        client_write.write_all(out.as_bytes()).await?;
+
+        let resp_body_len = if req_is_head || matches!(status_code, "204" | "304") {
+            Some(0)
+        } else if has_te || multiple_cl {
+            None
+        } else {
+            content_length
+        };
+
+        let trailing = &buf[hdr_end..];
+        if let Some(total) = resp_body_len {
+            let take = usize::try_from(total)
+                .map(|n| n.min(trailing.len()))
+                .unwrap_or(trailing.len());
+            if take > 0 {
+                client_write.write_all(&trailing[..take]).await?;
+            }
+            let rem = total.saturating_sub(take as u64);
+            if rem > 0 {
+                let mut limited = up_read.take(rem);
+                let _ = tokio::io::copy(&mut limited, client_write).await;
+            }
+        } else {
+            if !trailing.is_empty() {
+                client_write.write_all(trailing).await?;
+            }
+            let _ = tokio::io::copy(up_read, client_write).await;
+        }
+        let _ = client_write.flush().await;
+        return Ok(());
+    }
+}
+
 async fn proxy_and_inject_root_html(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
@@ -440,20 +650,8 @@ async fn proxy_and_inject_root_html(
     inject_drawer: bool,
 ) -> io::Result<()> {
     // Request uncompressed identity HTML so we can inject before </body> cleanly.
-    let mut forwarded = format!("{} {} {}\r\n", req.method, req.target, req.version);
-    let head_text = std::str::from_utf8(&req.raw_head[..req.raw_head.len() - 4]).unwrap_or("");
-    for line in head_text.split("\r\n").skip(1) {
-        if let Some((k, _)) = line.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            if kl == "accept-encoding" || kl == "connection" {
-                continue;
-            }
-        }
-        forwarded.push_str(line);
-        forwarded.push_str("\r\n");
-    }
-    forwarded.push_str("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
-    upstream.write_all(forwarded.as_bytes()).await?;
+    let forwarded = rewrite_request_head_connection_close(req, true);
+    upstream.write_all(&forwarded).await?;
     upstream.flush().await?;
 
     let mut resp = Vec::with_capacity(16 * 1024);
@@ -660,19 +858,21 @@ async fn handle_sq_route(
     }
 
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/sq/drawer.css") => {
-            write_asset_response(
+        ("GET" | "HEAD", "/sq/drawer.css") => {
+            write_asset_response_inner(
                 &mut stream,
                 "text/css; charset=utf-8",
                 DRAWER_CSS.as_bytes(),
+                req.method == "HEAD",
             )
             .await
         }
-        ("GET", "/sq/drawer.js") => {
-            write_asset_response(
+        ("GET" | "HEAD", "/sq/drawer.js") => {
+            write_asset_response_inner(
                 &mut stream,
                 "application/javascript; charset=utf-8",
                 DRAWER_JS.as_bytes(),
+                req.method == "HEAD",
             )
             .await
         }
@@ -710,7 +910,7 @@ async fn handle_sq_route(
             )
             .await
         }
-        ("GET", "/sq/meta") => {
+        ("GET" | "HEAD", "/sq/meta") => {
             let serial_attached = state.serial.as_ref().is_some_and(|s| s.status().attached);
             let effective_basic = state.config.effective_basic_ui_auth();
             let has_token = state.config.token.as_deref().is_some_and(|t| !t.is_empty());
@@ -738,7 +938,16 @@ async fn handle_sq_route(
                 "checkpoints_auth_required": !effective_basic,
                 "cad_available": state.input_tx.is_some(),
             });
-            write_json(&mut stream, 200, body).await
+            let body = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+            write_response_with_headers_inner(
+                &mut stream,
+                200,
+                "application/json",
+                &[],
+                &body,
+                req.method == "HEAD",
+            )
+            .await
         }
         ("POST", "/sq/vm/cad") => handle_vm_cad(stream, req, state, basic_role).await,
         ("GET", "/sq/serial/ws") => {
@@ -2086,6 +2295,15 @@ async fn write_asset_response(
     content_type: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    write_asset_response_inner(stream, content_type, body, false).await
+}
+
+async fn write_asset_response_inner(
+    stream: &mut TcpStream,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> io::Result<()> {
     let csp = if content_type.starts_with("text/html") {
         "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; base-uri 'none'; object-src 'none'; frame-ancestors 'self'\r\n"
     } else {
@@ -2096,7 +2314,9 @@ async fn write_asset_response(
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    if !head_only {
+        stream.write_all(body).await?;
+    }
     stream.flush().await
 }
 
@@ -2120,6 +2340,17 @@ async fn write_response_with_headers<S: AsyncWrite + Unpin>(
     content_type: &str,
     extra: &[(String, String)],
     body: &[u8],
+) -> io::Result<()> {
+    write_response_with_headers_inner(stream, status, content_type, extra, body, false).await
+}
+
+async fn write_response_with_headers_inner<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    extra: &[(String, String)],
+    body: &[u8],
+    head_only: bool,
 ) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -2150,7 +2381,7 @@ async fn write_response_with_headers<S: AsyncWrite + Unpin>(
     }
     head.push_str("Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes()).await?;
-    if !body.is_empty() {
+    if !head_only && !body.is_empty() {
         stream.write_all(body).await?;
     }
     stream.flush().await
@@ -3469,6 +3700,331 @@ mod tests {
         )
         .await;
         assert!(list_raw.starts_with("HTTP/1.1 200") && list_raw.contains("win-file.txt"));
+
+        let _ = sd_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn non_upgrade_passthrough_forces_connection_close_and_supports_sq_head() {
+        use std::sync::Mutex;
+
+        // Keep-alive-capable mock upstream mimicking loopback selkies (:8081):
+        // - Keeps HTTP/1.1 connections open unless the forwarded request sends
+        //   `Connection: close` (exact precondition of the keep-alive bypass bug).
+        // - Returns 404 on `/sq/*` (upstream has no `/sq/*` routes).
+        // - Upgrades `/api/websockets` to a live bidirectional raw tunnel.
+        let seen_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen_requests);
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_listener.accept().await {
+                let seen_conn = Arc::clone(&seen_bg);
+                tokio::spawn(async move {
+                    let mut carry = Vec::new();
+                    loop {
+                        let mut buf = std::mem::take(&mut carry);
+                        let mut tmp = [0u8; 4096];
+                        let hdr_end = loop {
+                            if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                            let Ok(n) = s.read(&mut tmp).await else {
+                                break None;
+                            };
+                            if n == 0 {
+                                break None;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        };
+                        let Some(hdr_end) = hdr_end else {
+                            break;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+                        seen_conn.lock().unwrap().push(head.clone());
+
+                        let mut lines = head.split("\r\n");
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let path = parts.next().unwrap_or("");
+                        let mut wants_close = false;
+                        let mut is_ws = false;
+                        let mut content_len: usize = 0;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                let vl = v.trim().to_ascii_lowercase();
+                                if kl == "connection" && vl.contains("close") {
+                                    wants_close = true;
+                                } else if kl == "upgrade" && vl == "websocket" {
+                                    is_ws = true;
+                                } else if kl == "content-length" {
+                                    content_len = vl.parse::<usize>().unwrap_or(0);
+                                }
+                            }
+                        }
+
+                        if is_ws {
+                            let _ = s
+                                .write_all(
+                                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                                )
+                                .await;
+                            let leftover = &buf[hdr_end..];
+                            if !leftover.is_empty() {
+                                let _ = s.write_all(leftover).await;
+                            }
+                            let mut echo = [0u8; 256];
+                            while let Ok(n) = s.read(&mut echo).await {
+                                if n == 0 {
+                                    break;
+                                }
+                                if s.write_all(&echo[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+
+                        let mut body = buf[hdr_end..].to_vec();
+                        while body.len() < content_len {
+                            let Ok(n) = s.read(&mut tmp).await else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&tmp[..n]);
+                        }
+                        if body.len() > content_len {
+                            carry = body.split_off(content_len);
+                        }
+
+                        let conn_hdr = if wants_close { "close" } else { "keep-alive" };
+                        let (status, ctype, resp_body): (&str, &str, Vec<u8>) = match (method, path)
+                        {
+                            ("GET", "/api/status") => (
+                                "200 OK",
+                                "application/json",
+                                br#"{"status":"ready"}"#.to_vec(),
+                            ),
+                            ("POST", "/api/echo") => ("200 OK", "text/plain", body),
+                            ("GET", "/") => (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                b"<html><body>selkies</body></html>".to_vec(),
+                            ),
+                            _ => ("404 Not Found", "text/plain", b"upstream-404".to_vec()),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                            resp_body.len()
+                        );
+                        if s.write_all(resp.as_bytes()).await.is_err()
+                            || s.write_all(&resp_body).await.is_err()
+                        {
+                            break;
+                        }
+                        if wants_close {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let tmp_dir = std::env::temp_dir().join("selkies-ui-proxy-keepalive-test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let cfg = UiProxyConfig {
+            listen_addr: proxy_addr.to_string(),
+            upstream_addr: up_addr.to_string(),
+            serial_enabled: false,
+            token: None,
+            basic_auth: None,
+            viewonly_password: None,
+            auth_mode: UiToolsAuthMode::Bearer,
+            files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
+        };
+        tokio::spawn(run_ui_proxy(cfg, None, None, None, sd_rx));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 1. Exact #1168 repro: send GET /api/status with Connection: keep-alive +
+        //    Keep-Alive header. Proxy MUST force Connection: close to upstream and
+        //    close the client connection after 1 response so a follow-up /sq/meta
+        //    cannot bypass ui_proxy into :8081.
+        let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
+        c1.write_all(
+            b"GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nKeep-Alive: timeout=30\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp1 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c1.read_to_end(&mut resp1))
+            .await
+            .expect("proxy must close client TCP socket after single non-upgrade response")
+            .unwrap();
+        let resp1_str = String::from_utf8_lossy(&resp1);
+        assert!(
+            resp1_str.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected /api/status response: {resp1_str}"
+        );
+        assert!(
+            resp1_str.to_ascii_lowercase().contains("connection: close"),
+            "response must carry Connection: close: {resp1_str}"
+        );
+        assert!(
+            !resp1_str.to_ascii_lowercase().contains("keep-alive"),
+            "response must not carry keep-alive: {resp1_str}"
+        );
+        assert!(resp1_str.ends_with(r#"{"status":"ready"}"#));
+
+        // Verify upstream received Connection: close and stripped Connection/Keep-Alive.
+        {
+            let seen = seen_requests.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            let fwd_lower = seen[0].to_ascii_lowercase();
+            assert!(
+                fwd_lower.contains("connection: close\r\n"),
+                "upstream must receive Connection: close: {}",
+                seen[0]
+            );
+            assert!(
+                !fwd_lower.contains("keep-alive"),
+                "upstream must not receive Keep-Alive / keep-alive: {}",
+                seen[0]
+            );
+        }
+
+        // 2. Pipelined second request (/sq/meta) in the same TCP write after
+        //    GET /api/status must NEVER reach upstream :8081.
+        let mut c_pipe = TcpStream::connect(proxy_addr).await.unwrap();
+        c_pipe
+            .write_all(
+                b"GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /sq/meta HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp_pipe = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c_pipe.read_to_end(&mut resp_pipe))
+            .await
+            .expect("pipelined connection must close after first response")
+            .unwrap();
+        let resp_pipe_str = String::from_utf8_lossy(&resp_pipe);
+        assert!(resp_pipe_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(
+            !resp_pipe_str.contains("upstream-404"),
+            "pipelined /sq/meta bypassed ui_proxy into upstream: {resp_pipe_str}"
+        );
+        assert!(
+            seen_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|h| !h.contains("/sq/meta")),
+            "upstream must never receive pipelined /sq/meta"
+        );
+
+        // 3. Non-upgrade POST with request body + Connection: keep-alive works and closes.
+        let mut c_post = TcpStream::connect(proxy_addr).await.unwrap();
+        c_post
+            .write_all(
+                b"POST /api/echo HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Length: 11\r\n\r\nhello-world",
+            )
+            .await
+            .unwrap();
+        let mut resp_post = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c_post.read_to_end(&mut resp_post))
+            .await
+            .expect("POST passthrough must close after response")
+            .unwrap();
+        let resp_post_str = String::from_utf8_lossy(&resp_post);
+        assert!(resp_post_str.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(
+            resp_post_str
+                .to_ascii_lowercase()
+                .contains("connection: close")
+        );
+        assert!(resp_post_str.ends_with("hello-world"));
+
+        // 4. WebSocket upgrade (is_upgrade == true) remains completely untouched and
+        //    stays open for bidirectional traffic.
+        let mut ws = TcpStream::connect(proxy_addr).await.unwrap();
+        ws.write_all(
+            b"GET /api/websockets HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut ws_buf = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), ws.read(&mut ws_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&ws_buf[..n]).starts_with("HTTP/1.1 101 Switching Protocols"),
+            "WebSocket upgrade must pass through untouched"
+        );
+        for payload in [&b"frame-1"[..], &b"frame-2"[..]] {
+            ws.write_all(payload).await.unwrap();
+            let mut got = vec![0u8; payload.len()];
+            tokio::time::timeout(Duration::from_secs(2), ws.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, payload);
+        }
+        drop(ws);
+
+        // 5. HEAD on /sq/drawer.js, /sq/drawer.css, and /sq/meta returns 200 OK with
+        //    matching Content-Type and Content-Length and empty body.
+        for (path, expected_ctype) in [
+            ("/sq/drawer.js", "application/javascript; charset=utf-8"),
+            ("/sq/drawer.css", "text/css; charset=utf-8"),
+            ("/sq/meta", "application/json"),
+        ] {
+            let get_resp = raw_http(
+                proxy_addr,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            )
+            .await;
+            let (get_head, get_body) = get_resp.split_once("\r\n\r\n").unwrap();
+            assert!(
+                get_head.starts_with("HTTP/1.1 200 OK\r\n"),
+                "GET {path} failed: {get_head}"
+            );
+            assert!(!get_body.is_empty(), "GET {path} unexpectedly empty");
+
+            let head_resp = raw_http(
+                proxy_addr,
+                &format!("HEAD {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            )
+            .await;
+            let (head_hdrs, head_body) = head_resp.split_once("\r\n\r\n").unwrap();
+            assert!(
+                head_hdrs.starts_with("HTTP/1.1 200 OK\r\n"),
+                "HEAD {path} must return 200 OK, got: {head_hdrs}"
+            );
+            assert!(
+                head_hdrs.contains(&format!("Content-Type: {expected_ctype}")),
+                "HEAD {path} missing Content-Type: {head_hdrs}"
+            );
+            assert!(
+                head_hdrs.contains(&format!("Content-Length: {}", get_body.len())),
+                "HEAD {path} Content-Length mismatch: {head_hdrs}"
+            );
+            assert!(
+                head_body.is_empty(),
+                "HEAD {path} must not return a body (got {} bytes)",
+                head_body.len()
+            );
+        }
 
         let _ = sd_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);
