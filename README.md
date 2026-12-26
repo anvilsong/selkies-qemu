@@ -318,7 +318,8 @@ Measured end-to-end on Linux x86_64 KVM hosts (both Zero-GPU CPU-only `x264` and
 ## 120 Hz FastFrame & Universal USB Redirection
 
 - **FastFrame 120 Hz Capture ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)):** Direct guest-agent capture (`SQFF` v1 over TCP and zero-copy `SQSH` v1/v2 over `ivshmem-plain` with `wl_buffer.release` lease lifetime, demand-driven `:9090` snapshots, and dedicated `250 µs` `"sqsh-poller"` OS thread) with automatic QEMU `-display dbus` fallback for BIOS, boot, login, and UAC screens.
-  - **Guest agents (WIP on [`wip/guest-agents`](https://github.com/anvilsong/selkies-qemu/tree/wip/guest-agents/guests)):** Optional Windows 10/11 DXGI VDD capture agent (`guests/windows/selkies-win-capture/`) and macOS 14/15 `CGVirtualDisplay` + ScreenCaptureKit + pure-C CoreAudio `AudioServerPlugIn` (`guests/macos/`) are being developed on the `wip/guest-agents` branch until finalized; `main` stays strictly host-side pure Rust.
+  - **macOS Guest Clipboard & Resize Agent ([`guests/macos/README.md`](guests/macos/README.md)):** Optional lightweight MPL-2.0 user-space macOS 13+ helper (`guests/macos/selkies-mac-agent`) providing bidirectional UTF-8 / PNG clipboard sync (`NSPasteboard`, 16 MiB cap, FNV-1a echo suppression) and optional `CGVirtualDisplay` resize over `FASTFRAME_LISTEN`, with Bash 3.2-safe `install.sh` / `uninstall.sh` (`--version`, `--check`, `--self-test`). Display capture and audio stay 100% agentless via QEMU D-Bus `ScanoutMap` and Apple's in-box `AppleVirtIOSound.driver`.
+  - **Windows DXGI capture agent (WIP on [`wip/guest-agents`](https://github.com/anvilsong/selkies-qemu/tree/wip/guest-agents/guests)):** Optional Windows 10/11 DXGI VDD capture agent (`guests/windows/selkies-win-capture/`) remains on `wip/guest-agents` until finalized.
 - **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust (zero `unsafe`) SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) attaching directly onto QEMU's `xhci.0` controller across macOS (SIP ON), Windows, and Linux with zero guest drivers or QEMU patches:
   - **1000 Hz Composite HID (`USBREDIR_INPUT_SOCKET`, default `0x413c:0x2113` Dell `hid-generic`):** Single-chardev High-Speed (`1 ms`) Boot Keyboard + Absolute 5-Button Tablet + Relative Mouse with automatic pre-boot QEMU D-Bus fallback and full `USBREDIR_*` / `USBREDIR_PROFILE_FILE` customization.
   - **Peripherals (`USBREDIR_SOCKET`):** Sony DualShock 4 v2 gamepad (`054C:09CC`) with `0x05` rumble JSON output, 7-byte HID relative mouse (`EV_REL`), and UVC 1.0/1.1/1.5 MJPEG webcam (`640x480` / `1280x720` @ 30 fps, decoded natively by macOS `AVFoundation`).
@@ -437,6 +438,7 @@ Official Rust and Debian base images are used exclusively — no GPL-derived des
 ## Roadmap
 
 - [x] Multi-arch (`linux/amd64` + `linux/arm64`) Selkies 2.3.1 bundle selection and Docker manifest support
-- [ ] Graduate optional Windows & macOS guest agents from `wip/guest-agents` into versioned release artifacts
+- [x] Graduate optional macOS guest clipboard/resize agent (`guests/macos/selkies-mac-agent`) onto `main`
+- [ ] Graduate optional Windows DXGI capture agent (`guests/windows/selkies-win-capture`) from `wip/guest-agents` into versioned release artifacts
 - [ ] Hardware encoder passthrough verification (`ScanoutDMABUF2` → `zwp_linux_dmabuf_v1` → VA-API / NVENC) on GPU-equipped KVM hosts
 - [ ] Direct `ironrdp-egfx` `AVC420` NALU passthrough exploration for zero-re-encode Windows streaming

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<!--
+  LaunchAgent template for selkies-mac-agent (bidirectional clipboard & optional display helper).
+  1. Replace __SIDECAR_HOST__, __SIDECAR_PORT__, and __LOG_FILE__ (../install.sh does this safely).
+  2. Install:  cp com.selkies.mac-agent.plist ~/Library/LaunchAgents/
+               launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.selkies.mac-agent.plist
+  Runs inside the logged-in Aqua session (required for NSPasteboard and optional CGVirtualDisplay).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.selkies.mac-agent</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/selkies-mac-agent</string>
+		<string>--host</string>
+		<string>__SIDECAR_HOST__</string>
+		<string>--port</string>
+		<string>__SIDECAR_PORT__</string>
+		<string>--log-file</string>
+		<string>__LOG_FILE__</string>
+	</array>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>/tmp/selkies-mac-agent.launchd.log</string>
+	<key>StandardErrorPath</key>
+	<string>/tmp/selkies-mac-agent.launchd.log</string>
+</dict>
+</plist>
