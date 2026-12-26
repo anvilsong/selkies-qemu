@@ -4,6 +4,23 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.9.2] - 2026-12-26
+
+**Zero-Agent Guest OS Auto-Detection for Shell Options & Full-Viewport Drawer Expand Toggle** — detects the running guest OS automatically via QMP hardware/block fingerprinting so the Shell dropdown shows only that OS's shells, and replaces `"↗ Open in New Tab"` across Shell, Files, and Checkpoints with a full-viewport (`100dvh`) Expand/Restore toggle — with **zero new Rust crates**.
+
+### Added
+
+- **Zero-Agent Running Guest OS Detection (`src/config.rs`, `src/qmp.rs`, `src/ui_proxy.rs`)**:
+  - Added `QmpClient::qom_list()` and cached `detect_guest_os()` exposed as `"detected_os": "windows" | "macos" | "linux" | "unknown"` in `GET /sq/meta`.
+  - Detection priority: explicit `GUEST_OS` env override → `BACKEND=rdp` (`"windows"`) → `SharedQmp` hardware & block fingerprint (`applesmc` / `macos`/`opencore` → `"macos"`, vCPU Hyper-V `hv-*` / `windows`/`win11` → `"windows"`, `/machine` `kernel` / Linux disk images → `"linux"`, fallback `"unknown"`).
+
+### Changed
+
+- **OS-Filtered Shell Options (`ui/drawer.js`)**:
+  - Replaced the static cross-OS dropdown with an OS-aware target shell selector showing only the running guest's shells (`PowerShell` / `Command Prompt` on Windows `COM1`, `zsh` / `sh` / `bash` on macOS `cu.serial1`, `bash` / `sh` / `zsh` on Linux `ttyS0`, with a safe cross-OS fallback when `unknown`).
+- **Full-Viewport Expand/Restore Toggle (`ui/drawer.js`, `ui/drawer.css`)**:
+  - Replaced `"↗ Open in New Tab"` across Shell, Files, and Checkpoints with a synchronized accessible **`⤢ Expand` / `⤡ Restore`** (`aria-pressed`) toggle expanding `.sq-drawer` smoothly to `100dvh`, hiding/guarding the resize handle while expanded, restoring the saved drawer height on collapse, and returning focus to the terminal in Shell.
+
 ## [1.9.1] - 2026-12-26
 
 **`MPL-2.0` License Alignment, Dynamic `Mouse.IsAbsolute` Tracking, ACPI Power & Hard Reset UI Controls (`SharedQmp`), Windows `1.5 s` Resize Nudge & Upstream Sync (`64ea7cab71`)** — aligns licensing with upstream `selkies-project/selkies` (`MPL-2.0`), fixes macOS USB tablet hot-plug mouse desync via live `PropertiesChanged`, wires confirmation-guarded ACPI Power and Hard Reset controls into the `:8080` drawer backed by single-client-safe `SharedQmp`, adds Windows `viogpudo` resize nudging and extension-preserving `vdagent` filename truncation, and syncs upstream tracking through `64ea7cab71` — with **zero new Rust crates**.
