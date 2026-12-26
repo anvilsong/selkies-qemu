@@ -997,12 +997,24 @@ async fn run_rdp_backend(
     usb_input: Option<Arc<UsbRedirInput>>,
 ) -> Result<(), String> {
     let mut aux_handles = Vec::new();
+    let transfer_manager = Arc::new(TransferManager::new(
+        JailedFiles::new(
+            std::path::PathBuf::from(&cfg.file_transfer_dir),
+            cfg.file_transfers,
+        ),
+        TransferConfig::from_config(&cfg),
+    ));
+    let mut ui_hub: Option<Arc<FrameSnapshotHub>> = None;
+    let mut ui_input_tx: Option<mpsc::Sender<InputEvent>> = None;
+
     if cfg.automation_enabled() && cfg.rdp_display_server == RdpDisplayServer::X11 {
         let refresh_notify = Arc::new(Notify::new());
         let hub = Arc::new(FrameSnapshotHub::with_on_demand_refresh(Arc::clone(
             &refresh_notify,
         )));
         let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
+        ui_hub = Some(Arc::clone(&hub));
+        ui_input_tx = Some(input_tx.clone());
         let display_num = cfg.display_num.clone();
         let bridge_hub = Arc::clone(&hub);
         let bridge_usb = usb_input.clone();
@@ -1019,16 +1031,34 @@ async fn run_rdp_backend(
             .await;
         }));
         let server_cfg = AutomationServerConfig::from_config(&cfg);
+        let server_transfers = Some(Arc::clone(&transfer_manager));
         let server_sd = shutdown_rx.clone();
         aux_handles.push(tokio::spawn(async move {
-            if let Err(err) = selkies_qemu::automation::run_server(
-                server_cfg, hub, input_tx, usb_input, server_sd,
+            if let Err(err) = selkies_qemu::automation::run_server_full(
+                server_cfg,
+                hub,
+                input_tx,
+                usb_input,
+                None,
+                server_transfers,
+                None,
+                server_sd,
             )
             .await
             {
                 error!(err = %err, "automation server stopped");
             }
         }));
+    }
+
+    if let Some(h) = spawn_rdp_ui_proxy_if_enabled(
+        &cfg,
+        Arc::clone(&transfer_manager),
+        ui_hub,
+        ui_input_tx,
+        shutdown_rx.clone(),
+    ) {
+        aux_handles.push(h);
     }
 
     let cfg_selkies = cfg.clone();
@@ -1062,6 +1092,34 @@ async fn run_rdp_backend(
         h.abort();
     }
     outcome
+}
+
+fn spawn_rdp_ui_proxy_if_enabled(
+    cfg: &Config,
+    transfer_manager: Arc<TransferManager>,
+    ui_hub: Option<Arc<FrameSnapshotHub>>,
+    ui_input_tx: Option<mpsc::Sender<InputEvent>>,
+    shutdown: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !cfg.enable_ui_tools {
+        return None;
+    }
+    let proxy_cfg = selkies_qemu::ui_proxy::UiProxyConfig::from_config(cfg);
+    Some(tokio::spawn(async move {
+        if let Err(err) = selkies_qemu::ui_proxy::run_ui_proxy_full(
+            proxy_cfg,
+            None,
+            transfer_manager,
+            None,
+            ui_hub,
+            ui_input_tx,
+            shutdown,
+        )
+        .await
+        {
+            error!(err = %err, "UI tools proxy stopped");
+        }
+    }))
 }
 
 async fn wait_for_shutdown_signal() {
@@ -1154,5 +1212,73 @@ mod tests {
         assert_eq!(resolve_tokio_worker_threads(|_| Some("1".into())), 2);
         assert_eq!(resolve_tokio_worker_threads(|_| Some("8".into())), 8);
         assert_eq!(resolve_tokio_worker_threads(|_| Some("256".into())), 64);
+    }
+
+    #[tokio::test]
+    async fn rdp_backend_spawns_ui_proxy_when_enabled_and_skips_when_disabled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let tmp_dir = std::env::temp_dir().join("selkies-main-rdp-ui-proxy-test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let load_rdp = |enable_ui: &str| {
+            let map: HashMap<String, String> = [
+                ("BACKEND", "rdp"),
+                ("RDP_HOST", "127.0.0.1"),
+                ("SELKIES_BIND_HOST", "127.0.0.1"),
+                ("SELKIES_PORT", &port.to_string()),
+                ("ENABLE_UI_TOOLS", enable_ui),
+                ("FILE_TRANSFER_DIR", tmp_dir.to_str().unwrap()),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+            Config::load_with_reader(|k| map.get(k).cloned(), |_| Ok(Vec::new())).unwrap()
+        };
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        // Disabled -> returns None (selkies binds directly on SELKIES_PORT).
+        let disabled_cfg = load_rdp("false");
+        let disabled_tm = Arc::new(TransferManager::new(
+            JailedFiles::new(tmp_dir.clone(), disabled_cfg.file_transfers),
+            TransferConfig::from_config(&disabled_cfg),
+        ));
+        assert!(
+            spawn_rdp_ui_proxy_if_enabled(&disabled_cfg, disabled_tm, None, None, sd_rx.clone())
+                .is_none()
+        );
+
+        // Enabled -> spawns ui_proxy listening on SELKIES_PORT and answering /sq/meta cleanly.
+        let enabled_cfg = load_rdp("true");
+        let enabled_tm = Arc::new(TransferManager::new(
+            JailedFiles::new(tmp_dir.clone(), enabled_cfg.file_transfers),
+            TransferConfig::from_config(&enabled_cfg),
+        ));
+        let handle =
+            spawn_rdp_ui_proxy_if_enabled(&enabled_cfg, enabled_tm, None, None, sd_rx.clone())
+                .expect("expected ui_proxy handle for Backend::Rdp");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("ui_proxy must listen on SELKIES_PORT for Backend::Rdp");
+        conn.write_all(b"GET /sq/meta HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        conn.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200"));
+        assert!(resp_str.contains("\"serial_enabled\":false"));
+        assert!(resp_str.contains("\"checkpoints_enabled\":false"));
+        assert!(resp_str.contains("\"files_enabled\":true"));
+
+        let _ = sd_tx.send(true);
+        let _ = handle.await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

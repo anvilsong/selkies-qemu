@@ -1488,7 +1488,7 @@ impl TransferManager {
                 },
             );
         }
-        let url = format!("/sq/files/download?ticket={ticket}");
+        let url = format!("./sq/files/download?ticket={ticket}");
         Ok(DownloadTicketView {
             ticket,
             url,
@@ -1810,6 +1810,11 @@ mod tests {
 
         // Capability download ticket + invalid ticket rejection
         let ticket = mgr.mint_download_ticket("nested/big.bin").unwrap();
+        assert!(
+            ticket.url.starts_with("./sq/files/download?ticket="),
+            "download ticket url must be subpath-safe relative: {}",
+            ticket.url
+        );
         let resolved = mgr.resolve_download_ticket(&ticket.ticket).unwrap();
         assert_eq!(resolved.size, payload.len() as u64);
         assert_eq!(

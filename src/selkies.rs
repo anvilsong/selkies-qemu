@@ -559,7 +559,7 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     }
 
     let dynamic_resize = match cfg.backend {
-        Backend::Rdp => true,
+        Backend::Rdp => cfg.rdp_resize,
         Backend::DBus => cfg.qemu_dbus_resize,
     };
 
@@ -2235,6 +2235,56 @@ mod tests {
                 .get("SELKIES_CLIPBOARD_CRLF")
                 .map(String::as_str),
             Some("false")
+        );
+    }
+
+    #[test]
+    fn rdp_resize_zero_locks_manual_resolution_and_ui_tools_toggle_controls_port() {
+        // RDP_RESIZE=0 locks Selkies resolution to DISPLAY_WIDTH x DISPLAY_HEIGHT.
+        let locked = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("DISPLAY_WIDTH", "1600"),
+            ("DISPLAY_HEIGHT", "900"),
+            ("RDP_RESIZE", "0"),
+        ]);
+        let locked_env = env_map(&selkies_env(&locked, &[]));
+        assert_eq!(
+            locked_env.get("SELKIES_ENABLE_RESIZE").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            locked_env
+                .get("SELKIES_MANUAL_RESOLUTION")
+                .map(String::as_str),
+            Some("true|locked")
+        );
+        assert_eq!(
+            locked_env.get("SELKIES_MANUAL_WIDTH").map(String::as_str),
+            Some("1600")
+        );
+        assert_eq!(
+            locked_env.get("SELKIES_MANUAL_HEIGHT").map(String::as_str),
+            Some("900")
+        );
+        // ENABLE_UI_TOOLS=true (default) moves selkies to loopback 127.0.0.1:8081.
+        assert_eq!(selkies_args(&locked), vec!["--port", "8081"]);
+        assert_eq!(
+            locked_env.get("SELKIES_BIND_HOST").map(String::as_str),
+            Some("127.0.0.1")
+        );
+
+        // ENABLE_UI_TOOLS=false restores direct selkies binding on :8080 with --public.
+        let direct = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("ENABLE_UI_TOOLS", "false"),
+        ]);
+        assert_eq!(selkies_args(&direct), vec!["--public", "--port", "8080"]);
+        let direct_env = env_map(&selkies_env(&direct, &[]));
+        assert_eq!(
+            direct_env.get("SELKIES_BIND_HOST").map(String::as_str),
+            Some("0.0.0.0")
         );
     }
 }

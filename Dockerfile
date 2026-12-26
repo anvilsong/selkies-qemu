@@ -106,7 +106,6 @@ ENV BACKEND=dbus \
     FPS=60 \
     SELKIES_PORT=8080 \
     SELKIES_BIND_HOST=0.0.0.0 \
-    SELKIES_ENCODER=h264enc \
     XKB_CONFIG_ROOT=/opt/selkies/share/selkies/xkb \
     XDG_RUNTIME_DIR=/tmp/selkies-runtime \
     LOG_LEVEL=info

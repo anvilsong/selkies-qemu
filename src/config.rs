@@ -308,6 +308,44 @@ pub enum FileTransferMode {
     Both,
 }
 
+/// Authentication policy for `:8080` `/sq/*` UI tools endpoints (`UI_TOOLS_AUTH`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiToolsAuthMode {
+    /// Require `AUTOMATION_TOKEN` Bearer auth (in addition to outer Basic auth
+    /// when configured) on privileged `/sq/*` endpoints (default).
+    #[default]
+    Bearer,
+    /// Accept read-write Basic auth (`SELKIES_AUTH_USER` + `SELKIES_AUTH_PASSWORD`)
+    /// at the outer `:8080` proxy gate for `/sq/meta`, `/sq/files/*`,
+    /// `/sq/checkpoints*`, `/sq/vm/cad`, and `/sq/serial/ws` without requiring
+    /// `AUTOMATION_TOKEN` in the browser. View-only Basic auth is always rejected
+    /// with `403 Forbidden`, and `:9090` remains strictly `AUTOMATION_TOKEN`-only.
+    Basic,
+}
+
+impl UiToolsAuthMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "bearer" => Ok(Self::Bearer),
+            "basic" => Ok(Self::Basic),
+            other => Err(format!("UI_TOOLS_AUTH {other:?} must be bearer or basic")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bearer => "bearer",
+            Self::Basic => "basic",
+        }
+    }
+}
+
+impl fmt::Display for UiToolsAuthMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl FileTransferMode {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -541,6 +579,9 @@ pub struct Config {
     pub rdp_drive_name: String,
     /// Generic RDP client hostname (`RDP_CLIENT_HOSTNAME`, max 15 chars).
     pub rdp_client_hostname: String,
+    /// Allow dynamic browser-driven resolution changes on `BACKEND=rdp`
+    /// (`RDP_RESIZE`, default `true`; set `0`/`false` to lock fixed resolution).
+    pub rdp_resize: bool,
 
     // Virtual display & Wayland settings.
     pub display_num: String,
@@ -639,9 +680,12 @@ pub struct Config {
     /// Auto-prune oldest unpinned checkpoint after successful save (`CHECKPOINT_AUTO_PRUNE`).
     pub checkpoint_auto_prune: bool,
 
-    /// Opt-in transparent `:8080` UI proxy injecting the unified Shell Drawer
-    /// + inline Files UI (`/sq/*`, default `false`).
+    /// Transparent `:8080` UI proxy injecting the unified Shell Drawer +
+    /// inline Files UI (`/sq/*`, default `true`).
     pub enable_ui_tools: bool,
+    /// Authentication mode for `:8080` `/sq/*` UI tools endpoints
+    /// (`UI_TOOLS_AUTH=bearer|basic`, default `bearer`).
+    pub ui_tools_auth: UiToolsAuthMode,
     /// Optional loopback port for supervised `selkies` when `enable_ui_tools`
     /// is enabled (`SELKIES_INTERNAL_PORT`, default `selkies_port + 1`).
     pub selkies_internal_port: Option<u16>,
@@ -711,6 +755,7 @@ impl fmt::Debug for Config {
             .field("rdp_printer_name", &self.rdp_printer_name)
             .field("rdp_drive_name", &self.rdp_drive_name)
             .field("rdp_client_hostname", &self.rdp_client_hostname)
+            .field("rdp_resize", &self.rdp_resize)
             .field("display_num", &self.display_num)
             .field("display_width", &self.display_width)
             .field("display_height", &self.display_height)
@@ -785,6 +830,7 @@ impl fmt::Debug for Config {
             .field("checkpoint_min_free_bytes", &self.checkpoint_min_free_bytes)
             .field("checkpoint_auto_prune", &self.checkpoint_auto_prune)
             .field("enable_ui_tools", &self.enable_ui_tools)
+            .field("ui_tools_auth", &self.ui_tools_auth)
             .field("selkies_internal_port", &self.selkies_internal_port)
             .field("automation_socket", &self.automation_socket)
             .field("automation_listen", &self.automation_listen)
@@ -1062,6 +1108,7 @@ impl Config {
             rdp_client_hostname: env_or(&get, "RDP_CLIENT_HOSTNAME", DEFAULT_RDP_CLIENT_HOSTNAME)
                 .trim()
                 .to_string(),
+            rdp_resize: parse_bool_env("RDP_RESIZE", &get("RDP_RESIZE"), true)?,
 
             display_num: env_or(&get, "DISPLAY_NUM", ":99").trim().to_string(),
             display_width: parse_positive_u32_env(
@@ -1276,6 +1323,7 @@ impl Config {
                 true,
             )?,
             enable_ui_tools: parse_bool_env("ENABLE_UI_TOOLS", &get("ENABLE_UI_TOOLS"), true)?,
+            ui_tools_auth: UiToolsAuthMode::parse(&get("UI_TOOLS_AUTH"))?,
             selkies_internal_port: match getenv("SELKIES_INTERNAL_PORT")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
@@ -1558,7 +1606,12 @@ impl Config {
                     .to_string(),
             );
         }
+        let ui_basic_only_auth = self.enable_ui_tools
+            && self.ui_tools_auth == UiToolsAuthMode::Basic
+            && self.auth_enabled()
+            && !self.automation_enabled();
         if self.checkpoints_enabled
+            && !ui_basic_only_auth
             && self
                 .automation_token
                 .as_deref()
@@ -1569,6 +1622,7 @@ impl Config {
             );
         }
         if self.automation_enable_serial
+            && !ui_basic_only_auth
             && self
                 .automation_token
                 .as_deref()
@@ -3030,6 +3084,93 @@ mod tests {
         assert!(
             Config::load_with_reader(
                 map_env(&[qmp, ("AUTOMATION_INPUT_STYLE", "turbo")]),
+                |_| Ok(Vec::new()),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ui_tools_auth_and_rdp_resize_parsing_and_validation() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+
+        // Defaults: UI_TOOLS_AUTH=bearer, RDP_RESIZE=true, ENABLE_UI_TOOLS=true.
+        let def = Config::load_with_reader(map_env(&[qmp]), |_| Ok(Vec::new())).unwrap();
+        assert_eq!(def.ui_tools_auth, UiToolsAuthMode::Bearer);
+        assert!(def.rdp_resize);
+        assert!(def.enable_ui_tools);
+
+        // UI_TOOLS_AUTH=basic parses case-insensitively; invalid values fail.
+        let basic = Config::load_with_reader(map_env(&[qmp, ("UI_TOOLS_AUTH", "BASIC")]), |_| {
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(basic.ui_tools_auth, UiToolsAuthMode::Basic);
+        assert!(
+            Config::load_with_reader(map_env(&[qmp, ("UI_TOOLS_AUTH", "cookie")]), |_| Ok(
+                Vec::new()
+            ),)
+            .is_err()
+        );
+
+        // RDP_RESIZE=0 / false disables dynamic resize on RDP; invalid fails.
+        for off in ["0", "false", "no"] {
+            let rdp = Config::load_with_reader(
+                map_env(&[
+                    ("BACKEND", "rdp"),
+                    ("RDP_HOST", "10.0.0.5"),
+                    ("RDP_RESIZE", off),
+                ]),
+                |_| Ok(Vec::new()),
+            )
+            .unwrap();
+            assert!(!rdp.rdp_resize, "RDP_RESIZE={off} should be false");
+        }
+        assert!(
+            Config::load_with_reader(
+                map_env(&[("BACKEND", "rdp"), ("RDP_RESIZE", "maybe")]),
+                |_| Ok(Vec::new()),
+            )
+            .is_err()
+        );
+
+        // `:9090` automation server STILL requires AUTOMATION_TOKEN even with UI_TOOLS_AUTH=basic.
+        assert!(
+            Config::load_with_reader(
+                map_env(&[
+                    qmp,
+                    ("UI_TOOLS_AUTH", "basic"),
+                    ("SELKIES_AUTH_USER", "admin"),
+                    ("SELKIES_AUTH_PASSWORD", "secret"),
+                    ("AUTOMATION_LISTEN", "127.0.0.1:9090"),
+                ]),
+                |_| Ok(Vec::new()),
+            )
+            .is_err()
+        );
+        // `:8080`-only Basic auth with UI_TOOLS_AUTH=basic permits checkpoints/serial without exposing AUTOMATION_TOKEN.
+        let ui_only = Config::load_with_reader(
+            map_env(&[
+                qmp,
+                ("UI_TOOLS_AUTH", "basic"),
+                ("SELKIES_AUTH_USER", "admin"),
+                ("SELKIES_AUTH_PASSWORD", "secret"),
+                ("AUTOMATION_ENABLE_SERIAL", "true"),
+                ("CHECKPOINTS_ENABLED", "true"),
+            ]),
+            |_| Ok(Vec::new()),
+        )
+        .unwrap();
+        assert!(ui_only.automation_enable_serial);
+        assert!(ui_only.checkpoints_enabled);
+        // Without Basic auth configured, UI_TOOLS_AUTH=basic remains fail-closed.
+        assert!(
+            Config::load_with_reader(
+                map_env(&[
+                    qmp,
+                    ("UI_TOOLS_AUTH", "basic"),
+                    ("AUTOMATION_ENABLE_SERIAL", "true"),
+                ]),
                 |_| Ok(Vec::new()),
             )
             .is_err()

@@ -1,15 +1,18 @@
-//! Opt-in transparent `:8080` HTTP + WebSocket UI proxy (`ENABLE_UI_TOOLS=true`).
+//! Transparent `:8080` HTTP + WebSocket UI proxy (`ENABLE_UI_TOOLS=true`).
 //!
 //! When enabled, `selkies` runs on loopback `127.0.0.1:<internal_port>` and this
 //! module fronts `SELKIES_BIND_HOST:SELKIES_PORT`:
 //! - Non-`/sq/*` HTTP & WebSocket paths proxy transparently (raw
 //!   `copy_bidirectional` for `/api/websockets` — zero latency overhead).
-//! - `GET /` (`text/html` root only) injects `<link rel="stylesheet" href="/sq/drawer.css">`
-//!   and `<script defer src="/sq/drawer.js"></script>` before `</body>`.
+//! - `GET /` (`text/html` root only, non-view-only sessions) injects
+//!   `<link rel="stylesheet" href="./sq/drawer.css">` and
+//!   `<script defer src="./sq/drawer.js"></script>` before `</body>`.
 //! - Serves embedded zero-CDN UI assets (`/sq/drawer.css`, `/sq/drawer.js`,
 //!   `/sq/serial`, `/sq/files`), `/sq/meta`, RFC 6455 `/sq/serial/ws` (with
 //!   first-frame JSON auth, exclusive lease handoff, backlog replay, break, and
 //!   HID bootstrap), and canonicalized jailed `/sq/files/*`.
+//! - View-only Basic auth sessions skip drawer HTML injection and receive
+//!   `403 Forbidden` on every `/sq` and `/sq/*` path regardless of `UI_TOOLS_AUTH`.
 //!
 //! **Security invariant**: NEVER log auth tokens, serial terminal I/O, or file
 //! contents.
@@ -31,7 +34,7 @@ use tracing::{debug, info, warn};
 
 use crate::automation::{FrameSnapshotHub, inject_serial_bootstrap_hid_raw};
 use crate::checkpoints::{CheckpointError, CheckpointManager};
-use crate::config::Config;
+use crate::config::{Backend, Config, UiToolsAuthMode};
 use crate::dbus::serial::{
     BOOTSTRAP_READY_SENTINEL, BOOTSTRAP_STAGE1_SENTINEL, BootstrapOs, DEFAULT_BOOTSTRAP_IDLE_SECS,
     DEFAULT_BOOTSTRAP_READY_TIMEOUT_MS, DEFAULT_LEASE_TTL_MS, MAX_READ_BYTES, SerialConsoleManager,
@@ -67,6 +70,8 @@ pub struct UiProxyConfig {
     pub serial_enabled: bool,
     pub token: Option<String>,
     pub basic_auth: Option<(String, String)>,
+    pub viewonly_password: Option<String>,
+    pub auth_mode: UiToolsAuthMode,
     pub files: JailedFiles,
 }
 
@@ -91,14 +96,24 @@ impl UiProxyConfig {
         } else {
             None
         };
+        let viewonly_password =
+            (!cfg.viewonly_password.is_empty()).then(|| cfg.viewonly_password.clone());
         Self {
             listen_addr,
             upstream_addr,
-            serial_enabled: cfg.automation_enable_serial,
+            serial_enabled: cfg.backend == Backend::DBus && cfg.automation_enable_serial,
             token: cfg.automation_token.clone(),
             basic_auth,
+            viewonly_password,
+            auth_mode: cfg.ui_tools_auth,
             files: JailedFiles::new(PathBuf::from(&cfg.file_transfer_dir), cfg.file_transfers),
         }
+    }
+
+    /// True only when `UI_TOOLS_AUTH=basic` AND read-write Basic auth is
+    /// configured at the outer `:8080` gate (fail-closed otherwise).
+    pub fn effective_basic_ui_auth(&self) -> bool {
+        self.auth_mode == UiToolsAuthMode::Basic && self.basic_auth.is_some()
     }
 }
 
@@ -145,6 +160,7 @@ pub async fn run_ui_proxy_full(
         target: "ui_proxy",
         listen = %config.listen_addr,
         upstream = %config.upstream_addr,
+        auth_mode = config.auth_mode.as_str(),
         serial_enabled = config.serial_enabled,
         checkpoints_enabled = checkpoints.as_ref().is_some_and(|c| c.is_enabled()),
         files_mode = config.files.mode_name(),
@@ -374,7 +390,12 @@ async fn handle_connection(
     let _ = upstream.set_nodelay(true);
 
     if is_root_html {
-        return proxy_and_inject_root_html(&mut stream, &mut upstream, &req).await;
+        let inject_drawer = classify_basic_auth(
+            &req.headers,
+            state.config.basic_auth.as_ref(),
+            state.config.viewonly_password.as_deref(),
+        ) != BasicAuthRole::ViewOnly;
+        return proxy_and_inject_root_html(&mut stream, &mut upstream, &req, inject_drawer).await;
     }
 
     upstream.write_all(&req.raw_head).await?;
@@ -390,6 +411,7 @@ async fn proxy_and_inject_root_html(
     client: &mut TcpStream,
     upstream: &mut TcpStream,
     req: &ParsedHead,
+    inject_drawer: bool,
 ) -> io::Result<()> {
     // Request uncompressed identity HTML so we can inject before </body> cleanly.
     let mut forwarded = format!("{} {} {}\r\n", req.method, req.target, req.version);
@@ -459,7 +481,7 @@ async fn proxy_and_inject_root_html(
 
     let is_status_200 =
         status_line.starts_with("HTTP/1.") && status_line.split_whitespace().nth(1) == Some("200");
-    if !is_html || is_encoded || !is_status_200 {
+    if !inject_drawer || !is_html || is_encoded || !is_status_200 {
         client.write_all(&resp).await?;
         return Ok(());
     }
@@ -493,10 +515,11 @@ async fn proxy_and_inject_root_html(
     client.flush().await
 }
 
-/// Injects `/sq/drawer.css` and `/sq/drawer.js` immediately before `</body>`
-/// (case-insensitive) without mutating any other HTML.
+/// Injects relative `./sq/drawer.css` and `./sq/drawer.js` immediately before
+/// `</body>` (case-insensitive) without mutating any other HTML so the drawer
+/// works identically at `/` and behind subpath reverse proxies.
 pub fn inject_drawer_tags(html: &[u8]) -> Vec<u8> {
-    const TAGS: &str = "<link rel=\"stylesheet\" href=\"/sq/drawer.css\"><script defer src=\"/sq/drawer.js\"></script>";
+    const TAGS: &str = "<link rel=\"stylesheet\" href=\"./sq/drawer.css\"><script defer src=\"./sq/drawer.js\"></script>";
     let text = String::from_utf8_lossy(html);
     let lower = text.to_ascii_lowercase();
     if let Some(pos) = lower.rfind("</body>") {
@@ -540,6 +563,22 @@ async fn handle_sq_route(
     state: Arc<UiProxyState>,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    // 0. View-only Basic auth sessions are strictly forbidden from ALL `/sq` and
+    //    `/sq/*` routes (regardless of `UI_TOOLS_AUTH`).
+    let basic_role = classify_basic_auth(
+        &req.headers,
+        state.config.basic_auth.as_ref(),
+        state.config.viewonly_password.as_deref(),
+    );
+    if basic_role == BasicAuthRole::ViewOnly {
+        return write_json(
+            &mut stream,
+            403,
+            json!({"error": "view-only session is not permitted to access /sq/ tools"}),
+        )
+        .await;
+    }
+
     // 1. F-01: Enforce Basic Auth on ALL `/sq/*` routes whenever configured
     //    (except `GET|HEAD /sq/files/download?ticket=...`, which uses its 256-bit
     //    opaque capability ticket). When `AUTOMATION_TOKEN` is also configured,
@@ -549,8 +588,8 @@ async fn handle_sq_route(
         && req.path == "/sq/files/download"
         && req.query.contains_key("ticket");
 
-    if !is_ticket_download && let Some((ref user, ref pass)) = state.config.basic_auth {
-        let basic_ok = check_basic_auth(&req.headers, user, pass);
+    if !is_ticket_download && state.config.basic_auth.is_some() {
+        let basic_ok = basic_role == BasicAuthRole::ReadWrite;
         let bearer_ok = state
             .config
             .token
@@ -647,29 +686,40 @@ async fn handle_sq_route(
         }
         ("GET", "/sq/meta") => {
             let serial_attached = state.serial.as_ref().is_some_and(|s| s.status().attached);
-            let files_auth_required = state.config.token.as_deref().is_some_and(|t| !t.is_empty())
-                || state.config.basic_auth.is_some();
+            let effective_basic = state.config.effective_basic_ui_auth();
+            let has_token = state.config.token.as_deref().is_some_and(|t| !t.is_empty());
+            let auth_mode = if effective_basic { "basic" } else { "bearer" };
+            let token_required = !effective_basic && has_token;
+            let files_auth_required = has_token || state.config.basic_auth.is_some();
             let checkpoints_enabled = state.checkpoints.as_ref().is_some_and(|c| c.is_enabled());
             let body = json!({
                 "ui_tools": true,
+                "auth_mode": auth_mode,
+                "token_required": token_required,
                 "serial_enabled": state.config.serial_enabled,
                 "serial_attached": serial_attached,
-                "serial_auth_required": true,
+                "serial_auth_required": !effective_basic,
                 "files_enabled": state.config.files.is_enabled(),
                 "files_mode": state.config.files.mode_name(),
                 "files_auth_required": files_auth_required,
+                "files_token_required": token_required,
                 "files_streaming": true,
                 "files_chunk_bytes": state.transfers.config().chunk_bytes,
                 "checkpoints_enabled": checkpoints_enabled,
+                "checkpoints_auth_required": !effective_basic,
                 "cad_available": state.input_tx.is_some(),
             });
             write_json(&mut stream, 200, body).await
         }
-        ("POST", "/sq/vm/cad") => handle_vm_cad(stream, req, state).await,
-        ("GET", "/sq/serial/ws") => handle_serial_ws(stream, req, state, shutdown).await,
-        (_, p) if p.starts_with("/sq/files/") => handle_files_http(stream, req, state).await,
+        ("POST", "/sq/vm/cad") => handle_vm_cad(stream, req, state, basic_role).await,
+        ("GET", "/sq/serial/ws") => {
+            handle_serial_ws(stream, req, state, basic_role, shutdown).await
+        }
+        (_, p) if p.starts_with("/sq/files/") => {
+            handle_files_http(stream, req, state, basic_role).await
+        }
         (_, p) if p == "/sq/checkpoints" || p.starts_with("/sq/checkpoints/") => {
-            handle_checkpoints_http(stream, req, state).await
+            handle_checkpoints_http(stream, req, state, basic_role).await
         }
         _ => write_json(&mut stream, 404, json!({"error": "endpoint not found"})).await,
     }
@@ -793,6 +843,7 @@ async fn handle_files_http(
     mut stream: TcpStream,
     req: ParsedHead,
     state: Arc<UiProxyState>,
+    basic_role: BasicAuthRole,
 ) -> io::Result<()> {
     if !state.config.files.is_enabled() {
         return write_json(
@@ -803,12 +854,15 @@ async fn handle_files_http(
         .await;
     }
 
-    // Download supports either opaque `?ticket=` (no Bearer header needed) OR Bearer auth.
+    // Download supports opaque `?ticket=`, read-write Basic auth under
+    // `UI_TOOLS_AUTH=basic`, or Bearer `AUTOMATION_TOKEN`.
     let is_ticket_download = matches!(req.method.as_str(), "GET" | "HEAD")
         && req.path == "/sq/files/download"
         && req.query.contains_key("ticket");
+    let basic_authed = basic_ui_authorized(&state.config, basic_role);
 
     if !is_ticket_download
+        && !basic_authed
         && let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
         && !check_bearer(&req.headers, tok)
     {
@@ -1103,6 +1157,7 @@ async fn handle_checkpoints_http(
     mut stream: TcpStream,
     req: ParsedHead,
     state: Arc<UiProxyState>,
+    basic_role: BasicAuthRole,
 ) -> io::Result<()> {
     let Some(ckpt) = state.checkpoints.as_ref().filter(|c| c.is_enabled()) else {
         return write_json(
@@ -1112,21 +1167,23 @@ async fn handle_checkpoints_http(
         )
         .await;
     };
-    let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty()) else {
-        return write_json(
-            &mut stream,
-            401,
-            json!({"error": "AUTOMATION_TOKEN is required for checkpoints"}),
-        )
-        .await;
-    };
-    if !check_bearer(&req.headers, tok) {
-        return write_json(
-            &mut stream,
-            401,
-            json!({"error": "missing or invalid Authorization: Bearer token"}),
-        )
-        .await;
+    if !basic_ui_authorized(&state.config, basic_role) {
+        let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty()) else {
+            return write_json(
+                &mut stream,
+                401,
+                json!({"error": "AUTOMATION_TOKEN is required for checkpoints"}),
+            )
+            .await;
+        };
+        if !check_bearer(&req.headers, tok) {
+            return write_json(
+                &mut stream,
+                401,
+                json!({"error": "missing or invalid Authorization: Bearer token"}),
+            )
+            .await;
+        }
     }
 
     let method = req.method.as_str();
@@ -1326,8 +1383,10 @@ async fn handle_vm_cad(
     mut stream: TcpStream,
     req: ParsedHead,
     state: Arc<UiProxyState>,
+    basic_role: BasicAuthRole,
 ) -> io::Result<()> {
-    if let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
+    if !basic_ui_authorized(&state.config, basic_role)
+        && let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
         && !check_bearer(&req.headers, tok)
     {
         return write_json(&mut stream, 401, json!({ "error": "unauthorized" })).await;
@@ -1374,6 +1433,7 @@ async fn handle_serial_ws(
     mut stream: TcpStream,
     req: ParsedHead,
     state: Arc<UiProxyState>,
+    basic_role: BasicAuthRole,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     if !validate_same_origin(&req.headers) {
@@ -1392,19 +1452,25 @@ async fn handle_serial_ws(
         )
         .await;
     }
-    let Some(expected_token) = state
-        .config
-        .token
-        .as_deref()
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-    else {
-        return write_json(
-            &mut stream,
-            401,
-            json!({"error": "AUTOMATION_TOKEN is required for serial WebSocket"}),
-        )
-        .await;
+    let basic_authed = basic_ui_authorized(&state.config, basic_role);
+    let expected_token = if basic_authed {
+        None
+    } else {
+        let Some(tok) = state
+            .config
+            .token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+        else {
+            return write_json(
+                &mut stream,
+                401,
+                json!({"error": "AUTOMATION_TOKEN is required for serial WebSocket"}),
+            )
+            .await;
+        };
+        Some(tok)
     };
     let Some(serial) = state.serial.as_ref().map(Arc::clone) else {
         return write_json(
@@ -1449,6 +1515,7 @@ async fn handle_serial_ws(
     struct WsAuthFrame {
         #[serde(rename = "type")]
         kind: String,
+        #[serde(default)]
         token: String,
         #[serde(default)]
         owner: Option<String>,
@@ -1466,7 +1533,9 @@ async fn handle_serial_ws(
             return Ok(());
         }
     };
-    if !constant_time_eq(auth.token.as_bytes(), expected_token.as_bytes()) {
+    if let Some(ref expected) = expected_token
+        && !constant_time_eq(auth.token.as_bytes(), expected.as_bytes())
+    {
         let _ = ws_write_text(
             &mut stream,
             &json!({"type":"error","code":401,"message":"invalid auth token"}).to_string(),
@@ -2164,28 +2233,54 @@ fn validate_same_origin(headers: &HashMap<String, String>) -> bool {
     normalize_authority(default_port, origin_auth) == normalize_authority(default_port, host)
 }
 
-fn check_basic_auth(headers: &HashMap<String, String>, user: &str, pass: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BasicAuthRole {
+    None,
+    ReadWrite,
+    ViewOnly,
+}
+
+fn basic_ui_authorized(config: &UiProxyConfig, basic_role: BasicAuthRole) -> bool {
+    config.effective_basic_ui_auth() && basic_role == BasicAuthRole::ReadWrite
+}
+
+fn classify_basic_auth(
+    headers: &HashMap<String, String>,
+    basic_auth: Option<&(String, String)>,
+    viewonly_password: Option<&str>,
+) -> BasicAuthRole {
     let Some(actual) = headers.get("authorization") else {
-        return false;
+        return BasicAuthRole::None;
     };
     let trimmed = actual.trim();
-    let Some(b64) = trimmed
-        .strip_prefix("Basic ")
-        .or_else(|| trimmed.strip_prefix("basic "))
-    else {
-        return false;
-    };
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("basic ") {
+        return BasicAuthRole::None;
+    }
+    let b64 = &trimmed[6..];
     let Ok(decoded) = base64_decode(b64.trim()) else {
-        return false;
+        return BasicAuthRole::None;
     };
     let Ok(creds) = std::str::from_utf8(&decoded) else {
-        return false;
+        return BasicAuthRole::None;
     };
     let Some((u, p)) = creds.split_once(':') else {
-        return false;
+        return BasicAuthRole::None;
     };
-    constant_time_eq(u.as_bytes(), user.as_bytes())
+    // Check view-only password first (fail-closed if misconfigured equal to the
+    // read-write password, and matches any username such as `monitor` or
+    // `SELKIES_AUTH_USER` presenting the view-only password).
+    if let Some(vo) = viewonly_password.filter(|v| !v.is_empty())
+        && constant_time_eq(p.as_bytes(), vo.as_bytes())
+    {
+        return BasicAuthRole::ViewOnly;
+    }
+    if let Some((user, pass)) = basic_auth
+        && constant_time_eq(u.as_bytes(), user.as_bytes())
         && constant_time_eq(p.as_bytes(), pass.as_bytes())
+    {
+        return BasicAuthRole::ReadWrite;
+    }
+    BasicAuthRole::None
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -2278,9 +2373,41 @@ mod tests {
     fn html_injection_inserts_drawer_tags_before_body_close() {
         let html = b"<html><head></head><body><div>Selkies</div></body></html>";
         let out = String::from_utf8(inject_drawer_tags(html)).unwrap();
-        assert!(out.contains("/sq/drawer.css"));
-        assert!(out.contains("/sq/drawer.js"));
-        assert!(out.find("/sq/drawer.js").unwrap() < out.find("</body>").unwrap());
+        assert!(out.contains("href=\"./sq/drawer.css\""));
+        assert!(out.contains("src=\"./sq/drawer.js\""));
+        assert!(
+            !out.contains("\"/sq/"),
+            "injected HTML must never hardcode root-absolute /sq/ paths: {out}"
+        );
+        assert!(out.find("./sq/drawer.js").unwrap() < out.find("</body>").unwrap());
+
+        // Standalone embedded HTML pages must use strictly relative URLs (zero root-absolute /sq/ or href="/").
+        for (name, doc) in [
+            ("serial.html", SERIAL_HTML),
+            ("files.html", FILES_HTML),
+            ("checkpoints.html", CHECKPOINTS_HTML),
+        ] {
+            assert!(
+                doc.contains("href=\"./drawer.css\""),
+                "{name} missing relative ./drawer.css"
+            );
+            assert!(
+                doc.contains("src=\"./drawer.js\""),
+                "{name} missing relative ./drawer.js"
+            );
+            assert!(
+                doc.contains("href=\"../\""),
+                "{name} missing relative ../ Desktop link"
+            );
+            assert!(
+                !doc.contains("\"/sq/"),
+                "{name} must not hardcode root /sq/ paths"
+            );
+            assert!(
+                !doc.contains("href=\"/\""),
+                "{name} must not hardcode root href=\"/\""
+            );
+        }
     }
 
     #[test]
@@ -2345,6 +2472,8 @@ mod tests {
             serial_enabled: true,
             token: Some("ws-secret".to_string()),
             basic_auth: None,
+            viewonly_password: None,
+            auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
         };
         let proxy_sd = sd_rx.clone();
@@ -2353,7 +2482,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
 
-        // 4. Verify GET / injects drawer.css + drawer.js.
+        // 4. Verify GET / injects relative ./sq/drawer.css + ./sq/drawer.js.
         let mut c1 = TcpStream::connect(proxy_addr).await.unwrap();
         c1.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await
@@ -2361,8 +2490,9 @@ mod tests {
         let mut resp1 = Vec::new();
         c1.read_to_end(&mut resp1).await.unwrap();
         let resp1_str = String::from_utf8_lossy(&resp1);
-        assert!(resp1_str.contains("/sq/drawer.css"));
-        assert!(resp1_str.contains("/sq/drawer.js"));
+        assert!(resp1_str.contains("href=\"./sq/drawer.css\""));
+        assert!(resp1_str.contains("src=\"./sq/drawer.js\""));
+        assert!(!resp1_str.contains("\"/sq/"));
 
         // 5. Verify GET /sq/meta.
         let mut c2 = TcpStream::connect(proxy_addr).await.unwrap();
@@ -2519,6 +2649,8 @@ mod tests {
             serial_enabled: true,
             token: None,
             basic_auth: Some(("admin".to_string(), "s3cr3t".to_string())),
+            viewonly_password: None,
+            auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
         };
         let transfers = Arc::new(TransferManager::new(
@@ -2669,6 +2801,537 @@ mod tests {
         // 7. F-12: dechunk rejects missing trailing CRLF.
         assert!(dechunk(b"4\r\nWikiXX0\r\n\r\n").is_none());
         assert_eq!(dechunk(b"4\r\nWiki\r\n0\r\n\r\n").unwrap(), b"Wiki");
+
+        let _ = sd_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn ui_tools_auth_basic_vs_bearer_and_viewonly_monitor_protection() {
+        use crate::checkpoints::CheckpointConfig;
+
+        // Mock upstream Selkies server returning HTML for GET /.
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = "<!doctype html><html><body><div id='selkies'>ok</div></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join("selkies-ui-proxy-auth-modes-test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let files_dir = tmp_dir.join("files");
+        let ckpt_dir = tmp_dir.join("ckpts");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        std::fs::write(files_dir.join("note.txt"), b"hello-basic").unwrap();
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        // Attach mock serial console.
+        let serial = Arc::new(SerialConsoleManager::new(true));
+        let (host_s, mut guest_s) = UnixStream::pair().unwrap();
+        let mut s_sd_rx = sd_rx.clone();
+        let s_run = Arc::clone(&serial);
+        tokio::spawn(async move {
+            let _ = s_run
+                .run_session(
+                    "org.qemu.console.serial.0".into(),
+                    host_s,
+                    None,
+                    &mut s_sd_rx,
+                )
+                .await;
+        });
+        for _ in 0..50 {
+            if serial.status().attached {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(32);
+        let ckpt = Arc::new(CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: ckpt_dir.clone(),
+                max_unpinned: 3,
+                max_pinned: 5,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            Some(input_tx.clone()),
+            Some(Arc::clone(&serial)),
+        ));
+
+        let rw_hdr = format!("Basic {}", base64_encode(b"admin:rw-secret"));
+        let vo_same_user_hdr = format!("Basic {}", base64_encode(b"admin:vo-secret"));
+        let vo_monitor_hdr = format!("Basic {}", base64_encode(b"monitor:vo-secret"));
+        let bearer_hdr = "Bearer srv-only-token".to_string();
+
+        // --- A. UI_TOOLS_AUTH=basic mode ---
+        let probe_basic = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let basic_addr = probe_basic.local_addr().unwrap();
+        drop(probe_basic);
+        let basic_files =
+            JailedFiles::new(files_dir.clone(), crate::config::FileTransferMode::Both);
+        let basic_transfers = Arc::new(TransferManager::new(
+            basic_files.clone(),
+            TransferConfig::default(),
+        ));
+        let basic_ticket = basic_transfers.mint_download_ticket("note.txt").unwrap();
+        let basic_cfg = UiProxyConfig {
+            listen_addr: basic_addr.to_string(),
+            upstream_addr: up_addr.to_string(),
+            serial_enabled: true,
+            token: Some("srv-only-token".to_string()),
+            basic_auth: Some(("admin".to_string(), "rw-secret".to_string())),
+            viewonly_password: Some("vo-secret".to_string()),
+            auth_mode: UiToolsAuthMode::Basic,
+            files: basic_files,
+        };
+        tokio::spawn(run_ui_proxy_full(
+            basic_cfg,
+            Some(Arc::clone(&serial)),
+            Arc::clone(&basic_transfers),
+            Some(Arc::clone(&ckpt)),
+            None,
+            Some(input_tx.clone()),
+            sd_rx.clone(),
+        ));
+
+        // --- B. UI_TOOLS_AUTH=bearer mode (default) ---
+        let probe_bearer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bearer_addr = probe_bearer.local_addr().unwrap();
+        drop(probe_bearer);
+        let bearer_files =
+            JailedFiles::new(files_dir.clone(), crate::config::FileTransferMode::Both);
+        let bearer_transfers = Arc::new(TransferManager::new(
+            bearer_files.clone(),
+            TransferConfig::default(),
+        ));
+        let bearer_cfg = UiProxyConfig {
+            listen_addr: bearer_addr.to_string(),
+            upstream_addr: up_addr.to_string(),
+            serial_enabled: true,
+            token: Some("srv-only-token".to_string()),
+            basic_auth: Some(("admin".to_string(), "rw-secret".to_string())),
+            viewonly_password: Some("vo-secret".to_string()),
+            auth_mode: UiToolsAuthMode::Bearer,
+            files: bearer_files,
+        };
+        tokio::spawn(run_ui_proxy_full(
+            bearer_cfg,
+            Some(Arc::clone(&serial)),
+            Arc::clone(&bearer_transfers),
+            Some(Arc::clone(&ckpt)),
+            None,
+            Some(input_tx.clone()),
+            sd_rx.clone(),
+        ));
+
+        // --- C. UI_TOOLS_AUTH=basic with basic_auth=None (must fail closed to bearer!) ---
+        let probe_failclosed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let failclosed_addr = probe_failclosed.local_addr().unwrap();
+        drop(probe_failclosed);
+        let fc_files = JailedFiles::new(files_dir.clone(), crate::config::FileTransferMode::Both);
+        let fc_transfers = Arc::new(TransferManager::new(
+            fc_files.clone(),
+            TransferConfig::default(),
+        ));
+        let fc_cfg = UiProxyConfig {
+            listen_addr: failclosed_addr.to_string(),
+            upstream_addr: up_addr.to_string(),
+            serial_enabled: true,
+            token: Some("srv-only-token".to_string()),
+            basic_auth: None,
+            viewonly_password: None,
+            auth_mode: UiToolsAuthMode::Basic,
+            files: fc_files,
+        };
+        assert!(!fc_cfg.effective_basic_ui_auth());
+        tokio::spawn(run_ui_proxy_full(
+            fc_cfg,
+            Some(Arc::clone(&serial)),
+            fc_transfers,
+            Some(Arc::clone(&ckpt)),
+            None,
+            Some(input_tx.clone()),
+            sd_rx.clone(),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 1. Root HTML injection: read-write Basic auth injects ./sq/drawer.{css,js};
+        //    view-only Basic auth (both admin:vo and monitor:vo) MUST skip injection!
+        for addr in [basic_addr, bearer_addr] {
+            let rw_html = raw_http(
+                addr,
+                &format!("GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\n\r\n"),
+            )
+            .await;
+            assert!(rw_html.starts_with("HTTP/1.1 200"));
+            assert!(rw_html.contains("href=\"./sq/drawer.css\""));
+            assert!(rw_html.contains("src=\"./sq/drawer.js\""));
+
+            for vo_hdr in [&vo_same_user_hdr, &vo_monitor_hdr] {
+                let vo_html = raw_http(
+                    addr,
+                    &format!(
+                        "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {vo_hdr}\r\n\r\n"
+                    ),
+                )
+                .await;
+                assert!(vo_html.starts_with("HTTP/1.1 200"));
+                assert!(vo_html.contains("<div id='selkies'>ok</div>"));
+                assert!(
+                    !vo_html.contains("drawer.css") && !vo_html.contains("drawer.js"),
+                    "view-only GET / must NOT inject drawer tags: {vo_html}"
+                );
+            }
+        }
+
+        // 2. View-only Basic auth MUST receive 403 Forbidden on EVERY /sq and /sq/* path
+        //    regardless of UI_TOOLS_AUTH=basic or UI_TOOLS_AUTH=bearer!
+        let sq_probes = [
+            ("GET", "/sq"),
+            ("GET", "/sq/meta"),
+            ("GET", "/sq/drawer.css"),
+            ("GET", "/sq/drawer.js"),
+            ("GET", "/sq/serial"),
+            ("GET", "/sq/files"),
+            ("GET", "/sq/checkpoints"),
+            ("GET", "/sq/files/list"),
+            ("POST", "/sq/vm/cad"),
+            ("GET", "/sq/checkpoints/capabilities"),
+            ("GET", "/sq/serial/ws"),
+        ];
+        for addr in [basic_addr, bearer_addr] {
+            for vo_hdr in [&vo_same_user_hdr, &vo_monitor_hdr] {
+                for (method, path) in sq_probes {
+                    let resp = raw_http(
+                        addr,
+                        &format!(
+                            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {vo_hdr}\r\nX-Selkies-CSRF: 1\r\n\r\n"
+                        ),
+                    )
+                    .await;
+                    assert!(
+                        resp.starts_with("HTTP/1.1 403"),
+                        "expected 403 for view-only {method} {path} on {addr}, got: {resp}"
+                    );
+                }
+                let dl_resp = raw_http(
+                    addr,
+                    &format!(
+                        "GET /sq/files/download?ticket={} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {vo_hdr}\r\n\r\n",
+                        basic_ticket.ticket
+                    ),
+                )
+                .await;
+                assert!(
+                    dl_resp.starts_with("HTTP/1.1 403"),
+                    "expected 403 for view-only ticket download, got: {dl_resp}"
+                );
+            }
+        }
+
+        // 3. UI_TOOLS_AUTH=basic: read-write Basic auth works across /sq/meta, /sq/files/*,
+        //    /sq/checkpoints*, /sq/vm/cad, and /sq/serial/ws WITHOUT AUTOMATION_TOKEN!
+        let meta_basic_raw = raw_http(
+            basic_addr,
+            &format!("GET /sq/meta HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\n\r\n"),
+        )
+        .await;
+        assert!(meta_basic_raw.starts_with("HTTP/1.1 200"));
+        let meta_basic: Value = serde_json::from_str(
+            meta_basic_raw
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_basic["auth_mode"], "basic");
+        assert_eq!(meta_basic["token_required"], false);
+        assert_eq!(meta_basic["serial_auth_required"], false);
+        assert_eq!(meta_basic["files_token_required"], false);
+        assert_eq!(meta_basic["checkpoints_auth_required"], false);
+
+        let files_basic = raw_http(
+            basic_addr,
+            &format!(
+                "GET /sq/files/list HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            files_basic.starts_with("HTTP/1.1 200") && files_basic.contains("note.txt"),
+            "basic auth /sq/files/list failed: {files_basic}"
+        );
+
+        let tkt_body = r#"{"path":"note.txt"}"#;
+        let tkt_basic = raw_http(
+            basic_addr,
+            &format!(
+                "POST /sq/files/download-ticket HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\nX-Selkies-CSRF: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{tkt_body}",
+                tkt_body.len()
+            ),
+        )
+        .await;
+        assert!(tkt_basic.starts_with("HTTP/1.1 200"));
+        assert!(
+            tkt_basic.contains("./sq/files/download?ticket="),
+            "download-ticket URL must be relative: {tkt_basic}"
+        );
+
+        let ckpt_basic = raw_http(
+            basic_addr,
+            &format!(
+                "GET /sq/checkpoints HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nAuthorization: {rw_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            ckpt_basic.starts_with("HTTP/1.1 200"),
+            "basic auth /sq/checkpoints failed: {ckpt_basic}"
+        );
+
+        let cad_basic = raw_http(
+            basic_addr,
+            &format!(
+                "POST /sq/vm/cad HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\nX-Selkies-CSRF: 1\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            cad_basic.starts_with("HTTP/1.1 200"),
+            "basic auth /sq/vm/cad failed: {cad_basic}"
+        );
+        assert!(
+            input_rx.try_recv().is_ok(),
+            "expected Ctrl+Alt+Del input events"
+        );
+
+        // /sq/serial/ws under UI_TOOLS_AUTH=basic accepts auth frame with NO token!
+        let mut ws_basic = TcpStream::connect(basic_addr).await.unwrap();
+        ws_basic
+            .write_all(
+                format!(
+                    "GET /sq/serial/ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut lo = Vec::new();
+        let mut hdr_buf = [0u8; 256];
+        let n = ws_basic.read(&mut hdr_buf).await.unwrap();
+        let h_end = find_bytes(&hdr_buf[..n], b"\r\n\r\n").unwrap() + 4;
+        assert!(String::from_utf8_lossy(&hdr_buf[..h_end]).contains("101 Switching Protocols"));
+        lo.extend_from_slice(&hdr_buf[h_end..n]);
+        ws_write_client_text(
+            &mut ws_basic,
+            &json!({"type":"auth","owner":"web-drawer"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let Some(WsFrame::Text(ok_msg)) = ws_read_frame_inner(&mut ws_basic, &mut lo, false)
+            .await
+            .unwrap()
+        else {
+            panic!("expected auth_ok under UI_TOOLS_AUTH=basic");
+        };
+        let ok_v: Value = serde_json::from_str(&ok_msg).unwrap();
+        assert_eq!(ok_v["type"], "auth_ok");
+        ws_write_client_text(
+            &mut ws_basic,
+            &json!({"type":"input","data":"ok\n"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let mut gbuf = [0u8; 16];
+        let gn = guest_s.read(&mut gbuf).await.unwrap();
+        assert_eq!(&gbuf[..gn], b"ok\n");
+        ws_write_client_text(&mut ws_basic, &json!({"type":"release"}).to_string())
+            .await
+            .unwrap();
+        drop(ws_basic);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 4. UI_TOOLS_AUTH=bearer (default): read-write Basic auth alone MUST get 401
+        //    on privileged endpoints, while valid Bearer AUTOMATION_TOKEN succeeds!
+        let meta_bearer_raw = raw_http(
+            bearer_addr,
+            &format!("GET /sq/meta HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\n\r\n"),
+        )
+        .await;
+        let meta_bearer: Value = serde_json::from_str(
+            meta_bearer_raw
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_bearer["auth_mode"], "bearer");
+        assert_eq!(meta_bearer["token_required"], true);
+        assert_eq!(meta_bearer["serial_auth_required"], true);
+
+        for req in [
+            format!(
+                "GET /sq/files/list HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\n\r\n"
+            ),
+            format!(
+                "GET /sq/checkpoints HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nAuthorization: {rw_hdr}\r\n\r\n"
+            ),
+            format!(
+                "POST /sq/vm/cad HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\nX-Selkies-CSRF: 1\r\n\r\n"
+            ),
+        ] {
+            let resp = raw_http(bearer_addr, &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 401"),
+                "bearer mode must reject Basic-only request with 401: {resp}"
+            );
+        }
+        // Valid Bearer token succeeds in bearer mode.
+        let files_bearer_ok = raw_http(
+            bearer_addr,
+            &format!(
+                "GET /sq/files/list HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(files_bearer_ok.starts_with("HTTP/1.1 200"));
+
+        // 5. Fail-closed: UI_TOOLS_AUTH=basic without Basic auth configured falls back to bearer!
+        let fc_meta_raw = raw_http(
+            failclosed_addr,
+            "GET /sq/meta HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        let fc_meta: Value =
+            serde_json::from_str(fc_meta_raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap())
+                .unwrap();
+        assert_eq!(fc_meta["auth_mode"], "bearer");
+        assert_eq!(fc_meta["token_required"], true);
+        let fc_files = raw_http(
+            failclosed_addr,
+            "GET /sq/files/list HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(fc_files.starts_with("HTTP/1.1 401"));
+
+        let _ = sd_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn rdp_backend_ui_proxy_serves_files_and_reports_no_serial_or_checkpoints() {
+        // Bind mock upstream Selkies on an ephemeral port (effective_selkies_internal_port).
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = up_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = "<!doctype html><html><body><div>RDP Selkies</div></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = probe.local_addr().unwrap().port();
+        let proxy_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let tmp_dir = std::env::temp_dir().join("selkies-ui-proxy-rdp-test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(tmp_dir.join("win-file.txt"), b"from-win11").unwrap();
+
+        let env_map: HashMap<String, String> = [
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "127.0.0.1"),
+            ("ENABLE_UI_TOOLS", "true"),
+            ("UI_TOOLS_AUTH", "basic"),
+            ("SELKIES_BIND_HOST", "127.0.0.1"),
+            ("SELKIES_PORT", &proxy_port.to_string()),
+            ("SELKIES_INTERNAL_PORT", &up_port.to_string()),
+            ("SELKIES_AUTH_USER", "rdpuser"),
+            ("SELKIES_AUTH_PASSWORD", "rdppass"),
+            ("FILE_TRANSFER_DIR", tmp_dir.to_str().unwrap()),
+            ("ENABLE_FILE_TRANSFERS", "both"),
+            ("AUTOMATION_ENABLE_SERIAL", "true"),
+            ("AUTOMATION_TOKEN", "server-only-tok"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let cfg =
+            Config::load_with_reader(|k| env_map.get(k).cloned(), |_| Ok(Vec::new())).unwrap();
+        let proxy_cfg = UiProxyConfig::from_config(&cfg);
+        assert!(
+            !proxy_cfg.serial_enabled,
+            "Backend::Rdp must cleanly report serial_enabled=false"
+        );
+        assert_eq!(proxy_cfg.upstream_addr, format!("127.0.0.1:{up_port}"));
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let transfers = Arc::new(TransferManager::new(
+            proxy_cfg.files.clone(),
+            TransferConfig::from_config(&cfg),
+        ));
+        tokio::spawn(run_ui_proxy_full(
+            proxy_cfg, None, transfers, None, None, None, sd_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let basic_hdr = format!("Basic {}", base64_encode(b"rdpuser:rdppass"));
+        let root_resp = raw_http(
+            proxy_addr,
+            &format!("GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic_hdr}\r\n\r\n"),
+        )
+        .await;
+        assert!(root_resp.starts_with("HTTP/1.1 200"));
+        assert!(root_resp.contains("RDP Selkies"));
+        assert!(root_resp.contains("href=\"./sq/drawer.css\""));
+        assert!(root_resp.contains("src=\"./sq/drawer.js\""));
+
+        let meta_raw = raw_http(
+            proxy_addr,
+            &format!(
+                "GET /sq/meta HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        let meta: Value =
+            serde_json::from_str(meta_raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap()).unwrap();
+        assert_eq!(meta["ui_tools"], true);
+        assert_eq!(meta["auth_mode"], "basic");
+        assert_eq!(meta["serial_enabled"], false);
+        assert_eq!(meta["checkpoints_enabled"], false);
+        assert_eq!(meta["files_enabled"], true);
+
+        let list_raw = raw_http(
+            proxy_addr,
+            &format!(
+                "GET /sq/files/list HTTP/1.1\r\nHost: localhost\r\nAuthorization: {basic_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(list_raw.starts_with("HTTP/1.1 200") && list_raw.contains("win-file.txt"));
 
         let _ = sd_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -1,4 +1,4 @@
-/* Selkies-QEMU Opt-In Unified Shell Drawer + Inline Files UI (/sq/drawer.js)
+/* Selkies-QEMU Unified Shell Drawer + Inline Files UI (./sq/drawer.js)
  * Zero external dependencies. Strict DOM construction (textContent only, zero innerHTML).
  */
 (function () {
@@ -10,6 +10,42 @@
   const MAX_TERM_COLS = 512;
   const MAX_LINE_LEN = 2048;
   const COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+  const CURRENT_SCRIPT_SRC =
+    (document.currentScript && document.currentScript.src) || "";
+
+  function deriveSqBase() {
+    let scriptSrc = CURRENT_SCRIPT_SRC;
+    if (!scriptSrc) {
+      const elScript = document.querySelector('script[src*="drawer.js"]');
+      if (elScript && elScript.src) {
+        scriptSrc = elScript.src;
+      }
+    }
+    if (scriptSrc) {
+      try {
+        const dirPath = new URL(".", scriptSrc).pathname.replace(/\/+$/, "");
+        if (dirPath) return dirPath;
+      } catch (_e) {
+        // Fall back to location.pathname derivation below.
+      }
+    }
+    const p = location.pathname || "/";
+    if (document.documentElement.dataset.sqStandalone) {
+      const marker = "/sq/";
+      const idx = p.lastIndexOf(marker);
+      if (idx >= 0) return p.slice(0, idx + 3);
+      if (p.endsWith("/sq")) return p;
+    }
+    const dir = p.endsWith("/") ? p : p.slice(0, p.lastIndexOf("/") + 1);
+    return `${dir}sq`;
+  }
+
+  const SQ_BASE = deriveSqBase();
+
+  function sqUrl(subpath) {
+    const clean = String(subpath || "").replace(/^\/+/, "");
+    return clean ? `${SQ_BASE}/${clean}` : SQ_BASE;
+  }
 
   function el(tag, attrs, text) {
     const node = document.createElement(tag);
@@ -86,13 +122,16 @@
     return out;
   }
 
-  function wsUrl(path) {
+  function wsUrl(subpath) {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    return `${proto}//${location.host}${path}`;
+    return `${proto}//${location.host}${sqUrl(subpath)}`;
   }
 
   async function fetchMeta() {
-    const resp = await fetch("/sq/meta", { cache: "no-store" });
+    const resp = await fetch(sqUrl("meta"), {
+      cache: "no-store",
+      credentials: "same-origin",
+    });
     if (!resp.ok) {
       throw new Error(`meta HTTP ${resp.status}`);
     }
@@ -403,12 +442,14 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Serial Console Component (Drawer tab + Standalone /sq/serial)       */
+  /* Serial Console Component (Drawer tab + Standalone ./sq/serial)      */
   /* ------------------------------------------------------------------ */
   function createSerialPanel(container, opts) {
     const owner = opts.owner || "web-drawer";
     const showPopout = Boolean(opts.showPopout);
     const meta = opts.meta || {};
+    const isBasicAuth = meta.auth_mode === "basic";
+    const serialTokenRequired = !isBasicAuth && meta.serial_auth_required !== false;
 
     let ws = null;
     let connected = false;
@@ -452,7 +493,7 @@
       popoutBtn.addEventListener("click", () => {
         releaseAndClose();
         setTimeout(() => {
-          window.open("/sq/serial", "_blank");
+          window.open(sqUrl("serial"), "_blank");
         }, 120);
       });
       rightGroup.append(popoutBtn);
@@ -541,27 +582,33 @@
 
     function connect(explicitToken) {
       if (meta.serial_enabled === false) {
-        setBanner("Serial console is disabled (set AUTOMATION_ENABLE_SERIAL=true and AUTOMATION_TOKEN).", false, false);
+        setBanner("Serial console is disabled (set AUTOMATION_ENABLE_SERIAL=true).", false, false);
         authBar.hidden = true;
         return;
       }
-      const token = (explicitToken !== undefined ? explicitToken : getStoredToken()).trim();
-      if (!token) {
-        authBar.hidden = false;
-        setStatus("warn", "Locked");
-        return;
+      let token = "";
+      if (serialTokenRequired) {
+        token = (explicitToken !== undefined ? explicitToken : getStoredToken()).trim();
+        if (!token) {
+          authBar.hidden = false;
+          setStatus("warn", "Locked");
+          return;
+        }
+        setStoredToken(token);
       }
-      setStoredToken(token);
       authBar.hidden = true;
       setBanner("", false, false);
       releaseAndClose();
       setStatus("warn", "Connecting…");
 
-      const sock = new WebSocket(wsUrl("/sq/serial/ws"));
+      const sock = new WebSocket(wsUrl("serial/ws"));
       ws = sock;
 
       sock.addEventListener("open", () => {
-        sock.send(JSON.stringify({ type: "auth", token, owner }));
+        const payload = serialTokenRequired
+          ? { type: "auth", token, owner }
+          : { type: "auth", owner };
+        sock.send(JSON.stringify(payload));
       });
 
       sock.addEventListener("message", (ev) => {
@@ -601,11 +648,13 @@
           const code = Number(msg.code) || 0;
           const errText = msg.message || `Error ${code}`;
           if (code === 401) {
-            setStoredToken("");
-            tokenInput.value = "";
-            authBar.hidden = false;
+            if (serialTokenRequired) {
+              setStoredToken("");
+              tokenInput.value = "";
+              authBar.hidden = false;
+            }
             setStatus("err", "Auth failed");
-            setBanner(`Authentication rejected (401): ${errText}`, true, false);
+            setBanner(`Authentication rejected (401): ${errText}`, true, !serialTokenRequired);
           } else if (code === 409) {
             setStatus("warn", "Lease busy (409)");
             setBanner(`Serial lease held by another session (409): ${errText}`, true, true);
@@ -730,6 +779,9 @@
       setBanner("Serial console is disabled (AUTOMATION_ENABLE_SERIAL=false).", false, false);
       authBar.hidden = true;
       toggleBtn.disabled = true;
+    } else if (!serialTokenRequired) {
+      authBar.hidden = true;
+      if (opts.autoConnect) connect();
     } else if (getStoredToken()) {
       authBar.hidden = true;
       if (opts.autoConnect) connect();
@@ -737,7 +789,7 @@
 
     return {
       connectIfReady() {
-        if (!connected && !ws && meta.serial_enabled !== false && getStoredToken()) {
+        if (!connected && !ws && meta.serial_enabled !== false && (!serialTokenRequired || getStoredToken())) {
           connect();
         }
       },
@@ -750,14 +802,22 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Inline Files View Component (Drawer tab + Standalone /sq/files)     */
+  /* Inline Files View Component (Drawer tab + Standalone ./sq/files)    */
   /* ------------------------------------------------------------------ */
   function createFilesPanel(container, opts) {
     const showPopout = Boolean(opts.showPopout);
     const meta = opts.meta || {};
     const filesMode = meta.files_mode || "none";
     const filesEnabled = Boolean(meta.files_enabled) && filesMode !== "none";
-    const authRequired = Boolean(meta.files_auth_required);
+    const isBasicAuth = meta.auth_mode === "basic";
+    const useDownloadTicket = Boolean(meta.files_auth_required);
+    const filesTokenRequired =
+      !isBasicAuth &&
+      (meta.files_token_required !== undefined
+        ? Boolean(meta.files_token_required)
+        : meta.token_required !== undefined
+          ? Boolean(meta.token_required)
+          : Boolean(meta.files_auth_required));
     const canUpload = filesMode === "upload" || filesMode === "both";
     const canDownload = filesMode === "download" || filesMode === "both";
 
@@ -792,7 +852,7 @@
     if (showPopout) {
       const popoutBtn = el("button", { type: "button", className: "sq-btn" }, "↗ Open in New Tab");
       popoutBtn.addEventListener("click", () => {
-        window.open("/sq/files", "_blank");
+        window.open(sqUrl("files"), "_blank");
       });
       rightGroup.append(popoutBtn);
     }
@@ -895,6 +955,9 @@
     }
 
     function authHeaders() {
+      if (isBasicAuth) {
+        return { "X-Selkies-CSRF": "1" };
+      }
       const token = getStoredToken();
       return token
         ? { Authorization: `Bearer ${token}`, "X-Selkies-CSRF": "1" }
@@ -976,8 +1039,8 @@
     }
 
     async function downloadFile(relPath, fileName) {
-      if (!authRequired) {
-        const url = `/sq/files/download?path=${encodeURIComponent(relPath)}`;
+      if (!useDownloadTicket) {
+        const url = sqUrl(`files/download?path=${encodeURIComponent(relPath)}`);
         const a = el("a", { href: url, download: fileName, rel: "noreferrer" });
         document.body.appendChild(a);
         a.click();
@@ -985,14 +1048,15 @@
         return;
       }
       try {
-        const resp = await fetch("/sq/files/download-ticket", {
+        const resp = await fetch(sqUrl("files/download-ticket"), {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
           body: JSON.stringify({ path: relPath }),
           cache: "no-store",
+          credentials: "same-origin",
         });
         if (resp.status === 401) {
-          authBar.hidden = false;
+          if (filesTokenRequired) authBar.hidden = false;
           setBanner("Authentication required to download files.", true);
           return;
         }
@@ -1001,7 +1065,15 @@
           throw new Error(errBody.error || `HTTP ${resp.status}`);
         }
         const data = await resp.json();
-        const ticketUrl = data.url || `/sq/files/download?ticket=${encodeURIComponent(data.ticket || "")}`;
+        let ticketUrl;
+        if (data.ticket) {
+          ticketUrl = sqUrl(`files/download?ticket=${encodeURIComponent(data.ticket)}`);
+        } else if (data.url) {
+          const stripped = String(data.url).replace(/^(?:\.\/|\/)?sq\//, "");
+          ticketUrl = sqUrl(stripped);
+        } else {
+          ticketUrl = sqUrl("files/download");
+        }
         const a = el("a", { href: ticketUrl, download: fileName, rel: "noreferrer" });
         document.body.appendChild(a);
         a.click();
@@ -1013,12 +1085,13 @@
 
     async function deleteItem(relPath) {
       try {
-        const resp = await fetch(`/sq/files/item?path=${encodeURIComponent(relPath)}`, {
+        const resp = await fetch(sqUrl(`files/item?path=${encodeURIComponent(relPath)}`), {
           method: "DELETE",
           headers: authHeaders(),
+          credentials: "same-origin",
         });
         if (resp.status === 401) {
-          authBar.hidden = false;
+          if (filesTokenRequired) authBar.hidden = false;
           setBanner("Authentication required to delete items.", true);
           return;
         }
@@ -1128,21 +1201,26 @@
         setBanner("File transfers are disabled (ENABLE_FILE_TRANSFERS=none).", false);
         return;
       }
-      if (authRequired && !getStoredToken()) {
+      if (filesTokenRequired && !getStoredToken()) {
         authBar.hidden = false;
         setBanner("Enter AUTOMATION_TOKEN to access shared files.", false);
         return;
       }
       setBanner("", false);
       try {
-        const resp = await fetch(`/sq/files/list?path=${encodeURIComponent(relPath)}`, {
+        const resp = await fetch(sqUrl(`files/list?path=${encodeURIComponent(relPath)}`), {
           headers: authHeaders(),
           cache: "no-store",
+          credentials: "same-origin",
         });
         if (resp.status === 401) {
-          setStoredToken("");
-          authBar.hidden = false;
-          setBanner("Authentication rejected (401). Please re-enter AUTOMATION_TOKEN.", true);
+          if (filesTokenRequired) {
+            setStoredToken("");
+            authBar.hidden = false;
+            setBanner("Authentication rejected (401). Please re-enter AUTOMATION_TOKEN.", true);
+          } else {
+            setBanner("Authentication rejected (401).", true);
+          }
           return;
         }
         if (!resp.ok) {
@@ -1190,9 +1268,11 @@
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         activeXhr = xhr;
-        xhr.open("PATCH", `/sq/files/uploads/${encodeURIComponent(sessionId)}`, true);
-        const token = getStoredToken();
-        if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+        xhr.open("PATCH", sqUrl(`files/uploads/${encodeURIComponent(sessionId)}`), true);
+        if (!isBasicAuth) {
+          const token = getStoredToken();
+          if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+        }
         xhr.setRequestHeader("X-Selkies-CSRF", "1");
         xhr.setRequestHeader("Content-Type", "application/octet-stream");
         xhr.setRequestHeader("X-Upload-Offset", String(offset));
@@ -1214,7 +1294,7 @@
             const authOffset = authHdr !== null ? parseInt(authHdr, 10) : NaN;
             resolve({ conflict: true, offset: Number.isFinite(authOffset) ? authOffset : null });
           } else if (xhr.status === 401) {
-            authBar.hidden = false;
+            if (filesTokenRequired) authBar.hidden = false;
             reject(new Error("401 Unauthorized"));
           } else if (xhr.status === 507) {
             reject(new Error("507 Insufficient Storage"));
@@ -1257,9 +1337,10 @@
       pendingResume = null;
       if (sid) {
         try {
-          await fetch(`/sq/files/uploads/${encodeURIComponent(sid)}`, {
+          await fetch(sqUrl(`files/uploads/${encodeURIComponent(sid)}`), {
             method: "DELETE",
             headers: authHeaders(),
+            credentials: "same-origin",
           });
         } catch (_e) {
           // ignore cleanup failure
@@ -1277,9 +1358,10 @@
       let chunkBytes = defaultChunk;
 
       if (sessionId) {
-        const statusResp = await fetch(`/sq/files/uploads/${encodeURIComponent(sessionId)}`, {
+        const statusResp = await fetch(sqUrl(`files/uploads/${encodeURIComponent(sessionId)}`), {
           headers: authHeaders(),
           cache: "no-store",
+          credentials: "same-origin",
         });
         if (statusResp.ok) {
           const st = await statusResp.json();
@@ -1291,9 +1373,10 @@
       }
 
       if (!sessionId) {
-        const initResp = await fetch("/sq/files/uploads", {
+        const initResp = await fetch(sqUrl("files/uploads"), {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
+          credentials: "same-origin",
           body: JSON.stringify({
             path: currentPath,
             filename: file.name,
@@ -1302,7 +1385,7 @@
           }),
         });
         if (initResp.status === 401) {
-          authBar.hidden = false;
+          if (filesTokenRequired) authBar.hidden = false;
           throw new Error("401 Unauthorized");
         }
         if (initResp.status === 507) {
@@ -1347,9 +1430,10 @@
           if (res.offset !== null) {
             offset = res.offset;
           } else {
-            const stResp = await fetch(`/sq/files/uploads/${encodeURIComponent(sessionId)}`, {
+            const stResp = await fetch(sqUrl(`files/uploads/${encodeURIComponent(sessionId)}`), {
               headers: authHeaders(),
               cache: "no-store",
+              credentials: "same-origin",
             });
             if (!stResp.ok) throw new Error(`Resume status HTTP ${stResp.status}`);
             const st = await stResp.json();
@@ -1364,9 +1448,10 @@
 
       if (uploadCancelled) throw new Error("Upload cancelled");
       uploadLabel.textContent = `Verifying (${idx + 1}/${total}): ${file.name}`;
-      const commitResp = await fetch(`/sq/files/uploads/${encodeURIComponent(sessionId)}/commit`, {
+      const commitResp = await fetch(sqUrl(`files/uploads/${encodeURIComponent(sessionId)}/commit`), {
         method: "POST",
         headers: authHeaders(),
+        credentials: "same-origin",
       });
       if (!commitResp.ok) {
         const errBody = await commitResp.json().catch(() => ({}));
@@ -1457,9 +1542,10 @@
         return;
       }
       try {
-        const resp = await fetch("/sq/files/mkdir", {
+        const resp = await fetch(sqUrl("files/mkdir"), {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
+          credentials: "same-origin",
           body: JSON.stringify({ path: joinRel(currentPath, name) }),
         });
         if (!resp.ok) {
@@ -1511,12 +1597,14 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Time Machine / Checkpoints Component (Drawer tab + /sq/checkpoints) */
+  /* Time Machine / Checkpoints Component (Drawer + ./sq/checkpoints)    */
   /* ------------------------------------------------------------------ */
   function createCheckpointsPanel(container, opts) {
     const showPopout = Boolean(opts.showPopout);
     const meta = opts.meta || {};
     const cpEnabled = Boolean(meta.checkpoints_enabled);
+    const isBasicAuth = meta.auth_mode === "basic";
+    const cpTokenRequired = !isBasicAuth && meta.checkpoints_auth_required !== false;
 
     let vmGeneration = 0;
     let pollTimer = 0;
@@ -1547,7 +1635,7 @@
     if (showPopout) {
       const popoutBtn = el("button", { type: "button", className: "sq-btn" }, "↗ Open in New Tab");
       popoutBtn.addEventListener("click", () => {
-        window.open("/sq/checkpoints", "_blank");
+        window.open(sqUrl("checkpoints"), "_blank");
       });
       rightGroup.append(popoutBtn);
     }
@@ -1607,10 +1695,13 @@
     }
 
     function authHeaders() {
+      if (isBasicAuth) {
+        return { Accept: "application/json", "X-Selkies-CSRF": "1" };
+      }
       const token = getStoredToken();
       return token
-        ? { Authorization: `Bearer ${token}`, "X-Selkies-CSRF": "1" }
-        : { "X-Selkies-CSRF": "1" };
+        ? { Accept: "application/json", Authorization: `Bearer ${token}`, "X-Selkies-CSRF": "1" }
+        : { Accept: "application/json", "X-Selkies-CSRF": "1" };
     }
 
     function stopPolling() {
@@ -1626,9 +1717,10 @@
       activeJobId = jobId;
       jobBar.hidden = false;
       try {
-        const resp = await fetch(`/sq/checkpoints/jobs/${encodeURIComponent(jobId)}`, {
+        const resp = await fetch(sqUrl(`checkpoints/jobs/${encodeURIComponent(jobId)}`), {
           headers: authHeaders(),
           cache: "no-store",
+          credentials: "same-origin",
         });
         if (!resp.ok) throw new Error(`Job HTTP ${resp.status}`);
         const job = await resp.json();
@@ -1749,9 +1841,10 @@
 
         pinBtn.addEventListener("click", async () => {
           try {
-            const resp = await fetch(`/sq/checkpoints/${encodeURIComponent(cid)}`, {
+            const resp = await fetch(sqUrl(`checkpoints/${encodeURIComponent(cid)}`), {
               method: "PATCH",
               headers: { "Content-Type": "application/json", ...authHeaders() },
+              credentials: "same-origin",
               body: JSON.stringify({ pinned: !pinned }),
             });
             if (!resp.ok) {
@@ -1776,9 +1869,10 @@
         restoreYes.addEventListener("click", async () => {
           restoreConfirm.hidden = true;
           try {
-            const resp = await fetch(`/sq/checkpoints/${encodeURIComponent(cid)}/restore`, {
+            const resp = await fetch(sqUrl(`checkpoints/${encodeURIComponent(cid)}/restore`), {
               method: "POST",
               headers: { "Content-Type": "application/json", ...authHeaders() },
+              credentials: "same-origin",
               body: JSON.stringify({
                 confirm_checkpoint_id: cid,
                 expected_vm_generation: vmGeneration,
@@ -1818,9 +1912,10 @@
         delYes.addEventListener("click", async () => {
           delConfirm.hidden = true;
           try {
-            const resp = await fetch(`/sq/checkpoints/${encodeURIComponent(cid)}`, {
+            const resp = await fetch(sqUrl(`checkpoints/${encodeURIComponent(cid)}`), {
               method: "DELETE",
               headers: { "Content-Type": "application/json", ...authHeaders() },
+              credentials: "same-origin",
               body: JSON.stringify({
                 confirm_checkpoint_id: cid,
                 allow_irreversible: true,
@@ -1846,24 +1941,36 @@
 
     async function refreshAll() {
       if (!cpEnabled) {
-        setBanner("Checkpoints are disabled (set CHECKPOINTS_ENABLED=true and AUTOMATION_TOKEN).", false);
+        setBanner("Checkpoints are disabled (set CHECKPOINTS_ENABLED=true).", false);
         saveToggleBtn.disabled = true;
         return;
       }
-      if (!getStoredToken()) {
+      if (cpTokenRequired && !getStoredToken()) {
         authBar.hidden = false;
         setBanner("Enter AUTOMATION_TOKEN to access Time Machine checkpoints.", false);
         return;
       }
       try {
         const [capsResp, listResp] = await Promise.all([
-          fetch("/sq/checkpoints/capabilities", { headers: authHeaders(), cache: "no-store" }),
-          fetch("/sq/checkpoints", { headers: authHeaders(), cache: "no-store" }),
+          fetch(sqUrl("checkpoints/capabilities"), {
+            headers: authHeaders(),
+            cache: "no-store",
+            credentials: "same-origin",
+          }),
+          fetch(sqUrl("checkpoints"), {
+            headers: authHeaders(),
+            cache: "no-store",
+            credentials: "same-origin",
+          }),
         ]);
         if (capsResp.status === 401 || listResp.status === 401) {
-          setStoredToken("");
-          authBar.hidden = false;
-          setBanner("Authentication rejected (401). Please re-enter AUTOMATION_TOKEN.", true);
+          if (cpTokenRequired) {
+            setStoredToken("");
+            authBar.hidden = false;
+            setBanner("Authentication rejected (401). Please re-enter AUTOMATION_TOKEN.", true);
+          } else {
+            setBanner("Authentication rejected (401).", true);
+          }
           return;
         }
         if (!capsResp.ok) throw new Error(`Capabilities HTTP ${capsResp.status}`);
@@ -1910,9 +2017,10 @@
         const payload = { pinned: Boolean(pinCheck.checked) };
         const lbl = labelInput.value.trim();
         if (lbl) payload.label = lbl;
-        const resp = await fetch("/sq/checkpoints", {
+        const resp = await fetch(sqUrl("checkpoints"), {
           method: "POST",
           headers: { "Content-Type": "application/json", ...authHeaders() },
+          credentials: "same-origin",
           body: JSON.stringify(payload),
         });
         if (resp.status === 423) {
@@ -2070,9 +2178,15 @@
       const orig = "Ctrl+Alt+Del";
       try {
         const headers = { "X-Selkies-CSRF": "1" };
-        const tok = getStoredToken();
-        if (tok) headers.Authorization = "Bearer " + tok;
-        const r = await fetch("/sq/vm/cad", { method: "POST", headers });
+        if (meta.auth_mode !== "basic") {
+          const tok = getStoredToken();
+          if (tok) headers.Authorization = "Bearer " + tok;
+        }
+        const r = await fetch(sqUrl("vm/cad"), {
+          method: "POST",
+          headers,
+          credentials: "same-origin",
+        });
         if (r.status === 401) {
           cadBtn.textContent = "Unlock token first";
         } else if (r.ok) {
@@ -2223,7 +2337,7 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Standalone Page Mounts (/sq/serial and /sq/files)                   */
+  /* Standalone Page Mounts (./sq/serial, ./sq/files, ./sq/checkpoints)  */
   /* ------------------------------------------------------------------ */
   async function mountStandalone(kind) {
     const bodyEl = document.getElementById("sq-standalone-body");
@@ -2232,7 +2346,7 @@
     try {
       meta = await fetchMeta();
     } catch (err) {
-      bodyEl.replaceChildren(el("div", { className: "sq-empty-state" }, `Failed to load /sq/meta: ${err.message}`));
+      bodyEl.replaceChildren(el("div", { className: "sq-empty-state" }, `Failed to load tool metadata: ${err.message}`));
       return;
     }
     if (kind === "serial") {

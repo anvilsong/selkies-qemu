@@ -259,16 +259,18 @@ pub async fn run_rdp_loop(cfg: &Config, mut shutdown: watch::Receiver<bool>) -> 
         }
     }
 
-    // In X11 mode, Selkies resizes Xvfb via RandR with no window manager.
-    // Spawn our pure-Rust X11 root-resize watcher so xfreerdp3's top-level
-    // window always tracks Xvfb's live geometry (including HiDPI toggles) and
-    // triggers FreeRDP `+dynamic-resolution` (`MS-RDPEDISP`).
-    let mut x11_watcher = (cfg.rdp_display_server == RdpDisplayServer::X11).then(|| {
-        tokio::spawn(crate::x11_resize::run_x11_resize_watcher(
-            cfg.display_num.clone(),
-            shutdown.clone(),
-        ))
-    });
+    // In X11 mode when dynamic resize is enabled, Selkies resizes Xvfb via
+    // RandR with no window manager. Spawn our pure-Rust X11 root-resize
+    // watcher so xfreerdp3's top-level window always tracks Xvfb's live
+    // geometry (including HiDPI toggles) and triggers FreeRDP
+    // `+dynamic-resolution` (`MS-RDPEDISP`).
+    let mut x11_watcher =
+        (cfg.rdp_display_server == RdpDisplayServer::X11 && cfg.rdp_resize).then(|| {
+            tokio::spawn(crate::x11_resize::run_x11_resize_watcher(
+                cfg.display_num.clone(),
+                shutdown.clone(),
+            ))
+        });
 
     let res = run_rdp_supervisor(cfg, &mut shutdown).await;
     if let Some(handle) = x11_watcher.take() {
@@ -330,7 +332,7 @@ async fn run_rdp_supervisor(
                 );
             }
         }
-        let live_size = if cfg.rdp_display_server == RdpDisplayServer::X11 {
+        let live_size = if cfg.rdp_display_server == RdpDisplayServer::X11 && cfg.rdp_resize {
             crate::x11_resize::current_root_size(&cfg.display_num).await
         } else {
             None
@@ -361,6 +363,7 @@ async fn run_rdp_supervisor(
             host = %cfg.rdp_host,
             port = cfg.rdp_port,
             size = %effective_size,
+            resize = cfg.rdp_resize,
             gfx = cfg.rdp_gfx_mode.as_str(),
             cert = cfg.rdp_cert_mode.as_str(),
             files = cfg.file_transfers.is_enabled(),
@@ -526,6 +529,9 @@ fn join_host_port(host: &str, port: u16) -> String {
 }
 
 fn effective_rdp_size(cfg: &Config, live_size: Option<(u32, u32)>) -> String {
+    if !cfg.rdp_resize {
+        return cfg.size();
+    }
     match live_size {
         Some((w, h)) if w >= 64 && h >= 64 => format!("{w}x{h}"),
         _ => cfg.size(),
@@ -566,7 +572,11 @@ pub(crate) fn rdp_base_args(cfg: &Config, live_size: Option<(u32, u32)>) -> Vec<
         "/d:.".to_string(),
         format!("/client-hostname:{}", cfg.rdp_client_hostname),
         format!("/size:{}", effective_rdp_size(cfg, live_size)),
-        "+dynamic-resolution".to_string(),
+    ]);
+    if cfg.rdp_resize {
+        args.push("+dynamic-resolution".to_string());
+    }
+    args.extend([
         cert_arg.to_string(),
         "/network:lan".to_string(),
         "/bpp:32".to_string(),
@@ -958,5 +968,23 @@ mod tests {
         let huge = vec![b'a'; usize::from(u16::MAX) + 1];
         assert!(push_ipp_attr(&mut buf, IPP_TAG_URI, "device-uri", &huge).is_err());
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn rdp_resize_zero_omits_dynamic_resolution_and_ignores_live_size() {
+        let cfg = load_cfg(&[
+            ("BACKEND", "rdp"),
+            ("RDP_HOST", "vm-win"),
+            ("DISPLAY_WIDTH", "1440"),
+            ("DISPLAY_HEIGHT", "900"),
+            ("RDP_RESIZE", "0"),
+        ]);
+        let args = rdp_full_args_with_size(&cfg, Some((3240, 2016)));
+        assert!(
+            !args.iter().any(|a| a == "+dynamic-resolution"),
+            "RDP_RESIZE=0 must omit +dynamic-resolution: {args:?}"
+        );
+        assert!(args.iter().any(|a| a == "/size:1440x900"));
+        assert!(!args.iter().any(|a| a == "/size:3240x2016"));
     }
 }
