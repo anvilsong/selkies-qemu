@@ -1366,7 +1366,7 @@
         if (statusResp.ok) {
           const st = await statusResp.json();
           offset = Number(st.offset) || 0;
-          chunkBytes = Number(st.chunk_bytes) || defaultChunk;
+          chunkBytes = Number(st.chunk_size || st.chunk_bytes) || defaultChunk;
         } else {
           sessionId = null;
         }
@@ -1396,9 +1396,10 @@
           throw new Error(errBody.error || `HTTP ${initResp.status}`);
         }
         const initData = await initResp.json();
-        sessionId = String(initData.id);
+        sessionId = String(initData.upload_id || initData.id || "");
+        if (!sessionId) throw new Error("Server returned empty upload_id");
         offset = Number(initData.offset) || 0;
-        chunkBytes = Number(initData.chunk_bytes) || defaultChunk;
+        chunkBytes = Number(initData.chunk_size || initData.chunk_bytes) || defaultChunk;
       }
 
       activeUploadSessionId = sessionId;

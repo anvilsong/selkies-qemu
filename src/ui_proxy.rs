@@ -312,22 +312,30 @@ async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Opti
     }))
 }
 
+/// Percent-decodes, collapses repeated slashes, and resolves `.`/`..` segments
+/// to produce a clean path while preserving original segment case.
 fn normalize_path_for_dispatch(raw_path: &str) -> String {
     let decoded = percent_decode(raw_path);
-    let mut out = String::with_capacity(decoded.len());
-    let mut prev_slash = false;
-    for ch in decoded.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                out.push('/');
-                prev_slash = true;
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
             }
-        } else {
-            out.push(ch);
-            prev_slash = false;
+            other => stack.push(other),
         }
     }
-    out
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
+fn is_sq_dispatch_path(cleaned_path: &str) -> bool {
+    let lower = cleaned_path.to_ascii_lowercase();
+    lower == "/sq" || lower.starts_with("/sq/")
 }
 
 async fn handle_connection(
@@ -351,8 +359,26 @@ async fn handle_connection(
     };
 
     let norm_path = normalize_path_for_dispatch(&req.path);
-    if norm_path == "/sq" || norm_path.starts_with("/sq/") {
-        if req.path != norm_path {
+    if is_sq_dispatch_path(&norm_path) {
+        // Enforce view-only 403 BEFORE non-canonical 400 so view-only callers
+        // receive 403 Forbidden on every /sq variant (case, dot-segments,
+        // repeated slashes, percent-encoding).
+        if classify_basic_auth(
+            &req.headers,
+            state.config.basic_auth.as_ref(),
+            state.config.viewonly_password.as_deref(),
+        ) == BasicAuthRole::ViewOnly
+        {
+            return write_json(
+                &mut stream,
+                403,
+                json!({"error": "view-only session is not permitted to access /sq/ tools"}),
+            )
+            .await;
+        }
+        let is_canonical_sq =
+            req.path == norm_path && (req.path == "/sq" || req.path.starts_with("/sq/"));
+        if !is_canonical_sq {
             return write_json(
                 &mut stream,
                 400,
@@ -688,9 +714,12 @@ async fn handle_sq_route(
             let serial_attached = state.serial.as_ref().is_some_and(|s| s.status().attached);
             let effective_basic = state.config.effective_basic_ui_auth();
             let has_token = state.config.token.as_deref().is_some_and(|t| !t.is_empty());
+            let basic_misconfigured =
+                state.config.auth_mode == UiToolsAuthMode::Basic && !effective_basic;
             let auth_mode = if effective_basic { "basic" } else { "bearer" };
-            let token_required = !effective_basic && has_token;
-            let files_auth_required = has_token || state.config.basic_auth.is_some();
+            let token_required = !effective_basic && (has_token || basic_misconfigured);
+            let files_auth_required =
+                has_token || state.config.basic_auth.is_some() || basic_misconfigured;
             let checkpoints_enabled = state.checkpoints.as_ref().is_some_and(|c| c.is_enabled());
             let body = json!({
                 "ui_tools": true,
@@ -859,19 +888,11 @@ async fn handle_files_http(
     let is_ticket_download = matches!(req.method.as_str(), "GET" | "HEAD")
         && req.path == "/sq/files/download"
         && req.query.contains_key("ticket");
-    let basic_authed = basic_ui_authorized(&state.config, basic_role);
 
     if !is_ticket_download
-        && !basic_authed
-        && let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
-        && !check_bearer(&req.headers, tok)
+        && let Err(msg) = check_privileged_sq_auth(&req.headers, &state.config, basic_role)
     {
-        return write_json(
-            &mut stream,
-            401,
-            json!({"error": "missing or invalid Authorization: Bearer token"}),
-        )
-        .await;
+        return write_json(&mut stream, 401, json!({"error": msg})).await;
     }
 
     let mgr = &state.transfers;
@@ -1385,11 +1406,8 @@ async fn handle_vm_cad(
     state: Arc<UiProxyState>,
     basic_role: BasicAuthRole,
 ) -> io::Result<()> {
-    if !basic_ui_authorized(&state.config, basic_role)
-        && let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty())
-        && !check_bearer(&req.headers, tok)
-    {
-        return write_json(&mut stream, 401, json!({ "error": "unauthorized" })).await;
+    if let Err(msg) = check_privileged_sq_auth(&req.headers, &state.config, basic_role) {
+        return write_json(&mut stream, 401, json!({ "error": msg })).await;
     }
     let Some(input_tx) = state.input_tx.as_ref() else {
         return write_json(
@@ -2244,6 +2262,29 @@ fn basic_ui_authorized(config: &UiProxyConfig, basic_role: BasicAuthRole) -> boo
     config.effective_basic_ui_auth() && basic_role == BasicAuthRole::ReadWrite
 }
 
+/// Authorizes `/sq/files/*` (non-ticket) and `/sq/vm/cad`. Fails closed with an
+/// error when `UI_TOOLS_AUTH=basic` is configured without Basic auth (even when
+/// `AUTOMATION_TOKEN` is also unset).
+fn check_privileged_sq_auth(
+    headers: &HashMap<String, String>,
+    config: &UiProxyConfig,
+    basic_role: BasicAuthRole,
+) -> Result<(), &'static str> {
+    if basic_ui_authorized(config, basic_role) {
+        return Ok(());
+    }
+    if let Some(tok) = config.token.as_deref().filter(|t| !t.is_empty()) {
+        if check_bearer(headers, tok) {
+            return Ok(());
+        }
+        return Err("missing or invalid Authorization: Bearer token");
+    }
+    if config.auth_mode == UiToolsAuthMode::Basic {
+        return Err("UI_TOOLS_AUTH=basic requires configured Basic auth or AUTOMATION_TOKEN");
+    }
+    Ok(())
+}
+
 fn classify_basic_auth(
     headers: &HashMap<String, String>,
     basic_auth: Option<&(String, String)>,
@@ -3000,10 +3041,18 @@ mod tests {
         }
 
         // 2. View-only Basic auth MUST receive 403 Forbidden on EVERY /sq and /sq/* path
+        //    (including case, dot-segment, repeated-slash, and percent-encoded variants)
         //    regardless of UI_TOOLS_AUTH=basic or UI_TOOLS_AUTH=bearer!
         let sq_probes = [
             ("GET", "/sq"),
+            ("GET", "/sq/"),
             ("GET", "/sq/meta"),
+            ("GET", "/SQ/meta"),
+            ("GET", "/Sq"),
+            ("GET", "/./sq/meta"),
+            ("GET", "/assets/../sq/meta"),
+            ("GET", "//sq/meta"),
+            ("GET", "/%73%71/meta"),
             ("GET", "/sq/drawer.css"),
             ("GET", "/sq/drawer.js"),
             ("GET", "/sq/serial"),
@@ -3040,6 +3089,28 @@ mod tests {
                 assert!(
                     dl_resp.starts_with("HTTP/1.1 403"),
                     "expected 403 for view-only ticket download, got: {dl_resp}"
+                );
+            }
+
+            // Non-view-only callers must receive 400 on non-canonical case/dot/encoded /sq paths.
+            for bad_sq in [
+                "/SQ/meta",
+                "/Sq",
+                "/./sq/meta",
+                "/assets/../sq/meta",
+                "//sq/meta",
+                "/%73%71/meta",
+            ] {
+                let resp = raw_http(
+                    addr,
+                    &format!(
+                        "GET {bad_sq} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\n\r\n"
+                    ),
+                )
+                .await;
+                assert!(
+                    resp.starts_with("HTTP/1.1 400"),
+                    "expected 400 for non-canonical {bad_sq} on {addr}, got: {resp}"
                 );
             }
         }
@@ -3228,6 +3299,72 @@ mod tests {
         )
         .await;
         assert!(fc_files.starts_with("HTTP/1.1 401"));
+
+        // 6. Fail-closed: UI_TOOLS_AUTH=basic with BOTH basic_auth=None AND token=None
+        //    must reject /sq/files/* (non-ticket), /sq/vm/cad, /sq/checkpoints, /sq/serial/ws with 401!
+        let probe_no_creds = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let no_creds_addr = probe_no_creds.local_addr().unwrap();
+        drop(probe_no_creds);
+        let nc_files = JailedFiles::new(files_dir.clone(), crate::config::FileTransferMode::Both);
+        let nc_transfers = Arc::new(TransferManager::new(
+            nc_files.clone(),
+            TransferConfig::default(),
+        ));
+        let nc_ticket = nc_transfers.mint_download_ticket("note.txt").unwrap();
+        let nc_cfg = UiProxyConfig {
+            listen_addr: no_creds_addr.to_string(),
+            upstream_addr: up_addr.to_string(),
+            serial_enabled: true,
+            token: None,
+            basic_auth: None,
+            viewonly_password: None,
+            auth_mode: UiToolsAuthMode::Basic,
+            files: nc_files,
+        };
+        tokio::spawn(run_ui_proxy_full(
+            nc_cfg,
+            Some(Arc::clone(&serial)),
+            nc_transfers,
+            Some(Arc::clone(&ckpt)),
+            None,
+            Some(input_tx),
+            sd_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let nc_meta_raw = raw_http(
+            no_creds_addr,
+            "GET /sq/meta HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        let nc_meta: Value =
+            serde_json::from_str(nc_meta_raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap())
+                .unwrap();
+        assert_eq!(nc_meta["auth_mode"], "bearer");
+        assert_eq!(nc_meta["token_required"], true);
+        assert_eq!(nc_meta["files_token_required"], true);
+        for req in [
+            "GET /sq/files/list HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /sq/vm/cad HTTP/1.1\r\nHost: localhost\r\nX-Selkies-CSRF: 1\r\n\r\n",
+            "GET /sq/checkpoints HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n",
+            "GET /sq/serial/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        ] {
+            let resp = raw_http(no_creds_addr, req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 401"),
+                "UI_TOOLS_AUTH=basic without basic_auth or token must fail closed (401) for {req:?}, got: {resp}"
+            );
+        }
+        // Opaque capability ticket download still succeeds cleanly.
+        let nc_dl = raw_http(
+            no_creds_addr,
+            &format!(
+                "GET /sq/files/download?ticket={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                nc_ticket.ticket
+            ),
+        )
+        .await;
+        assert!(nc_dl.starts_with("HTTP/1.1 200") && nc_dl.ends_with("hello-basic"));
 
         let _ = sd_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);
