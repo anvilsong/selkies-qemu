@@ -452,6 +452,7 @@ async fn run_dbus_backend(
         ),
         TransferConfig::from_config(&cfg),
     ));
+    let shared_qmp = selkies_qemu::qmp::SharedQmp::new();
     let checkpoint_manager = if cfg.checkpoints_enabled {
         Some(Arc::new(
             CheckpointManager::new(
@@ -472,15 +473,17 @@ async fn run_dbus_backend(
         let proxy_checkpoints = checkpoint_manager.clone();
         let proxy_hub = automation_hub.clone();
         let proxy_input = Some(input_tx.clone());
+        let proxy_qmp = Some(Arc::clone(&shared_qmp));
         let proxy_sd = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
-            if let Err(err) = selkies_qemu::ui_proxy::run_ui_proxy_full(
+            if let Err(err) = selkies_qemu::ui_proxy::run_ui_proxy_with_qmp(
                 proxy_cfg,
                 proxy_serial,
                 proxy_transfers,
                 proxy_checkpoints,
                 proxy_hub,
                 proxy_input,
+                proxy_qmp,
                 proxy_sd,
             )
             .await
@@ -660,6 +663,7 @@ async fn run_dbus_backend(
             automation_dbus,
             serial_manager,
             checkpoint_manager,
+            Some(shared_qmp),
             dmabuf_dbus,
             sd_dbus,
         )

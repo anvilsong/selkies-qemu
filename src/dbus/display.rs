@@ -49,7 +49,8 @@ use crate::keymap::{
     QEMU_KEY_META_LEFT, QEMU_KEY_META_RIGHT, evdev_to_qemu_key_number, linux_button_to_qemu,
 };
 use crate::qmp::{
-    DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP, QmpClient, RefreshPumpGate, run_audio_safe_pump,
+    DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP, QmpClient, RefreshPumpGate, SharedQmp,
+    run_audio_safe_pump,
 };
 use crate::types::{
     ClipboardEvent, ClipboardSyncGate, DisplayEvent, DisplaySender, InputEvent, MAX_CONSOLES,
@@ -73,6 +74,8 @@ pub const DBUS_MULTITOUCH_IFACE: &str = "org.qemu.Display1.MultiTouch";
 pub const DBUS_LISTENER_IFACE: &str = "org.qemu.Display1.Listener";
 pub const DBUS_LISTENER_UNIX_MAP_IFACE: &str = "org.qemu.Display1.Listener.Unix.Map";
 pub const DBUS_LISTENER_DMABUF2_IFACE: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
+pub const DBUS_PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+pub const DBUS_TYPE_SIGNAL: u8 = 4;
 pub const DMABUF_UPDATE_ACK_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Delay before emitting the single Windows `viogpudo` follow-up `SetUIInfo`
@@ -265,6 +268,75 @@ pub fn dbus_console_path(console_idx: u32) -> Cow<'static, str> {
     }
 }
 
+/// Parses a D-Bus `org.freedesktop.DBus.Properties.PropertiesChanged` signal
+/// (`sa{sv}as`) on `/org/qemu/Display1/Console_*` for `org.qemu.Display1.Mouse`
+/// and returns the new `IsAbsolute` boolean value if present.
+pub fn parse_mouse_is_absolute_changed(msg: &DBusMessage) -> Option<bool> {
+    if msg.msg_type != DBUS_TYPE_SIGNAL
+        || msg.iface != DBUS_PROPERTIES_IFACE
+        || msg.member != "PropertiesChanged"
+        || !msg.path.starts_with("/org/qemu/Display1/Console_")
+    {
+        return None;
+    }
+    let body = &msg.body;
+    let (iface, mut off) = parse_dbus_string(body, 0)?;
+    if iface != DBUS_MOUSE_IFACE {
+        return None;
+    }
+    off = align(off, 4);
+    if off.checked_add(4)? > body.len() {
+        return None;
+    }
+    let arr_len = u32::from_le_bytes(body[off..off + 4].try_into().ok()?) as usize;
+    off += 4;
+    off = align(off, 8);
+    let end = off.checked_add(arr_len)?;
+    if end > body.len() {
+        return None;
+    }
+    while off < end {
+        off = align(off, 8);
+        if off >= end {
+            break;
+        }
+        let (key, next) = parse_dbus_string(body, off)?;
+        off = next;
+        let sig_len = *body.get(off)? as usize;
+        let sig_start = off.checked_add(1)?;
+        let sig_end = sig_start.checked_add(sig_len)?;
+        if sig_end >= end || body[sig_end] != 0 {
+            return None;
+        }
+        let sig = &body[sig_start..sig_end];
+        let mut val_off = sig_end + 1;
+        if key == "IsAbsolute" && sig == b"b" {
+            val_off = align(val_off, 4);
+            if val_off.checked_add(4)? > end {
+                return None;
+            }
+            let val = u32::from_le_bytes(body[val_off..val_off + 4].try_into().ok()?);
+            return Some(val != 0);
+        }
+        off = match sig {
+            b"y" => val_off.checked_add(1)?,
+            b"n" | b"q" => align(val_off, 2).checked_add(2)?,
+            b"b" | b"i" | b"u" | b"h" => align(val_off, 4).checked_add(4)?,
+            b"x" | b"t" | b"d" => align(val_off, 8).checked_add(8)?,
+            b"s" | b"o" => parse_dbus_string(body, val_off)?.1,
+            b"g" => {
+                let g_len = *body.get(val_off)? as usize;
+                val_off.checked_add(1)?.checked_add(g_len)?.checked_add(1)?
+            }
+            _ => return None,
+        };
+        if off > end {
+            return None;
+        }
+    }
+    None
+}
+
 /// Decodes a little-endian D-Bus variant (`v`) containing a boolean (`b`) as
 /// returned by `org.freedesktop.DBus.Properties.Get(..., "IsAbsolute")`.
 pub fn parse_dbus_variant_bool(body: &[u8]) -> Option<bool> {
@@ -448,6 +520,7 @@ pub struct DBusInputState {
     pressed_buttons: HashSet<(u32, u32)>,
     active_touch_slots: BTreeMap<(u32, u64), (f64, f64)>,
     pointer_to_touch: bool,
+    auto_pointer_to_touch: bool,
     ptr_touch_pos: BTreeMap<u32, (f64, f64)>,
     ptr_touch_down: HashSet<u32>,
     consoles: BTreeMap<u32, ConsoleState>,
@@ -537,6 +610,7 @@ impl DBusInputState {
             pressed_buttons: HashSet::new(),
             active_touch_slots: BTreeMap::new(),
             pointer_to_touch: false,
+            auto_pointer_to_touch: false,
             ptr_touch_pos: BTreeMap::new(),
             ptr_touch_down: HashSet::new(),
             consoles: map,
@@ -571,6 +645,43 @@ impl DBusInputState {
     /// Returns whether pointer-to-touch translation is currently active.
     pub fn pointer_to_touch(&self) -> bool {
         self.pointer_to_touch
+    }
+
+    /// Enables automatic `pointer_to_touch` toggling when `Mouse.IsAbsolute`
+    /// changes dynamically (used when `ENABLE_MULTITOUCH=1`, `POINTER_TO_TOUCH=0`,
+    /// and `multitouch_max_slots > 0`).
+    pub fn set_auto_pointer_to_touch(&mut self, enabled: bool) {
+        self.auto_pointer_to_touch = enabled;
+    }
+
+    /// Updates `mouse_is_absolute` dynamically in response to QEMU's
+    /// `org.freedesktop.DBus.Properties.PropertiesChanged` signal on
+    /// `org.qemu.Display1.Mouse`.
+    pub async fn set_mouse_is_absolute(&mut self, is_absolute: bool) {
+        if self.mouse_is_absolute == is_absolute {
+            return;
+        }
+        self.mouse_is_absolute = is_absolute;
+        for st in self.consoles.values_mut() {
+            st.last_abs_sent = None;
+        }
+        if self.auto_pointer_to_touch {
+            let next_p2t = !is_absolute;
+            if self.pointer_to_touch && !next_p2t {
+                self.release_dbus_touches().await;
+            }
+            self.pointer_to_touch = next_p2t;
+        }
+        info!(
+            is_absolute,
+            pointer_to_touch = self.pointer_to_touch,
+            "Console Mouse.IsAbsolute changed dynamically"
+        );
+    }
+
+    /// Returns the current `mouse_is_absolute` state.
+    pub fn mouse_is_absolute(&self) -> bool {
+        self.mouse_is_absolute
     }
 
     /// Returns the active keyboard pacing policy.
@@ -1738,6 +1849,7 @@ async fn run_dbus_input_loop(
     mut input_rx: mpsc::Receiver<InputEvent>,
     unified_clip_tx: mpsc::Sender<(ClipboardEvent, oneshot::Sender<()>)>,
     gate: Arc<RefreshPumpGate>,
+    mut mouse_abs_rx: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
     err_tx: oneshot::Sender<Result<(), String>>,
 ) -> mpsc::Receiver<InputEvent> {
@@ -1752,6 +1864,10 @@ async fn run_dbus_input_loop(
                 if *stop.borrow() {
                     break;
                 }
+            }
+            Ok(()) = mouse_abs_rx.changed() => {
+                let is_abs = *mouse_abs_rx.borrow_and_update();
+                input_state.set_mouse_is_absolute(is_abs).await;
             }
             maybe_input = input_rx.recv() => {
                 let Some(first) = maybe_input else {
@@ -2691,6 +2807,7 @@ pub async fn run_dbus_display_loop(
     automation_hub: Option<Arc<FrameSnapshotHub>>,
     serial_manager: Option<Arc<SerialConsoleManager>>,
     checkpoints: Option<Arc<CheckpointManager>>,
+    shared_qmp: Option<Arc<SharedQmp>>,
     dmabuf_available: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -2712,12 +2829,16 @@ pub async fn run_dbus_display_loop(
             automation_hub.clone(),
             serial_manager.clone(),
             checkpoints.clone(),
+            shared_qmp.clone(),
             &dmabuf_available,
             shutdown.clone(),
         )
         .await;
         if let Some(ckpt) = checkpoints.as_ref() {
             ckpt.set_qmp(None).await;
+        }
+        if let Some(sq) = shared_qmp.as_ref() {
+            sq.set(None).await;
         }
         input_rx = returned_rx;
         match outcome {
@@ -2811,6 +2932,7 @@ async fn run_dbus_session(
     automation_hub: Option<Arc<FrameSnapshotHub>>,
     serial_manager: Option<Arc<SerialConsoleManager>>,
     checkpoints: Option<Arc<CheckpointManager>>,
+    shared_qmp: Option<Arc<SharedQmp>>,
     dmabuf_available: &Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
 ) -> (Result<(), String>, mpsc::Receiver<InputEvent>) {
@@ -2820,6 +2942,9 @@ async fn run_dbus_session(
     };
     if let Some(ckpt) = checkpoints.as_ref() {
         ckpt.set_qmp(Some(Arc::clone(&qmp))).await;
+    }
+    if let Some(sq) = shared_qmp.as_ref() {
+        sq.set(Some(Arc::clone(&qmp))).await;
     }
 
     // 1. Hand over display p2p socketpair via QMP getfd + add_client @dbus-display.
@@ -3459,9 +3584,11 @@ async fn run_dbus_session(
     input_state.set_usb_mouse(effective_usb_mouse);
     input_state.set_usb_input(effective_usb_input);
     input_state.set_input_pacing(cfg.qemu_input_pacing);
+    let auto_pointer_to_touch =
+        !cfg.pointer_to_touch && cfg.enable_multitouch && multitouch_max_slots > 0;
+    input_state.set_auto_pointer_to_touch(auto_pointer_to_touch);
     input_state.set_pointer_to_touch(
-        cfg.pointer_to_touch
-            || (cfg.enable_multitouch && !mouse_is_absolute && multitouch_max_slots > 0),
+        cfg.pointer_to_touch || (auto_pointer_to_touch && !mouse_is_absolute),
     );
     input_state.set_fastframe_resize(fastframe.and_then(|l| l.resize_tx.clone()));
     input_state.set_vdagent_monitors(vdagent_mon_tx);
@@ -3538,12 +3665,14 @@ async fn run_dbus_session(
     //    `display_tx.send().await` or stall D-Bus frame reception on `HID_KEY_GAP`.
     let (unified_clip_tx, mut unified_clip_rx) =
         mpsc::channel::<(ClipboardEvent, oneshot::Sender<()>)>(16);
+    let (mouse_abs_tx, mouse_abs_rx) = watch::channel(mouse_is_absolute);
     let (input_err_tx, mut input_err_rx) = oneshot::channel::<Result<(), String>>();
     let input_task = tokio::spawn(run_dbus_input_loop(
         input_state,
         input_rx,
         unified_clip_tx,
         Arc::clone(&gate),
+        mouse_abs_rx,
         session_stop_rx.clone(),
         input_err_tx,
     ));
@@ -3648,6 +3777,17 @@ async fn run_dbus_session(
             client_msg = client_reader.read_message() => {
                 match client_msg {
                     Ok(msg) => {
+                        if let Some(is_abs) = parse_mouse_is_absolute_changed(&msg) {
+                            mouse_abs_tx.send_if_modified(|cur| {
+                                if *cur != is_abs {
+                                    *cur = is_abs;
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            continue;
+                        }
                         if matches!(msg.msg_type, DBUS_TYPE_METHOD_RETURN | DBUS_TYPE_ERROR)
                             && let Some((local_stream, reply_tx)) =
                                 pending_chardev_regs.remove(&msg.reply_serial)
@@ -7290,6 +7430,7 @@ mod tests {
         // the paced trailing keys without waiting on HID_KEY_GAP!
         let (input_tx, input_rx) = mpsc::channel(32);
         let (unified_clip_tx, _unified_clip_rx) = mpsc::channel(4);
+        let (_mouse_abs_tx, mouse_abs_rx) = watch::channel(true);
         let (stop_tx, stop_rx) = watch::channel(false);
         let (err_tx, _err_rx) = oneshot::channel();
         let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
@@ -7298,6 +7439,7 @@ mod tests {
             input_rx,
             unified_clip_tx,
             gate,
+            mouse_abs_rx,
             stop_rx,
             err_tx,
         ));
@@ -7506,6 +7648,7 @@ mod tests {
 
         let (input_tx, input_rx) = mpsc::channel(16);
         let (unified_clip_tx, mut unified_clip_rx) = mpsc::channel(4);
+        let (_mouse_abs_tx, mouse_abs_rx) = watch::channel(true);
         let (stop_tx, stop_rx) = watch::channel(false);
         let (err_tx, _err_rx) = oneshot::channel();
         let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
@@ -7514,6 +7657,7 @@ mod tests {
             input_rx,
             unified_clip_tx,
             gate,
+            mouse_abs_rx,
             stop_rx,
             err_tx,
         ));
@@ -7824,5 +7968,126 @@ mod tests {
             1080
         );
         assert!(state.next_resize_nudge_deadline().is_none());
+    }
+
+    #[tokio::test]
+    async fn properties_changed_flips_mouse_is_absolute_and_switches_rel_vs_abs() {
+        fn build_mouse_props_changed(path: &str, iface: &str, is_abs: bool) -> DBusMessage {
+            use crate::dbus::wire::enc_basic;
+            let mut body = Vec::new();
+            enc_basic(&mut body, &DBusVal::Str(iface), 0);
+            // a{sv}: align to 4 for length, then align to 8 for first dict entry.
+            while !body.len().is_multiple_of(4) {
+                body.push(0);
+            }
+            let len_pos = body.len();
+            body.extend_from_slice(&0u32.to_le_bytes());
+            while !body.len().is_multiple_of(8) {
+                body.push(0);
+            }
+            let entries_start = body.len();
+            // Dummy preceding property ("Other": u32 = 42) to verify dict skipping.
+            enc_basic(&mut body, &DBusVal::Str("Other"), 0);
+            body.extend_from_slice(&[1, b'u', 0]);
+            while !body.len().is_multiple_of(4) {
+                body.push(0);
+            }
+            body.extend_from_slice(&42u32.to_le_bytes());
+            // Target property ("IsAbsolute": bool)
+            while !body.len().is_multiple_of(8) {
+                body.push(0);
+            }
+            enc_basic(&mut body, &DBusVal::Str("IsAbsolute"), 0);
+            body.extend_from_slice(&[1, b'b', 0]);
+            while !body.len().is_multiple_of(4) {
+                body.push(0);
+            }
+            body.extend_from_slice(&(u32::from(is_abs)).to_le_bytes());
+            let arr_len = (body.len() - entries_start) as u32;
+            body[len_pos..len_pos + 4].copy_from_slice(&arr_len.to_le_bytes());
+            // invalidated_properties: empty as
+            while !body.len().is_multiple_of(4) {
+                body.push(0);
+            }
+            body.extend_from_slice(&0u32.to_le_bytes());
+            DBusMessage {
+                msg_type: DBUS_TYPE_SIGNAL,
+                path: path.to_string(),
+                iface: DBUS_PROPERTIES_IFACE.to_string(),
+                member: "PropertiesChanged".to_string(),
+                body,
+                ..DBusMessage::default()
+            }
+        }
+
+        // 1. Parser accepts Console_0/Console_1 Mouse.IsAbsolute signals and ignores others.
+        let sig_true = build_mouse_props_changed(DBUS_CONSOLE_OBJ, DBUS_MOUSE_IFACE, true);
+        let sig_false = build_mouse_props_changed(DBUS_CONSOLE_1_OBJ, DBUS_MOUSE_IFACE, false);
+        let sig_other = build_mouse_props_changed(DBUS_CONSOLE_OBJ, DBUS_CONSOLE_IFACE, true);
+        assert_eq!(parse_mouse_is_absolute_changed(&sig_true), Some(true));
+        assert_eq!(parse_mouse_is_absolute_changed(&sig_false), Some(false));
+        assert_eq!(parse_mouse_is_absolute_changed(&sig_other), None);
+
+        // 2. Runtime flip false -> true -> false seamlessly switches RelMotion <-> SetAbsPosition
+        //    and auto-toggles pointer_to_touch when enabled.
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let mut state = DBusInputState::new_multi(
+            Arc::new(Mutex::new(writer)),
+            [Arc::new(AtomicU32::new(1920)), Arc::new(AtomicU32::new(0))],
+            [Arc::new(AtomicU32::new(1080)), Arc::new(AtomicU32::new(0))],
+            false,
+            None,
+        );
+        state.set_auto_pointer_to_touch(true);
+        state.set_pointer_to_touch(true);
+
+        // Initially mouse_is_absolute=false + pointer_to_touch=true.
+        assert!(!state.mouse_is_absolute());
+        assert!(state.pointer_to_touch());
+
+        // Flip to true (macOS enumerated usb-tablet) -> auto pointer_to_touch turns off,
+        // PointerMotionAbs now emits Mouse.SetAbsPosition!
+        state
+            .set_mouse_is_absolute(parse_mouse_is_absolute_changed(&sig_true).unwrap())
+            .await;
+        assert!(state.mouse_is_absolute());
+        assert!(!state.pointer_to_touch());
+        state
+            .handle_event(InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 500.0,
+                y: 300.0,
+                surface_w: 1920,
+                surface_h: 1080,
+                delta: Some((15.0, -5.0)),
+            })
+            .await
+            .unwrap();
+        let m_abs = qemu.read_message().await.unwrap();
+        assert_eq!(m_abs.iface, DBUS_MOUSE_IFACE);
+        assert_eq!(m_abs.member, "SetAbsPosition");
+
+        // Flip back to false (with auto_pointer_to_touch off) -> PointerMotionAbs emits RelMotion!
+        state.set_auto_pointer_to_touch(false);
+        state
+            .set_mouse_is_absolute(parse_mouse_is_absolute_changed(&sig_false).unwrap())
+            .await;
+        assert!(!state.mouse_is_absolute());
+        state
+            .handle_event(InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 520.0,
+                y: 310.0,
+                surface_w: 1920,
+                surface_h: 1080,
+                delta: Some((20.0, 10.0)),
+            })
+            .await
+            .unwrap();
+        let m_rel = qemu.read_message().await.unwrap();
+        assert_eq!(m_rel.iface, DBUS_MOUSE_IFACE);
+        assert_eq!(m_rel.member, "RelMotion");
     }
 }

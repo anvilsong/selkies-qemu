@@ -22,7 +22,7 @@ use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg}
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Interest};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
@@ -102,6 +102,38 @@ struct QmpInner {
 /// Async QMP client guarding a single-client QEMU QMP Unix socket.
 pub struct QmpClient {
     inner: Mutex<QmpInner>,
+}
+
+/// Shared handle to the single live [`QmpClient`] connection for QEMU's
+/// single-client `-qmp unix:...,server=on,wait=off` socket.
+///
+/// The D-Bus display supervisor installs its live `Arc<QmpClient>` via
+/// [`Self::set`] on connect and clears it on disconnect so `ui_proxy`
+/// (`POST /sq/vm/powerdown` & `POST /sq/vm/reset`) reuses the live connection
+/// instead of deadlocking in QEMU's single-client listen backlog.
+#[derive(Default)]
+pub struct SharedQmp {
+    live: RwLock<Option<Arc<QmpClient>>>,
+}
+
+impl std::fmt::Debug for SharedQmp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedQmp").finish_non_exhaustive()
+    }
+}
+
+impl SharedQmp {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub async fn set(&self, client: Option<Arc<QmpClient>>) {
+        *self.live.write().await = client;
+    }
+
+    pub async fn get(&self) -> Option<Arc<QmpClient>> {
+        self.live.read().await.clone()
+    }
 }
 
 impl QmpClient {

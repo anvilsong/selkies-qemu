@@ -44,6 +44,7 @@ use crate::files_api::{
     DownloadTarget, FilesError, JailedFiles, STREAM_BUF_BYTES, TransferConfig, TransferManager,
     open_regular_nofollow, parse_byte_range,
 };
+use crate::qmp::{QmpClient, SharedQmp};
 use crate::types::InputEvent;
 
 const MAX_PROXY_HEADER_BYTES: usize = 32 * 1024;
@@ -73,6 +74,7 @@ pub struct UiProxyConfig {
     pub viewonly_password: Option<String>,
     pub auth_mode: UiToolsAuthMode,
     pub files: JailedFiles,
+    pub qmp_socket: Option<PathBuf>,
 }
 
 impl UiProxyConfig {
@@ -107,6 +109,7 @@ impl UiProxyConfig {
             viewonly_password,
             auth_mode: cfg.ui_tools_auth,
             files: JailedFiles::new(PathBuf::from(&cfg.file_transfer_dir), cfg.file_transfers),
+            qmp_socket: (!cfg.qmp_socket.is_empty()).then(|| PathBuf::from(&cfg.qmp_socket)),
         }
     }
 
@@ -124,6 +127,8 @@ pub struct UiProxyState {
     pub checkpoints: Option<Arc<CheckpointManager>>,
     pub hub: Option<Arc<FrameSnapshotHub>>,
     pub input_tx: Option<mpsc::Sender<InputEvent>>,
+    pub qmp_socket: Option<PathBuf>,
+    pub shared_qmp: Option<Arc<SharedQmp>>,
 }
 
 /// Runs the `:8080` transparent UI proxy until `shutdown` triggers.
@@ -151,6 +156,32 @@ pub async fn run_ui_proxy_full(
     checkpoints: Option<Arc<CheckpointManager>>,
     hub: Option<Arc<FrameSnapshotHub>>,
     input_tx: Option<mpsc::Sender<InputEvent>>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    run_ui_proxy_with_qmp(
+        config,
+        serial,
+        transfers,
+        checkpoints,
+        hub,
+        input_tx,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs the `:8080` transparent UI proxy with shared [`TransferManager`],
+/// optional [`CheckpointManager`], and optional [`SharedQmp`] live QMP handle.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ui_proxy_with_qmp(
+    config: UiProxyConfig,
+    serial: Option<Arc<SerialConsoleManager>>,
+    transfers: Arc<TransferManager>,
+    checkpoints: Option<Arc<CheckpointManager>>,
+    hub: Option<Arc<FrameSnapshotHub>>,
+    input_tx: Option<mpsc::Sender<InputEvent>>,
+    shared_qmp: Option<Arc<SharedQmp>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(&config.listen_addr)
@@ -166,6 +197,7 @@ pub async fn run_ui_proxy_full(
         files_mode = config.files.mode_name(),
         "UI tools proxy listening"
     );
+    let qmp_socket = config.qmp_socket.clone();
     let state = Arc::new(UiProxyState {
         config,
         serial,
@@ -173,6 +205,8 @@ pub async fn run_ui_proxy_full(
         checkpoints,
         hub,
         input_tx,
+        qmp_socket,
+        shared_qmp,
     });
 
     let conn_sem = Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS));
@@ -937,6 +971,7 @@ async fn handle_sq_route(
                 "checkpoints_enabled": checkpoints_enabled,
                 "checkpoints_auth_required": !effective_basic,
                 "cad_available": state.input_tx.is_some(),
+                "power_controls_available": state.qmp_socket.is_some(),
             });
             let body = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
             write_response_with_headers_inner(
@@ -950,6 +985,12 @@ async fn handle_sq_route(
             .await
         }
         ("POST", "/sq/vm/cad") => handle_vm_cad(stream, req, state, basic_role).await,
+        ("POST", "/sq/vm/powerdown") => {
+            handle_vm_power(stream, req, state, basic_role, VmPowerAction::Powerdown).await
+        }
+        ("POST", "/sq/vm/reset") => {
+            handle_vm_power(stream, req, state, basic_role, VmPowerAction::Reset).await
+        }
         ("GET", "/sq/serial/ws") => {
             handle_serial_ws(stream, req, state, basic_role, shutdown).await
         }
@@ -1654,6 +1695,98 @@ async fn handle_vm_cad(
             .await;
     }
     write_json(&mut stream, 200, json!({ "ok": true })).await
+}
+
+#[derive(Clone, Copy)]
+enum VmPowerAction {
+    Powerdown,
+    Reset,
+}
+
+impl VmPowerAction {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Powerdown => "powerdown",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+const VM_POWER_QMP_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn handle_vm_power(
+    mut stream: TcpStream,
+    req: ParsedHead,
+    state: Arc<UiProxyState>,
+    basic_role: BasicAuthRole,
+    action: VmPowerAction,
+) -> io::Result<()> {
+    if let Err(msg) = check_privileged_sq_auth(&req.headers, &state.config, basic_role) {
+        return write_json(&mut stream, 401, json!({ "error": msg })).await;
+    }
+    let Some(qmp_path) = state.qmp_socket.as_ref() else {
+        return write_json(
+            &mut stream,
+            503,
+            json!({ "error": "QMP power controls unavailable" }),
+        )
+        .await;
+    };
+    let qmp_res = tokio::time::timeout(VM_POWER_QMP_TIMEOUT, async {
+        // Reuse the live single-client QmpClient held by dbus/display.rs when
+        // available so we never contend with QEMU's single-client qmp.sock.
+        if let Some(shared) = state.shared_qmp.as_ref()
+            && let Some(live) = shared.get().await
+        {
+            return match action {
+                VmPowerAction::Powerdown => live.system_powerdown().await,
+                VmPowerAction::Reset => live.system_reset().await,
+            };
+        }
+        let qmp = QmpClient::connect(qmp_path).await?;
+        match action {
+            VmPowerAction::Powerdown => qmp.system_powerdown().await,
+            VmPowerAction::Reset => qmp.system_reset().await,
+        }
+    })
+    .await;
+    match qmp_res {
+        Ok(Ok(())) => {
+            info!(
+                target: "ui_proxy",
+                action = action.as_str(),
+                "QMP VM power action executed"
+            );
+            write_json(
+                &mut stream,
+                200,
+                json!({ "ok": true, "action": action.as_str() }),
+            )
+            .await
+        }
+        Ok(Err(err)) => {
+            warn!(
+                target: "ui_proxy",
+                action = action.as_str(),
+                err = %err,
+                "QMP VM power action failed"
+            );
+            write_json(&mut stream, 502, json!({ "error": "QMP command failed" })).await
+        }
+        Err(_) => {
+            warn!(
+                target: "ui_proxy",
+                action = action.as_str(),
+                "QMP VM power action timed out"
+            );
+            write_json(
+                &mut stream,
+                504,
+                json!({ "error": "QMP command timed out" }),
+            )
+            .await
+        }
+    }
 }
 
 async fn handle_serial_ws(
@@ -2747,6 +2880,7 @@ mod tests {
             viewonly_password: None,
             auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
+            qmp_socket: None,
         };
         let proxy_sd = sd_rx.clone();
         tokio::spawn(async move {
@@ -2924,6 +3058,7 @@ mod tests {
             viewonly_password: None,
             auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
+            qmp_socket: None,
         };
         let transfers = Arc::new(TransferManager::new(
             cfg.files.clone(),
@@ -3169,6 +3304,7 @@ mod tests {
             viewonly_password: Some("vo-secret".to_string()),
             auth_mode: UiToolsAuthMode::Basic,
             files: basic_files,
+            qmp_socket: None,
         };
         tokio::spawn(run_ui_proxy_full(
             basic_cfg,
@@ -3199,6 +3335,7 @@ mod tests {
             viewonly_password: Some("vo-secret".to_string()),
             auth_mode: UiToolsAuthMode::Bearer,
             files: bearer_files,
+            qmp_socket: None,
         };
         tokio::spawn(run_ui_proxy_full(
             bearer_cfg,
@@ -3228,6 +3365,7 @@ mod tests {
             viewonly_password: None,
             auth_mode: UiToolsAuthMode::Basic,
             files: fc_files,
+            qmp_socket: None,
         };
         assert!(!fc_cfg.effective_basic_ui_auth());
         tokio::spawn(run_ui_proxy_full(
@@ -3551,6 +3689,7 @@ mod tests {
             viewonly_password: None,
             auth_mode: UiToolsAuthMode::Basic,
             files: nc_files,
+            qmp_socket: None,
         };
         tokio::spawn(run_ui_proxy_full(
             nc_cfg,
@@ -3852,6 +3991,7 @@ mod tests {
             viewonly_password: None,
             auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
+            qmp_socket: None,
         };
         tokio::spawn(run_ui_proxy(cfg, None, None, None, sd_rx));
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -4026,6 +4166,319 @@ mod tests {
             );
         }
 
+        let _ = sd_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn vm_powerdown_and_reset_auth_csrf_503_and_mock_qmp() {
+        use tokio::io::AsyncBufReadExt;
+        use tokio::net::UnixListener;
+        use tokio::sync::Mutex as TokioMutex;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("selkies-ui-proxy-power-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. Spawn a mock QMP Unix socket server recording received commands.
+        let qmp_path = tmp_dir.join("qmp.sock");
+        let qmp_listener = UnixListener::bind(&qmp_path).unwrap();
+        let qmp_cmds: Arc<TokioMutex<Vec<String>>> = Arc::new(TokioMutex::new(Vec::new()));
+        let qmp_cmds_bg = Arc::clone(&qmp_cmds);
+        let qmp_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = qmp_listener.accept().await else {
+                    break;
+                };
+                let cmds = Arc::clone(&qmp_cmds_bg);
+                tokio::spawn(async move {
+                    let (rd, mut wr) = stream.into_split();
+                    let _ = wr
+                        .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"micro\":4,\"minor\":1,\"major\":11}},\"capabilities\":[]}}\r\n")
+                        .await;
+                    let mut reader = tokio::io::BufReader::new(rd);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let reply = if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                            if let Some(exec) = v.get("execute").and_then(|e| e.as_str()) {
+                                cmds.lock().await.push(exec.to_string());
+                            }
+                            if let Some(id) = v.get("id") {
+                                format!("{{\"id\":{id},\"return\":{{}}}}\r\n")
+                            } else {
+                                "{\"return\":{}}\r\n".to_string()
+                            }
+                        } else {
+                            "{\"return\":{}}\r\n".to_string()
+                        };
+                        let _ = wr.write_all(reply.as_bytes()).await;
+                        line.clear();
+                    }
+                });
+            }
+        });
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        // 2. Proxy A: Basic auth + viewonly + QMP socket configured.
+        let p_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = p_a.local_addr().unwrap();
+        drop(p_a);
+        let cfg_a = UiProxyConfig {
+            listen_addr: addr_a.to_string(),
+            upstream_addr: "127.0.0.1:1".to_string(),
+            serial_enabled: false,
+            token: Some("power-tok".to_string()),
+            basic_auth: Some(("admin".to_string(), "rw-pass".to_string())),
+            viewonly_password: Some("ro-pass".to_string()),
+            auth_mode: UiToolsAuthMode::Basic,
+            files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::None),
+            qmp_socket: Some(qmp_path.clone()),
+        };
+        tokio::spawn(run_ui_proxy(cfg_a, None, None, None, sd_rx.clone()));
+
+        // 3. Proxy B: No QMP socket (503 check + power_controls_available=false).
+        let p_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = p_b.local_addr().unwrap();
+        drop(p_b);
+        let cfg_b = UiProxyConfig {
+            listen_addr: addr_b.to_string(),
+            upstream_addr: "127.0.0.1:1".to_string(),
+            serial_enabled: false,
+            token: Some("power-tok".to_string()),
+            basic_auth: None,
+            viewonly_password: None,
+            auth_mode: UiToolsAuthMode::Bearer,
+            files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::None),
+            qmp_socket: None,
+        };
+        tokio::spawn(run_ui_proxy(cfg_b, None, None, None, sd_rx));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let rw_hdr = format!("Basic {}", base64_encode(b"admin:rw-pass"));
+        let ro_hdr = format!("Basic {}", base64_encode(b"admin:ro-pass"));
+
+        // GET /sq/meta reports power_controls_available accurately.
+        let meta_a = raw_http(
+            addr_a,
+            &format!("GET /sq/meta HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\n\r\n"),
+        )
+        .await;
+        assert!(
+            meta_a.contains("\"power_controls_available\":true"),
+            "meta_a: {meta_a}"
+        );
+        let meta_b = raw_http(addr_b, "GET /sq/meta HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            meta_b.contains("\"power_controls_available\":false"),
+            "meta_b: {meta_b}"
+        );
+
+        // 401 unauthenticated on both endpoints.
+        for ep in ["/sq/vm/powerdown", "/sq/vm/reset"] {
+            let r = raw_http(
+                addr_a,
+                &format!("POST {ep} HTTP/1.1\r\nHost: localhost\r\nX-Selkies-CSRF: 1\r\n\r\n"),
+            )
+            .await;
+            assert!(r.starts_with("HTTP/1.1 401 "), "{ep} unauth: {r}");
+
+            // 403 read-only viewonly Basic auth.
+            let r_ro = raw_http(
+                addr_a,
+                &format!(
+                    "POST {ep} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {ro_hdr}\r\nX-Selkies-CSRF: 1\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(r_ro.starts_with("HTTP/1.1 403 "), "{ep} viewonly: {r_ro}");
+
+            // 403 cross-origin Origin header.
+            let r_origin = raw_http(
+                addr_a,
+                &format!(
+                    "POST {ep} HTTP/1.1\r\nHost: localhost:8080\r\nOrigin: https://evil.example\r\nAuthorization: {rw_hdr}\r\nX-Selkies-CSRF: 1\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(
+                r_origin.starts_with("HTTP/1.1 403 "),
+                "{ep} bad origin: {r_origin}"
+            );
+
+            // 403 missing X-Selkies-CSRF: 1 (and no Authorization header) on Proxy B.
+            let r_csrf = raw_http(
+                addr_b,
+                &format!("POST {ep} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                r_csrf.starts_with("HTTP/1.1 403 "),
+                "{ep} missing csrf: {r_csrf}"
+            );
+
+            // 503 when QMP socket is absent (authorized on Proxy B).
+            let r_503 = raw_http(
+                addr_b,
+                &format!(
+                    "POST {ep} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer power-tok\r\nX-Selkies-CSRF: 1\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(r_503.starts_with("HTTP/1.1 503 "), "{ep} no qmp: {r_503}");
+        }
+
+        // 200 OK invoking mock QMP system_powerdown and system_reset.
+        let r_pd = raw_http(
+            addr_a,
+            &format!(
+                "POST /sq/vm/powerdown HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\nX-Selkies-CSRF: 1\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_pd.starts_with("HTTP/1.1 200 "), "powerdown: {r_pd}");
+        assert!(
+            r_pd.contains("\"action\":\"powerdown\""),
+            "powerdown: {r_pd}"
+        );
+
+        let r_rst = raw_http(
+            addr_a,
+            &format!(
+                "POST /sq/vm/reset HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\nX-Selkies-CSRF: 1\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(r_rst.starts_with("HTTP/1.1 200 "), "reset: {r_rst}");
+        assert!(r_rst.contains("\"action\":\"reset\""), "reset: {r_rst}");
+
+        let recorded = qmp_cmds.lock().await.clone();
+        assert!(
+            recorded.iter().any(|c| c == "system_powerdown"),
+            "expected system_powerdown in QMP log, got: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|c| c == "system_reset"),
+            "expected system_reset in QMP log, got: {recorded:?}"
+        );
+
+        qmp_task.abort();
+        let _ = sd_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn vm_powerdown_and_reset_reuse_live_shared_qmp_on_single_client_socket() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sq-ui-single-qmp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let qmp_path = tmp_dir.join("qmp.sock");
+        let qmp_listener = UnixListener::bind(&qmp_path).unwrap();
+        let qmp_cmds: Arc<tokio::sync::Mutex<Vec<String>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let qmp_cmds_srv = Arc::clone(&qmp_cmds);
+        // Strictly single-client mock QMP server: accepts ONLY ONE connection
+        // (matching QEMU `-qmp unix:...,server=on,wait=off`). A second connect()
+        // would stall forever in the listen backlog.
+        let qmp_task = tokio::spawn(async move {
+            let (mut sock, _) = qmp_listener.accept().await.unwrap();
+            let _ = sock
+                .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                .await;
+            let mut reader = BufReader::new(sock);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let id = val.get("id").cloned().unwrap_or(Value::Null);
+                let exec = val.get("execute").and_then(Value::as_str).unwrap_or("");
+                if exec != "qmp_capabilities" {
+                    qmp_cmds_srv.lock().await.push(exec.to_string());
+                }
+                let mut out = serde_json::to_vec(&json!({"return": {}, "id": id})).unwrap();
+                out.push(b'\n');
+                if reader.get_mut().write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Simulate dbus/display.rs holding the single QMP connection open continuously.
+        let live_qmp = Arc::new(QmpClient::connect(&qmp_path).await.unwrap());
+        let shared_qmp = SharedQmp::new();
+        shared_qmp.set(Some(Arc::clone(&live_qmp))).await;
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let cfg = UiProxyConfig {
+            listen_addr: addr.to_string(),
+            upstream_addr: "127.0.0.1:1".into(),
+            serial_enabled: false,
+            token: Some("tok-single-qmp".into()),
+            basic_auth: None,
+            viewonly_password: None,
+            auth_mode: UiToolsAuthMode::Bearer,
+            files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
+            qmp_socket: Some(qmp_path.clone()),
+        };
+        let transfers = Arc::new(TransferManager::new(
+            cfg.files.clone(),
+            TransferConfig::default(),
+        ));
+        tokio::spawn(run_ui_proxy_with_qmp(
+            cfg,
+            None,
+            transfers,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&shared_qmp)),
+            sd_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let r_pd = raw_http(
+            addr,
+            "POST /sq/vm/powerdown HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-single-qmp\r\nX-Selkies-CSRF: 1\r\n\r\n",
+        )
+        .await;
+        assert!(r_pd.starts_with("HTTP/1.1 200 "), "powerdown: {r_pd}");
+
+        let r_rst = raw_http(
+            addr,
+            "POST /sq/vm/reset HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-single-qmp\r\nX-Selkies-CSRF: 1\r\n\r\n",
+        )
+        .await;
+        assert!(r_rst.starts_with("HTTP/1.1 200 "), "reset: {r_rst}");
+
+        let recorded = qmp_cmds.lock().await.clone();
+        assert_eq!(
+            recorded,
+            vec!["system_powerdown".to_string(), "system_reset".to_string()]
+        );
+
+        drop(live_qmp);
+        qmp_task.abort();
         let _ = sd_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

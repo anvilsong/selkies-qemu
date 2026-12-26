@@ -361,6 +361,57 @@ body.sq-standalone {
   color: var(--sq-fg);
 }
 
+.sq-btn:focus-visible,
+.sq-tab:focus-visible {
+  outline: 2px solid var(--sq-accent);
+  outline-offset: 2px;
+}
+
+/* Native confirmation <dialog> for VM Power / Hard Reset */
+.sq-confirm-dialog {
+  color-scheme: only dark;
+  margin: auto;
+  padding: 18px 20px;
+  max-width: min(420px, calc(100vw - 32px));
+  width: 100%;
+  background: var(--sq-surface);
+  color: var(--sq-fg);
+  border: 1px solid var(--sq-border-strong);
+  border-radius: 10px;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.7);
+  font-family: var(--sq-font);
+}
+
+.sq-confirm-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.sq-confirm-dialog::backdrop {
+  background: rgba(2, 6, 23, 0.72);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.sq-confirm-title {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--sq-fg);
+}
+
+.sq-confirm-desc {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--sq-muted);
+}
+
+.sq-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .sq-input,
 .sq-select {
   background: var(--sq-bg);

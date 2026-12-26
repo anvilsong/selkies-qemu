@@ -1320,6 +1320,15 @@ fn audio_telemetry_delta(
     (dropped_delta > 0 || delta.mic_underrun > 0).then_some(delta)
 }
 
+/// Returns `true` when an audio telemetry delta represents an actionable
+/// playback drop or mic underrun that should be logged at `WARN` level.
+/// Pure `mic_overrun` deltas with zero playback drops and zero mic underruns
+/// occur routinely when a guest HDA capture stream sits open idle and are
+/// logged at `DEBUG` instead of spamming `WARN` every 60 s.
+fn should_warn_audio_drop(delta: &AudioTelemetryDelta, dropped_chunks: u64) -> bool {
+    delta.playback_dropped > 0 || dropped_chunks > 0 || delta.mic_underrun > 0
+}
+
 /// Reports production audio loss, drift, and active ASRC rate-matching
 /// telemetry at a bounded cadence, staying silent while idle.
 pub async fn run_audio_telemetry(
@@ -1340,16 +1349,25 @@ pub async fn run_audio_telemetry(
                     &mut previous,
                 ) {
                     let snap = queue.as_deref().map(PcmDropOldestQueue::take_telemetry_snapshot);
-                    warn!(
-                        playback_dropped = delta.playback_dropped,
-                        dropped_chunks = snap.map_or(0, AudioQueueTelemetry::dropped_chunks),
-                        mic_overruns = delta.mic_overrun,
-                        mic_underruns = delta.mic_underrun,
-                        queued_bytes = snap.map_or(0, |s| s.queued_bytes),
-                        max_queue_age_ms = snap.map_or(0.0, AudioQueueTelemetry::max_queue_age_ms),
-                        asrc_ratio_ppm = snap.map_or(0.0, |s| s.asrc_ratio_ppm),
-                        "audio drop/drift detected"
-                    );
+                    let dropped_chunks = snap.map_or(0, AudioQueueTelemetry::dropped_chunks);
+                    if should_warn_audio_drop(&delta, dropped_chunks) {
+                        warn!(
+                            playback_dropped = delta.playback_dropped,
+                            dropped_chunks,
+                            mic_overruns = delta.mic_overrun,
+                            mic_underruns = delta.mic_underrun,
+                            queued_bytes = snap.map_or(0, |s| s.queued_bytes),
+                            max_queue_age_ms = snap.map_or(0.0, AudioQueueTelemetry::max_queue_age_ms),
+                            asrc_ratio_ppm = snap.map_or(0.0, |s| s.asrc_ratio_ppm),
+                            "audio drop/drift detected"
+                        );
+                    } else {
+                        debug!(
+                            mic_overruns = delta.mic_overrun,
+                            queued_bytes = snap.map_or(0, |s| s.queued_bytes),
+                            "idle mic ring buffer overruns"
+                        );
+                    }
                 } else if let Some(snap) =
                     queue.as_deref().map(PcmDropOldestQueue::take_telemetry_snapshot)
                     && (snap.max_age_us > 0
@@ -3193,6 +3211,40 @@ mod tests {
         ring.push(&[0x22; 12]);
         assert_eq!(ring.overrun_count(), 0);
         assert_eq!(ring.drain_up_to(16), vec![0x22; 12]);
+
+        // Idle mic-overrun-only deltas do not trigger WARN; playback drops & mic underruns do.
+        assert!(!should_warn_audio_drop(
+            &AudioTelemetryDelta {
+                playback_dropped: 0,
+                mic_overrun: 120,
+                mic_underrun: 0,
+            },
+            0
+        ));
+        assert!(should_warn_audio_drop(
+            &AudioTelemetryDelta {
+                playback_dropped: 1,
+                mic_overrun: 0,
+                mic_underrun: 0,
+            },
+            0
+        ));
+        assert!(should_warn_audio_drop(
+            &AudioTelemetryDelta {
+                playback_dropped: 0,
+                mic_overrun: 0,
+                mic_underrun: 1,
+            },
+            0
+        ));
+        assert!(should_warn_audio_drop(
+            &AudioTelemetryDelta {
+                playback_dropped: 0,
+                mic_overrun: 5,
+                mic_underrun: 0,
+            },
+            1
+        ));
     }
 
     fn make_stereo_sine_chunk(start_frame: u64, frames: usize, freq_hz: f64, amp: f64) -> Vec<u8> {

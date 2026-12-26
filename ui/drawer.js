@@ -2204,8 +2204,119 @@
         }, 1200);
       }
     });
+    const powerBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "sq-btn",
+        title: "Send ACPI graceful shutdown signal to guest VM",
+        hidden: !meta.power_controls_available,
+      },
+      "Power"
+    );
+    const resetBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "sq-btn sq-btn-danger",
+        title: "Hard-reset (immediate reboot) guest VM",
+        hidden: !meta.power_controls_available,
+      },
+      "Reset"
+    );
+
+    const dialogTitle = el("h1", { id: "sq-power-dialog-title", className: "sq-confirm-title" });
+    const dialogDesc = el("p", { id: "sq-power-dialog-desc", className: "sq-confirm-desc" });
+    const dialogCancelBtn = el(
+      "button",
+      { type: "submit", value: "cancel", className: "sq-btn", autofocus: true },
+      "Cancel"
+    );
+    const dialogConfirmBtn = el(
+      "button",
+      { type: "submit", value: "confirm", className: "sq-btn sq-btn-danger" },
+      "Confirm"
+    );
+    const dialogForm = el("form", { method: "dialog", className: "sq-confirm-actions" }, [
+      dialogCancelBtn,
+      dialogConfirmBtn,
+    ]);
+    const powerDialog = el(
+      "dialog",
+      {
+        className: "sq-confirm-dialog",
+        "aria-labelledby": "sq-power-dialog-title",
+        "aria-describedby": "sq-power-dialog-desc",
+      },
+      [dialogTitle, dialogDesc, dialogForm]
+    );
+    document.body.appendChild(powerDialog);
+
+    let pendingPower = null;
+    const openPowerConfirm = (action) => {
+      if (action === "powerdown") {
+        dialogTitle.textContent = "Shut down guest VM?";
+        dialogDesc.textContent =
+          "Sends an ACPI power-button signal so the guest OS can save state and shut down gracefully.";
+        dialogConfirmBtn.textContent = "Send ACPI Shutdown";
+      } else {
+        dialogTitle.textContent = "Hard-reset guest VM?";
+        dialogDesc.textContent =
+          "Immediately power-cycles the virtual machine without waiting for the guest OS. Unsaved guest work may be lost.";
+        dialogConfirmBtn.textContent = "Hard Reset VM";
+      }
+      pendingPower = action;
+      powerDialog.showModal();
+    };
+
+    powerBtn.addEventListener("click", () => openPowerConfirm("powerdown"));
+    resetBtn.addEventListener("click", () => openPowerConfirm("reset"));
+
+    powerDialog.addEventListener("close", async () => {
+      const choice = powerDialog.returnValue;
+      powerDialog.returnValue = "";
+      const action = pendingPower;
+      pendingPower = null;
+      if (choice !== "confirm" || !action) return;
+
+      const activeBtn = action === "powerdown" ? powerBtn : resetBtn;
+      const origLabel = action === "powerdown" ? "Power" : "Reset";
+      powerBtn.disabled = true;
+      resetBtn.disabled = true;
+      activeBtn.textContent = "Sending...";
+      try {
+        const headers = { "X-Selkies-CSRF": "1" };
+        if (meta.auth_mode !== "basic") {
+          const tok = getStoredToken();
+          if (tok) headers.Authorization = "Bearer " + tok;
+        }
+        const r = await fetch(sqUrl("vm/" + action), {
+          method: "POST",
+          headers,
+          credentials: "same-origin",
+        });
+        if (r.status === 401) {
+          activeBtn.textContent = "Unlock token first";
+        } else if (r.status === 403) {
+          activeBtn.textContent = "Forbidden";
+        } else if (r.ok) {
+          activeBtn.textContent = "Sent!";
+        } else {
+          activeBtn.textContent = "Unavailable";
+        }
+      } catch {
+        activeBtn.textContent = "Failed";
+      } finally {
+        setTimeout(() => {
+          activeBtn.textContent = origLabel;
+          powerBtn.disabled = false;
+          resetBtn.disabled = false;
+        }, 1500);
+      }
+    });
+
     const closeBtn = el("button", { type: "button", className: "sq-btn sq-btn-ghost", title: "Collapse drawer (Ctrl+Shift+`)" }, "✕");
-    headerActions.append(cadBtn, closeBtn);
+    headerActions.append(cadBtn, powerBtn, resetBtn, closeBtn);
     header.append(tablist, headerActions);
 
     const body = el("div", { className: "sq-drawer-body" });
