@@ -4,6 +4,38 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.9.1] - 2026-12-26
+
+**`MPL-2.0` License Alignment, Dynamic `Mouse.IsAbsolute` Tracking, ACPI Power & Hard Reset UI Controls (`SharedQmp`), Windows `1.5 s` Resize Nudge & Upstream Sync (`64ea7cab71`)** — aligns licensing with upstream `selkies-project/selkies` (`MPL-2.0`), fixes macOS USB tablet hot-plug mouse desync via live `PropertiesChanged`, wires confirmation-guarded ACPI Power and Hard Reset controls into the `:8080` drawer backed by single-client-safe `SharedQmp`, adds Windows `viogpudo` resize nudging and extension-preserving `vdagent` filename truncation, and syncs upstream tracking through `64ea7cab71` — with **zero new Rust crates**.
+
+### Added
+
+- **ACPI Power & Hard Reset UI Controls (`src/ui_proxy.rs`, `src/qmp.rs`, `src/main.rs`, `ui/drawer.js`, `ui/drawer.css`)**:
+  - Added `POST /sq/vm/powerdown` (`system_powerdown`) and `POST /sq/vm/reset` (`system_reset`) plus `"power_controls_available"` in `GET /sq/meta`, protected by the same fail-closed Basic/Bearer write-role, same-origin `Origin`, and `X-Selkies-CSRF: 1` guards as `POST /sq/vm/cad`.
+  - Added `SharedQmp` (`src/qmp.rs`) shared across `dbus/display.rs`, `checkpoints.rs`, and `ui_proxy.rs` so live power/reset requests never contend on QEMU's single-client `-qmp unix:...,server=on,wait=off` socket (verified live on QEMU 11.1.4: `1.6 ms` powerdown, `8.9 ms` reset).
+  - Added accessible **Power** and **Reset** buttons next to **Ctrl+Alt+Del** in the `:8080` drawer header gated behind a native `<dialog>` confirmation modal (`Cancel` focused by default).
+- **Dynamic `Mouse.IsAbsolute` Tracking (`src/dbus/display.rs`)**:
+  - Parses incoming `org.freedesktop.DBus.Properties.PropertiesChanged` signals on `org.qemu.Display1.Mouse` (`IsAbsolute`) at runtime, flipping live between `RelMotion` and `SetAbsPosition` (and auto `pointer_to_touch`) without restarting `selkies-qemu` — visually E2E verified on macOS 14.8.9 Sonoma (boot `false → true` in `3.89 s`, 2 smooth window drags, `32.8 chars/sec` 64-char typing, `32.9/sec` 32-char Backspace).
+- **Windows `viogpudo` `1.5 s` Delayed Resize Nudge (`src/dbus/display.rs`, `README.md`)**:
+  - Schedules one per-console debounced follow-up `SetUIInfo`/`UIInfo.Apply` `1.5 s` after the last resize with `width_mm + 1` (`0 → 1`) so QEMU's `dpy_set_ui_info` never deduplicates it, addressing Windows `viogpudo` aspect-ratio swap latching; documented `vgpusrv.exe -i` + `viogpuap.exe` and `SELKIES_MAC_CMD_AS_CTRL=false`.
+- **Android / ACPI Key Aliases (`src/automation.rs`)**:
+  - Added `:9090` key aliases (`power`, `android_menu`/`app_menu`, `sleep`, `wakeup`/`wake`, `back`/`android_back`, `homepage`/`android_home`) matching `src/keymap.rs`.
+
+### Changed
+
+- **Relicensed to `MPL-2.0` (`LICENSE`, `Cargo.toml`, `Dockerfile`, `Dockerfile.ocr`, `README.md`, `CONTRIBUTING.md`, SPDX headers)**:
+  - Switched `selkies-qemu` from `Apache-2.0` to **Mozilla Public License 2.0** (`MPL-2.0`), matching upstream `selkies-project/selkies`.
+- **Extension-Preserving `vdagent` Filename Truncation (`src/dbus/vdagent.rs`, `UPSTREAM_SYNC.toml`)**:
+  - Backported `d67bef6074`: truncates SPICE `vdagent` upload filenames `> 200` bytes on valid UTF-8 boundaries while preserving extensions (including `.tar.*` compounds) so Windows `Desktop` paths stay under `MAX_PATH` (`260` chars).
+  - Audited monorepo-only commits `30ede96037`, `de22fb2b07`, `60e1bc42ac`, `977d918126`, and `64ea7cab71`; advanced `UPSTREAM_SYNC.toml` to `64ea7cab71` (`0` un-triaged commits).
+
+### Fixed
+
+- **`:8080` Proxy Keep-Alive & `HEAD` Handling (`src/ui_proxy.rs`)**:
+  - Forced `Connection: close` on non-upgrade HTTP passthrough responses and added `HEAD` support for `/sq` assets and `/sq/meta`.
+- **Idle Audio Log Noise (`src/dbus/audio.rs`)**:
+  - Downgraded pure idle `mic_overruns`-only deltas from `WARN` to `DEBUG` while keeping real playback drops and mic underruns at `WARN`.
+
 ## [1.9.0] - 2026-12-26
 
 **Native MultiTouch Automation (`POST /api/v1/touch`), Cursor-Free `POINTER_TO_TOUCH`, Proactive `hv-passthrough` Pre-Flight, `QGA_SOCKET` Post-Restore Clock Sync, Bidirectional BMP/`CF_DIB` Clipboard & Node 24 Actions** — adds full multi-finger touch gesture automation (`tap`, `swipe`, `pinch`, `sequence`) and cursor-free `POINTER_TO_TOUCH` over `org.qemu.Display1.MultiTouch`, proactive QOM `hv-passthrough` checkpoint pre-flight detection, automatic post-restore guest clock sync via `QGA_SOCKET`, hardened pure-Rust BMP / Windows `CF_DIB` → PNG clipboard transcoding, and Node 24-native GitHub Actions workflows — with **zero new Rust crates**.
