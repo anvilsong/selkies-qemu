@@ -557,6 +557,7 @@ async fn run_session(
                 readable_streak = 0;
                 let now = Instant::now();
                 state.flush_due_resizes(now);
+                state.flush_fixed_mode(now, &qh);
                 state.flush_expired_disable(now);
                 state.flush_due_clipboard_releases(now);
                 state.flush_input();

@@ -4,6 +4,34 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.10.0] - 2026-12-26
+
+**Zero-Agent RSI Breakthroughs (Aspect-Safe Fixed-Mode Viewport, In-Band `SQC1` Zero-Install Clipboard, Zero-Bootstrap `Paste Text`, Adaptive Frame Pacing & Viewer-Gated Anti-Sleep Keepalive), QEMU Edge-Case Hardening & Graduated `selkies-mac-agent`** — closes the remaining zero-guest-install UX gaps with **zero new Rust crates** and **zero VM hardware / `loadvm` breakage** (`423/423` Rust tests, `21/21` MCP, `8/8` sync, `0` clippy warnings, live-verified on macOS 14.8.9 KVM).
+
+### Added
+
+- **Host-Only Fixed-Mode Resize & Aspect-Safe Letterbox Viewport (`src/wayland/surface.rs`, `src/wayland/mod.rs`)**:
+  - Tracks per-console `FixedModeTracker` with a `3.5 s` grace window (strictly above the `1.5 s` Windows `viogpudo` nudge delay): when a guest ignores `SetUIInfo` (UEFI GOP macOS 14 / Windows `BasicDisplay.sys`), switches `wp_viewport` from anisotropic stretching to exact aspect-preserving letterboxing, clamps pointer mapping within `±1 px`, suppresses redundant `SetUIInfo` emits, re-arms on snapped partial resizes, and clears immediately if the guest later resizes (Linux `virtio-vga` untouched).
+- **In-Band Zero-Install Bidirectional Clipboard (`SQC1`) over Existing Serial (`src/dbus/serial.rs`, `src/dbus/display.rs`, `src/ui_proxy.rs`, `src/main.rs`, `ui/drawer.js`, `ui/drawer.css`)**:
+  - Multiplexes `SQC1 T/P/R` clipboard frames (`<= 64 KiB` UTF-8, `<= 256 KiB` magic-verified PNG) in-band on the existing ISA serial port (zero 2nd serial device — preserves `loadvm` on all existing checkpoints/goldens), with cross-cleared SHA-1 echo suppression (`A→B→A` safe), byte-exact `exec` demuxing, per-session `Clipboard Sync` + `Guest → Host` UI controls, and auto-teardown on lease release.
+  - Zero-disk guest Stage-2 scripts: Windows PowerShell 5.1 gates polling on in-memory `Reflection.Emit` `GetClipboardSequenceNumber` (zero `Add-Type` / zero `csc.exe`, `60 s` `WriteTimeout`, `3×20 ms` retry); macOS runs a 4 Hz JXA `NSPasteboard` `zsh` `coproc` with `zsh` as sole tty writer and `LANG=en_US.UTF-8 /usr/bin/pbcopy` for CJK/emoji fidelity.
+- **Zero-Bootstrap `POST /sq/vm/paste-type` & `Paste Text` `<dialog>` (`src/ui_proxy.rs`, `ui/drawer.js`, `ui/drawer.css`)**:
+  - Explicit click-only modal (`<= 1024 B`, never wired to `Ctrl/Cmd+V`) for UEFI / login / lock screens: rejects non-ASCII/control bytes with `400` (never drops silently), enforces Basic/Bearer write-role + `Origin` + `X-Selkies-CSRF: 1`, single-flight `409 Conflict`, RAII `ReleaseAll` on drop, and lossless `12 ms` `usb-kbd` typing.
+- **Adaptive Zero-Agent Breathing Gap & Viewer-Gated `IDLE_KEEPALIVE_SECS` (`src/config.rs`, `src/dbus/display.rs`, `docs/automation-api.md`)**:
+  - `AdaptiveBreathingGap` steps `QEMU_REFRESH_PUMP=auto` down from `60 ms` toward `16 ms` under sustained `< 12 ms` BQL latency with instant backoff `> 20 ms` (plus `QEMU_REFRESH_BREATHING_ADAPTIVE=0` kill switch), verified with zero `usb-audio` underruns.
+  - Opt-in `IDLE_KEEPALIVE_SECS` (`0` = off; `30..=3600 s`) emits a benign `1 px` round-trip **only while a viewer is connected** to prevent display sleep freezes without keeping unattended desktops awake.
+- **Graduated Lean `guests/macos/selkies-mac-agent` (`guests/macos/**`, `.github/workflows/ci.yml`, `README.md`)**:
+  - Graduated the optional `MPL-2.0` macOS clipboard & display-resize agent onto `main` (universal `x86_64 + arm64` build, `13/13` `--self-test` pass, CI `shellcheck` wired).
+
+### Fixed
+
+- **Pre-Emptive QEMU Edge-Case Hardening (`src/wayland/{surface,mod}.rs`, `src/dbus/vdagent.rs`, `src/automation.rs`, `UPSTREAM_SYNC.toml`)**:
+  - Added bounds-checked 24-bit `PIXMAN_R8G8B8`/`PIXMAN_B8G8R8` and 16-bit `PIXMAN_R5G6B5` scanout conversion.
+  - Cleared stale guest-owned `vdagent` clipboard selections on EOF/reconnect and masked clipboard caps when clipboard is disabled so SPICE uploads work standalone.
+  - Made Wayland `conn.flush()` non-blocking (`WouldBlock` deferred) to prevent compositor stalls from wedging shutdown.
+  - Raised `:9090` `Action::Type` default pacing to `12 ms` hold + `12 ms` gap (`~41.7 chars/sec`, optional `hold_ms`) so synthetic bursts stay lossless against QEMU's 16-slot `usb-kbd` FIFO on macOS `xhci`.
+  - Triaged upstream `887f0fc0bb` (`0` un-triaged commits).
+
 ## [1.9.2] - 2026-12-26
 
 **Zero-Agent Guest OS Auto-Detection for Shell Options & Full-Viewport Drawer Expand Toggle** — detects the running guest OS automatically via QMP hardware/block fingerprinting so the Shell dropdown shows only that OS's shells, and replaces `"↗ Open in New Tab"` across Shell, Files, and Checkpoints with a full-viewport (`100dvh`) Expand/Restore toggle — with **zero new Rust crates**.

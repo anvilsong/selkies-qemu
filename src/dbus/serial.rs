@@ -12,10 +12,13 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
+
+use crate::types::{CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent};
 
 /// Maximum retained RX bytes in the bounded ring buffer (256 KiB).
 pub const SERIAL_RING_CAPACITY: usize = 256 * 1024;
@@ -48,6 +51,257 @@ pub const BOOTSTRAP_STAGE1_SENTINEL: &str = "__SQ_S1__";
 pub const WINDOWS_RUN_DIALOG_MAX_CHARS: usize = 259;
 /// Control command that cleanly terminates an ephemeral serial bridge.
 pub const BOOTSTRAP_EXIT_CMD: &str = "__SQ_EXIT__";
+/// Control commands that toggle in-band `SQC1` guest clipboard polling.
+pub const BOOTSTRAP_CLIP_ON_CMD: &str = "__SQ_CLIP_ON__";
+pub const BOOTSTRAP_CLIP_OFF_CMD: &str = "__SQ_CLIP_OFF__";
+
+/// In-band serial clipboard frame prefix (`SQC1 T/P/R ...`).
+pub const SQC1_PREFIX: &[u8] = b"SQC1 ";
+/// Maximum decoded UTF-8 clipboard text carried over in-band `SQC1` (`64 KiB`).
+pub const SQC1_MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Maximum decoded PNG clipboard image carried over in-band `SQC1` (`256 KiB`).
+pub const SQC1_MAX_PNG_BYTES: usize = 256 * 1024;
+/// Hard anti-OOM cap on any single `SQC1 ` line before `\n` (`400 KiB`).
+const SQC1_MAX_LINE_BYTES: usize = 400 * 1024;
+/// Standard 8-byte PNG signature required on `SQC1 P` frames.
+const SQC1_PNG_MAGIC: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+
+/// Computes a 20-byte SHA-1 echo-suppression digest for a clipboard payload.
+pub fn sqc1_digest(kind: u8, payload: &[u8]) -> [u8; 20] {
+    let mut h = Sha1::new();
+    h.update([kind]);
+    h.update(payload);
+    h.finalize().into()
+}
+
+/// Encodes `input` as standard base64 (no line breaks).
+pub fn sqc1_base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Decodes standard base64 into at most `max_bytes`, rejecting invalid characters
+/// or oversized payloads BEFORE allocating.
+pub fn sqc1_base64_decode(raw: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+    if !s.len().is_multiple_of(4) {
+        return None;
+    }
+    let est = (s.len() / 4).saturating_mul(3);
+    if est > max_bytes.saturating_add(3) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(est.min(max_bytes));
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 || pad3) && !is_last {
+            return None;
+        }
+        if pad2 && !pad3 {
+            return None;
+        }
+        out.push((a << 2) | (b >> 4));
+        if !pad2 {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if !pad3 {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+        if out.len() > max_bytes {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Parses one complete `SQC1 ` line (without trailing `\r\n`) into a
+/// [`ClipboardEvent`] and its SHA-1 echo-suppression digest.
+pub fn parse_sqc1_frame(line: &str) -> Option<(ClipboardEvent, [u8; 20])> {
+    let rest = line.trim_end_matches(['\r', '\n']).strip_prefix("SQC1 ")?;
+    if rest == "R" {
+        return Some((
+            ClipboardEvent::Release {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+            },
+            sqc1_digest(b'R', &[]),
+        ));
+    }
+    if let Some(b64) = rest.strip_prefix("T ") {
+        let decoded = sqc1_base64_decode(b64, SQC1_MAX_TEXT_BYTES)?;
+        let text = String::from_utf8(decoded).ok()?;
+        let digest = sqc1_digest(b'T', text.as_bytes());
+        return Some((
+            ClipboardEvent::Grab {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                text,
+            },
+            digest,
+        ));
+    }
+    if let Some(b64) = rest.strip_prefix("P ") {
+        let png = sqc1_base64_decode(b64, SQC1_MAX_PNG_BYTES)?;
+        if png.len() < SQC1_PNG_MAGIC.len() || !png.starts_with(&SQC1_PNG_MAGIC) {
+            return None;
+        }
+        let digest = sqc1_digest(b'P', &png);
+        return Some((
+            ClipboardEvent::GrabPng {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                png,
+            },
+            digest,
+        ));
+    }
+    None
+}
+
+/// Encodes a host [`ClipboardEvent`] into an in-band `SQC1 ` line (with `\n`)
+/// and its SHA-1 digest. Non-`CLIPBOARD` selections or oversized payloads return `None`.
+pub fn encode_sqc1_frame(ev: &ClipboardEvent) -> Option<(Vec<u8>, [u8; 20])> {
+    match ev {
+        ClipboardEvent::Grab { selection, text }
+            if *selection == CLIPBOARD_SELECTION_CLIPBOARD && text.len() <= SQC1_MAX_TEXT_BYTES =>
+        {
+            let digest = sqc1_digest(b'T', text.as_bytes());
+            let b64 = sqc1_base64_encode(text.as_bytes());
+            Some((format!("SQC1 T {b64}\n").into_bytes(), digest))
+        }
+        ClipboardEvent::GrabPng { selection, png }
+            if *selection == CLIPBOARD_SELECTION_CLIPBOARD
+                && png.len() >= SQC1_PNG_MAGIC.len()
+                && png.len() <= SQC1_MAX_PNG_BYTES
+                && png.starts_with(&SQC1_PNG_MAGIC) =>
+        {
+            let digest = sqc1_digest(b'P', png);
+            let b64 = sqc1_base64_encode(png);
+            Some((format!("SQC1 P {b64}\n").into_bytes(), digest))
+        }
+        ClipboardEvent::Release { selection } if *selection == CLIPBOARD_SELECTION_CLIPBOARD => {
+            Some((b"SQC1 R\n".to_vec(), sqc1_digest(b'R', &[])))
+        }
+        _ => None,
+    }
+}
+
+/// Zero-delay streaming demuxer separating `SQC1 ` clipboard lines from normal
+/// interactive shell / `exec` byte streams without holding non-`SQC1` prompts.
+#[derive(Debug)]
+pub struct Sqc1Demuxer {
+    at_line_start: bool,
+    in_sqc1: bool,
+    discard_sqc1: bool,
+    pending: Vec<u8>,
+}
+
+impl Default for Sqc1Demuxer {
+    fn default() -> Self {
+        Self {
+            at_line_start: true,
+            in_sqc1: false,
+            discard_sqc1: false,
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl Sqc1Demuxer {
+    /// Feeds raw serial RX bytes, appending normal shell bytes to `shell_out`
+    /// and complete `SQC1 ...` lines (without trailing newline) to `sqc1_out`.
+    pub fn push(&mut self, input: &[u8], shell_out: &mut Vec<u8>, sqc1_out: &mut Vec<String>) {
+        for &b in input {
+            if self.in_sqc1 {
+                if b == b'\n' {
+                    if !self.discard_sqc1
+                        && let Ok(line) = std::str::from_utf8(&self.pending)
+                    {
+                        sqc1_out.push(line.trim_end_matches('\r').to_string());
+                    }
+                    self.pending.clear();
+                    self.in_sqc1 = false;
+                    self.discard_sqc1 = false;
+                    self.at_line_start = true;
+                } else if !self.discard_sqc1 {
+                    if self.pending.len() < SQC1_MAX_LINE_BYTES {
+                        self.pending.push(b);
+                    } else {
+                        self.pending.clear();
+                        self.discard_sqc1 = true;
+                    }
+                }
+                continue;
+            }
+            if self.at_line_start {
+                let idx = self.pending.len();
+                if idx < SQC1_PREFIX.len() && b == SQC1_PREFIX[idx] {
+                    self.pending.push(b);
+                    if self.pending.len() == SQC1_PREFIX.len() {
+                        self.in_sqc1 = true;
+                        self.at_line_start = false;
+                    }
+                    continue;
+                }
+                if !self.pending.is_empty() {
+                    shell_out.extend_from_slice(&self.pending);
+                    self.pending.clear();
+                }
+                shell_out.push(b);
+                self.at_line_start = b == b'\n';
+            } else {
+                shell_out.push(b);
+                if b == b'\n' {
+                    self.at_line_start = true;
+                }
+            }
+        }
+    }
+}
 
 /// Sender used to request an out-of-band `Chardev.SendBreak()` on the D-Bus loop.
 pub type BreakSender = mpsc::Sender<oneshot::Sender<Result<(), String>>>;
@@ -144,25 +398,42 @@ pub fn build_bootstrap_spec(
                     ));
                 }
             };
-            // Two-stage zero-install Windows COM1 bootstrap:
+            // Two-stage zero-install Windows COM1 bootstrap (ZERO Add-Type / csc.exe / disk files!):
             // - Stage 1 (<= 259 chars for Win+R MAX_PATH limit): opens COM1, emits
             //   `__SQ_S1__`, reads one line from COM1, and evaluates Stage 2 in-memory.
-            // - Stage 2 (sent over COM1): configures timeouts, emits `__SQ_READY__`,
-            //   and runs the bounded-idle command loop with `__SQ_EXIT__` teardown.
+            // - Stage 2 (sent over COM1): configures 250 ms polling ReadTimeout, emits
+            //   `__SQ_READY__`, handles interactive exec + in-band `SQC1` clipboard sync
+            //   using inbox System.Windows.Forms.Clipboard (PowerShell 5.1 is STA by default).
             let command_line = format!(
                 "powershell -NoP -W Hidden -c \"$p=New-Object IO.Ports.SerialPort COM1,115200;$p.ReadTimeout=15000;$p.Open();$p.WriteLine('{s1}');iex $p.ReadLine();$p.Close()\"",
                 s1 = BOOTSTRAP_STAGE1_SENTINEL,
             );
             let stage2_serial_line = format!(
                 concat!(
-                    "$p.ReadTimeout=1000;$p.WriteTimeout=5000;$p.DtrEnable=$true;$p.RtsEnable=$true;",
+                    "[void][Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms');",
+                    "[void][Reflection.Assembly]::LoadWithPartialName('System.Drawing');",
+                    "$ab=[AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName q),'Run');",
+                    "$tb=$ab.DefineDynamicModule('q').DefineType('Q','Public,Class');",
+                    "[void]$tb.DefinePInvokeMethod('GetClipboardSequenceNumber','user32.dll','Public,Static,PinvokeImpl',[Reflection.CallingConventions]::Standard,[uint32],[Type[]]@(),[Runtime.InteropServices.CallingConvention]::Winapi,[Runtime.InteropServices.CharSet]::Auto);",
+                    "$Q=$tb.CreateType();$lastSeq=$Q::GetClipboardSequenceNumber();",
+                    "$p.ReadTimeout=250;$p.WriteTimeout=60000;$p.DtrEnable=$true;$p.RtsEnable=$true;",
+                    "$ce=$false;$sh='';$sha=[Security.Cryptography.SHA1]::Create();",
                     "$p.WriteLine('{ready}');",
                     "$last=[DateTime]::UtcNow;",
                     "while(([DateTime]::UtcNow-$last).TotalSeconds -lt {idle}){{",
-                    "try{{$line=$p.ReadLine()}}catch [TimeoutException]{{continue}};",
+                    "try{{$line=$p.ReadLine()}}catch [TimeoutException]{{",
+                    "if($ce){{try{{$seq=$Q::GetClipboardSequenceNumber();if($seq -ne $lastSeq){{$lastSeq=$seq;",
+                    "if([Windows.Forms.Clipboard]::ContainsText()){{$t=[Windows.Forms.Clipboard]::GetText();$b=[Text.Encoding]::UTF8.GetBytes($t);if($b.Length -le 65536){{$h=[BitConverter]::ToString($sha.ComputeHash($b));if($h -ne $sh){{$sh=$h;$p.WriteLine('SQC1 T '+[Convert]::ToBase64String($b))}}}}}}",
+                    "elseif([Windows.Forms.Clipboard]::ContainsImage()){{$im=[Windows.Forms.Clipboard]::GetImage();$ms=New-Object IO.MemoryStream;$im.Save($ms,[Drawing.Imaging.ImageFormat]::Png);$b=$ms.ToArray();$ms.Dispose();$im.Dispose();if($b.Length -le 262144){{$h=[BitConverter]::ToString($sha.ComputeHash($b));if($h -ne $sh){{$sh=$h;$p.WriteLine('SQC1 P '+[Convert]::ToBase64String($b))}}}}}}",
+                    "}}}}catch{{}}}}continue}};",
                     "$last=[DateTime]::UtcNow;",
                     "$line=$line.TrimEnd(\"`r\");",
                     "if($line -eq '{exit_cmd}'){{break}};",
+                    "if($line -eq '{clip_on}'){{$ce=$true;$lastSeq=$Q::GetClipboardSequenceNumber();continue}};",
+                    "if($line -eq '{clip_off}'){{$ce=$false;continue}};",
+                    "if($line.StartsWith('SQC1 T ')){{$b=[Convert]::FromBase64String($line.Substring(7));$sh=[BitConverter]::ToString($sha.ComputeHash($b));$t=[Text.Encoding]::UTF8.GetString($b);for($i=0;$i -lt 3;$i++){{try{{[Windows.Forms.Clipboard]::SetText($t);$lastSeq=$Q::GetClipboardSequenceNumber();break}}catch{{Start-Sleep -Milliseconds 20}}}};continue}};",
+                    "if($line.StartsWith('SQC1 P ')){{$b=[Convert]::FromBase64String($line.Substring(7));$sh=[BitConverter]::ToString($sha.ComputeHash($b));$ms=New-Object IO.MemoryStream(,$b);$im=[Drawing.Image]::FromStream($ms);for($i=0;$i -lt 3;$i++){{try{{[Windows.Forms.Clipboard]::SetImage($im);$lastSeq=$Q::GetClipboardSequenceNumber();break}}catch{{Start-Sleep -Milliseconds 20}}}};try{{$im.Dispose();$ms.Dispose()}}catch{{}};continue}};",
+                    "if($line -eq 'SQC1 R'){{$sh='';try{{[Windows.Forms.Clipboard]::Clear();$lastSeq=$Q::GetClipboardSequenceNumber()}}catch{{}};continue}};",
                     "if([string]::IsNullOrWhiteSpace($line)){{continue}};",
                     "try{{$out=(Invoke-Expression $line *>&1 | Out-String);if($out.Length -gt 0){{$p.Write($out)}}}}",
                     "catch{{$p.WriteLine($_.ToString())}}",
@@ -171,6 +442,8 @@ pub fn build_bootstrap_spec(
                 ready = BOOTSTRAP_READY_SENTINEL,
                 idle = idle,
                 exit_cmd = BOOTSTRAP_EXIT_CMD,
+                clip_on = BOOTSTRAP_CLIP_ON_CMD,
+                clip_off = BOOTSTRAP_CLIP_OFF_CMD,
             );
             Ok(BootstrapSpec {
                 os,
@@ -194,24 +467,39 @@ pub fn build_bootstrap_spec(
                     ));
                 }
             };
-            // Stock /bin/zsh owns the `read -r -t` idle loop on /dev/cu.serial1 (0666,
-            // inbox Apple16X50Serial.kext) so we never touch /usr/bin/python3 or swift CLT stubs.
-            let inner = if shell == "zsh" {
-                format!(
-                    "stty -f /dev/cu.serial1 115200 raw -echo; exec </dev/cu.serial1 >/dev/cu.serial1 2>&1; printf '{ready}\\n'; while IFS= read -r -t {idle} l; do l=${{l%$'\\r'}}; [ \"$l\" = '{exit_cmd}' ] && break; [ -z \"$l\" ] && continue; eval \"$l\"; done",
-                    ready = BOOTSTRAP_READY_SENTINEL,
-                    idle = idle,
-                    exit_cmd = BOOTSTRAP_EXIT_CMD,
-                )
+            // Stock /bin/zsh owns the `read -r -t 0.25` single-writer loop on
+            // /dev/cu.serial1 (0666, inbox Apple16X50Serial.kext) + optional
+            // zero-disk JXA `coproc` clipboard watcher (ZERO Python/Swift/CLT).
+            let exec_cmd = if shell == "zsh" {
+                "eval \"$l\"".to_string()
             } else {
-                format!(
-                    "stty -f /dev/cu.serial1 115200 raw -echo; exec </dev/cu.serial1 >/dev/cu.serial1 2>&1; printf '{ready}\\n'; while IFS= read -r -t {idle} l; do l=${{l%$'\\r'}}; [ \"$l\" = '{exit_cmd}' ] && break; [ -z \"$l\" ] && continue; /bin/{shell} -c \"$l\"; done",
-                    ready = BOOTSTRAP_READY_SENTINEL,
-                    idle = idle,
-                    exit_cmd = BOOTSTRAP_EXIT_CMD,
-                    shell = shell,
-                )
+                format!("/bin/{shell} -c \"$l\"")
             };
+            let inner = format!(
+                concat!(
+                    "stty -f /dev/cu.serial1 115200 raw -echo; exec </dev/cu.serial1 >/dev/cu.serial1 2>&1; ",
+                    "__sq_jxa=\"ObjC.import(\\\"AppKit\\\");ObjC.import(\\\"Foundation\\\");const pb=$.NSPasteboard.generalPasteboard,out=$.NSFileHandle.fileHandleWithStandardOutput;let lc=pb.changeCount;while(true){{$.NSThread.sleepForTimeInterval(0.25);const cc=pb.changeCount;if(cc===lc)continue;lc=cc;const s=pb.stringForType($.NSPasteboardTypeString);if(!s.isNil()){{const d=s.dataUsingEncoding($.NSUTF8StringEncoding);if(d.length>0&&d.length<=65536){{const b=ObjC.unwrap(d.base64EncodedStringWithOptions(0));out.writeData($(\\\"SQC1 T \\\"+b+\\\"\\\\n\\\").dataUsingEncoding($.NSUTF8StringEncoding));continue}}}}let pd=pb.dataForType($.NSPasteboardTypePNG);if(pd.isNil()){{const td=pb.dataForType($.NSPasteboardTypeTIFF);if(!td.isNil()&&td.length<=262144){{const r=$.NSBitmapImageRep.imageRepWithData(td);if(!r.isNil())pd=r.representationUsingTypeProperties($.NSBitmapImageFileTypePNG,$({{}}))}}}}if(!pd.isNil()&&pd.length>8&&pd.length<=262144){{const b=ObjC.unwrap(pd.base64EncodedStringWithOptions(0));out.writeData($(\\\"SQC1 P \\\"+b+\\\"\\\\n\\\").dataUsingEncoding($.NSUTF8StringEncoding))}}}}\"; ",
+                    "__sq_cpid=0; __sq_idle=0; printf '{ready}\\n'; ",
+                    "while [ $__sq_idle -lt {idle_ticks} ]; do ",
+                    "if IFS= read -r -t 0.25 l; then ",
+                    "__sq_idle=0; l=${{l%$'\\r'}}; ",
+                    "[ \"$l\" = '{exit_cmd}' ] && break; ",
+                    "if [ \"$l\" = '{clip_on}' ]; then [ $__sq_cpid -eq 0 ] && {{ coproc /usr/bin/osascript -l JavaScript -e \"$__sq_jxa\" 2>/dev/null; __sq_cpid=$!; }}; continue; fi; ",
+                    "if [ \"$l\" = '{clip_off}' ]; then [ $__sq_cpid -gt 0 ] && {{ kill $__sq_cpid 2>/dev/null; __sq_cpid=0; }}; continue; fi; ",
+                    "if [[ \"$l\" == 'SQC1 T '* ]]; then printf '%s' \"${{l#SQC1 T }}\" | /usr/bin/base64 -D | LANG=en_US.UTF-8 /usr/bin/pbcopy 2>/dev/null; continue; fi; ",
+                    "if [[ \"$l\" == 'SQC1 P '* ]]; then /usr/bin/osascript -l JavaScript -e \"ObjC.import('AppKit');ObjC.import('Foundation');const d=$.NSData.alloc.initWithBase64EncodedStringOptions($('${{l#SQC1 P }}'),0);if(!d.isNil()){{const p=$.NSPasteboard.generalPasteboard;p.clearContents;p.setDataForType(d,$.NSPasteboardTypePNG)}}\" 2>/dev/null; continue; fi; ",
+                    "[ -z \"$l\" ] && continue; {exec_cmd}; ",
+                    "else __sq_idle=$((__sq_idle+1)); fi; ",
+                    "if [ $__sq_cpid -gt 0 ]; then while IFS= read -r -t 0 -p __sq_cl 2>/dev/null; do printf '%s\\n' \"$__sq_cl\"; done; fi; ",
+                    "done; [ $__sq_cpid -gt 0 ] && kill $__sq_cpid 2>/dev/null"
+                ),
+                ready = BOOTSTRAP_READY_SENTINEL,
+                idle_ticks = idle.saturating_mul(4),
+                exit_cmd = BOOTSTRAP_EXIT_CMD,
+                clip_on = BOOTSTRAP_CLIP_ON_CMD,
+                clip_off = BOOTSTRAP_CLIP_OFF_CMD,
+                exec_cmd = exec_cmd,
+            );
             let command_line = format!("/bin/zsh -c '{}' &", inner.replace('\'', "'\\''"));
             Ok(BootstrapSpec {
                 os,
@@ -339,6 +627,15 @@ struct SerialState {
     /// Tracks whether the active session was bootstrapped with a PowerShell COM1
     /// bridge so `shell="cmd"` can transparently dispatch `cmd.exe /d /c ...`.
     bootstrapped_powershell: bool,
+    /// Optional host clipboard sink (`to_wayland`) for in-band `SQC1` guest→host sync.
+    clipboard_to_wayland: Option<mpsc::Sender<ClipboardEvent>>,
+    /// Per-session in-band `SQC1` clipboard sync toggle (dies with lease/disconnect).
+    clipboard_sync_enabled: bool,
+    /// Per-session guest→host direction toggle (default `true`).
+    clipboard_guest_to_host: bool,
+    /// SHA-1 echo-suppression digests for the last host→guest and guest→host payloads.
+    last_host_clip_digest: Option<[u8; 20]>,
+    last_guest_clip_digest: Option<[u8; 20]>,
 }
 
 impl SerialState {
@@ -352,6 +649,7 @@ impl SerialState {
                 "serial console lease expired"
             );
             self.lease = None;
+            self.clipboard_sync_enabled = false;
         }
     }
 
@@ -411,6 +709,11 @@ impl SerialConsoleManager {
                 writer_tx: None,
                 break_tx: None,
                 bootstrapped_powershell: false,
+                clipboard_to_wayland: None,
+                clipboard_sync_enabled: false,
+                clipboard_guest_to_host: true,
+                last_host_clip_digest: None,
+                last_guest_clip_digest: None,
             }),
             rx_notify: Notify::new(),
         }
@@ -440,6 +743,82 @@ impl SerialConsoleManager {
         guard.bootstrapped_powershell = active;
     }
 
+    /// Installs or clears the Wayland clipboard sink for in-band `SQC1` guest→host sync.
+    pub fn set_clipboard_to_wayland(&self, tx: Option<mpsc::Sender<ClipboardEvent>>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clipboard_to_wayland = tx;
+    }
+
+    /// Toggles per-session in-band `SQC1` clipboard sync and notifies the guest
+    /// bridge (`__SQ_CLIP_ON__` / `__SQ_CLIP_OFF__`) if attached.
+    pub fn set_clipboard_sync(&self, enabled: bool, guest_to_host: bool) {
+        let writer_tx = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clipboard_sync_enabled = enabled;
+            guard.clipboard_guest_to_host = guest_to_host;
+            if !enabled {
+                guard.last_host_clip_digest = None;
+                guard.last_guest_clip_digest = None;
+            }
+            guard.writer_tx.clone()
+        };
+        if let Some(tx) = writer_tx {
+            let cmd = if enabled && guest_to_host {
+                format!("{BOOTSTRAP_CLIP_ON_CMD}\n")
+            } else {
+                format!("{BOOTSTRAP_CLIP_OFF_CMD}\n")
+            };
+            let _ = tx.try_send(cmd.into_bytes());
+        }
+    }
+
+    /// Forwards a host clipboard update into the guest over the attached serial
+    /// stream as an in-band `SQC1` frame when `clipboard_sync_enabled` is true,
+    /// suppressing echoes of the last guest→host payload via SHA-1 digest.
+    pub fn notify_host_clipboard(&self, ev: &ClipboardEvent) -> bool {
+        let Some((wire, digest)) = encode_sqc1_frame(ev) else {
+            return false;
+        };
+        let writer_tx = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.clipboard_sync_enabled {
+                return false;
+            }
+            if guard.last_guest_clip_digest == Some(digest)
+                || guard.last_host_clip_digest == Some(digest)
+            {
+                return false;
+            }
+            guard.last_host_clip_digest = Some(digest);
+            guard.last_guest_clip_digest = None;
+            guard.writer_tx.clone()
+        };
+        writer_tx.is_some_and(|tx| tx.try_send(wire).is_ok())
+    }
+
+    /// Processes a demuxed `SQC1 ` line from the guest, suppressing echoes of
+    /// the last host→guest payload and forwarding to `clipboard_to_wayland`.
+    pub fn handle_guest_sqc1_line(&self, line: &str) -> bool {
+        let Some((ev, digest)) = parse_sqc1_frame(line) else {
+            return false;
+        };
+        let sink = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.clipboard_sync_enabled || !guard.clipboard_guest_to_host {
+                return false;
+            }
+            if guard.last_host_clip_digest == Some(digest)
+                || guard.last_guest_clip_digest == Some(digest)
+            {
+                return false;
+            }
+            guard.last_guest_clip_digest = Some(digest);
+            guard.last_host_clip_digest = None;
+            guard.clipboard_to_wayland.clone()
+        };
+        sink.is_some_and(|tx| tx.try_send(ev).is_ok())
+    }
+
     /// Revokes any active writer lease (used on VM checkpoint rollback so stale
     /// pre-rollback sessions cannot execute commands against the restored state).
     pub fn revoke_all_leases(&self) {
@@ -452,6 +831,7 @@ impl SerialConsoleManager {
             );
         }
         guard.bootstrapped_powershell = false;
+        guard.clipboard_sync_enabled = false;
     }
 
     /// Extends the active lease so an in-flight `exec` never expires mid-command.
@@ -565,6 +945,11 @@ impl SerialConsoleManager {
                     "released serial console lease"
                 );
             }
+            let was_clip = guard.clipboard_sync_enabled;
+            guard.clipboard_sync_enabled = false;
+            if was_clip && let Some(tx) = guard.writer_tx.as_ref() {
+                let _ = tx.try_send(format!("{BOOTSTRAP_CLIP_OFF_CMD}\n").into_bytes());
+            }
             return true;
         }
         false
@@ -627,15 +1012,27 @@ impl SerialConsoleManager {
 
         let read_loop = async {
             let mut buf = [0u8; 4096];
+            let mut demux = Sqc1Demuxer::default();
+            let mut shell_chunk = Vec::with_capacity(4096);
+            let mut sqc1_lines = Vec::new();
             loop {
                 match reader.read(&mut buf).await {
                     Ok(0) => return Ok::<(), String>(()),
                     Ok(n) => {
-                        {
-                            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.append_rx(&buf[..n]);
+                        shell_chunk.clear();
+                        sqc1_lines.clear();
+                        demux.push(&buf[..n], &mut shell_chunk, &mut sqc1_lines);
+                        for line in sqc1_lines.drain(..) {
+                            let _ = self.handle_guest_sqc1_line(&line);
                         }
-                        self.rx_notify.notify_waiters();
+                        if !shell_chunk.is_empty() {
+                            {
+                                let mut guard =
+                                    self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.append_rx(&shell_chunk);
+                            }
+                            self.rx_notify.notify_waiters();
+                        }
                     }
                     Err(err) => return Err(format!("serial stream read error: {err}")),
                 }
@@ -666,6 +1063,7 @@ impl SerialConsoleManager {
             guard.writer_tx = None;
             guard.break_tx = None;
             guard.bootstrapped_powershell = false;
+            guard.clipboard_sync_enabled = false;
         }
         match &outcome {
             Ok(()) => info!(
@@ -1352,5 +1750,156 @@ mod tests {
         // revoke_all_leases clears active lease (T2-09).
         mgr.revoke_all_leases();
         assert!(mgr.validate_lease(&lease.lease_id).is_err());
+    }
+
+    #[test]
+    fn sqc1_demux_1000_concurrent_exec_storm_echo_suppression_caps_and_zero_add_type() {
+        // 1. Windows Stage-2 uses zero Add-Type / csc.exe; macOS uses zsh coproc single-writer.
+        let win = build_bootstrap_spec(BootstrapOs::Windows, Some("powershell"), 300).unwrap();
+        let win_s2 = win.stage2_serial_line.unwrap();
+        assert!(
+            !win_s2.contains("Add-Type"),
+            "Windows Stage-2 must not use Add-Type"
+        );
+        assert!(win_s2.contains("LoadWithPartialName('System.Windows.Forms')"));
+        assert!(win_s2.contains("GetClipboardSequenceNumber"));
+        assert!(win_s2.contains("DefineDynamicAssembly"));
+        assert!(win_s2.contains("WriteTimeout=60000"));
+        assert!(win_s2.contains("SQC1 T "));
+        let mac = build_bootstrap_spec(BootstrapOs::Macos, Some("zsh"), 300).unwrap();
+        assert!(
+            mac.command_line
+                .contains("coproc /usr/bin/osascript -l JavaScript")
+        );
+        assert!(
+            mac.command_line
+                .contains("LANG=en_US.UTF-8 /usr/bin/pbcopy")
+        );
+
+        // 2. 1,000-iteration concurrent exec + SQC1 clipboard storm -> 100% byte-exact shell output!
+        let mut demux = Sqc1Demuxer::default();
+        let mut shell_out = Vec::new();
+        let mut sqc1_out = Vec::new();
+        let mut expected_shell = Vec::new();
+        let mut raw_stream = Vec::new();
+        for i in 0..1000u32 {
+            let line = format!("exec-line-{i}: ok\n");
+            expected_shell.extend_from_slice(line.as_bytes());
+            raw_stream.extend_from_slice(line.as_bytes());
+            let b64 = sqc1_base64_encode(format!("clip-{i}").as_bytes());
+            raw_stream.extend_from_slice(format!("SQC1 T {b64}\n").as_bytes());
+        }
+        // Feed in odd 13-byte chunks to stress line-start prefix boundary splitting.
+        for chunk in raw_stream.chunks(13) {
+            demux.push(chunk, &mut shell_out, &mut sqc1_out);
+        }
+        assert_eq!(shell_out, expected_shell);
+        assert_eq!(sqc1_out.len(), 1000);
+        let (ev0, _) = parse_sqc1_frame(&sqc1_out[0]).unwrap();
+        assert_eq!(
+            ev0,
+            ClipboardEvent::Grab {
+                selection: 0,
+                text: "clip-0".into()
+            }
+        );
+
+        // 3. PNG magic & 256 KiB / 64 KiB caps enforced.
+        let mut good_png = SQC1_PNG_MAGIC.to_vec();
+        good_png.extend_from_slice(b"payload");
+        let good_png_line = format!("SQC1 P {}", sqc1_base64_encode(&good_png));
+        assert!(matches!(
+            parse_sqc1_frame(&good_png_line),
+            Some((ClipboardEvent::GrabPng { selection: 0, .. }, _))
+        ));
+        let bad_png_line = format!("SQC1 P {}", sqc1_base64_encode(b"NOT_PNG_HEADER"));
+        assert!(parse_sqc1_frame(&bad_png_line).is_none());
+        let big_text = "a".repeat(SQC1_MAX_TEXT_BYTES + 1);
+        assert!(
+            encode_sqc1_frame(&ClipboardEvent::Grab {
+                selection: 0,
+                text: big_text
+            })
+            .is_none()
+        );
+
+        // 4. 100-toggle host <-> guest echo suppression: zero echo loops.
+        let mgr = SerialConsoleManager::new(true);
+        let (wl_tx, mut wl_rx) = mpsc::channel(16);
+        let (ser_tx, mut ser_rx) = mpsc::channel(16);
+        mgr.set_clipboard_to_wayland(Some(wl_tx));
+        {
+            let mut g = mgr.state.lock().unwrap();
+            g.writer_tx = Some(ser_tx);
+        }
+        mgr.set_clipboard_sync(true, true);
+        let _ = ser_rx.try_recv(); // __SQ_CLIP_ON__
+
+        for i in 0..100u32 {
+            let text = format!("toggle-{i}");
+            let ev = ClipboardEvent::Grab {
+                selection: 0,
+                text: text.clone(),
+            };
+            // Host -> guest sends once; guest echoing same payload back is suppressed.
+            assert!(mgr.notify_host_clipboard(&ev));
+            let wire = ser_rx.try_recv().unwrap();
+            let line = std::str::from_utf8(&wire).unwrap().trim_end();
+            assert!(!mgr.handle_guest_sqc1_line(line));
+            assert!(wl_rx.try_recv().is_err());
+
+            // Fresh guest copy -> forwarded once; host echoing same payload back is suppressed.
+            let g_text = format!("guest-{i}");
+            let g_line = format!("SQC1 T {}", sqc1_base64_encode(g_text.as_bytes()));
+            assert!(mgr.handle_guest_sqc1_line(&g_line));
+            assert_eq!(
+                wl_rx.try_recv().unwrap(),
+                ClipboardEvent::Grab {
+                    selection: 0,
+                    text: g_text.clone(),
+                }
+            );
+            assert!(!mgr.notify_host_clipboard(&ClipboardEvent::Grab {
+                selection: 0,
+                text: g_text,
+            }));
+            assert!(ser_rx.try_recv().is_err());
+        }
+
+        // 5. Explicit A -> B -> A round-trip in BOTH directions (regression test for
+        //    stale-digest suppression when returning to a previously seen payload).
+        let ev_a = ClipboardEvent::Grab {
+            selection: 0,
+            text: "alpha-A".into(),
+        };
+        let line_a = format!("SQC1 T {}", sqc1_base64_encode(b"alpha-A"));
+        let ev_b = ClipboardEvent::Grab {
+            selection: 0,
+            text: "beta-B".into(),
+        };
+        let line_b = format!("SQC1 T {}", sqc1_base64_encode(b"beta-B"));
+
+        // Host A -> Guest B -> Host A must NOT drop the second Host A!
+        assert!(mgr.notify_host_clipboard(&ev_a));
+        assert!(ser_rx.try_recv().is_ok());
+        assert!(!mgr.handle_guest_sqc1_line(&line_a)); // echo suppressed
+        assert!(mgr.handle_guest_sqc1_line(&line_b)); // guest copies B
+        assert_eq!(wl_rx.try_recv().unwrap(), ev_b);
+        assert!(!mgr.notify_host_clipboard(&ev_b)); // echo suppressed
+        assert!(mgr.notify_host_clipboard(&ev_a)); // host re-copies A -> ACCEPTED!
+        assert!(ser_rx.try_recv().is_ok());
+
+        // Reverse: Guest B -> Host A -> Guest B (100 alternating A/B steps).
+        for step in 0..100u32 {
+            if step % 2 == 0 {
+                assert!(mgr.handle_guest_sqc1_line(&line_b));
+                assert_eq!(wl_rx.try_recv().unwrap(), ev_b);
+                assert!(!mgr.notify_host_clipboard(&ev_b));
+            } else {
+                assert!(mgr.notify_host_clipboard(&ev_a));
+                assert!(ser_rx.try_recv().is_ok());
+                assert!(!mgr.handle_guest_sqc1_line(&line_a));
+            }
+        }
     }
 }

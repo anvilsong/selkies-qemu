@@ -1,7 +1,7 @@
 # selkies-qemu
 
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.9.2-2EA043)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v1.10.0-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen.svg)](LICENSE)
 [![Selkies 2.3.1](https://img.shields.io/badge/Selkies-2.3.1-6E56CF)](https://github.com/selkies-project/selkies)
@@ -72,11 +72,11 @@ Use **`selkies-qemu`** when you want a turnkey, standalone **MPL-2.0** VM sideca
 
 ## Quick Start
 
-Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.9.2` release notes:
+Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.10.0` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.9.2      # weight-free default (or :latest)
-docker pull ghcr.io/anvilsong/selkies-qemu:1.9.2-ocr  # opt-in pure-Rust OCR (or :ocr)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.10.0      # weight-free default (or :latest)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.10.0-ocr  # opt-in pure-Rust OCR (or :ocr)
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)

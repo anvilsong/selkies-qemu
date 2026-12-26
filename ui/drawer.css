@@ -430,6 +430,69 @@ body.sq-standalone {
   gap: 8px;
 }
 
+.sq-paste-dialog {
+  max-width: min(480px, calc(100vw - 32px));
+}
+
+.sq-paste-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sq-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 92px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--sq-border-strong);
+  background: var(--sq-bg);
+  color: var(--sq-fg);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.sq-textarea:focus-visible {
+  outline: 2px solid var(--sq-accent);
+  outline-offset: 2px;
+}
+
+.sq-paste-meta {
+  display: flex;
+  justify-content: flex-end;
+  font-size: 11px;
+  color: var(--sq-muted);
+}
+
+.sq-paste-err {
+  border-radius: 6px;
+}
+
+.sq-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--sq-muted);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sq-check-label:has(input:disabled) {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sq-btn[aria-pressed="true"] {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: var(--sq-accent);
+  color: #ffffff;
+}
+
 .sq-input,
 .sq-select {
   background: var(--sq-bg);

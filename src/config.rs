@@ -555,6 +555,10 @@ pub struct Config {
     /// Minimum BQL breathing gap (ms) after each QMP `screendump`
     /// (`QEMU_REFRESH_BREATHING_GAP_MS`, `4..=250`, default `60`).
     pub refresh_breathing_gap_ms: u64,
+    /// Enable adaptive BQL breathing gap scaling (`60 -> 16 ms` under low BQL
+    /// contention with instant backoff on slow dumps). Set
+    /// `QEMU_REFRESH_BREATHING_ADAPTIVE=0` to revert to fixed breathing gap.
+    pub refresh_breathing_adaptive: bool,
     pub qemu_audio_mode: QemuAudioMode,
     pub qemu_audio_latency_msec: u32,
     pub qemu_audio_process_time_msec: u32,
@@ -690,6 +694,10 @@ pub struct Config {
     /// Optional explicit guest OS hint (`GUEST_OS=windows|macos|linux|auto`,
     /// default `None` for automatic QMP/backend detection).
     pub guest_os: Option<String>,
+    /// Optional viewer-gated idle keepalive interval in seconds
+    /// (`IDLE_KEEPALIVE_SECS`, `0` = disabled; non-zero clamped to `30..=3600`).
+    /// Only fires while at least one viewer is connected.
+    pub idle_keepalive_secs: u64,
 
     /// Transparent `:8080` UI proxy injecting the unified Shell Drawer +
     /// inline Files UI (`/sq/*`, default `true`).
@@ -737,6 +745,10 @@ impl fmt::Debug for Config {
             .field("pump_file", &self.pump_file)
             .field("refresh_pump_mode", &self.refresh_pump_mode)
             .field("refresh_breathing_gap_ms", &self.refresh_breathing_gap_ms)
+            .field(
+                "refresh_breathing_adaptive",
+                &self.refresh_breathing_adaptive,
+            )
             .field("qemu_audio_mode", &self.qemu_audio_mode)
             .field("qemu_audio_latency_msec", &self.qemu_audio_latency_msec)
             .field(
@@ -843,6 +855,7 @@ impl fmt::Debug for Config {
             .field("checkpoint_auto_prune", &self.checkpoint_auto_prune)
             .field("qga_socket", &self.qga_socket)
             .field("guest_os", &self.guest_os)
+            .field("idle_keepalive_secs", &self.idle_keepalive_secs)
             .field("enable_ui_tools", &self.enable_ui_tools)
             .field("ui_tools_auth", &self.ui_tools_auth)
             .field("selkies_internal_port", &self.selkies_internal_port)
@@ -988,6 +1001,11 @@ impl Config {
             MIN_REFRESH_BREATHING_GAP_MS,
             MAX_REFRESH_BREATHING_GAP_MS,
         )?;
+        let refresh_breathing_adaptive = parse_bool_env(
+            "QEMU_REFRESH_BREATHING_ADAPTIVE",
+            &get("QEMU_REFRESH_BREATHING_ADAPTIVE"),
+            true,
+        )?;
 
         let dbus_ds_raw = env_or(&get, "DBUS_DISPLAY_SERVER", "wayland")
             .trim()
@@ -1080,6 +1098,7 @@ impl Config {
             pump_file: "/dev/null".to_string(),
             refresh_pump_mode,
             refresh_breathing_gap_ms,
+            refresh_breathing_adaptive,
             qemu_audio_mode,
             qemu_audio_latency_msec: parse_clamped_u64_env(
                 "QEMU_AUDIO_LATENCY_MSEC",
@@ -1339,6 +1358,16 @@ impl Config {
             )?,
             qga_socket: parse_optional_socket_env("QGA_SOCKET", getenv("QGA_SOCKET"))?,
             guest_os: parse_guest_os_env(getenv("GUEST_OS"))?,
+            idle_keepalive_secs: match parse_u64_env(
+                "IDLE_KEEPALIVE_SECS",
+                &get("IDLE_KEEPALIVE_SECS"),
+                0,
+                0,
+                u64::MAX,
+            )? {
+                0 => 0,
+                n => n.clamp(30, 3600),
+            },
             enable_ui_tools: parse_bool_env("ENABLE_UI_TOOLS", &get("ENABLE_UI_TOOLS"), true)?,
             ui_tools_auth: UiToolsAuthMode::parse(&get("UI_TOOLS_AUTH"))?,
             selkies_internal_port: match getenv("SELKIES_INTERNAL_PORT")
@@ -3259,5 +3288,29 @@ mod tests {
             Some("linux")
         );
         assert!(Config::load(map_env(&[qmp, ("GUEST_OS", "solaris")])).is_err());
+
+        // IDLE_KEEPALIVE_SECS: 0 = off, non-zero clamped to 30..=3600.
+        assert_eq!(
+            Config::load(map_env(&[qmp])).unwrap().idle_keepalive_secs,
+            0
+        );
+        assert_eq!(
+            Config::load(map_env(&[qmp, ("IDLE_KEEPALIVE_SECS", "5")]))
+                .unwrap()
+                .idle_keepalive_secs,
+            30
+        );
+        assert_eq!(
+            Config::load(map_env(&[qmp, ("IDLE_KEEPALIVE_SECS", "180")]))
+                .unwrap()
+                .idle_keepalive_secs,
+            180
+        );
+        assert_eq!(
+            Config::load(map_env(&[qmp, ("IDLE_KEEPALIVE_SECS", "99999")]))
+                .unwrap()
+                .idle_keepalive_secs,
+            3600
+        );
     }
 }

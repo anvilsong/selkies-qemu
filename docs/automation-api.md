@@ -24,6 +24,8 @@ Everything works across **Linux**, **Windows 11**, and **macOS (SIP ON, zero gue
 | `AUTOMATION_ENABLE_SERIAL` | `0` | Opt-in native QEMU D-Bus serial console & zero-install shell plane (`/v1/serial/*`, aliased at `/api/v1/serial/*`). **Fail-closed**: requires a non-empty `AUTOMATION_TOKEN`. |
 | `AUTOMATION_INPUT_STYLE` | `deterministic` | Default HID kinematics style: `deterministic` (exact linear/fixed timing) or `human` (curved cubic-Bezier mouse arcs, Fitts's-law easing, variable key dwell/cadence). Overridable per request via `"humanize": true\|false`. |
 | `AUTOMATION_OCR_MODEL_DIR` | _(empty)_ | Optional absolute path to SHA-256-verified `ocrs` ONNX models (`text-detection.onnx`, `text-recognition.onnx`, `SHA256SUMS`) for `--features automation-ocr`. |
+| `IDLE_KEEPALIVE_SECS` | `0` | Opt-in viewer-gated idle keepalive interval in seconds (`0` = disabled; non-zero clamped `30..=3600`). While at least one viewer is connected and no user input has arrived for this duration, emits a benign `1 px` pointer round-trip (`+1 -> -1`) so the guest display stays awake. Emits zero events when `viewers == 0`. |
+| `QEMU_REFRESH_BREATHING_ADAPTIVE` | `1` | Adaptive QMP screendump BQL breathing gap (`60 -> 16 ms` under low BQL contention, instant backoff on slow dumps). Set `0` to revert to the fixed `QEMU_REFRESH_BREATHING_GAP_MS` breathing gap. |
 
 ### Opt-in Pure-Rust OCR Image (`Dockerfile.ocr`)
 
@@ -520,6 +522,8 @@ When `ENABLE_UI_TOOLS=true` (default `false`), `selkies-qemu` runs `selkies` on 
 - All non-`/sq/*` HTTP and WebSocket paths (including `/api/websockets`) proxy transparently with zero framing overhead.
 - On `GET /`, injects `/sq/drawer.css` and `/sq/drawer.js` before `</body>` to add a compact bottom-right `>_ Shell` / `Files` toggle pill (`Ctrl+Shift+\``) and resizable drawer, plus standalone **Open in New Tab** views at `/sq/serial` and `/sq/files`.
 - **`GET /sq/serial/ws`**: WebSocket serial console requiring first-frame JSON auth `{"type":"auth","token":"...","owner":"web-drawer"|"web-tab"}` (never in URL query string), acquiring the exclusive serial lease and releasing it immediately on disconnect for clean drawer → new-tab handoff.
+  - **In-Band Zero-Install `SQC1` Clipboard Sync**: Once authenticated on `/sq/serial/ws`, clients may send `{"type":"clipboard_sync","enabled":true,"guest_to_host":false}` to toggle bidirectional `SQC1` clipboard framing over the existing serial channel (UTF-8 text up to `64 KiB`, PNG up to `256 KiB`, SHA-1 echo suppression, auto-disabled on lease release/expiry/disconnect, zero second serial port and zero guest disk writes).
+- **`POST /sq/vm/paste-type`** (Zero-Bootstrap ASCII HID Paste-Type): Available whenever HID input is attached (`GET /sq/meta` reports `"paste_type_available": true`). Protected by fail-closed Basic/Bearer write-role auth, same-origin `Origin` check, and `X-Selkies-CSRF: 1`. Accepts `{"text": "..."}` (`1..=1024` bytes of printable ASCII `0x20..=0x7E`, `\n`, and `\t`; non-ASCII or control characters are rejected with `400`) and injects lossless paced evdev keystrokes (`12 ms` hold / `12 ms` gap, `30 s` timeout, RAII key release on drop) — working even at BIOS/OVMF, FileVault/BitLocker, and OS login prompts.
 
 ### Hybrid Shell + Files + Vision MCP Strategy (`tools/automation-mcp`)
 

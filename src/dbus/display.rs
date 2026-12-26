@@ -1743,6 +1743,200 @@ impl DBusInputState {
                 .await;
         }
     }
+
+    /// Emits a benign 1 px pointer round-trip (`+1 -> -1`) on `Console_0` so
+    /// the guest display/lockscreen stays awake without pressing any key or
+    /// moving the cursor off its resting pixel.
+    pub async fn send_idle_keepalive_nudge(&mut self) -> Result<(), String> {
+        let obj = dbus_console_path(0);
+        if self.mouse_is_absolute {
+            let (x, y, w) = {
+                let st = self.console_mut(0);
+                let gw = st.guest_w.load(Ordering::Relaxed).max(2);
+                let gh = st.guest_h.load(Ordering::Relaxed).max(2);
+                let (lx, ly) = if st.has_abs_anchor {
+                    st.last_abs
+                } else {
+                    (gw / 2, gh / 2)
+                };
+                (lx.min(gw - 1), ly.min(gh - 1), gw)
+            };
+            let nudged_x = if x + 1 < w {
+                x + 1
+            } else {
+                x.saturating_sub(1)
+            };
+            let mut c = self.client.lock().await;
+            c.call_no_reply(
+                &obj,
+                DBUS_MOUSE_IFACE,
+                "SetAbsPosition",
+                "uu",
+                &[DBusVal::Uint32(nudged_x), DBusVal::Uint32(y)],
+            )
+            .await?;
+            c.call_no_reply(
+                &obj,
+                DBUS_MOUSE_IFACE,
+                "SetAbsPosition",
+                "uu",
+                &[DBusVal::Uint32(x), DBusVal::Uint32(y)],
+            )
+            .await?;
+            drop(c);
+            self.console_mut(0).last_abs_sent = Some((x, y));
+            Ok(())
+        } else {
+            let mut c = self.client.lock().await;
+            c.call_no_reply(
+                &obj,
+                DBUS_MOUSE_IFACE,
+                "RelMotion",
+                "ii",
+                &[DBusVal::Int32(1), DBusVal::Int32(0)],
+            )
+            .await?;
+            c.call_no_reply(
+                &obj,
+                DBUS_MOUSE_IFACE,
+                "RelMotion",
+                "ii",
+                &[DBusVal::Int32(-1), DBusVal::Int32(0)],
+            )
+            .await?;
+            Ok(())
+        }
+    }
+}
+
+/// Adaptive post-screendump BQL breathing gap controller.
+///
+/// Starts at the configured ceiling (`QEMU_REFRESH_BREATHING_GAP_MS`, default
+/// `60 ms`), steps smoothly down toward `16 ms` while trailing `screendump`
+/// completions stay fast (`< 12 ms` = low BQL contention), and backs off
+/// immediately to `configured.max(elapsed * 3).min(250 ms)` whenever a
+/// `screendump` exceeds `20 ms` so `usb-audio` and guest responsiveness never
+/// starve under load.
+#[derive(Debug, Clone)]
+pub(crate) struct AdaptiveBreathingGap {
+    configured: Duration,
+    floor: Duration,
+    current: Duration,
+    fast_streak: u32,
+}
+
+const ADAPTIVE_GAP_FLOOR: Duration = Duration::from_millis(16);
+const ADAPTIVE_GAP_FAST_DUMP: Duration = Duration::from_millis(12);
+const ADAPTIVE_GAP_SLOW_DUMP: Duration = Duration::from_millis(20);
+const ADAPTIVE_GAP_MAX_BACKOFF: Duration = Duration::from_millis(250);
+const ADAPTIVE_GAP_STEP: Duration = Duration::from_millis(4);
+const ADAPTIVE_GAP_FAST_STREAK_STEP: u32 = 4;
+
+impl AdaptiveBreathingGap {
+    pub(crate) fn new(configured: Duration) -> Self {
+        let floor = configured.min(ADAPTIVE_GAP_FLOOR);
+        Self {
+            configured,
+            floor,
+            current: configured,
+            fast_streak: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> Duration {
+        self.current
+    }
+
+    pub(crate) fn observe(&mut self, dump_elapsed: Duration) -> Duration {
+        let safety_min = dump_elapsed.saturating_mul(3).min(ADAPTIVE_GAP_MAX_BACKOFF);
+        if dump_elapsed > ADAPTIVE_GAP_SLOW_DUMP {
+            self.fast_streak = 0;
+            self.current = self
+                .configured
+                .max(safety_min)
+                .min(ADAPTIVE_GAP_MAX_BACKOFF);
+            return self.current;
+        }
+        if dump_elapsed < ADAPTIVE_GAP_FAST_DUMP {
+            self.fast_streak = self.fast_streak.saturating_add(1);
+            if self.fast_streak >= ADAPTIVE_GAP_FAST_STREAK_STEP {
+                self.fast_streak = 0;
+                self.current = self
+                    .current
+                    .saturating_sub(ADAPTIVE_GAP_STEP)
+                    .max(self.floor);
+            }
+        } else {
+            self.fast_streak = 0;
+        }
+        self.current.max(safety_min)
+    }
+}
+
+/// Audio-safe sync in-flight-1 screendump pump with adaptive BQL breathing gap.
+async fn run_adaptive_audio_safe_pump(
+    qmp: Arc<QmpClient>,
+    pump_file: String,
+    fps: u32,
+    configured_breathing_gap: Duration,
+    viewers: ViewerCountFn,
+    gate: Arc<RefreshPumpGate>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let target_period = Duration::from_secs_f64(1.0 / (fps.clamp(1, 240) as f64));
+    let idle_poll = Duration::from_millis(25);
+    let mut adaptive = AdaptiveBreathingGap::new(configured_breathing_gap);
+
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+
+        if viewers() == 0 || !gate.is_active() || gate.is_native_push_active() {
+            tokio::select! {
+                _ = sleep(idle_poll) => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let started = Instant::now();
+        let res = timeout(Duration::from_secs(2), qmp.screendump_sync(&pump_file)).await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                debug!(err = %e, "qmp sync screendump failed — stopping adaptive pump");
+                return;
+            }
+            Err(_) => {
+                warn!("qmp sync screendump timed out (>2s) — backing off");
+                let _ = adaptive.observe(Duration::from_secs(2));
+                tokio::select! {
+                    _ = sleep(ADAPTIVE_GAP_MAX_BACKOFF) => {}
+                    _ = shutdown.changed() => return,
+                }
+                continue;
+            }
+        }
+
+        let elapsed = started.elapsed();
+        let breathing = adaptive.observe(elapsed);
+        let wait_for = target_period.saturating_sub(elapsed).max(breathing);
+
+        tokio::select! {
+            _ = sleep(wait_for) => {}
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Drains immediately queued [`InputEvent`]s (up to `max_extra`) and coalesces
@@ -1844,11 +2038,14 @@ async fn wait_for_tokio_deadline(deadline: Option<tokio::time::Instant>) {
 /// Dedicated async input forwarding loop decoupled from the D-Bus frame-reader
 /// task so `HID_KEY_GAP` pacing and `display_tx` backpressure never stall video
 /// frames or head-of-line block mouse/keyboard input.
+#[allow(clippy::too_many_arguments)]
 async fn run_dbus_input_loop(
     mut input_state: DBusInputState,
     mut input_rx: mpsc::Receiver<InputEvent>,
     unified_clip_tx: mpsc::Sender<(ClipboardEvent, oneshot::Sender<()>)>,
     gate: Arc<RefreshPumpGate>,
+    viewers: ViewerCountFn,
+    idle_keepalive: Option<Duration>,
     mut mouse_abs_rx: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
     err_tx: oneshot::Sender<Result<(), String>>,
@@ -1857,7 +2054,9 @@ async fn run_dbus_input_loop(
     let mut batch = Vec::with_capacity(8);
     let mut pending_keys: VecDeque<(u32, bool)> = VecDeque::new();
     let mut next_key_at: Option<Instant> = None;
+    let mut last_user_input = tokio::time::Instant::now();
     loop {
+        let keepalive_deadline = idle_keepalive.map(|d| last_user_input + d);
         tokio::select! {
             biased;
             _ = stop.changed() => {
@@ -1876,6 +2075,7 @@ async fn run_dbus_input_loop(
                     }
                     break;
                 };
+                last_user_input = tokio::time::Instant::now();
                 coalesce_input_batch_into(first, &mut input_rx, 64, &mut batch);
                 let mut kick_pump = false;
                 let mut fatal = None;
@@ -1964,6 +2164,14 @@ async fn run_dbus_input_loop(
             _ = wait_for_tokio_deadline(input_state.next_resize_nudge_deadline()) => {
                 if input_state.flush_due_resize_nudges().await {
                     gate.notify_input();
+                }
+            }
+            _ = wait_for_tokio_deadline(keepalive_deadline) => {
+                last_user_input = tokio::time::Instant::now();
+                if viewers() > 0
+                    && let Err(err) = input_state.send_idle_keepalive_nudge().await
+                {
+                    debug!(err = %err, "idle keepalive 1px nudge failed");
                 }
             }
         }
@@ -3650,15 +3858,27 @@ async fn run_dbus_session(
         );
     }
     let pump_task = (cfg.refresh_pump_mode != RefreshPumpMode::Off).then(|| {
-        tokio::spawn(run_audio_safe_pump(
-            Arc::clone(&qmp),
-            cfg.pump_file.clone(),
-            cfg.fps,
-            Duration::from_millis(cfg.refresh_breathing_gap_ms),
-            viewers,
-            Arc::clone(&gate),
-            session_stop_rx.clone(),
-        ))
+        if cfg.refresh_breathing_adaptive {
+            tokio::spawn(run_adaptive_audio_safe_pump(
+                Arc::clone(&qmp),
+                cfg.pump_file.clone(),
+                cfg.fps,
+                Duration::from_millis(cfg.refresh_breathing_gap_ms),
+                Arc::clone(&viewers),
+                Arc::clone(&gate),
+                session_stop_rx.clone(),
+            ))
+        } else {
+            tokio::spawn(run_audio_safe_pump(
+                Arc::clone(&qmp),
+                cfg.pump_file.clone(),
+                cfg.fps,
+                Duration::from_millis(cfg.refresh_breathing_gap_ms),
+                Arc::clone(&viewers),
+                Arc::clone(&gate),
+                session_stop_rx.clone(),
+            ))
+        }
     });
 
     // 6. Spawn dedicated input task so mouse/keyboard events never block behind
@@ -3667,11 +3887,15 @@ async fn run_dbus_session(
         mpsc::channel::<(ClipboardEvent, oneshot::Sender<()>)>(16);
     let (mouse_abs_tx, mouse_abs_rx) = watch::channel(mouse_is_absolute);
     let (input_err_tx, mut input_err_rx) = oneshot::channel::<Result<(), String>>();
+    let idle_keepalive =
+        (cfg.idle_keepalive_secs > 0).then(|| Duration::from_secs(cfg.idle_keepalive_secs));
     let input_task = tokio::spawn(run_dbus_input_loop(
         input_state,
         input_rx,
         unified_clip_tx,
         Arc::clone(&gate),
+        Arc::clone(&viewers),
+        idle_keepalive,
         mouse_abs_rx,
         session_stop_rx.clone(),
         input_err_tx,
@@ -3933,6 +4157,9 @@ async fn run_dbus_session(
             }
             unified_clip = unified_clip_rx.recv() => {
                 if let Some((ev, ack)) = unified_clip {
+                    if let Some(sm) = serial_manager.as_ref() {
+                        sm.notify_host_clipboard(&ev);
+                    }
                     let is_grab = matches!(
                         ev,
                         ClipboardEvent::Grab { .. } | ClipboardEvent::GrabPng { .. }
@@ -3964,8 +4191,11 @@ async fn run_dbus_session(
                     Some(ch) => ch.from_wayland.recv().await,
                     None => std::future::pending().await,
                 }
-            }, if clip_state.is_some() || vdagent_clip_tx.is_some() => {
+            }, if clip_state.is_some() || vdagent_clip_tx.is_some() || serial_manager.is_some() => {
                 if let Some(ev) = wl_clip {
+                    if let Some(sm) = serial_manager.as_ref() {
+                        sm.notify_host_clipboard(&ev);
+                    }
                     let sync_gate = clipboard.as_ref().and_then(|c| c.sync_gate.clone());
                     if let Some(ref mut st) = clip_state {
                         if let Err(err) = st.handle_wayland_event(ev).await {
@@ -7439,6 +7669,8 @@ mod tests {
             input_rx,
             unified_clip_tx,
             gate,
+            Arc::new(|| 0),
+            None,
             mouse_abs_rx,
             stop_rx,
             err_tx,
@@ -7657,6 +7889,8 @@ mod tests {
             input_rx,
             unified_clip_tx,
             gate,
+            Arc::new(|| 0),
+            None,
             mouse_abs_rx,
             stop_rx,
             err_tx,
@@ -8089,5 +8323,93 @@ mod tests {
         let m_rel = qemu.read_message().await.unwrap();
         assert_eq!(m_rel.iface, DBUS_MOUSE_IFACE);
         assert_eq!(m_rel.member, "RelMotion");
+    }
+
+    #[test]
+    fn adaptive_breathing_gap_steps_down_and_backs_off_instantly() {
+        let mut gap = AdaptiveBreathingGap::new(Duration::from_millis(60));
+        assert_eq!(gap.current(), Duration::from_millis(60));
+
+        // Sustained fast screendumps (< 12 ms) walk gap smoothly down to 16 ms floor.
+        for _ in 0..80 {
+            let _ = gap.observe(Duration::from_millis(3));
+        }
+        assert_eq!(gap.current(), Duration::from_millis(16));
+
+        // Any single slow screendump (> 20 ms) backs off immediately to configured.max(3x) capped 250 ms.
+        let slow = gap.observe(Duration::from_millis(35));
+        assert_eq!(slow, Duration::from_millis(105));
+        assert_eq!(gap.current(), Duration::from_millis(105));
+
+        let extreme = gap.observe(Duration::from_millis(200));
+        assert_eq!(extreme, Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn idle_keepalive_nudge_fires_only_when_viewers_positive() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (a, b) = tokio::net::UnixStream::pair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let gw = Arc::new(AtomicU32::new(1920));
+        let gh = Arc::new(AtomicU32::new(1080));
+        let state = DBusInputState::new_with_consoles(
+            Arc::new(Mutex::new(writer)),
+            [(0, gw, gh)],
+            true,
+            None,
+        );
+
+        let viewer_count = Arc::new(AtomicUsize::new(0));
+        let viewers: ViewerCountFn = {
+            let vc = Arc::clone(&viewer_count);
+            Arc::new(move || vc.load(Ordering::Relaxed))
+        };
+        let (_input_tx, input_rx) = mpsc::channel(8);
+        let (unified_clip_tx, _unified_clip_rx) = mpsc::channel(4);
+        let (_mouse_abs_tx, mouse_abs_rx) = watch::channel(true);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (err_tx, _err_rx) = oneshot::channel();
+        let gate = RefreshPumpGate::new(DEFAULT_ACTIVITY_WINDOW, DEFAULT_BOOST_DEDUP);
+
+        let loop_task = tokio::spawn(run_dbus_input_loop(
+            state,
+            input_rx,
+            unified_clip_tx,
+            gate,
+            viewers,
+            Some(Duration::from_millis(40)),
+            mouse_abs_rx,
+            stop_rx,
+            err_tx,
+        ));
+
+        // With viewers == 0, keepalive must emit ZERO D-Bus mouse messages.
+        assert!(
+            timeout(Duration::from_millis(110), qemu.read_message())
+                .await
+                .is_err(),
+            "expected zero keepalive messages while viewers == 0"
+        );
+
+        // Once a viewer attaches, keepalive emits a benign 1px round-trip SetAbsPosition pair.
+        viewer_count.store(1, Ordering::Relaxed);
+        let m1 = timeout(Duration::from_millis(250), qemu.read_message())
+            .await
+            .expect("first keepalive nudge")
+            .unwrap();
+        let m2 = timeout(Duration::from_millis(250), qemu.read_message())
+            .await
+            .expect("return keepalive nudge")
+            .unwrap();
+        assert_eq!(m1.iface, DBUS_MOUSE_IFACE);
+        assert_eq!(m1.member, "SetAbsPosition");
+        assert_eq!(m2.iface, DBUS_MOUSE_IFACE);
+        assert_eq!(m2.member, "SetAbsPosition");
+        assert_ne!(m1.body, m2.body, "round-trip must move 1px and return");
+
+        let _ = stop_tx.send(true);
+        let _ = loop_task.await;
     }
 }

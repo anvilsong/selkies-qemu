@@ -506,6 +506,7 @@
     let ws = null;
     let connected = false;
     let leaseId = null;
+    let clipboardSyncEnabled = false;
 
     const wrap = el("div", { className: "sq-term-wrap" });
 
@@ -527,11 +528,32 @@
       osSelect.appendChild(el("option", { value: val }, label));
     }
     const bootBtn = el("button", { type: "button", className: "sq-btn", disabled: true }, "Bootstrap");
+    const clipSyncBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "sq-btn",
+        "aria-pressed": "false",
+        title: "Toggle in-band zero-install clipboard sync over serial",
+        disabled: true,
+      },
+      "Clipboard Sync"
+    );
+    const guestToHostInput = el("input", {
+      type: "checkbox",
+      checked: true,
+      disabled: true,
+    });
+    const guestToHostLabel = el(
+      "label",
+      { className: "sq-check-label", title: "Allow guest clipboard changes to sync to host" },
+      [guestToHostInput, "Guest → Host"]
+    );
     const breakBtn = el("button", { type: "button", className: "sq-btn", disabled: true }, "Send Break");
     const clearBtn = el("button", { type: "button", className: "sq-btn" }, "Clear");
     const toggleBtn = el("button", { type: "button", className: "sq-btn" }, "Connect");
 
-    rightGroup.append(osSelect, bootBtn, breakBtn, clearBtn, toggleBtn);
+    rightGroup.append(osSelect, bootBtn, clipSyncBtn, guestToHostLabel, breakBtn, clearBtn, toggleBtn);
     const expandCtrl = onToggleExpand ? createExpandToggleButton(onToggleExpand) : null;
     if (expandCtrl) {
       rightGroup.append(expandCtrl.btn);
@@ -591,6 +613,12 @@
               : "sq-dot";
       statusLabel.textContent = label;
       bootBtn.disabled = !connected;
+      clipSyncBtn.disabled = !connected;
+      guestToHostInput.disabled = !connected;
+      if (!connected) {
+        clipboardSyncEnabled = false;
+        clipSyncBtn.setAttribute("aria-pressed", "false");
+      }
       breakBtn.disabled = !connected;
       toggleBtn.textContent = connected ? "Disconnect" : "Connect";
     }
@@ -759,6 +787,34 @@
       sendJson({ type: "bootstrap", os, shell });
       setBanner(`Bootstrapping ${os} (${shell})…`, false, false);
       screen.focus();
+    });
+
+    clipSyncBtn.addEventListener("click", () => {
+      if (!connected) return;
+      clipboardSyncEnabled = !clipboardSyncEnabled;
+      clipSyncBtn.setAttribute("aria-pressed", String(clipboardSyncEnabled));
+      sendJson({
+        type: "clipboard_sync",
+        enabled: clipboardSyncEnabled,
+        guest_to_host: Boolean(guestToHostInput.checked),
+      });
+      setBanner(
+        clipboardSyncEnabled
+          ? `Clipboard sync enabled (${guestToHostInput.checked ? "bidirectional" : "host → guest"}).`
+          : "Clipboard sync disabled.",
+        false,
+        false
+      );
+      screen.focus();
+    });
+
+    guestToHostInput.addEventListener("change", () => {
+      if (!connected || !clipboardSyncEnabled) return;
+      sendJson({
+        type: "clipboard_sync",
+        enabled: true,
+        guest_to_host: Boolean(guestToHostInput.checked),
+      });
     });
 
     // Keyboard forwarding (only when terminal screen has focus)
@@ -2355,8 +2411,146 @@
       }
     });
 
+    const pasteTypeBtn = el(
+      "button",
+      {
+        type: "button",
+        className: "sq-btn",
+        title: "Type ASCII text directly into guest via virtual keyboard",
+        hidden: !meta.paste_type_available,
+      },
+      "Paste Text"
+    );
+
+    const pasteTitle = el(
+      "h1",
+      { id: "sq-paste-dialog-title", className: "sq-confirm-title" },
+      "Type text into guest"
+    );
+    const pasteDesc = el(
+      "p",
+      { id: "sq-paste-dialog-desc", className: "sq-confirm-desc" },
+      "Types printable ASCII (plus newline and tab) directly via the virtual keyboard — works on login screens, UEFI, and zero-agent guests."
+    );
+    const pasteTextarea = el("textarea", {
+      id: "sq-paste-input",
+      className: "sq-textarea",
+      maxlength: "1024",
+      rows: "5",
+      placeholder: "Enter or paste ASCII text (up to 1024 chars)…",
+      "aria-label": "Text to type into guest",
+      autofocus: true,
+    });
+    const pasteCounter = el("span", { className: "sq-paste-count" }, "0 / 1024");
+    const pasteMeta = el("div", { className: "sq-paste-meta" }, [pasteCounter]);
+    const pasteErr = el("div", {
+      className: "sq-banner sq-banner-err sq-paste-err",
+      role: "alert",
+      hidden: true,
+    });
+    const pasteCancelBtn = el("button", { type: "button", className: "sq-btn" }, "Cancel");
+    const pasteSubmitBtn = el(
+      "button",
+      { type: "submit", className: "sq-btn sq-btn-primary", disabled: true },
+      "Type into Guest"
+    );
+    const pasteActions = el("div", { className: "sq-confirm-actions" }, [
+      pasteCancelBtn,
+      pasteSubmitBtn,
+    ]);
+    const pasteForm = el("form", { className: "sq-paste-form" }, [
+      pasteTextarea,
+      pasteMeta,
+      pasteErr,
+      pasteActions,
+    ]);
+    const pasteDialog = el(
+      "dialog",
+      {
+        className: "sq-confirm-dialog sq-paste-dialog",
+        "aria-labelledby": "sq-paste-dialog-title",
+        "aria-describedby": "sq-paste-dialog-desc",
+      },
+      [pasteTitle, pasteDesc, pasteForm]
+    );
+    document.body.appendChild(pasteDialog);
+
+    let pasteSubmitting = false;
+    function syncPasteUi() {
+      const len = pasteTextarea.value.length;
+      pasteCounter.textContent = `${len} / 1024`;
+      pasteSubmitBtn.disabled = pasteSubmitting || len === 0 || len > 1024;
+    }
+
+    pasteTextarea.addEventListener("input", () => {
+      pasteErr.hidden = true;
+      syncPasteUi();
+    });
+    pasteCancelBtn.addEventListener("click", () => {
+      pasteDialog.close("cancel");
+    });
+    pasteDialog.addEventListener("close", () => {
+      pasteDialog.returnValue = "";
+      pasteErr.hidden = true;
+      pasteSubmitting = false;
+      syncPasteUi();
+    });
+    pasteTypeBtn.addEventListener("click", () => {
+      pasteErr.hidden = true;
+      pasteSubmitting = false;
+      syncPasteUi();
+      pasteDialog.showModal();
+    });
+    pasteForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (pasteSubmitting) return;
+      const text = pasteTextarea.value;
+      if (!text || text.length > 1024) return;
+      pasteSubmitting = true;
+      pasteErr.hidden = true;
+      pasteSubmitBtn.textContent = "Typing…";
+      syncPasteUi();
+      try {
+        const headers = {
+          "Content-Type": "application/json",
+          "X-Selkies-CSRF": "1",
+        };
+        if (meta.auth_mode !== "basic") {
+          const tok = getStoredToken();
+          if (tok) headers.Authorization = "Bearer " + tok;
+        }
+        const r = await fetch(sqUrl("vm/paste-type"), {
+          method: "POST",
+          headers,
+          credentials: "same-origin",
+          body: JSON.stringify({ text }),
+        });
+        if (r.ok) {
+          pasteTextarea.value = "";
+          pasteDialog.close("ok");
+        } else {
+          let detail = `Request failed (${r.status})`;
+          try {
+            const j = await r.json();
+            if (j && j.error) detail = j.error;
+          } catch {
+            // ignore non-JSON
+          }
+          pasteErr.textContent = detail;
+          pasteErr.hidden = false;
+        }
+      } catch {
+        pasteErr.textContent = "Network error while sending text";
+        pasteErr.hidden = false;
+      } finally {
+        pasteSubmitting = false;
+        pasteSubmitBtn.textContent = "Type into Guest";
+        syncPasteUi();
+      }
+    });
+
     const closeBtn = el("button", { type: "button", className: "sq-btn sq-btn-ghost", title: "Collapse drawer (Ctrl+Shift+`)" }, "✕");
-    headerActions.append(cadBtn, powerBtn, resetBtn, closeBtn);
+    headerActions.append(pasteTypeBtn, cadBtn, powerBtn, resetBtn, closeBtn);
     header.append(tablist, headerActions);
 
     const body = el("div", { className: "sq-drawer-body" });

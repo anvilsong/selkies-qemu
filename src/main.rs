@@ -576,6 +576,9 @@ async fn run_dbus_backend(
     let (dbus_clip, wl_clip) = if cfg.qemu_dbus_clipboard || ff_tcp {
         let (to_guest_tx, from_wl_rx) = mpsc::channel::<ClipboardEvent>(16);
         let (to_wl_tx, from_guest_rx) = mpsc::channel::<ClipboardEvent>(16);
+        if let Some(sm) = serial_manager.as_ref() {
+            sm.set_clipboard_to_wayland(Some(to_wl_tx.clone()));
+        }
         let ff = fastframe.as_mut().filter(|_| ff_tcp);
         let dbus_from_wl = match ff {
             None => Some(from_wl_rx),

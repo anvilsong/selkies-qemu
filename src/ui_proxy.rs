@@ -134,6 +134,7 @@ pub struct UiProxyState {
     pub qmp_socket: Option<PathBuf>,
     pub shared_qmp: Option<Arc<SharedQmp>>,
     pub detected_os_cache: RwLock<Option<&'static str>>,
+    pub paste_type_busy: std::sync::atomic::AtomicBool,
 }
 
 /// Runs the `:8080` transparent UI proxy until `shutdown` triggers.
@@ -213,6 +214,7 @@ pub async fn run_ui_proxy_with_qmp(
         qmp_socket,
         shared_qmp,
         detected_os_cache: RwLock::new(None),
+        paste_type_busy: std::sync::atomic::AtomicBool::new(false),
     });
 
     let conn_sem = Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS));
@@ -979,6 +981,7 @@ async fn handle_sq_route(
                 "checkpoints_enabled": checkpoints_enabled,
                 "checkpoints_auth_required": !effective_basic,
                 "cad_available": state.input_tx.is_some(),
+                "paste_type_available": state.input_tx.is_some(),
                 "power_controls_available": state.qmp_socket.is_some(),
             });
             let body = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
@@ -993,6 +996,7 @@ async fn handle_sq_route(
             .await
         }
         ("POST", "/sq/vm/cad") => handle_vm_cad(stream, req, state, basic_role).await,
+        ("POST", "/sq/vm/paste-type") => handle_vm_paste_type(stream, req, state, basic_role).await,
         ("POST", "/sq/vm/powerdown") => {
             handle_vm_power(stream, req, state, basic_role, VmPowerAction::Powerdown).await
         }
@@ -1705,6 +1709,269 @@ async fn handle_vm_cad(
     write_json(&mut stream, 200, json!({ "ok": true })).await
 }
 
+const PASTE_TYPE_MAX_BYTES: usize = 1024;
+const PASTE_TYPE_HOLD: Duration = Duration::from_millis(12);
+const PASTE_TYPE_GAP: Duration = Duration::from_millis(12);
+const PASTE_TYPE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasteTypeRequest {
+    text: String,
+}
+
+/// Maps printable ASCII (`0x20..=0x7E`), `\n`, and `\t` to `(evdev_code, needs_shift)`.
+/// Returns `None` for any non-ASCII or unsupported control character (fail-closed `400`).
+fn paste_ascii_to_evdev(ch: char) -> Option<(u32, bool)> {
+    let pair = match ch {
+        'a'..='z' => (
+            match ch {
+                'a' => 30,
+                'b' => 48,
+                'c' => 46,
+                'd' => 32,
+                'e' => 18,
+                'f' => 33,
+                'g' => 34,
+                'h' => 35,
+                'i' => 23,
+                'j' => 36,
+                'k' => 37,
+                'l' => 38,
+                'm' => 50,
+                'n' => 49,
+                'o' => 24,
+                'p' => 25,
+                'q' => 16,
+                'r' => 19,
+                's' => 31,
+                't' => 20,
+                'u' => 22,
+                'v' => 47,
+                'w' => 17,
+                'x' => 45,
+                'y' => 21,
+                'z' => 44,
+                _ => return None,
+            },
+            false,
+        ),
+        'A'..='Z' => {
+            let (code, _) = paste_ascii_to_evdev(ch.to_ascii_lowercase())?;
+            (code, true)
+        }
+        '1' => (2, false),
+        '2' => (3, false),
+        '3' => (4, false),
+        '4' => (5, false),
+        '5' => (6, false),
+        '6' => (7, false),
+        '7' => (8, false),
+        '8' => (9, false),
+        '9' => (10, false),
+        '0' => (11, false),
+        '!' => (2, true),
+        '@' => (3, true),
+        '#' => (4, true),
+        '$' => (5, true),
+        '%' => (6, true),
+        '^' => (7, true),
+        '&' => (8, true),
+        '*' => (9, true),
+        '(' => (10, true),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        '`' => (41, false),
+        '~' => (41, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        ' ' => (57, false),
+        '\t' => (15, false),
+        '\n' => (28, false),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+struct PasteReleaseGuard<'a> {
+    tx: &'a mpsc::Sender<InputEvent>,
+    busy: &'a std::sync::atomic::AtomicBool,
+    armed: bool,
+}
+
+impl Drop for PasteReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.tx.try_send(InputEvent::ReleaseAll);
+        }
+        self.busy.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+async fn handle_vm_paste_type(
+    mut stream: TcpStream,
+    req: ParsedHead,
+    state: Arc<UiProxyState>,
+    basic_role: BasicAuthRole,
+) -> io::Result<()> {
+    if let Err(msg) = check_privileged_sq_auth(&req.headers, &state.config, basic_role) {
+        return write_json(&mut stream, 401, json!({ "error": msg })).await;
+    }
+    let has_csrf = req
+        .headers
+        .get("x-selkies-csrf")
+        .is_some_and(|v| v.trim() == "1");
+    if !has_csrf {
+        return write_json(
+            &mut stream,
+            403,
+            json!({ "error": "missing required X-Selkies-CSRF: 1 header" }),
+        )
+        .await;
+    }
+    let Some(tx) = state.input_tx.as_ref() else {
+        return write_json(
+            &mut stream,
+            503,
+            json!({ "error": "VM keyboard input unavailable in this mode" }),
+        )
+        .await;
+    };
+    let body = match read_bounded_body(&mut stream, &req, 4096).await {
+        Ok(b) => b,
+        Err(msg) => {
+            return write_json(&mut stream, 400, json!({ "error": msg.to_string() })).await;
+        }
+    };
+    let parsed: PasteTypeRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return write_json(
+                &mut stream,
+                400,
+                json!({ "error": format!("invalid paste-type JSON: {err}") }),
+            )
+            .await;
+        }
+    };
+    let normalized = parsed.text.replace("\r\n", "\n");
+    if normalized.is_empty() || normalized.len() > PASTE_TYPE_MAX_BYTES {
+        return write_json(
+            &mut stream,
+            400,
+            json!({ "error": format!("text must be 1..={PASTE_TYPE_MAX_BYTES} bytes") }),
+        )
+        .await;
+    }
+    let mut seq = Vec::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        let Some(pair) = paste_ascii_to_evdev(ch) else {
+            return write_json(
+                &mut stream,
+                400,
+                json!({ "error": "paste-type supports printable ASCII, tab, and newline only" }),
+            )
+            .await;
+        };
+        seq.push(pair);
+    }
+
+    if state
+        .paste_type_busy
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return write_json(
+            &mut stream,
+            409,
+            json!({ "error": "paste-type already in progress" }),
+        )
+        .await;
+    }
+
+    const KEY_LEFTSHIFT: u32 = 42;
+    let typed = seq.len();
+    let res = tokio::time::timeout(PASTE_TYPE_TIMEOUT, async {
+        let mut guard = PasteReleaseGuard {
+            tx,
+            busy: &state.paste_type_busy,
+            armed: true,
+        };
+        for (i, (code, shift)) in seq.into_iter().enumerate() {
+            if shift {
+                tx.send(InputEvent::Key {
+                    evdev_code: KEY_LEFTSHIFT,
+                    pressed: true,
+                })
+                .await
+                .map_err(|_| "input channel closed")?;
+            }
+            tx.send(InputEvent::Key {
+                evdev_code: code,
+                pressed: true,
+            })
+            .await
+            .map_err(|_| "input channel closed")?;
+            tokio::time::sleep(PASTE_TYPE_HOLD).await;
+            tx.send(InputEvent::Key {
+                evdev_code: code,
+                pressed: false,
+            })
+            .await
+            .map_err(|_| "input channel closed")?;
+            if shift {
+                tx.send(InputEvent::Key {
+                    evdev_code: KEY_LEFTSHIFT,
+                    pressed: false,
+                })
+                .await
+                .map_err(|_| "input channel closed")?;
+            }
+            if i + 1 < typed {
+                tokio::time::sleep(PASTE_TYPE_GAP).await;
+            }
+        }
+        guard.armed = false;
+        Ok::<(), &'static str>(())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => write_json(&mut stream, 200, json!({ "ok": true, "typed": typed })).await,
+        Ok(Err(msg)) => write_json(&mut stream, 503, json!({ "error": msg })).await,
+        Err(_) => {
+            write_json(
+                &mut stream,
+                408,
+                json!({ "error": "paste-type timed out after 30s" }),
+            )
+            .await
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum VmPowerAction {
     Powerdown,
@@ -2150,6 +2417,31 @@ async fn handle_serial_ws(
                                 )
                                 .await;
                                 if ws_write_text(&mut stream, &res.to_string()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            "clipboard_sync" => {
+                                let enabled = val
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let guest_to_host = val
+                                    .get("guest_to_host")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                serial.set_clipboard_sync(enabled, guest_to_host);
+                                if ws_write_text(
+                                    &mut stream,
+                                    &json!({
+                                        "type": "clipboard_sync",
+                                        "enabled": enabled,
+                                        "guest_to_host": guest_to_host
+                                    })
+                                    .to_string(),
+                                )
+                                .await
+                                .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -4757,6 +5049,7 @@ mod tests {
                 qmp_socket: None,
                 shared_qmp,
                 detected_os_cache: RwLock::new(None),
+                paste_type_busy: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -4796,5 +5089,121 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn vm_paste_type_enforces_auth_csrf_ascii_length_and_emits_evdev_keys() {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let (input_tx, mut input_rx) = mpsc::channel(64);
+        let cfg = UiProxyConfig {
+            listen_addr: addr.to_string(),
+            upstream_addr: "127.0.0.1:1".into(),
+            serial_enabled: false,
+            token: Some("tok-paste".into()),
+            basic_auth: None,
+            viewonly_password: None,
+            auth_mode: UiToolsAuthMode::Bearer,
+            files: JailedFiles::new(std::env::temp_dir(), crate::config::FileTransferMode::None),
+            qmp_socket: None,
+            backend: Backend::DBus,
+            guest_os: None,
+        };
+        let transfers = Arc::new(TransferManager::new(
+            cfg.files.clone(),
+            TransferConfig::default(),
+        ));
+        tokio::spawn(run_ui_proxy_with_qmp(
+            cfg,
+            None,
+            transfers,
+            None,
+            None,
+            Some(input_tx),
+            None,
+            sd_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // 401 unauthenticated
+        let body_ok = r#"{"text":"Hi!"}"#;
+        let r401 = raw_http(
+            addr,
+            &format!(
+                "POST /sq/vm/paste-type HTTP/1.1\r\nHost: localhost\r\nX-Selkies-CSRF: 1\r\nContent-Length: {}\r\n\r\n{}",
+                body_ok.len(),
+                body_ok
+            ),
+        )
+        .await;
+        assert!(r401.starts_with("HTTP/1.1 401 "), "r401: {r401}");
+
+        // 403 missing CSRF
+        let r403 = raw_http(
+            addr,
+            &format!(
+                "POST /sq/vm/paste-type HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-paste\r\nContent-Length: {}\r\n\r\n{}",
+                body_ok.len(),
+                body_ok
+            ),
+        )
+        .await;
+        assert!(r403.starts_with("HTTP/1.1 403 "), "r403: {r403}");
+
+        // 400 non-ASCII rejected (never silently dropped)
+        let body_utf8 = "{\"text\":\"caf\u{00e9}\"}";
+        let r400_utf8 = raw_http(
+            addr,
+            &format!(
+                "POST /sq/vm/paste-type HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-paste\r\nX-Selkies-CSRF: 1\r\nContent-Length: {}\r\n\r\n{}",
+                body_utf8.len(),
+                body_utf8
+            ),
+        )
+        .await;
+        assert!(
+            r400_utf8.starts_with("HTTP/1.1 400 "),
+            "r400_utf8: {r400_utf8}"
+        );
+
+        // 400 > 1024 bytes rejected
+        let body_big = format!("{{\"text\":\"{}\"}}", "a".repeat(1025));
+        let r400_big = raw_http(
+            addr,
+            &format!(
+                "POST /sq/vm/paste-type HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-paste\r\nX-Selkies-CSRF: 1\r\nContent-Length: {}\r\n\r\n{}",
+                body_big.len(),
+                body_big
+            ),
+        )
+        .await;
+        assert!(
+            r400_big.starts_with("HTTP/1.1 400 "),
+            "r400_big: {r400_big}"
+        );
+
+        // 200 valid ASCII emits exact Shift + Key events
+        let r200 = raw_http(
+            addr,
+            &format!(
+                "POST /sq/vm/paste-type HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-paste\r\nX-Selkies-CSRF: 1\r\nContent-Length: {}\r\n\r\n{}",
+                body_ok.len(),
+                body_ok
+            ),
+        )
+        .await;
+        assert!(r200.starts_with("HTTP/1.1 200 "), "r200: {r200}");
+        assert!(r200.contains("\"typed\":3"), "r200: {r200}");
+        let mut events = Vec::new();
+        while let Ok(ev) = input_rx.try_recv() {
+            events.push(ev);
+        }
+        // 'H' (shift+35: 4 events) + 'i' (23: 2 events) + '!' (shift+2: 4 events) = 10 events
+        assert_eq!(events.len(), 10);
+
+        let _ = sd_tx.send(true);
     }
 }

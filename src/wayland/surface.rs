@@ -803,6 +803,125 @@ impl ActiveBuffer {
     }
 }
 
+/// Grace window after a resize request before marking a console `fixed_mode`
+/// when the guest has not changed its scanout dimensions (`#1799`/`#1806`
+/// Blueprint #1 — strictly > `RESIZE_NUDGE_DELAY` 1.5 s so Windows `viogpudo`
+/// nudged resizes never flash a letterbox).
+pub(crate) const FIXED_MODE_GRACE: Duration = Duration::from_millis(3500);
+
+/// Computes the largest aspect-preserving `(dest_w, dest_h)` that fits inside
+/// `(logical_w, logical_h)` for a native scanout of `(surface_w, surface_h)`.
+pub(crate) fn aspect_fit_rect(
+    surface_w: u32,
+    surface_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+) -> (u32, u32) {
+    if surface_w == 0 || surface_h == 0 || logical_w == 0 || logical_h == 0 {
+        return (logical_w.max(1), logical_h.max(1));
+    }
+    let lhs = u64::from(surface_w) * u64::from(logical_h);
+    let rhs = u64::from(logical_w) * u64::from(surface_h);
+    if lhs >= rhs {
+        let dest_h = ((u64::from(logical_w) * u64::from(surface_h) + u64::from(surface_w) / 2)
+            / u64::from(surface_w))
+        .clamp(1, u64::from(logical_h)) as u32;
+        (logical_w, dest_h)
+    } else {
+        let dest_w = ((u64::from(logical_h) * u64::from(surface_w) + u64::from(surface_h) / 2)
+            / u64::from(surface_h))
+        .clamp(1, u64::from(logical_w)) as u32;
+        (dest_w, logical_h)
+    }
+}
+
+/// Tracks whether a console's guest OS ignores `SetUIInfo` resize requests
+/// (e.g. UEFI GOP / Windows `BasicDisplay.sys` / macOS `vmware-svga`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FixedModeTracker {
+    pub(crate) active: bool,
+    pub(crate) resize_requested_at: Option<Instant>,
+    pub(crate) requested_scanout: Option<(u32, u32)>,
+}
+
+impl FixedModeTracker {
+    pub(crate) fn on_resize_requested(
+        &mut self,
+        surface_w: u32,
+        surface_h: u32,
+        logical_w: u32,
+        logical_h: u32,
+        now: Instant,
+    ) {
+        if surface_w > 0 && surface_h > 0 && (surface_w != logical_w || surface_h != logical_h) {
+            if !self.active && self.resize_requested_at.is_none() {
+                self.resize_requested_at = Some(now);
+                self.requested_scanout = Some((surface_w, surface_h));
+            }
+        } else {
+            self.resize_requested_at = None;
+            self.requested_scanout = None;
+        }
+    }
+
+    /// Clears `fixed_mode` on a genuine guest scanout size change, and
+    /// immediately re-arms the grace timer if the new `(surface_w, surface_h)`
+    /// still differs from `(logical_w, logical_h)` (e.g. a snapped/partial
+    /// guest resize), preventing permanent anisotropic stretch.
+    pub(crate) fn on_scanout_size_changed(
+        &mut self,
+        surface_w: u32,
+        surface_h: u32,
+        logical_w: u32,
+        logical_h: u32,
+        now: Instant,
+    ) {
+        self.active = false;
+        self.resize_requested_at = None;
+        self.requested_scanout = None;
+        self.on_resize_requested(surface_w, surface_h, logical_w, logical_h, now);
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if self.active {
+            None
+        } else {
+            self.resize_requested_at.map(|t| t + FIXED_MODE_GRACE)
+        }
+    }
+
+    pub(crate) fn poll_grace(
+        &mut self,
+        surface_w: u32,
+        surface_h: u32,
+        logical_w: u32,
+        logical_h: u32,
+        now: Instant,
+    ) -> bool {
+        if self.active {
+            return false;
+        }
+        let Some(req_at) = self.resize_requested_at else {
+            return false;
+        };
+        if now < req_at + FIXED_MODE_GRACE {
+            return false;
+        }
+        self.resize_requested_at = None;
+        if self.requested_scanout == Some((surface_w, surface_h))
+            && surface_w > 0
+            && surface_h > 0
+            && logical_w > 0
+            && logical_h > 0
+            && (surface_w != logical_w || surface_h != logical_h)
+        {
+            self.active = true;
+            return true;
+        }
+        false
+    }
+}
+
 /// Per-output Wayland toplevel surface & framebuffer state (`console_idx = 0`
 /// primary, `console_idx = 1` optional secondary monitor for `Add Screen +`).
 pub(crate) struct DisplaySurface {
@@ -821,6 +940,7 @@ pub(crate) struct DisplaySurface {
     pub(crate) last_requested_resize: Option<(u32, u32, u32)>,
     pub(crate) resize_replay: ResizeReplayTracker,
     pub(crate) resize_debounce: ResizeDebounce,
+    pub(crate) fixed_mode: FixedModeTracker,
     pub(crate) needs_commit_on_configure: bool,
     pub(crate) needs_remap: bool,
     pub(crate) last_opaque_size: Option<(i32, i32)>,
@@ -841,10 +961,30 @@ impl DisplaySurface {
         }
     }
 
+    fn viewport_destination(&self, logical_w: u32, logical_h: u32) -> (u32, u32) {
+        if self.fixed_mode.active
+            && self.surface_width > 0
+            && self.surface_height > 0
+            && logical_w > 0
+            && logical_h > 0
+            && (self.surface_width != logical_w || self.surface_height != logical_h)
+        {
+            aspect_fit_rect(
+                self.surface_width,
+                self.surface_height,
+                logical_w,
+                logical_h,
+            )
+        } else {
+            (logical_w, logical_h)
+        }
+    }
+
     fn apply_viewport(&mut self, logical_w: u32, logical_h: u32, scale_120: u32) {
         if let Some(viewport) = &self.viewport {
             let dest = if logical_w > 0 && logical_h > 0 {
-                (logical_w as i32, logical_h as i32)
+                let (dw, dh) = self.viewport_destination(logical_w, logical_h);
+                (dw as i32, dh as i32)
             } else {
                 (-1, -1)
             };
@@ -900,7 +1040,7 @@ impl DisplaySurface {
                 .map(|(w, h, _)| (w, h))
                 .unwrap_or((self.pending_width, self.pending_height));
             if lw > 0 && lh > 0 {
-                return (lw, lh);
+                return self.viewport_destination(lw, lh);
             }
         }
         if let Some((bw, bh)) = self.active_buffer.as_ref().map(ActiveBuffer::dimensions) {
@@ -1569,6 +1709,7 @@ impl WaylandState {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -1647,6 +1788,7 @@ impl WaylandState {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: needs_commit,
             needs_remap: false,
             last_opaque_size: None,
@@ -1775,11 +1917,19 @@ impl WaylandState {
     }
 
     fn emit_resize_request(&mut self, console_idx: u32, request: ResizeRequest) {
+        let now = Instant::now();
         let should_emit = self.surface_mut(console_idx).is_some_and(|ds| {
             if ds.last_requested_resize == Some(request) {
                 false
             } else {
                 ds.last_requested_resize = Some(request);
+                ds.fixed_mode.on_resize_requested(
+                    ds.surface_width,
+                    ds.surface_height,
+                    request.0,
+                    request.1,
+                    now,
+                );
                 true
             }
         });
@@ -1813,11 +1963,51 @@ impl WaylandState {
         }
     }
 
+    pub(crate) fn flush_fixed_mode(&mut self, now: Instant, qh: &QueueHandle<Self>) {
+        let compositor = self.compositor.clone();
+        for console_idx in [0u32, 1] {
+            if let Some(ds) = self.surface_mut(console_idx) {
+                let (lw, lh) = ds
+                    .configured_request
+                    .map(|(w, h, _)| (w, h))
+                    .unwrap_or((ds.pending_width, ds.pending_height));
+                if ds
+                    .fixed_mode
+                    .poll_grace(ds.surface_width, ds.surface_height, lw, lh, now)
+                {
+                    let (dw, dh) = ds.viewport_destination(lw, lh);
+                    info!(
+                        target: "wayland",
+                        console_idx,
+                        native_w = ds.surface_width,
+                        native_h = ds.surface_height,
+                        logical_w = lw,
+                        logical_h = lh,
+                        fitted_w = dw,
+                        fitted_h = dh,
+                        "guest did not resize within 3.5s; switching to aspect-preserving fixed-mode viewport"
+                    );
+                    ds.apply_viewport(lw, lh, ds.scale_120);
+                    ds.sync_opaque_region(compositor.as_ref(), qh);
+                    if ds.active_buffer.is_some() {
+                        ds.surface.commit();
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
         [self.primary.as_ref(), self.secondary.as_ref()]
             .into_iter()
             .flatten()
             .filter_map(|ds| ds.resize_debounce.deadline())
+            .chain(
+                [self.primary.as_ref(), self.secondary.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|ds| ds.fixed_mode.deadline()),
+            )
             .chain(self.primary_disable_hold.deadline())
             .chain(self.input_outbox.hold_deadline())
             .chain(self.pending_clipboard_releases.values().copied())
@@ -2502,16 +2692,25 @@ impl WaylandState {
         let mut committed_lease = None;
         if let Some(ds) = self.surface_mut(console_idx) {
             let transform = buf.buffer_transform();
+            let size_changed = ds.surface_width != width || ds.surface_height != height;
             let damage = install_buffer_damage(
                 width,
                 height,
-                ds.surface_width == width && ds.surface_height == height,
+                !size_changed,
                 ds.active_buffer.is_some(),
                 damage,
             );
             let mapped = buf.map_damage_rect(damage);
             if let Some(old) = ds.active_buffer.replace(buf) {
                 old.destroy();
+            }
+            if size_changed {
+                let (lw, lh) = ds
+                    .configured_request
+                    .map(|(w, h, _)| (w, h))
+                    .unwrap_or((ds.pending_width, ds.pending_height));
+                ds.fixed_mode
+                    .on_scanout_size_changed(width, height, lw, lh, now);
             }
             ds.surface_width = width;
             ds.surface_height = height;
@@ -2528,9 +2727,12 @@ impl WaylandState {
             } else {
                 committed_lease = ds.commit_active_buffer(mapped.0, mapped.1, mapped.2, mapped.3);
             }
-            let (changed, maybe_replay) =
-                ds.resize_replay
-                    .on_scanout(width, height, now, ds.configured && allow_resize);
+            let (changed, maybe_replay) = ds.resize_replay.on_scanout(
+                width,
+                height,
+                now,
+                ds.configured && allow_resize && !ds.fixed_mode.active,
+            );
             if console_idx == 0 && changed {
                 primary_transitioned = true;
             }
@@ -5020,6 +5222,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -5171,6 +5374,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -5327,6 +5531,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -5393,6 +5598,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -5478,6 +5684,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -5668,6 +5875,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -5835,6 +6043,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -6001,6 +6210,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -6108,6 +6318,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -6221,6 +6432,7 @@ mod tests {
             last_requested_resize: None,
             resize_replay: ResizeReplayTracker::default(),
             resize_debounce: ResizeDebounce::default(),
+            fixed_mode: FixedModeTracker::default(),
             needs_commit_on_configure: false,
             needs_remap: false,
             last_opaque_size: None,
@@ -6520,5 +6732,63 @@ mod tests {
             output_physical_mm(5000, 3000, Some((1920, 1080)), 1920, 1080),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn fixed_mode_aspect_fit_corner_pointer_mapping_and_live_scanout_clear() {
+        // 1. 1920x1080 native guest in 1280x800 browser -> exact 1280x720 (16:9 letterbox)
+        assert_eq!(aspect_fit_rect(1920, 1080, 1280, 800), (1280, 720));
+        // Ultrawide 2560x1080 browser -> exact 1920x1080 (pillarbox)
+        assert_eq!(aspect_fit_rect(1920, 1080, 2560, 1080), (1920, 1080));
+        // Matching aspect -> exact fill
+        assert_eq!(aspect_fit_rect(1920, 1080, 1920, 1080), (1920, 1080));
+
+        // 2. 4-corner pointer mapping onto 1920x1080 via fitted (1280, 720) lands within +-1 px
+        let (dest_w, dest_h) = aspect_fit_rect(1920, 1080, 1280, 800);
+        let map_pt = |sx: f64, sy: f64| -> (u32, u32) {
+            let nx = (sx / f64::from(dest_w)).clamp(0.0, 1.0);
+            let ny = (sy / f64::from(dest_h)).clamp(0.0, 1.0);
+            ((nx * 1919.0).round() as u32, (ny * 1079.0).round() as u32)
+        };
+        assert_eq!(map_pt(0.0, 0.0), (0, 0));
+        assert_eq!(map_pt(f64::from(dest_w), 0.0), (1919, 0));
+        assert_eq!(map_pt(0.0, f64::from(dest_h)), (0, 1079));
+        assert_eq!(map_pt(f64::from(dest_w), f64::from(dest_h)), (1919, 1079));
+
+        // 3. FixedModeTracker transitions after 3.5s grace (> 1.5s viogpudo nudge)
+        //    and clears immediately on live scanout resize.
+        let mut tracker = FixedModeTracker::default();
+        let t0 = Instant::now();
+        tracker.on_resize_requested(1920, 1080, 1280, 800, t0);
+        assert!(!tracker.active);
+        assert_eq!(tracker.deadline(), Some(t0 + FIXED_MODE_GRACE));
+        assert_eq!(FIXED_MODE_GRACE, Duration::from_millis(3500));
+
+        // Before 3.5s grace (including at 1.5s viogpudo nudge) -> still waiting
+        assert!(!tracker.poll_grace(1920, 1080, 1280, 800, t0 + Duration::from_millis(1500)));
+        assert!(!tracker.poll_grace(1920, 1080, 1280, 800, t0 + Duration::from_millis(3499)));
+        assert!(!tracker.active);
+
+        // At 3.5s grace with unchanged scanout -> enters fixed_mode
+        assert!(tracker.poll_grace(1920, 1080, 1280, 800, t0 + FIXED_MODE_GRACE));
+        assert!(tracker.active);
+        assert_eq!(tracker.deadline(), None);
+
+        // Exact live guest scanout match (e.g. Linux virtio-vga 1280x800) clears fixed_mode with no re-arm
+        let t1 = t0 + Duration::from_secs(4);
+        tracker.on_scanout_size_changed(1280, 800, 1280, 800, t1);
+        assert!(!tracker.active);
+        assert_eq!(tracker.deadline(), None);
+
+        // 4. Snapped/partial resize (guest emits 1280x800 for requested 1281x801)
+        //    clears active immediately AND re-arms the 3.5s grace timer so
+        //    anisotropic stretch does not persist forever.
+        let t2 = t1 + Duration::from_secs(1);
+        tracker.on_scanout_size_changed(1280, 800, 1281, 801, t2);
+        assert!(!tracker.active);
+        assert_eq!(tracker.deadline(), Some(t2 + FIXED_MODE_GRACE));
+        assert!(!tracker.poll_grace(1280, 800, 1281, 801, t2 + Duration::from_millis(3499)));
+        assert!(tracker.poll_grace(1280, 800, 1281, 801, t2 + FIXED_MODE_GRACE));
+        assert!(tracker.active);
     }
 }
