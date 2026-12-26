@@ -661,6 +661,9 @@ pub struct Config {
     /// Optional directory containing pinned OCR model weights + `SHA256SUMS`
     /// (`AUTOMATION_OCR_MODEL_DIR`, lazy-loaded only when `--features automation-ocr` is built).
     pub automation_ocr_model_dir: Option<PathBuf>,
+    /// Default input execution style for `/api/v1/input/*` and `/api/v1/plan`
+    /// (`AUTOMATION_INPUT_STYLE=deterministic|human`, default `deterministic`).
+    pub automation_input_style: crate::human_input::InputStyle,
 
     // Logging.
     pub log_level: LogLevel,
@@ -792,6 +795,7 @@ impl fmt::Debug for Config {
             .field("automation_allow_remote", &self.automation_allow_remote)
             .field("automation_enable_serial", &self.automation_enable_serial)
             .field("automation_ocr_model_dir", &self.automation_ocr_model_dir)
+            .field("automation_input_style", &self.automation_input_style)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -1300,6 +1304,9 @@ impl Config {
                 "AUTOMATION_OCR_MODEL_DIR",
                 getenv("AUTOMATION_OCR_MODEL_DIR"),
             )?,
+            automation_input_style: crate::human_input::InputStyle::parse(&get(
+                "AUTOMATION_INPUT_STYLE",
+            ))?,
             log_level,
         };
 
@@ -3004,5 +3011,28 @@ mod tests {
                 .is_err()
             );
         }
+
+        // AUTOMATION_INPUT_STYLE defaults to Deterministic, accepts human/DETERMINISTIC, rejects invalid.
+        let def = Config::load_with_reader(map_env(&[qmp]), |_| Ok(Vec::new())).unwrap();
+        assert_eq!(
+            def.automation_input_style,
+            crate::human_input::InputStyle::Deterministic
+        );
+        let human =
+            Config::load_with_reader(map_env(&[qmp, ("AUTOMATION_INPUT_STYLE", "HUMAN")]), |_| {
+                Ok(Vec::new())
+            })
+            .unwrap();
+        assert_eq!(
+            human.automation_input_style,
+            crate::human_input::InputStyle::Human
+        );
+        assert!(
+            Config::load_with_reader(
+                map_env(&[qmp, ("AUTOMATION_INPUT_STYLE", "turbo")]),
+                |_| Ok(Vec::new()),
+            )
+            .is_err()
+        );
     }
 }

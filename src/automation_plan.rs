@@ -273,6 +273,85 @@ pub trait AutomationHost: Send + Sync {
         key_delay_ms: u64,
     ) -> BoxFuture<'a, Result<(), HostError>>;
 
+    /// Like [`Self::click`], forwarding an optional per-plan `humanize` override.
+    #[allow(clippy::too_many_arguments)]
+    fn click_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+        button: &'a str,
+        count: u8,
+        _humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.click(console_idx, x, y, button, count)
+    }
+
+    /// Like [`Self::move_mouse`], forwarding an optional per-plan `humanize` override.
+    fn move_mouse_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+        _humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.move_mouse(console_idx, x, y)
+    }
+
+    /// Like [`Self::drag`], forwarding an optional per-plan `humanize` override.
+    #[allow(clippy::too_many_arguments)]
+    fn drag_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: &'a str,
+        steps: u16,
+        _humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.drag(console_idx, from_x, from_y, to_x, to_y, button, steps)
+    }
+
+    /// Like [`Self::scroll`], forwarding an optional per-plan `humanize` override.
+    #[allow(clippy::too_many_arguments)]
+    fn scroll_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+        _humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.scroll(console_idx, x, y, dx, dy)
+    }
+
+    /// Like [`Self::key`], forwarding an optional per-plan `humanize` override.
+    fn key_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        key: &'a str,
+        action: &'a str,
+        modifiers: &'a [String],
+        _humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.key(console_idx, key, action, modifiers)
+    }
+
+    /// Like [`Self::type_text`], forwarding an optional per-plan `humanize` override.
+    fn type_text_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        text: &'a str,
+        paste: bool,
+        key_delay_ms: u64,
+        _humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.type_text(console_idx, text, paste, key_delay_ms)
+    }
+
     fn clipboard_set<'a>(
         &'a self,
         text: Option<&'a str>,
@@ -650,6 +729,8 @@ pub struct PlanRequest {
     pub console_idx: u32,
     #[serde(default = "default_deadline_ms")]
     pub deadline_ms: u64,
+    #[serde(default)]
+    pub humanize: Option<bool>,
     pub steps: Vec<PlanStep>,
 }
 
@@ -847,6 +928,7 @@ struct PausedPlan {
     rev: u64,
     state_hash: String,
     vm_generation: u64,
+    humanize: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1004,6 +1086,7 @@ impl PlanEngine {
             exec_ms_so_far: 0,
             paused_ms_so_far: 0,
             last_rev: None,
+            humanize: req.humanize,
         };
 
         self.run_from(host, ctx, None).await
@@ -1333,6 +1416,7 @@ impl PlanEngine {
             exec_ms_so_far: exec_ms_now,
             paused_ms_so_far: total_paused_ms,
             last_rev: Some(fresh_tree.rev),
+            humanize: paused.humanize,
         };
 
         self.run_from(host, ctx, Some((step_console, console_guard)))
@@ -1522,7 +1606,14 @@ impl PlanEngine {
                 .as_millis() as u64;
             let outcome = match tokio::time::timeout(
                 Duration::from_millis(rem_step_ms.max(1)),
-                execute_single_step(host, &step, console_idx, rem_step_ms, &mut ctx.last_rev),
+                execute_single_step(
+                    host,
+                    &step,
+                    console_idx,
+                    rem_step_ms,
+                    ctx.humanize,
+                    &mut ctx.last_rev,
+                ),
             )
             .await
             {
@@ -1586,6 +1677,7 @@ impl PlanEngine {
                         rev: tree.rev,
                         state_hash: tree.state_hash.clone(),
                         vm_generation: host.vm_generation(),
+                        humanize: ctx.humanize,
                     };
 
                     {
@@ -1630,6 +1722,12 @@ impl PlanEngine {
                     });
                 }
                 StepExec::Failed(err) => {
+                    // Always release held buttons/modifiers on step timeout so
+                    // cancelled humanized clicks/drags/keys never stick down in
+                    // the guest even when `on_fail` continues or branches.
+                    if err.timed_out {
+                        release_all_bounded(host, console_idx).await;
+                    }
                     ctx.completed_steps.push(StepOutcome {
                         step: ctx.step_idx,
                         id: step.id.clone(),
@@ -1772,6 +1870,7 @@ impl PlanEngine {
                                 rev: tree.rev,
                                 state_hash: tree.state_hash.clone(),
                                 vm_generation: host.vm_generation(),
+                                humanize: ctx.humanize,
                             };
 
                             {
@@ -1957,6 +2056,7 @@ struct RunContext {
     exec_ms_so_far: u64,
     paused_ms_so_far: u64,
     last_rev: Option<u64>,
+    humanize: Option<bool>,
 }
 
 enum StepExec {
@@ -1979,6 +2079,7 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
     step: &PlanStep,
     console_idx: u32,
     remaining_ms: u64,
+    humanize: Option<bool>,
     last_rev: &mut Option<u64>,
 ) -> StepExec {
     match &step.action {
@@ -1987,7 +2088,10 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
             y,
             button,
             count,
-        } => match host.click(console_idx, *x, *y, button, *count).await {
+        } => match host
+            .click_opt(console_idx, *x, *y, button, *count, humanize)
+            .await
+        {
             Ok(()) => StepExec::Done {
                 next_step: None,
                 detail: Some(json!({ "x": x, "y": y, "button": button, "count": count })),
@@ -2023,7 +2127,10 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
                 };
             }
             let [cx, cy] = el.center();
-            match host.click(console_idx, cx, cy, button, *count).await {
+            match host
+                .click_opt(console_idx, cx, cy, button, *count, humanize)
+                .await
+            {
                 Ok(()) => StepExec::Done {
                     next_step: None,
                     detail: Some(json!({ "element_id": element_id, "x": cx, "y": cy })),
@@ -2050,7 +2157,10 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
             match resolve_candidate(matched, *ambiguity_policy, *min_confidence) {
                 CandidateResolution::Selected(el) => {
                     let [cx, cy] = el.center();
-                    match host.click(console_idx, cx, cy, button, *count).await {
+                    match host
+                        .click_opt(console_idx, cx, cy, button, *count, humanize)
+                        .await
+                    {
                         Ok(()) => StepExec::Done {
                             next_step: None,
                             detail: Some(json!({
@@ -2083,7 +2193,10 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
             min_confidence,
         } => {
             if let Some([x, y]) = target_point {
-                if let Err(e) = host.click(console_idx, *x, *y, "left", 1).await {
+                if let Err(e) = host
+                    .click_opt(console_idx, *x, *y, "left", 1, humanize)
+                    .await
+                {
                     return StepExec::Failed(e);
                 }
             } else if let Some(el_id) = target_id {
@@ -2099,7 +2212,10 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
                     ));
                 };
                 let [cx, cy] = el.center();
-                if let Err(e) = host.click(console_idx, cx, cy, "left", 1).await {
+                if let Err(e) = host
+                    .click_opt(console_idx, cx, cy, "left", 1, humanize)
+                    .await
+                {
                     return StepExec::Failed(e);
                 }
             } else if let Some(t_text) = target_text {
@@ -2113,7 +2229,10 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
                 match resolve_candidate(matched, *ambiguity_policy, *min_confidence) {
                     CandidateResolution::Selected(el) => {
                         let [cx, cy] = el.center();
-                        if let Err(e) = host.click(console_idx, cx, cy, "left", 1).await {
+                        if let Err(e) = host
+                            .click_opt(console_idx, cx, cy, "left", 1, humanize)
+                            .await
+                        {
                             return StepExec::Failed(e);
                         }
                     }
@@ -2129,7 +2248,7 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
             }
 
             match host
-                .type_text(console_idx, text, *paste, *key_delay_ms)
+                .type_text_opt(console_idx, text, *paste, *key_delay_ms, humanize)
                 .await
             {
                 Ok(()) => StepExec::Done {
@@ -2144,7 +2263,10 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
             key,
             action,
             modifiers,
-        } => match host.key(console_idx, key, action, modifiers).await {
+        } => match host
+            .key_opt(console_idx, key, action, modifiers, humanize)
+            .await
+        {
             Ok(()) => StepExec::Done {
                 next_step: None,
                 detail: Some(json!({ "key": key, "action": action })),
@@ -2153,7 +2275,10 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
         },
 
         StepAction::Scroll { x, y, dx, dy } => {
-            match host.scroll(console_idx, *x, *y, *dx, *dy).await {
+            match host
+                .scroll_opt(console_idx, *x, *y, *dx, *dy, humanize)
+                .await
+            {
                 Ok(()) => StepExec::Done {
                     next_step: None,
                     detail: Some(json!({ "x": x, "y": y, "dx": dx, "dy": dy })),
@@ -2170,7 +2295,16 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
             button,
             steps,
         } => match host
-            .drag(console_idx, *from_x, *from_y, *to_x, *to_y, button, *steps)
+            .drag_opt(
+                console_idx,
+                *from_x,
+                *from_y,
+                *to_x,
+                *to_y,
+                button,
+                *steps,
+                humanize,
+            )
             .await
         {
             Ok(()) => StepExec::Done {
@@ -2383,7 +2517,10 @@ async fn execute_single_step<H: AutomationHost + ?Sized>(
                 }
                 let best = matches[0];
                 let [cx, cy] = best.center();
-                if let Err(e) = host.click(console_idx, cx, cy, "left", 1).await {
+                if let Err(e) = host
+                    .click_opt(console_idx, cx, cy, "left", 1, humanize)
+                    .await
+                {
                     return StepExec::Failed(e);
                 }
             }
@@ -3292,6 +3429,7 @@ mod tests {
             idempotency_key: Some("idem-1".to_string()),
             console_idx: 0,
             deadline_ms: 5_000,
+            humanize: None,
             steps: vec![
                 step(StepAction::TypeInto {
                     text: "alice@example.com".to_string(),
@@ -3355,6 +3493,7 @@ mod tests {
             idempotency_key: None,
             console_idx: 0,
             deadline_ms: 5_000,
+            humanize: None,
             steps: vec![
                 step(StepAction::ClickText {
                     text: "Save".to_string(),
@@ -3438,6 +3577,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 0,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::ClickText {
                         text: "Delete".to_string(),
                         match_mode: TextMatchMode::Exact,
@@ -3490,6 +3630,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 0,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::Decide {
                         reason: "confirm".to_string(),
                         candidate_ids: vec![],
@@ -3536,6 +3677,7 @@ mod tests {
             idempotency_key: None,
             console_idx: 0,
             deadline_ms: 5_000,
+            humanize: None,
             steps: vec![
                 s0,
                 step(StepAction::Click {
@@ -3584,6 +3726,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 0,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![
                         s0,
                         step(StepAction::Click {
@@ -3619,6 +3762,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 0,
                     deadline_ms: 1_000,
+                    humanize: None,
                     steps: too_many,
                 },
             )
@@ -3637,6 +3781,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 0,
                     deadline_ms: MAX_PLAN_DEADLINE_MS + 1,
+                    humanize: None,
                     steps: vec![step(StepAction::ClipboardGet)],
                 },
             )
@@ -3655,6 +3800,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 0,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::Branch {
                         condition: BranchCondition::StateMatches {
                             epoch: Some("e1".to_string()),
@@ -3688,6 +3834,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 2,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::ClickText {
                         text: "Confirm".to_string(),
                         match_mode: TextMatchMode::Exact,
@@ -3754,6 +3901,7 @@ mod tests {
                         idempotency_key: None,
                         console_idx: 0,
                         deadline_ms: 5_000,
+                        humanize: None,
                         steps: vec![step(StepAction::Decide {
                             reason: "gate".to_string(),
                             candidate_ids: vec![],
@@ -3815,6 +3963,7 @@ mod tests {
             idempotency_key: None,
             console_idx: 0,
             deadline_ms: 1_000,
+            humanize: None,
             steps: vec![step(StepAction::Upload {
                 filename: "../etc/passwd".to_string(),
                 data_base64: "YQ==".to_string(),
@@ -3853,6 +4002,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 0,
                     deadline_ms: 1_000,
+                    humanize: None,
                     steps: vec![bad_irr],
                 },
             )
@@ -3879,6 +4029,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 0,
                     deadline_ms: 30,
+                    humanize: None,
                     steps: vec![slow_irr],
                 },
             )
@@ -3898,6 +4049,7 @@ mod tests {
                     idempotency_key: Some("k-idem-1".to_string()),
                     console_idx: 1,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::Decide {
                         reason: "confirm".to_string(),
                         candidate_ids: vec![],
@@ -3920,6 +4072,7 @@ mod tests {
                     idempotency_key: Some("k-idem-1".to_string()),
                     console_idx: 1,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::ClipboardGet)],
                 },
             )
@@ -3981,6 +4134,7 @@ mod tests {
                     idempotency_key: None,
                     console_idx: 0,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![s0, s1],
                 },
             )
@@ -4020,6 +4174,7 @@ mod tests {
                     idempotency_key: Some("k-overflow".to_string()),
                     console_idx: 0,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::ClipboardGet)],
                 },
             )
@@ -4049,6 +4204,7 @@ mod tests {
                     idempotency_key: Some("k-big-clip".to_string()),
                     console_idx: 0,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::ClipboardGet)],
                 },
             )
@@ -4084,6 +4240,7 @@ mod tests {
                     expected_vm_generation: Some(99),
                     console_idx: 0,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::ClipboardGet)],
                 },
             )
@@ -4104,6 +4261,7 @@ mod tests {
                     expected_vm_generation: Some(1),
                     console_idx: 0,
                     deadline_ms: 5_000,
+                    humanize: None,
                     steps: vec![step(StepAction::ClickText {
                         text: "OK".to_string(),
                         role: None,

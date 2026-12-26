@@ -457,6 +457,13 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
         ));
     }
 
+    // Preserve Windows CRLF line endings for clipboard text by default unless
+    // caller explicitly overrides (e.g. `SELKIES_CLIPBOARD_CRLF=false` for Linux
+    // guests; upstream b55cd1fccd).
+    if !has_non_empty_env(base, "SELKIES_CLIPBOARD_CRLF") {
+        set.push(("SELKIES_CLIPBOARD_CRLF".into(), "true".into()));
+    }
+
     // PNG is enabled only for the native D-Bus clipboard transport. FreeRDP's
     // bundled X11 build has no PNG encoder, so its binary clipboard stays locked.
     set.push((
@@ -2207,6 +2214,26 @@ mod tests {
         );
         assert_eq!(
             rdp_env.get("SELKIES_VM_CONTROLS").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            dbus_env.get("SELKIES_CLIPBOARD_CRLF").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            rdp_env.get("SELKIES_CLIPBOARD_CRLF").map(String::as_str),
+            Some("true")
+        );
+
+        // Explicit caller override for SELKIES_CLIPBOARD_CRLF (e.g. Linux guests) wins.
+        let override_env = env_map(&selkies_env(
+            &dbus_cfg,
+            &[("SELKIES_CLIPBOARD_CRLF".into(), "false".into())],
+        ));
+        assert_eq!(
+            override_env
+                .get("SELKIES_CLIPBOARD_CRLF")
+                .map(String::as_str),
             Some("false")
         );
     }

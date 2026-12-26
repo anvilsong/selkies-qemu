@@ -13,7 +13,7 @@ watched_paths = [
 selkies_release = "2.3.1"
 
 # Last upstream `main` commit audited and synced into anvilsong/selkies-qemu.
-qemu_crate_commit = "185223c146c86bcfa872504154f0c5d9c45503cf"
+qemu_crate_commit = "254c49c0ea686c372240845a64f17e97a48a6025"
 
 # Commits after `qemu_crate_commit` already ported into selkies-qemu.
 ported = []
@@ -22,6 +22,9 @@ ported = []
 skipped = []
 
 [path_map]
+"crates/selkies-qemu/src/agent/mod.rs" = "src/dbus/vdagent.rs"
+"crates/selkies-qemu/src/agent/peer.rs" = "src/dbus/vdagent.rs"
+"crates/selkies-qemu/src/agent/protocol.rs" = "src/dbus/vdagent.rs"
 "crates/selkies-qemu/src/config.rs" = "src/config.rs"
 "crates/selkies-qemu/src/dbus/audio.rs" = "src/dbus/audio.rs"
 "crates/selkies-qemu/src/dbus/auth.rs" = "src/dbus/mod.rs"

@@ -94,6 +94,37 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
+def _require_int(
+    val: Any,
+    name: str,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an integer (got {type(val).__name__})")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{name} must be >= {min_val} (got {val})")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{name} must be <= {max_val} (got {val})")
+    return val
+
+
+def _require_bool(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"{name} must be a boolean (got {type(val).__name__})")
+    return val
+
+
+def _opt_humanize(val: Any) -> bool | None:
+    if val is None:
+        return None
+    return _require_bool(val, "humanize")
+
+
+_VALID_KEY_ACTIONS = frozenset({"tap", "down", "up"})
+
+
 def _parse_int_header(headers: Mapping[str, str], name: str) -> int | None:
     raw = headers.get(name.lower())
     if raw is None:
@@ -689,18 +720,19 @@ class AutomationClient:
         steps: int = 1,
         duration_ms: int = 0,
         console_idx: int = 0,
+        humanize: bool | None = None,
     ) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            "/api/v1/mouse/move",
-            payload={
-                "x": x,
-                "y": y,
-                "steps": steps,
-                "duration_ms": duration_ms,
-                "console_idx": console_idx,
-            },
-        )
+        payload: dict[str, Any] = {
+            "x": _require_int(x, "x", min_val=0, max_val=65535),
+            "y": _require_int(y, "y", min_val=0, max_val=65535),
+            "steps": _require_int(steps, "steps", min_val=1, max_val=256),
+            "duration_ms": _require_int(duration_ms, "duration_ms", min_val=0, max_val=5000),
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
+        }
+        hum = _opt_humanize(humanize)
+        if hum is not None:
+            payload["humanize"] = hum
+        return self.request_json("POST", "/api/v1/mouse/move", payload=payload)
 
     def mouse_click(
         self,
@@ -711,19 +743,22 @@ class AutomationClient:
         count: int = 1,
         hold_ms: int = 25,
         console_idx: int = 0,
+        humanize: bool | None = None,
     ) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            "/api/v1/mouse/click",
-            payload={
-                "x": x,
-                "y": y,
-                "button": button,
-                "count": count,
-                "hold_ms": hold_ms,
-                "console_idx": console_idx,
-            },
-        )
+        if not isinstance(button, str) or not button.strip():
+            raise ValueError("button must be a non-empty string")
+        payload: dict[str, Any] = {
+            "x": _require_int(x, "x", min_val=0, max_val=65535),
+            "y": _require_int(y, "y", min_val=0, max_val=65535),
+            "button": button,
+            "count": _require_int(count, "count", min_val=1, max_val=5),
+            "hold_ms": _require_int(hold_ms, "hold_ms", min_val=0, max_val=5000),
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
+        }
+        hum = _opt_humanize(humanize)
+        if hum is not None:
+            payload["humanize"] = hum
+        return self.request_json("POST", "/api/v1/mouse/click", payload=payload)
 
     def mouse_drag(
         self,
@@ -734,19 +769,32 @@ class AutomationClient:
         steps: int = 12,
         duration_ms: int = 120,
         console_idx: int = 0,
+        humanize: bool | None = None,
     ) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            "/api/v1/mouse/drag",
-            payload={
-                "from": list(src),
-                "to": list(dst),
-                "button": button,
-                "steps": steps,
-                "duration_ms": duration_ms,
-                "console_idx": console_idx,
-            },
-        )
+        if isinstance(src, (str, bytes)) or len(src) != 2:
+            raise ValueError("from must be a 2-integer sequence")
+        if isinstance(dst, (str, bytes)) or len(dst) != 2:
+            raise ValueError("to must be a 2-integer sequence")
+        if not isinstance(button, str) or not button.strip():
+            raise ValueError("button must be a non-empty string")
+        payload: dict[str, Any] = {
+            "from": [
+                _require_int(src[0], "from[0]", min_val=0, max_val=65535),
+                _require_int(src[1], "from[1]", min_val=0, max_val=65535),
+            ],
+            "to": [
+                _require_int(dst[0], "to[0]", min_val=0, max_val=65535),
+                _require_int(dst[1], "to[1]", min_val=0, max_val=65535),
+            ],
+            "button": button,
+            "steps": _require_int(steps, "steps", min_val=1, max_val=256),
+            "duration_ms": _require_int(duration_ms, "duration_ms", min_val=0, max_val=5000),
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
+        }
+        hum = _opt_humanize(humanize)
+        if hum is not None:
+            payload["humanize"] = hum
+        return self.request_json("POST", "/api/v1/mouse/drag", payload=payload)
 
     def mouse_scroll(
         self,
@@ -756,12 +804,19 @@ class AutomationClient:
         dy: int = 0,
         dx: int = 0,
         console_idx: int = 0,
+        humanize: bool | None = None,
     ) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            "/api/v1/mouse/scroll",
-            payload={"x": x, "y": y, "dy": dy, "dx": dx, "console_idx": console_idx},
-        )
+        payload: dict[str, Any] = {
+            "x": _require_int(x, "x", min_val=0, max_val=65535),
+            "y": _require_int(y, "y", min_val=0, max_val=65535),
+            "dy": _require_int(dy, "dy", min_val=-100, max_val=100),
+            "dx": _require_int(dx, "dx", min_val=-100, max_val=100),
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
+        }
+        hum = _opt_humanize(humanize)
+        if hum is not None:
+            payload["humanize"] = hum
+        return self.request_json("POST", "/api/v1/mouse/scroll", payload=payload)
 
     def mouse_rel(
         self,
@@ -772,11 +827,15 @@ class AutomationClient:
         pressed: bool | None = None,
         console_idx: int = 0,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"dx": dx, "dy": dy, "console_idx": console_idx}
+        payload: dict[str, Any] = {
+            "dx": dx,
+            "dy": dy,
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
+        }
         if button is not None:
             payload["button"] = button
         if pressed is not None:
-            payload["pressed"] = pressed
+            payload["pressed"] = _require_bool(pressed, "pressed")
         return self.request_json("POST", "/api/v1/mouse/rel", payload=payload)
 
     def keyboard_key(
@@ -787,15 +846,28 @@ class AutomationClient:
         modifiers: Sequence[str] | None = None,
         hold_ms: int = 20,
         console_idx: int = 0,
+        humanize: bool | None = None,
     ) -> dict[str, Any]:
+        if not isinstance(key, str) or not key:
+            raise ValueError("key must be a non-empty string")
+        if not isinstance(action, str) or action not in _VALID_KEY_ACTIONS:
+            raise ValueError("action must be one of: tap, down, up")
         payload: dict[str, Any] = {
             "key": key,
             "action": action,
-            "hold_ms": hold_ms,
-            "console_idx": console_idx,
+            "hold_ms": _require_int(hold_ms, "hold_ms", min_val=0, max_val=5000),
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
         }
-        if modifiers:
-            payload["modifiers"] = list(modifiers)
+        if modifiers is not None:
+            if isinstance(modifiers, (str, bytes)) or not all(
+                isinstance(m, str) and m for m in modifiers
+            ):
+                raise ValueError("modifiers must be a sequence of non-empty strings")
+            if modifiers:
+                payload["modifiers"] = list(modifiers)
+        hum = _opt_humanize(humanize)
+        if hum is not None:
+            payload["humanize"] = hum
         return self.request_json("POST", "/api/v1/keyboard/key", payload=payload)
 
     def keyboard_type(
@@ -806,30 +878,58 @@ class AutomationClient:
         paste: bool = False,
         paste_shortcut: str | None = None,
         console_idx: int = 0,
+        humanize: bool | None = None,
     ) -> dict[str, Any]:
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        if len(text) > 4096:
+            raise ValueError(f"text length must be <= 4096 (got {len(text)})")
+        if paste_shortcut is not None and (not isinstance(paste_shortcut, str) or not paste_shortcut):
+            raise ValueError("paste_shortcut must be a non-empty string")
         payload: dict[str, Any] = {
             "text": text,
-            "key_delay_ms": key_delay_ms,
-            "paste": paste,
-            "console_idx": console_idx,
+            "key_delay_ms": _require_int(key_delay_ms, "key_delay_ms", min_val=0, max_val=500),
+            "paste": _require_bool(paste, "paste"),
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
         }
         if paste_shortcut is not None:
             payload["paste_shortcut"] = paste_shortcut
+        hum = _opt_humanize(humanize)
+        if hum is not None:
+            payload["humanize"] = hum
         return self.request_json("POST", "/api/v1/keyboard/type", payload=payload)
 
     def keyboard_release_all(self, *, console_idx: int = 0) -> dict[str, Any]:
         return self.request_json(
             "POST",
             "/api/v1/keyboard/release-all",
-            payload={"console_idx": console_idx},
+            payload={"console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64)},
         )
 
-    def batch(self, actions: Sequence[Mapping[str, Any]], *, console_idx: int = 0) -> dict[str, Any]:
-        return self.request_json(
-            "POST",
-            "/api/v1/batch",
-            payload={"actions": [dict(a) for a in actions], "console_idx": console_idx},
-        )
+    def batch(
+        self,
+        actions: Sequence[Mapping[str, Any]],
+        *,
+        console_idx: int = 0,
+        humanize: bool | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(actions, (str, bytes)) or not isinstance(actions, Sequence):
+            raise ValueError("actions must be a sequence of action objects")
+        if not (1 <= len(actions) <= 64):
+            raise ValueError(f"actions length must be in 1..=64 (got {len(actions)})")
+        validated_actions: list[dict[str, Any]] = []
+        for idx, item in enumerate(actions):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"actions[{idx}] must be a JSON object")
+            validated_actions.append(dict(item))
+        payload: dict[str, Any] = {
+            "actions": validated_actions,
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
+        }
+        hum = _opt_humanize(humanize)
+        if hum is not None:
+            payload["humanize"] = hum
+        return self.request_json("POST", "/api/v1/batch", payload=payload)
 
     def plan(
         self,
@@ -840,11 +940,19 @@ class AutomationClient:
         idempotency_key: str | None = None,
         console_idx: int = 0,
         deadline_ms: int = 15000,
+        humanize: bool | None = None,
     ) -> dict[str, Any]:
+        if isinstance(steps, (str, bytes)) or not isinstance(steps, Sequence) or not steps:
+            raise ValueError("steps must be a non-empty sequence of step objects")
+        validated_steps: list[dict[str, Any]] = []
+        for idx, step in enumerate(steps):
+            if not isinstance(step, Mapping):
+                raise ValueError(f"steps[{idx}] must be a JSON object")
+            validated_steps.append(dict(step))
         payload: dict[str, Any] = {
-            "steps": [dict(s) for s in steps],
-            "console_idx": console_idx,
-            "deadline_ms": deadline_ms,
+            "steps": validated_steps,
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
+            "deadline_ms": _require_int(deadline_ms, "deadline_ms", min_val=1, max_val=60000),
         }
         if plan_id is not None:
             payload["plan_id"] = plan_id
@@ -852,6 +960,9 @@ class AutomationClient:
             payload["session_id"] = session_id
         if idempotency_key is not None:
             payload["idempotency_key"] = idempotency_key
+        hum = _opt_humanize(humanize)
+        if hum is not None:
+            payload["humanize"] = hum
         return self.request_json("POST", "/api/v1/plan", payload=payload)
 
     def plan_resume(

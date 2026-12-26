@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 import urllib.error
 import urllib.parse
@@ -24,11 +25,36 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = REPO_ROOT / "UPSTREAM_SYNC.toml"
 API_BASE = "https://api.github.com"
 HEX_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+LINK_NEXT_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
 
 
-def parse_semver(tag: str) -> tuple[int, ...]:
+def validate_repo(repo: str) -> str:
+    if not isinstance(repo, str) or not REPO_RE.match(repo):
+        raise ValueError(f"invalid upstream_repo format: {repo!r}")
+    owner, name = repo.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise ValueError(f"invalid upstream_repo format: {repo!r}")
+    return repo
+
+
+def parse_semver(tag: str) -> tuple[tuple[int, ...], int, tuple[tuple[int, int | str], ...]]:
     cleaned = tag.strip().lstrip("vV")
-    core = cleaned.split("-", 1)[0]
+    cleaned = cleaned.split("+", 1)[0]
+    if "-" in cleaned:
+        core, pre = cleaned.split("-", 1)
+        is_final = 0
+        pre_parts: list[tuple[int, int | str]] = []
+        for tok in pre.split("."):
+            if tok.isdigit():
+                pre_parts.append((0, int(tok)))
+            else:
+                pre_parts.append((1, tok))
+        pre_tuple: tuple[tuple[int, int | str], ...] = tuple(pre_parts)
+    else:
+        core = cleaned
+        is_final = 1
+        pre_tuple = ()
     parts = []
     for tok in core.split("."):
         if tok.isdigit():
@@ -36,7 +62,7 @@ def parse_semver(tag: str) -> tuple[int, ...]:
         else:
             m = re.match(r"^(\d+)", tok)
             parts.append(int(m.group(1)) if m else 0)
-    return tuple(parts)
+    return (tuple(parts), is_final, pre_tuple)
 
 
 def is_newer_release(latest: str, current: str) -> bool:
@@ -67,7 +93,9 @@ class GitHubClient:
         self._token = token
         self._timeout = timeout
 
-    def _request(self, path: str, accept: str = "application/vnd.github+json") -> bytes:
+    def _request_with_headers(
+        self, path: str, accept: str = "application/vnd.github+json"
+    ) -> tuple[bytes, dict[str, str]]:
         url = path if path.startswith("https://") else f"{API_BASE}{path}"
         headers = {
             "Accept": accept,
@@ -79,15 +107,42 @@ class GitHubClient:
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                return resp.read()
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.read(), resp_headers
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")[:300]
             raise RuntimeError(f"GitHub API HTTP {exc.code} on {path}: {body}") from exc
 
+    def _request(self, path: str, accept: str = "application/vnd.github+json") -> bytes:
+        body, _ = self._request_with_headers(path, accept=accept)
+        return body
+
     def get_json(self, path: str) -> Any:
         return json.loads(self._request(path).decode("utf-8"))
 
+    def get_json_paginated(self, path: str, *, max_pages: int = 10) -> tuple[list[Any], bool]:
+        items: list[Any] = []
+        next_url: str | None = path
+        pages = 0
+        while next_url and pages < max_pages:
+            raw, headers = self._request_with_headers(next_url)
+            page_data = json.loads(raw.decode("utf-8"))
+            if isinstance(page_data, list):
+                items.extend(page_data)
+            else:
+                items.append(page_data)
+            pages += 1
+            link = headers.get("link", "")
+            m = LINK_NEXT_RE.search(link)
+            candidate = m.group(1) if m else None
+            if candidate and candidate.startswith(f"{API_BASE}/"):
+                next_url = candidate
+            else:
+                next_url = None
+        return items, next_url is not None
+
     def get_diff(self, repo: str, sha: str) -> str:
+        validate_repo(repo)
         raw = self._request(
             f"/repos/{repo}/commits/{urllib.parse.quote(sha, safe='')}",
             accept="application/vnd.github.v3.diff",
@@ -97,7 +152,9 @@ class GitHubClient:
 
 def load_config(path: Path) -> dict[str, Any]:
     with path.open("rb") as f:
-        return tomllib.load(f)
+        cfg = tomllib.load(f)
+    validate_repo(cfg["upstream_repo"])
+    return cfg
 
 
 def _toml_str(value: str) -> str:
@@ -173,12 +230,32 @@ def dump_config(cfg: dict[str, Any]) -> str:
 
 
 def save_config(path: Path, cfg: dict[str, Any]) -> None:
+    validate_repo(cfg["upstream_repo"])
     content = dump_config(cfg)
     # Round-trip parse verification before writing.
     tomllib.loads(content)
-    tmp = path.with_suffix(".toml.tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(path)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def map_upstream_files(files: list[str], path_map: dict[str, str]) -> list[str]:
@@ -195,12 +272,14 @@ def map_upstream_files(files: list[str], path_map: dict[str, str]) -> list[str]:
 
 
 def collect_status(cfg: dict[str, Any], gh: GitHubClient, max_commits: int = 40) -> dict[str, Any]:
-    repo = cfg["upstream_repo"]
+    repo = validate_repo(cfg["upstream_repo"])
     branch = cfg["upstream_branch"]
     watermark = cfg["qemu_crate_commit"]
     current_rel = cfg["selkies_release"]
     watched_paths: list[str] = list(cfg.get("watched_paths", []))
     path_map: dict[str, str] = dict(cfg.get("path_map", {}))
+    warnings: list[str] = []
+    truncated = False
 
     ported_shas = {item["sha"] for item in cfg.get("ported", [])}
     skipped_shas = {item["sha"] for item in cfg.get("skipped", [])}
@@ -236,9 +315,16 @@ def collect_status(cfg: dict[str, Any], gh: GitHubClient, max_commits: int = 40)
         f"/repos/{repo}/compare/{urllib.parse.quote(watermark, safe='')}...{urllib.parse.quote(branch, safe='')}"
     )
     ahead_by = int(compare.get("ahead_by", 0))
-    head_sha = str(compare.get("commits", [{}])[-1].get("sha", watermark)) if ahead_by > 0 else watermark
+    compare_commits = compare.get("commits", [])
+    head_sha = str(compare_commits[-1].get("sha", watermark)) if ahead_by > 0 and compare_commits else watermark
+    if ahead_by > len(compare_commits) or ahead_by > 250:
+        truncated = True
+        warnings.append(
+            f"GitHub Compare API truncated commit list ({len(compare_commits)} of {ahead_by} commits returned); "
+            "advance watermark in smaller increments to avoid missing commits."
+        )
 
-    # Collect SHAs touching any watched_path via per-path commits endpoint (newest-first, up to 100)
+    # Collect SHAs touching any watched_path via per-path commits endpoint (paginated when supported)
     watched_shas: set[str] = set()
     since_commit = gh.get_json(f"/repos/{repo}/commits/{urllib.parse.quote(watermark, safe='')}")
     since_date = since_commit.get("commit", {}).get("committer", {}).get("date", "")
@@ -251,7 +337,18 @@ def collect_status(cfg: dict[str, Any], gh: GitHubClient, max_commits: int = 40)
                 "per_page": 100,
             }
         )
-        entries = gh.get_json(f"/repos/{repo}/commits?{qs}")
+        commits_path = f"/repos/{repo}/commits?{qs}"
+        if hasattr(gh, "get_json_paginated"):
+            entries, page_truncated = gh.get_json_paginated(commits_path)
+        else:
+            entries = gh.get_json(commits_path)
+            page_truncated = len(entries) >= 100
+        if page_truncated:
+            truncated = True
+            warnings.append(
+                f"Watched path {wp!r} hit pagination/per_page cap ({len(entries)} commits); "
+                "some commits may be omitted."
+            )
         for entry in entries:
             sha = entry.get("sha", "")
             if sha and sha != watermark:
@@ -301,6 +398,8 @@ def collect_status(cfg: dict[str, Any], gh: GitHubClient, max_commits: int = 40)
         "ahead_by_total": ahead_by,
         "release": release_info,
         "pending_commits": pending_commits,
+        "warnings": warnings,
+        "truncated": truncated,
         "has_updates": bool(release_info.get("has_update") or pending_commits),
     }
 
@@ -314,6 +413,10 @@ def format_text(report: dict[str, Any]) -> str:
         + (" [UPDATE AVAILABLE]" if rel.get("has_update") else " [up to date]"),
         "",
     ]
+    for warning in report.get("warnings", []):
+        lines.append(f"WARNING: {warning}")
+    if report.get("warnings"):
+        lines.append("")
     commits = report["pending_commits"]
     if not commits:
         lines.append("Watched QEMU commits: up to date (0 un-triaged commits).")
@@ -348,6 +451,10 @@ def format_markdown(report: dict[str, Any]) -> str:
         f"- **Audited `crates/selkies-qemu` watermark**: [`{report['watermark'][:10]}`](https://github.com/{repo}/commit/{report['watermark']})",
         "",
     ]
+    for warning in report.get("warnings", []):
+        lines.append(f"> **Warning:** {warning}")
+    if report.get("warnings"):
+        lines.append("")
     commits = report["pending_commits"]
     if commits:
         lines.append(f"### Un-triaged Upstream QEMU Commits ({len(commits)})")
@@ -407,16 +514,50 @@ def filter_unified_diff(diff_text: str, watched_paths: list[str]) -> str:
 
 
 def resolve_full_sha(cfg: dict[str, Any], gh: GitHubClient, sha_or_prefix: str) -> str:
+    repo = validate_repo(cfg["upstream_repo"])
     if not HEX_SHA_RE.match(sha_or_prefix):
         raise ValueError(f"invalid commit SHA: {sha_or_prefix!r}")
     if len(sha_or_prefix) == 40:
         return sha_or_prefix
     detail = gh.get_json(
-        f"/repos/{cfg['upstream_repo']}/commits/{urllib.parse.quote(sha_or_prefix, safe='')}"
+        f"/repos/{repo}/commits/{urllib.parse.quote(sha_or_prefix, safe='')}"
     )
     full = str(detail.get("sha", ""))
     if len(full) != 40:
         raise RuntimeError(f"could not resolve full SHA for {sha_or_prefix!r}")
+    return full
+
+
+def advance_watermark(cfg: dict[str, Any], gh: GitHubClient, sha_or_prefix: str) -> str:
+    repo = validate_repo(cfg["upstream_repo"])
+    branch = cfg["upstream_branch"]
+    watermark = cfg["qemu_crate_commit"]
+    full = resolve_full_sha(cfg, gh, sha_or_prefix)
+
+    # 1. Verify target SHA is an ancestor of (or equal to) upstream_branch
+    to_branch = gh.get_json(
+        f"/repos/{repo}/compare/{urllib.parse.quote(full, safe='')}...{urllib.parse.quote(branch, safe='')}"
+    )
+    branch_status = str(to_branch.get("status", ""))
+    if branch_status not in ("ahead", "identical"):
+        raise ValueError(
+            f"commit {full[:10]} is not on branch {branch!r} (compare status={branch_status!r})"
+        )
+
+    # 2. Verify target SHA is not behind or diverged from the current watermark
+    from_wm = gh.get_json(
+        f"/repos/{repo}/compare/{urllib.parse.quote(watermark, safe='')}...{urllib.parse.quote(full, safe='')}"
+    )
+    wm_status = str(from_wm.get("status", ""))
+    if wm_status not in ("ahead", "identical"):
+        raise ValueError(
+            f"commit {full[:10]} is behind or diverged from watermark {watermark[:10]} "
+            f"(compare status={wm_status!r})"
+        )
+
+    cfg["qemu_crate_commit"] = full
+    cfg["ported"] = [x for x in cfg.get("ported", []) if x["sha"] != full]
+    cfg["skipped"] = [x for x in cfg.get("skipped", []) if x["sha"] != full]
     return full
 
 
@@ -500,10 +641,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "advance":
-        full = resolve_full_sha(cfg, gh, args.sha)
-        cfg["qemu_crate_commit"] = full
-        cfg["ported"] = [x for x in cfg.get("ported", []) if x["sha"] != full]
-        cfg["skipped"] = [x for x in cfg.get("skipped", []) if x["sha"] != full]
+        full = advance_watermark(cfg, gh, args.sha)
         save_config(args.config, cfg)
         print(f"Advanced qemu_crate_commit watermark to {full}")
         return 0

@@ -73,6 +73,8 @@ class _MockAutomationState:
         self.checkpoint_jobs: dict[str, dict[str, Any]] = {}
         self.checkpoint_counter: int = 0
         self.checkpoint_busy: bool = False
+        # Mock HID input & plan payload log
+        self.input_calls: list[tuple[str, dict[str, Any]]] = []
 
 
 def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPRequestHandler]:
@@ -440,11 +442,23 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                     },
                 )
             elif parsed.path == "/api/v1/plan":
+                state.input_calls.append((parsed.path, body))
                 if state.plan_script:
                     reply = state.plan_script.pop(0)
                 else:
                     reply = {"status": "completed", "plan_id": body.get("plan_id", "p1")}
                 self._send_json(200, reply)
+            elif parsed.path in (
+                "/api/v1/mouse/move",
+                "/api/v1/mouse/click",
+                "/api/v1/mouse/drag",
+                "/api/v1/mouse/scroll",
+                "/api/v1/keyboard/key",
+                "/api/v1/keyboard/type",
+                "/api/v1/batch",
+            ):
+                state.input_calls.append((parsed.path, body))
+                self._send_json(200, {"ok": True})
             elif parsed.path == "/api/v1/plan/resume":
                 state.resume_calls.append(body)
                 if state.resume_script:
@@ -797,6 +811,13 @@ class McpServerTests(unittest.TestCase):
                 "desktop_ui_tree",
                 "desktop_crop",
                 "desktop_plan",
+                "desktop_mouse_move",
+                "desktop_mouse_click",
+                "desktop_mouse_drag",
+                "desktop_mouse_scroll",
+                "desktop_key",
+                "desktop_type",
+                "desktop_batch",
                 "desktop_resume",
                 "desktop_screenshot",
                 "desktop_clipboard_get",
@@ -1648,6 +1669,137 @@ class FilesCapabilitiesAndAuthTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 t.join(timeout=2.0)
+
+    def test_humanize_flag_forwarding_and_omission(self) -> None:
+        mcp = McpServer(self.client, stderr=io.StringIO())
+
+        def call(req_id: int, name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            resp = mcp.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }
+            )
+            assert resp is not None
+            result = resp["result"]
+            return json.loads(result["content"][0]["text"]), bool(result.get("isError", False))
+
+        tool_cases: list[tuple[str, str, dict[str, Any]]] = [
+            ("desktop_mouse_move", "/api/v1/mouse/move", {"x": 100, "y": 200}),
+            ("desktop_mouse_click", "/api/v1/mouse/click", {"x": 100, "y": 200}),
+            ("desktop_mouse_drag", "/api/v1/mouse/drag", {"from": [10, 20], "to": [300, 400]}),
+            ("desktop_mouse_scroll", "/api/v1/mouse/scroll", {"x": 100, "y": 200, "dy": -3}),
+            ("desktop_key", "/api/v1/keyboard/key", {"key": "Return"}),
+            ("desktop_type", "/api/v1/keyboard/type", {"text": "hello"}),
+            ("desktop_batch", "/api/v1/batch", {"actions": [{"op": "sleep", "ms": 5}]}),
+            ("desktop_plan", "/api/v1/plan", {"steps": [{"op": "wait_stable"}]}),
+        ]
+
+        req_id = 100
+        for tool_name, expected_path, base_args in tool_cases:
+            # 1. Omitted -> "humanize" MUST NOT appear in JSON payload (backwards compat)
+            self.state.input_calls.clear()
+            _, is_err = call(req_id, tool_name, dict(base_args))
+            req_id += 1
+            self.assertFalse(is_err, f"{tool_name} failed without humanize")
+            path, body = self.state.input_calls[-1]
+            self.assertEqual(path, expected_path)
+            self.assertNotIn("humanize", body)
+
+            # 2. humanize=True -> forwarded as true
+            args_true = dict(base_args, humanize=True)
+            _, is_err = call(req_id, tool_name, args_true)
+            req_id += 1
+            self.assertFalse(is_err, f"{tool_name} failed with humanize=True")
+            _, body = self.state.input_calls[-1]
+            self.assertIs(body.get("humanize"), True)
+
+            # 3. humanize=False -> forwarded as false
+            args_false = dict(base_args, humanize=False)
+            _, is_err = call(req_id, tool_name, args_false)
+            req_id += 1
+            self.assertFalse(is_err, f"{tool_name} failed with humanize=False")
+            _, body = self.state.input_calls[-1]
+            self.assertIs(body.get("humanize"), False)
+
+        # Non-boolean humanize rejected cleanly
+        _, is_err = call(req_id, "desktop_mouse_move", {"x": 1, "y": 2, "humanize": "yes"})
+        self.assertTrue(is_err)
+
+    def test_hid_input_strict_validation_and_unknown_keys(self) -> None:
+        mcp = McpServer(self.client, stderr=io.StringIO())
+
+        def call(req_id: int, name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            resp = mcp.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }
+            )
+            assert resp is not None
+            result = resp["result"]
+            return json.loads(result["content"][0]["text"]), bool(result.get("isError", False))
+
+        self.state.input_calls.clear()
+        invalid_cases: list[tuple[str, dict[str, Any], str]] = [
+            # Bool-as-int rejection (T2-01)
+            ("desktop_mouse_move", {"x": True, "y": 10}, "x"),
+            ("desktop_mouse_move", {"x": 10, "y": 20, "steps": False}, "steps"),
+            ("desktop_mouse_move", {"x": 10, "y": 20, "console_idx": True}, "console_idx"),
+            ("desktop_mouse_click", {"x": 10, "y": 20, "count": True}, "count"),
+            ("desktop_mouse_click", {"x": 10, "y": 20, "hold_ms": False}, "hold_ms"),
+            ("desktop_mouse_drag", {"from": [True, 10], "to": [20, 30]}, "from[0]"),
+            ("desktop_mouse_drag", {"from": [10, 10], "to": [20, False]}, "to[1]"),
+            ("desktop_mouse_scroll", {"x": 10, "y": 20, "dy": True}, "dy"),
+            ("desktop_mouse_scroll", {"x": 10, "y": 20, "dx": False}, "dx"),
+            ("desktop_key", {"key": "Return", "hold_ms": True}, "hold_ms"),
+            ("desktop_type", {"text": "hi", "key_delay_ms": True}, "key_delay_ms"),
+            ("desktop_type", {"text": "hi", "paste": "yes"}, "paste"),
+            ("desktop_batch", {"actions": [{"op": "sleep", "ms": 1}], "console_idx": True}, "console_idx"),
+            # Bounds enforcement (T2-01)
+            ("desktop_mouse_scroll", {"x": 10, "y": 20, "dy": 2147483647, "humanize": True}, "dy"),
+            ("desktop_mouse_scroll", {"x": 10, "y": 20, "dy": 101}, "dy"),
+            ("desktop_mouse_scroll", {"x": 10, "y": 20, "dx": -101}, "dx"),
+            ("desktop_mouse_click", {"x": 10, "y": 20, "count": 0}, "count"),
+            ("desktop_mouse_click", {"x": 10, "y": 20, "count": 6}, "count"),
+            ("desktop_mouse_click", {"x": 10, "y": 20, "hold_ms": -1}, "hold_ms"),
+            ("desktop_mouse_click", {"x": 10, "y": 20, "hold_ms": 5001}, "hold_ms"),
+            ("desktop_mouse_move", {"x": 10, "y": 20, "steps": 0}, "steps"),
+            ("desktop_mouse_move", {"x": 10, "y": 20, "steps": 257}, "steps"),
+            ("desktop_mouse_move", {"x": 10, "y": 20, "duration_ms": 5001}, "duration_ms"),
+            ("desktop_key", {"key": "a", "action": "hold"}, "action"),
+            ("desktop_key", {"key": "a", "hold_ms": 5001}, "hold_ms"),
+            ("desktop_type", {"text": "hi", "key_delay_ms": 501}, "key_delay_ms"),
+            ("desktop_type", {"text": "x" * 4097}, "4096"),
+            ("desktop_batch", {"actions": [{"op": "sleep", "ms": 1}] * 65}, "64"),
+            ("desktop_batch", {"actions": ["not-a-dict"]}, "actions[0]"),
+            # Unknown top-level argument rejection (T2-07 additionalProperties: False)
+            ("desktop_mouse_move", {"x": 10, "y": 20, "humanized": True}, "humanized"),
+            ("desktop_info", {"unexpected": 1}, "unexpected"),
+        ]
+
+        for idx, (tool_name, args, expected_substr) in enumerate(invalid_cases, start=200):
+            payload, is_err = call(idx, tool_name, args)
+            self.assertTrue(is_err, f"{tool_name} should reject {args!r}")
+            self.assertIn(expected_substr, payload.get("error", ""), f"unexpected error for {tool_name}: {payload}")
+
+        # None of the invalid calls should have reached the HTTP server
+        self.assertEqual(self.state.input_calls, [])
+
+        # Direct AutomationClient validation also fails closed before HTTP
+        with self.assertRaises(ValueError):
+            self.client.mouse_scroll(10, 20, dy=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            self.client.mouse_scroll(10, 20, dy=101)
+        with self.assertRaises(ValueError):
+            self.client.keyboard_key("a", action="invalid")
+        with self.assertRaises(ValueError):
+            self.client.batch(["not-a-mapping"])  # type: ignore[list-item]
+        self.assertEqual(self.state.input_calls, [])
 
 
 if __name__ == "__main__":

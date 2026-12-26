@@ -16,15 +16,20 @@ import sys
 from typing import Any, BinaryIO, Callable, Mapping, TextIO
 
 try:
-    from .client import AutomationClient, AutomationError
+    from .client import AutomationClient, AutomationError, _require_bool, _require_int
 except ImportError:  # Direct script execution: python3 tools/automation-mcp/selkies_mcp.py
-    from client import AutomationClient, AutomationError  # type: ignore[no-redef]
+    from client import (  # type: ignore[no-redef]
+        AutomationClient,
+        AutomationError,
+        _require_bool,
+        _require_int,
+    )
 
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "selkies-qemu-automation"
-SERVER_VERSION = "1.7.3"
+SERVER_VERSION = "1.8.0"
 MAX_INLINE_DOWNLOAD_BYTES = 4 * 1024 * 1024
 SERVER_INSTRUCTIONS = (
     "Hybrid VM automation strategy: (1) Call desktop_capabilities first to inspect enabled "
@@ -108,6 +113,125 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "idempotency_key": {"type": "string"},
                 "console_idx": {"type": "integer", "minimum": 0, "default": 0},
                 "deadline_ms": {"type": "integer", "minimum": 100, "maximum": 60000, "default": 15000},
+                "humanize": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "desktop_mouse_move",
+        "description": "Move the pointer to absolute coordinates (x, y); optional humanize=true uses curved Bezier kinematics.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": {
+                "x": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "y": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "steps": {"type": "integer", "minimum": 1, "maximum": 256, "default": 1},
+                "duration_ms": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 0},
+                "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
+                "humanize": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "desktop_mouse_click",
+        "description": "Click a mouse button at (x, y); optional humanize=true uses curved approach and natural dwell.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": {
+                "x": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "y": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "button": {"type": "string", "default": "left"},
+                "count": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1},
+                "hold_ms": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 25},
+                "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
+                "humanize": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "desktop_mouse_drag",
+        "description": "Drag from [x1, y1] to [x2, y2]; optional humanize=true uses curved eased motion and grab/settle pauses.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["from", "to"],
+            "properties": {
+                "from": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 65535}, "minItems": 2, "maxItems": 2},
+                "to": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 65535}, "minItems": 2, "maxItems": 2},
+                "button": {"type": "string", "default": "left"},
+                "steps": {"type": "integer", "minimum": 1, "maximum": 256, "default": 12},
+                "duration_ms": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 120},
+                "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
+                "humanize": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "desktop_mouse_scroll",
+        "description": "Scroll at (x, y) by (dx, dy) notches (-100..=100); optional humanize=true chunks notches with natural cadence.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": {
+                "x": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "y": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "dy": {"type": "integer", "minimum": -100, "maximum": 100, "default": 0},
+                "dx": {"type": "integer", "minimum": -100, "maximum": 100, "default": 0},
+                "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
+                "humanize": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "desktop_key",
+        "description": "Send a keyboard key event (tap, down, or up) with optional modifiers and humanize cadence.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["key"],
+            "properties": {
+                "key": {"type": "string", "minLength": 1},
+                "action": {"type": "string", "enum": ["tap", "down", "up"], "default": "tap"},
+                "modifiers": {"type": "array", "items": {"type": "string"}},
+                "hold_ms": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 20},
+                "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
+                "humanize": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "desktop_type",
+        "description": "Type or paste text into the focused guest control; optional humanize=true adds natural key dwell and rhythm.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": {"type": "string", "maxLength": 4096},
+                "key_delay_ms": {"type": "integer", "minimum": 0, "maximum": 500, "default": 8},
+                "paste": {"type": "boolean", "default": False},
+                "paste_shortcut": {"type": "string"},
+                "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
+                "humanize": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "desktop_batch",
+        "description": "Execute up to 64 sequential low-level HID actions in one round-trip; optional humanize propagates to items.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["actions"],
+            "properties": {
+                "actions": {"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 64},
+                "console_idx": {"type": "integer", "minimum": 0, "default": 0},
+                "humanize": {"type": "boolean"},
             },
             "additionalProperties": False,
         },
@@ -521,6 +645,13 @@ class McpServer:
             "desktop_ui_tree": self._tool_ui_tree,
             "desktop_crop": self._tool_crop,
             "desktop_plan": self._tool_plan,
+            "desktop_mouse_move": self._tool_mouse_move,
+            "desktop_mouse_click": self._tool_mouse_click,
+            "desktop_mouse_drag": self._tool_mouse_drag,
+            "desktop_mouse_scroll": self._tool_mouse_scroll,
+            "desktop_key": self._tool_key,
+            "desktop_type": self._tool_type,
+            "desktop_batch": self._tool_batch,
             "desktop_resume": self._tool_resume,
             "desktop_screenshot": self._tool_screenshot,
             "desktop_clipboard_get": self._tool_clipboard_get,
@@ -549,6 +680,12 @@ class McpServer:
             "vm_checkpoint_update": self._tool_vm_checkpoint_update,
             "vm_checkpoint_job": self._tool_vm_checkpoint_job,
         }
+        self._allowed_keys: dict[str, frozenset[str]] = {}
+        for tool_def in TOOLS_SCHEMA:
+            schema = tool_def.get("inputSchema", {})
+            if schema.get("additionalProperties") is False:
+                props = schema.get("properties", {})
+                self._allowed_keys[tool_def["name"]] = frozenset(props.keys())
 
     def _log(self, msg: str) -> None:
         self._stderr.write(f"[selkies-mcp] {msg}\n")
@@ -614,6 +751,13 @@ class McpServer:
             if handler is None:
                 return _error_response(req_id, -32602, f"Unknown tool: {name}")
             try:
+                allowed = self._allowed_keys.get(name)
+                if allowed is not None:
+                    unknown = sorted(k for k in arguments if k not in allowed)
+                    if unknown:
+                        raise ValueError(
+                            f"Unknown argument(s) for {name}: {', '.join(unknown)}"
+                        )
                 return _ok_response(req_id, handler(arguments))
             except (ValueError, TypeError, KeyError) as exc:
                 return _json_tool_error(req_id, str(exc))
@@ -719,6 +863,13 @@ class McpServer:
             ]
         }
 
+    @staticmethod
+    def _opt_humanize(args: dict[str, Any]) -> bool | None:
+        val = args.get("humanize")
+        if val is not None and not isinstance(val, bool):
+            raise ValueError("humanize must be a boolean")
+        return val
+
     def _tool_plan(self, args: dict[str, Any]) -> dict[str, Any]:
         steps = args.get("steps")
         if not isinstance(steps, list) or not steps:
@@ -728,8 +879,134 @@ class McpServer:
             plan_id=args.get("plan_id"),
             session_id=args.get("session_id"),
             idempotency_key=args.get("idempotency_key"),
-            console_idx=int(args.get("console_idx", 0)),
-            deadline_ms=int(args.get("deadline_ms", 15000)),
+            console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
+            deadline_ms=_require_int(args.get("deadline_ms", 15000), "deadline_ms", min_val=1, max_val=60000),
+            humanize=self._opt_humanize(args),
+        )
+        return _json_text_result(res)
+
+    def _tool_mouse_move(self, args: dict[str, Any]) -> dict[str, Any]:
+        if "x" not in args or "y" not in args:
+            raise ValueError("desktop_mouse_move requires x and y")
+        res = self._client.mouse_move(
+            _require_int(args["x"], "x", min_val=0, max_val=65535),
+            _require_int(args["y"], "y", min_val=0, max_val=65535),
+            steps=_require_int(args.get("steps", 1), "steps", min_val=1, max_val=256),
+            duration_ms=_require_int(args.get("duration_ms", 0), "duration_ms", min_val=0, max_val=5000),
+            console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
+            humanize=self._opt_humanize(args),
+        )
+        return _json_text_result(res)
+
+    def _tool_mouse_click(self, args: dict[str, Any]) -> dict[str, Any]:
+        if "x" not in args or "y" not in args:
+            raise ValueError("desktop_mouse_click requires x and y")
+        button = args.get("button", "left")
+        if not isinstance(button, str) or not button.strip():
+            raise ValueError("button must be a non-empty string")
+        res = self._client.mouse_click(
+            _require_int(args["x"], "x", min_val=0, max_val=65535),
+            _require_int(args["y"], "y", min_val=0, max_val=65535),
+            button=button,
+            count=_require_int(args.get("count", 1), "count", min_val=1, max_val=5),
+            hold_ms=_require_int(args.get("hold_ms", 25), "hold_ms", min_val=0, max_val=5000),
+            console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
+            humanize=self._opt_humanize(args),
+        )
+        return _json_text_result(res)
+
+    def _tool_mouse_drag(self, args: dict[str, Any]) -> dict[str, Any]:
+        src = args.get("from")
+        dst = args.get("to")
+        if not isinstance(src, list) or len(src) != 2 or not isinstance(dst, list) or len(dst) != 2:
+            raise ValueError("desktop_mouse_drag requires 2-integer from and to arrays")
+        button = args.get("button", "left")
+        if not isinstance(button, str) or not button.strip():
+            raise ValueError("button must be a non-empty string")
+        res = self._client.mouse_drag(
+            [
+                _require_int(src[0], "from[0]", min_val=0, max_val=65535),
+                _require_int(src[1], "from[1]", min_val=0, max_val=65535),
+            ],
+            [
+                _require_int(dst[0], "to[0]", min_val=0, max_val=65535),
+                _require_int(dst[1], "to[1]", min_val=0, max_val=65535),
+            ],
+            button=button,
+            steps=_require_int(args.get("steps", 12), "steps", min_val=1, max_val=256),
+            duration_ms=_require_int(args.get("duration_ms", 120), "duration_ms", min_val=0, max_val=5000),
+            console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
+            humanize=self._opt_humanize(args),
+        )
+        return _json_text_result(res)
+
+    def _tool_mouse_scroll(self, args: dict[str, Any]) -> dict[str, Any]:
+        if "x" not in args or "y" not in args:
+            raise ValueError("desktop_mouse_scroll requires x and y")
+        res = self._client.mouse_scroll(
+            _require_int(args["x"], "x", min_val=0, max_val=65535),
+            _require_int(args["y"], "y", min_val=0, max_val=65535),
+            dy=_require_int(args.get("dy", 0), "dy", min_val=-100, max_val=100),
+            dx=_require_int(args.get("dx", 0), "dx", min_val=-100, max_val=100),
+            console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
+            humanize=self._opt_humanize(args),
+        )
+        return _json_text_result(res)
+
+    def _tool_key(self, args: dict[str, Any]) -> dict[str, Any]:
+        key = args.get("key")
+        if not isinstance(key, str) or not key:
+            raise ValueError("desktop_key requires a non-empty key string")
+        action = args.get("action", "tap")
+        if not isinstance(action, str) or action not in ("tap", "down", "up"):
+            raise ValueError("action must be one of: tap, down, up")
+        modifiers = args.get("modifiers")
+        if modifiers is not None and (
+            not isinstance(modifiers, list)
+            or not all(isinstance(m, str) and m for m in modifiers)
+        ):
+            raise ValueError("modifiers must be a list of non-empty strings")
+        res = self._client.keyboard_key(
+            key,
+            action=action,
+            modifiers=modifiers,
+            hold_ms=_require_int(args.get("hold_ms", 20), "hold_ms", min_val=0, max_val=5000),
+            console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
+            humanize=self._opt_humanize(args),
+        )
+        return _json_text_result(res)
+
+    def _tool_type(self, args: dict[str, Any]) -> dict[str, Any]:
+        text = args.get("text")
+        if not isinstance(text, str):
+            raise ValueError("desktop_type requires a text string")
+        if len(text) > 4096:
+            raise ValueError(f"text length must be <= 4096 (got {len(text)})")
+        paste = _require_bool(args.get("paste", False), "paste")
+        paste_shortcut = args.get("paste_shortcut")
+        if paste_shortcut is not None and (not isinstance(paste_shortcut, str) or not paste_shortcut):
+            raise ValueError("paste_shortcut must be a non-empty string")
+        res = self._client.keyboard_type(
+            text,
+            key_delay_ms=_require_int(args.get("key_delay_ms", 8), "key_delay_ms", min_val=0, max_val=500),
+            paste=paste,
+            paste_shortcut=paste_shortcut,
+            console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
+            humanize=self._opt_humanize(args),
+        )
+        return _json_text_result(res)
+
+    def _tool_batch(self, args: dict[str, Any]) -> dict[str, Any]:
+        actions = args.get("actions")
+        if not isinstance(actions, list) or not (1 <= len(actions) <= 64):
+            raise ValueError("desktop_batch requires a list of 1..=64 action objects")
+        for idx, item in enumerate(actions):
+            if not isinstance(item, dict):
+                raise ValueError(f"actions[{idx}] must be a JSON object")
+        res = self._client.batch(
+            actions,
+            console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
+            humanize=self._opt_humanize(args),
         )
         return _json_text_result(res)
 

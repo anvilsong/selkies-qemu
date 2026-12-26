@@ -4,6 +4,38 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.8.0] - 2026-12-26
+
+**Humanized HID Kinematics, Phase 2 Multi-OS Checkpoints Hardening, 20/20 Red-Team Closure & Upstream Sync (`254c49c0ea`)** — adds an opt-in pure-Rust humanized mouse/keyboard input engine (`AUTOMATION_INPUT_STYLE=deterministic|human` + per-request `"humanize"` across `:9090` and 39-tool MCP), hardens live `qcow2` Time Machine checkpoints for Windows 11 Pro and macOS 14.8.9 on QEMU 11.1.4 (with `scripts/prepare-checkpoint-qcow2.sh`), closes all **20/20** pre-release red-team findings (1 P0, 3 P1, 12 P2, 4 P3), and syncs upstream `selkies-project/selkies` improvements through `254c49c0ea` — with **zero new Rust crates**.
+
+### Added
+
+- **Opt-In Humanized Mouse & Keyboard Kinematics (`src/human_input.rs`, `src/automation.rs`, `src/automation_plan.rs`, `src/config.rs`)**:
+  - Configurable globally via `AUTOMATION_INPUT_STYLE=deterministic|human` (default `deterministic`, advertised as `"input_style"` in `GET /api/v1/capabilities`) and overridable per request via `"humanize": true | false` across `/api/v1/mouse/*`, `/api/v1/keyboard/*`, `/api/v1/batch`, and `/api/v1/plan`.
+  - Pure-Rust deterministic-seedable kinematics engine featuring curved cubic-Bezier pointer paths, Fitts's-law pacing, minimum-jerk easing, subtle overshoot/settle with exact target landing, chunked multi-notch scroll cadence, and realistic key dwell, modifier lead/trail, and typing rhythm.
+- **39-Tool MCP Server (`tools/automation-mcp/{client.py,selkies_mcp.py}`)**:
+  - Exposed 7 direct HID tools (`desktop_mouse_move`, `desktop_mouse_click`, `desktop_mouse_drag`, `desktop_mouse_scroll`, `desktop_key`, `desktop_type`, `desktop_batch`) with optional `humanize` forwarding (omitted when unset for backwards compatibility) and bumped MCP server version to `1.8.0`.
+- **Offline `qcow2` Checkpoint Preparation Helper (`scripts/prepare-checkpoint-qcow2.sh`)**:
+  - Safely wraps `raw` OS disks in a `qcow2` overlay (`--wrap-raw`) and converts writable `raw` OVMF `pflash1` NVRAM images to `qcow2` (`--convert-pflash`) with atomic `mktemp` (`0600`) + `mv -n`, dangling-symlink rejection, leading-`-` option-injection protection, JSON format parsing (`python3`/`jq`), and fail-closed in-use checks (`--force-no-lsof` override).
+
+### Changed
+
+- **Upstream `selkies-project/selkies` Sync Through `254c49c0ea` (`UPSTREAM_SYNC.toml`, `src/selkies.rs`, `src/dbus/vdagent.rs`, `src/dbus/chardev.rs`)**:
+  - Backported `b55cd1fccd`: sets `SELKIES_CLIPBOARD_CRLF=true` as an overridable default in `src/selkies.rs`.
+  - Selectively backported SPICE `vdagent` improvements from `e36ff2f26e`: guest CRLF/LF line-end adaptation (`VD_AGENT_CAP_GUEST_LINEEND_{LF,CRLF}`), BMP/TIFF/JPEG image clipboard format parity & magic validation alongside PNG, `128 KiB` per-type anti-OOM control-message ceiling + invalid-port/protocol rejection, 1-byte `VD_AGENT_CLIPBOARD_RELEASE` / 4-byte `ANNOUNCE_CAPABILITIES` compatibility, and `com.redhat.spice.0` D-Bus chardev matching helpers.
+  - Audited monorepo-only commits `523e0977ba` and `254c49c0ea` and advanced `UPSTREAM_SYNC.toml` watermark to `254c49c0ea`.
+
+### Fixed & Security
+
+- **Phase 2 Checkpoints Empirical QEMU 11.1.4 Hardening (`src/checkpoints.rs`, `docs/automation-api.md`)**:
+  - Fixed Q35 `pflash1` detection to match **basename only** (`nvram`/`NVRAM`/`.vars`/`OVMF_VARS`) so OS disks under paths like `/srv/nvram-lab/os.raw` are never misclassified as `pflash`; removed the `pflash` `vmstate` fallback (now emits explicit `no_qcow2_os_disk` blocker) and removed the unused `query-named-block-nodes` QMP call.
+  - Added actionable Hyper-V CPU flag guidance (`hv_relaxed,hv_vapic,hv_spinlocks=0x1fff`) when QEMU `snapshot-save` rejects stock `dockurr/windows` `hv_passthrough`.
+  - Live-verified 3-cycle multi-generation save/restore/pin/stale-gen/delete E2E on both **Windows 11 Pro** and **macOS 14.8.9** under QEMU 11.1.4.
+- **Pre-Release Red-Team Hardening (20/20 Findings Closed)**:
+  - **Input DoS & Stuck-Key Prevention (`src/human_input.rs`, `src/automation.rs`, `src/automation_plan.rs`)**: Bounded scroll `dx`/`dy` to `-100..=100` (`400 Bad Request` + overflow-safe `MAX_HUMAN_SCROLL_TICKS=100`), capped non-paste humanized `type` at `256` chars, added a `30 s` timeout guard on single/batch input, added RAII `InputReleaseGuard` + `release_all_bounded` on timed-out/cancelled actions, sanitized `NaN`/`Inf` coordinates, fixed `HumanRng::range_u64(0, u64::MAX)` overflow and move-duration distribution, and respected explicit `hold_ms` on humanized keys.
+  - **MCP Strict Schema & Type Enforcement (`tools/automation-mcp/{client.py,selkies_mcp.py}`)**: Added `_require_int` (rejecting Python `bool`-as-`int`) and server-aligned bounds across all HID methods/tools, and enforced `additionalProperties: False` across all 39 MCP tools so typos (e.g. `"humanized": true`) fail closed.
+  - **Upstream Sync Hardening (`scripts/upstream_sync.py`)**: Added `Link: rel="next"` pagination + explicit truncation warnings (`ahead_by > 250` / `per_page=100`), `tempfile.NamedTemporaryFile` + `fsync` + `os.replace` in `save_config`, `upstream_repo` format validation, Compare API ancestry/non-regression validation in `advance`, and SemVer 2.0.0 pre-release precedence (`2.4.0 > 2.4.0-rc.1`).
+
 ## [1.7.3] - 2026-12-25
 
 **Selkies 2.3.1 Upgrade, Upstream QEMU Backports & Automated Upstream Tracker** — upgrades the embedded Selkies runtime to **2.3.1** (SHA-256 verified for `linux/amd64` + `linux/arm64`), backports multi-stream guest audio, Wayland physical DPI & QEMU 11.2 refresh-rate propagation, browser IME/media-player isolation, and adds automated daily upstream tracking against `selkies-project/selkies` — with **zero new Rust crates**. (`380/380` Rust tests + `19/19` MCP tests + `4/4` upstream-sync tests passing on Linux `rust:1-trixie`, `0` clippy warnings on both default and `--features automation-ocr`.)

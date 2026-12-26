@@ -3,9 +3,10 @@
 //! Uses `selkies-qemu`'s existing live [`QmpClient`] connection — NO arbitrary
 //! QMP passthrough, NO guest agent required:
 //! - Live compatibility discovery (`query-status`, `query-commands`,
-//!   `query-block`, `query-named-block-nodes`, `query-jobs`) surfacing exact
+//!   `query-block`, `query-jobs`) surfacing exact
 //!   actionable blockers (`writable_raw_disk`, `writable_raw_pflash`,
-//!   `ivshmem_attached`, `virtiofs_attached`, `vfio_attached`, `qmp_unavailable`).
+//!   `no_qcow2_os_disk`, `ivshmem_attached`, `virtiofs_attached`,
+//!   `vfio_attached`, `qmp_unavailable`).
 //! - Async QMP `snapshot-save` / `snapshot-load` / `snapshot-delete` with
 //!   server-generated tags (`sq_<id>`), `150 ms` `query-jobs` polling,
 //!   `job-dismiss`, and durable `checkpoints.json` manifest.
@@ -319,32 +320,8 @@ impl CheckpointManager {
             blockers.push("snapshot_commands_unsupported".to_string());
         }
 
-        // 2. Inspect writable guest-visible block nodes via `query-block` + `query-named-block-nodes`.
-        let named = qmp
-            .cmd("query-named-block-nodes", None)
-            .await
-            .unwrap_or(Value::Null);
+        // 2. Inspect writable guest-visible block nodes via `query-block`.
         let blocks = qmp.cmd("query-block", None).await.unwrap_or(Value::Null);
-
-        let mut attached_nodes: HashMap<String, (String, bool, bool)> = HashMap::new();
-        if let Some(arr) = named.as_array() {
-            for node in arr {
-                let Some(node_name) = node.get("node-name").and_then(Value::as_str) else {
-                    continue;
-                };
-                let drv = node
-                    .get("drv")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let ro = node.get("ro").and_then(Value::as_bool).unwrap_or(false);
-                let is_backing = node
-                    .get("image")
-                    .and_then(|i| i.get("backing-filename"))
-                    .is_some();
-                attached_nodes.insert(node_name.to_string(), (drv, ro, is_backing));
-            }
-        }
 
         if let Some(arr) = blocks.as_array() {
             for blk in arr {
@@ -362,13 +339,21 @@ impl CheckpointManager {
                     .get("node-name")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let is_pflash = dev_name.contains("pflash")
+                let file_basename = inserted
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .and_then(|f| Path::new(f).file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                let is_pflash = dev_name.starts_with("pflash")
+                    || dev_name.contains("pflash")
                     || qdev.contains("pflash")
+                    || qdev.contains("system.flash")
                     || dev_name.contains("vars")
-                    || inserted
-                        .get("file")
-                        .and_then(Value::as_str)
-                        .is_some_and(|f| f.ends_with(".vars") || f.contains("OVMF_VARS"));
+                    || file_basename.ends_with(".vars")
+                    || file_basename.contains("OVMF_VARS")
+                    || file_basename.contains("NVRAM")
+                    || file_basename.contains("nvram");
 
                 if drv == "qcow2" && !node_name.is_empty() {
                     if !devices.iter().any(|d| d == node_name) {
@@ -401,11 +386,12 @@ impl CheckpointManager {
                 }
             }
         }
-        if vmstate.is_none() {
-            vmstate = devices.first().cloned();
-        }
+        // Never fall back to selecting a pflash NVRAM node as `vmstate`: require a
+        // non-pflash writable qcow2 OS disk to host the VM RAM state cleanly (T2-06).
         if devices.is_empty() && !blockers.iter().any(|b| b == "writable_raw_disk") {
             blockers.push("no_writable_qcow2_disk".to_string());
+        } else if vmstate.is_none() && !blockers.iter().any(|b| b == "writable_raw_disk") {
+            blockers.push("no_qcow2_os_disk".to_string());
         }
 
         // 3. Check both `/machine/peripheral` and `/machine/peripheral-anon` QOM trees
@@ -671,7 +657,7 @@ impl CheckpointManager {
                     Err((status, err)) => {
                         if let Some(job) = guard.jobs.get_mut(&jid) {
                             job.status = status;
-                            job.error = Some(err);
+                            job.error = Some(enrich_snapshot_save_error(err));
                         }
                         guard.active_job = None;
                     }
@@ -924,6 +910,18 @@ impl CheckpointManager {
             checkpoint_id: id.to_string(),
             status: "running".to_string(),
         })
+    }
+}
+
+/// Appends actionable remediation guidance for known QEMU `snapshot-save`
+/// runtime migration blockers discovered empirically (e.g. `hv-passthrough`).
+fn enrich_snapshot_save_error(err: String) -> String {
+    if err.contains("hv-passthrough") || err.contains("hv_passthrough") {
+        format!(
+            "{err} (hint: replace `hv_passthrough` in QEMU `-cpu` with explicit Hyper-V flags such as `hv_relaxed,hv_vapic,hv_spinlocks=0x1fff`)"
+        )
+    } else {
+        err
     }
 }
 
@@ -1377,6 +1375,220 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(serial.validate_lease(&lease.lease_id).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn capabilities_detects_system_flash_pflash_raw_and_qcow2_vmstate_selection() {
+        async fn spawn_pflash_qmp(pflash_drv: &'static str) -> Arc<QmpClient> {
+            let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+            tokio::spawn(async move {
+                let _ = server_sock
+                    .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                    .await;
+                let mut reader = BufReader::new(server_sock);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let id = val.get("id").cloned().unwrap_or(Value::Null);
+                    let exec = val.get("execute").and_then(Value::as_str).unwrap_or("");
+                    let ret = match exec {
+                        "query-commands" => json!([
+                            {"name": "snapshot-save"},
+                            {"name": "snapshot-load"},
+                            {"name": "snapshot-delete"}
+                        ]),
+                        "query-block" => json!([
+                            {
+                                "device": "",
+                                "qdev": "/machine/system.flash0",
+                                "inserted": {"ro": true, "drv": "raw", "node-name": "pf_code", "file": "/usr/share/OVMF/OVMF_CODE_4M.ms.fd"}
+                            },
+                            {
+                                "device": "",
+                                "qdev": "/machine/system.flash1",
+                                "inserted": {"ro": false, "drv": pflash_drv, "node-name": "pf_vars", "file": "/srv/vm/efivars.img"}
+                            },
+                            {
+                                "device": "",
+                                "qdev": "/machine/peripheral-anon/device[0]/virtio-backend",
+                                "inserted": {"ro": false, "drv": "qcow2", "node-name": "os_disk", "file": "/srv/vm/disk.qcow2"}
+                            }
+                        ]),
+                        "qom-list" => json!([]),
+                        _ => json!({}),
+                    };
+                    let mut out = serde_json::to_vec(&json!({"return": ret, "id": id})).unwrap();
+                    out.push(b'\n');
+                    if reader.get_mut().write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Arc::new(QmpClient::from_stream(client_sock).await.unwrap())
+        }
+
+        let dir = temp_state_dir("pflash");
+        let mgr = CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: dir.clone(),
+                max_unpinned: 3,
+                max_pinned: 5,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            None,
+            None,
+        );
+
+        // Raw pflash1 configured via -blockdev (empty `device`, qdev `/machine/system.flash1`)
+        // must report `writable_raw_pflash`, not `writable_raw_disk`.
+        mgr.set_qmp(Some(spawn_pflash_qmp("raw").await)).await;
+        let raw_caps = mgr.discover_capabilities().await;
+        assert!(!raw_caps.full.available);
+        assert!(
+            raw_caps
+                .full
+                .blockers
+                .iter()
+                .any(|b| b == "writable_raw_pflash")
+        );
+        assert!(
+            !raw_caps
+                .full
+                .blockers
+                .iter()
+                .any(|b| b == "writable_raw_disk")
+        );
+
+        // Converted qcow2 pflash1 listed before OS disk must be included in `devices`
+        // for atomic NVRAM rollback, while selecting `os_disk` (not `pf_vars`) as `vmstate`.
+        mgr.set_qmp(Some(spawn_pflash_qmp("qcow2").await)).await;
+        let qcow2_caps = mgr.discover_capabilities().await;
+        assert!(qcow2_caps.full.available);
+        assert!(qcow2_caps.full.blockers.is_empty());
+        assert_eq!(qcow2_caps.full.vmstate.as_deref(), Some("os_disk"));
+        assert_eq!(qcow2_caps.full.devices, vec!["pf_vars", "os_disk"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn capabilities_uses_basename_for_pflash_and_never_picks_pflash_as_vmstate() {
+        async fn spawn_custom_blocks(blocks: Value) -> Arc<QmpClient> {
+            let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+            tokio::spawn(async move {
+                let _ = server_sock
+                    .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                    .await;
+                let mut reader = BufReader::new(server_sock);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let id = val.get("id").cloned().unwrap_or(Value::Null);
+                    let exec = val.get("execute").and_then(Value::as_str).unwrap_or("");
+                    let ret = match exec {
+                        "query-commands" => json!([
+                            {"name": "snapshot-save"},
+                            {"name": "snapshot-load"},
+                            {"name": "snapshot-delete"}
+                        ]),
+                        "query-block" => blocks.clone(),
+                        "qom-list" => json!([]),
+                        _ => json!({}),
+                    };
+                    let mut out = serde_json::to_vec(&json!({"return": ret, "id": id})).unwrap();
+                    out.push(b'\n');
+                    if reader.get_mut().write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Arc::new(QmpClient::from_stream(client_sock).await.unwrap())
+        }
+
+        let dir = temp_state_dir("basename");
+        let mgr = CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: dir.clone(),
+                max_unpinned: 3,
+                max_pinned: 5,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            None,
+            None,
+        );
+
+        // T2-05: OS disk under a parent dir containing "nvram" must be classified as
+        // `writable_raw_disk`, NOT `writable_raw_pflash`.
+        mgr.set_qmp(Some(
+            spawn_custom_blocks(json!([{
+                "device": "virtio0",
+                "qdev": "/machine/peripheral-anon/device[0]/virtio-backend",
+                "inserted": {"ro": false, "drv": "raw", "node-name": "os_raw", "file": "/srv/nvram-lab/os.raw"}
+            }]))
+            .await,
+        ))
+        .await;
+        let raw_os_caps = mgr.discover_capabilities().await;
+        assert!(!raw_os_caps.full.available);
+        assert!(
+            raw_os_caps
+                .full
+                .blockers
+                .iter()
+                .any(|b| b == "writable_raw_disk")
+        );
+        assert!(
+            !raw_os_caps
+                .full
+                .blockers
+                .iter()
+                .any(|b| b == "writable_raw_pflash")
+        );
+
+        // T2-06: Only a writable qcow2 pflash1 with no non-pflash OS disk must fail
+        // with `no_qcow2_os_disk` and `vmstate == None` (never fall back to pflash1).
+        mgr.set_qmp(Some(
+            spawn_custom_blocks(json!([{
+                "device": "pflash1",
+                "qdev": "/machine/system.flash1",
+                "inserted": {"ro": false, "drv": "qcow2", "node-name": "pf_vars", "file": "/srv/vm/vars.qcow2"}
+            }]))
+            .await,
+        ))
+        .await;
+        let pflash_only = mgr.discover_capabilities().await;
+        assert!(!pflash_only.full.available);
+        assert!(pflash_only.full.vmstate.is_none());
+        assert!(
+            pflash_only
+                .full
+                .blockers
+                .iter()
+                .any(|b| b == "no_qcow2_os_disk")
+        );
+
+        // T3-01: hv-passthrough error includes actionable Hyper-V flag hint.
+        let enriched =
+            enrich_snapshot_save_error("'hv-passthrough' CPU flag prevents migration".to_string());
+        assert!(enriched.contains("hv_relaxed,hv_vapic,hv_spinlocks=0x1fff"));
 
         let _ = fs::remove_dir_all(&dir);
     }

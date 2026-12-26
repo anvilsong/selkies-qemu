@@ -54,6 +54,10 @@ use crate::files_api::{
     FilesError, JailedFiles, MAX_FILES_UPLOAD_BYTES, TransferConfig, TransferManager,
     files_mode_name,
 };
+use crate::human_input::{
+    HumanRng, InputStyle, MAX_HUMAN_SCROLL_TICKS, MAX_HUMAN_TYPE_CHARS, is_typing_pause_char,
+    plan_human_move, plan_human_scroll,
+};
 use crate::types::{
     CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, InputEvent,
     MAX_CLIPBOARD_PNG_BYTES, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
@@ -1796,6 +1800,8 @@ struct MouseMoveRequest {
     steps: u32,
     #[serde(default)]
     duration_ms: u64,
+    #[serde(default)]
+    humanize: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1808,6 +1814,8 @@ struct MouseClickRequest {
     button: Option<String>,
     count: Option<u32>,
     hold_ms: Option<u64>,
+    #[serde(default)]
+    humanize: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1822,6 +1830,8 @@ struct MouseDragRequest {
     steps: u32,
     #[serde(default = "default_drag_duration")]
     duration_ms: u64,
+    #[serde(default)]
+    humanize: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1833,6 +1843,8 @@ struct MouseScrollRequest {
     y: Option<u32>,
     dx: Option<i32>,
     dy: Option<i32>,
+    #[serde(default)]
+    humanize: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1857,8 +1869,10 @@ struct KeyboardKeyRequest {
     action: String,
     #[serde(default)]
     modifiers: Vec<String>,
-    #[serde(default = "default_key_hold")]
-    hold_ms: u64,
+    #[serde(default)]
+    hold_ms: Option<u64>,
+    #[serde(default)]
+    humanize: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1874,6 +1888,8 @@ struct KeyboardTypeRequest {
     paste: bool,
     #[serde(default)]
     paste_shortcut: Option<String>,
+    #[serde(default)]
+    humanize: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1998,6 +2014,8 @@ impl From<BatchAction> for Action {
 #[serde(deny_unknown_fields)]
 struct BatchRequest {
     actions: Vec<BatchAction>,
+    #[serde(default)]
+    humanize: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2006,15 +2024,77 @@ struct CursorState {
     y: f64,
 }
 
+/// Hard wall-clock cap on any single input or `/api/v1/batch` request so
+/// humanized sequences cannot starve `console_lock`.
+const MAX_INPUT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// RAII guard that emits a non-blocking `InputEvent::ReleaseAll` on `Drop` if
+/// an input action holding a mouse button or keyboard modifier is cancelled
+/// (timeout / client disconnect) or exits early on error before disarming.
+struct InputReleaseGuard<'a> {
+    tx: &'a mpsc::Sender<InputEvent>,
+    armed: bool,
+}
+
+impl<'a> InputReleaseGuard<'a> {
+    fn new(tx: &'a mpsc::Sender<InputEvent>) -> Self {
+        Self { tx, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InputReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.tx.try_send(InputEvent::ReleaseAll);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct InputController {
     tx: mpsc::Sender<InputEvent>,
     cursor: Mutex<CursorState>,
     fallback_width: u32,
     fallback_height: u32,
+    default_style: InputStyle,
+    rng: std::sync::Mutex<HumanRng>,
 }
 
 impl InputController {
+    fn should_humanize(&self, override_opt: Option<bool>) -> bool {
+        override_opt.unwrap_or_else(|| self.default_style.is_human())
+    }
+
+    fn with_rng<T>(&self, f: impl FnOnce(&mut HumanRng) -> T) -> T {
+        let mut g = self.rng.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut g)
+    }
+
+    async fn move_human(
+        &self,
+        cursor: &mut CursorState,
+        hub: &FrameSnapshotHub,
+        console_idx: u32,
+        x: u32,
+        y: u32,
+    ) -> Result<(), ApiError> {
+        let dims = self.dimensions(hub);
+        let start = (cursor.x, cursor.y);
+        let plan =
+            self.with_rng(|rng| plan_human_move(start, (f64::from(x), f64::from(y)), dims, rng));
+        for step in plan.steps {
+            self.send_motion(cursor, hub, console_idx, step.x, step.y)
+                .await?;
+            if step.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(step.delay_ms)).await;
+            }
+        }
+        Ok(())
+    }
     fn dimensions(&self, hub: &FrameSnapshotHub) -> (u32, u32) {
         hub.dimensions()
             .unwrap_or((self.fallback_width, self.fallback_height))
@@ -2091,16 +2171,27 @@ impl InputController {
     ) -> Result<Value, ApiError> {
         match action {
             Action::Move(req) => {
-                self.move_smooth(
-                    cursor,
-                    hub,
-                    req.console_idx,
-                    req.x,
-                    req.y,
-                    req.steps,
-                    req.duration_ms,
-                )
-                .await?;
+                if !(1..=256).contains(&req.steps) {
+                    return Err(ApiError::bad_request("steps must be between 1 and 256"));
+                }
+                if req.duration_ms > 5000 {
+                    return Err(ApiError::bad_request("duration_ms must be at most 5000"));
+                }
+                if self.should_humanize(req.humanize) {
+                    self.move_human(cursor, hub, req.console_idx, req.x, req.y)
+                        .await?;
+                } else {
+                    self.move_smooth(
+                        cursor,
+                        hub,
+                        req.console_idx,
+                        req.x,
+                        req.y,
+                        req.steps,
+                        req.duration_ms,
+                    )
+                    .await?;
+                }
                 Ok(
                     json!({"ok": true, "x": cursor.x, "y": cursor.y, "console_idx": req.console_idx}),
                 )
@@ -2111,17 +2202,31 @@ impl InputController {
                 if !(1..=5).contains(&count) {
                     return Err(ApiError::bad_request("count must be between 1 and 5"));
                 }
-                let hold_ms = req.hold_ms.unwrap_or(25);
-                if hold_ms > 5000 {
+                if let Some(h) = req.hold_ms
+                    && h > 5000
+                {
                     return Err(ApiError::bad_request("hold_ms must be at most 5000"));
                 }
+                let humanize = self.should_humanize(req.humanize);
                 if req.x.is_some() || req.y.is_some() {
                     let x = req.x.unwrap_or(cursor.x as u32);
                     let y = req.y.unwrap_or(cursor.y as u32);
-                    self.move_smooth(cursor, hub, req.console_idx, x, y, 1, 0)
-                        .await?;
+                    let dist = (f64::from(x) - cursor.x).hypot(f64::from(y) - cursor.y);
+                    if humanize && dist > 3.0 {
+                        self.move_human(cursor, hub, req.console_idx, x, y).await?;
+                    } else {
+                        self.move_smooth(cursor, hub, req.console_idx, x, y, 1, 0)
+                            .await?;
+                    }
                 }
-                for _ in 0..count {
+                for click_idx in 0..count {
+                    let hold_ms = if humanize {
+                        req.hold_ms
+                            .unwrap_or_else(|| self.with_rng(HumanRng::click_hold_ms))
+                    } else {
+                        req.hold_ms.unwrap_or(25)
+                    };
+                    let mut release_guard = InputReleaseGuard::new(&self.tx);
                     self.send(InputEvent::PointerButton {
                         console_idx: req.console_idx,
                         linux_button: button,
@@ -2137,6 +2242,11 @@ impl InputController {
                         pressed: false,
                     })
                     .await?;
+                    release_guard.disarm();
+                    if humanize && click_idx + 1 < count {
+                        let gap = self.with_rng(HumanRng::click_gap_ms);
+                        tokio::time::sleep(Duration::from_millis(gap)).await;
+                    }
                 }
                 Ok(
                     json!({"ok": true, "count": count, "button": button, "console_idx": req.console_idx}),
@@ -2150,53 +2260,136 @@ impl InputController {
                     return Err(ApiError::bad_request("duration_ms must be at most 5000"));
                 }
                 let button = parse_button(req.button.as_deref().unwrap_or("left"))?;
-                self.move_smooth(cursor, hub, req.console_idx, req.from[0], req.from[1], 1, 0)
-                    .await?;
-                self.send(InputEvent::PointerButton {
-                    console_idx: req.console_idx,
-                    linux_button: button,
-                    pressed: true,
-                })
-                .await?;
-                let moved = self
-                    .move_smooth(
-                        cursor,
-                        hub,
-                        req.console_idx,
-                        req.to[0],
-                        req.to[1],
-                        req.steps,
-                        req.duration_ms,
-                    )
-                    .await;
-                let released = self
-                    .send(InputEvent::PointerButton {
+                let humanize = self.should_humanize(req.humanize);
+                if humanize {
+                    let approach_dist = (f64::from(req.from[0]) - cursor.x)
+                        .hypot(f64::from(req.from[1]) - cursor.y);
+                    if approach_dist > 3.0 {
+                        self.move_human(cursor, hub, req.console_idx, req.from[0], req.from[1])
+                            .await?;
+                    } else {
+                        self.move_smooth(
+                            cursor,
+                            hub,
+                            req.console_idx,
+                            req.from[0],
+                            req.from[1],
+                            1,
+                            0,
+                        )
+                        .await?;
+                    }
+                    let mut release_guard = InputReleaseGuard::new(&self.tx);
+                    self.send(InputEvent::PointerButton {
                         console_idx: req.console_idx,
                         linux_button: button,
-                        pressed: false,
+                        pressed: true,
                     })
-                    .await;
-                moved?;
-                released?;
+                    .await?;
+                    let grab_pause = self.with_rng(HumanRng::drag_grab_pause_ms);
+                    tokio::time::sleep(Duration::from_millis(grab_pause)).await;
+                    let moved = self
+                        .move_human(cursor, hub, req.console_idx, req.to[0], req.to[1])
+                        .await;
+                    if moved.is_ok() {
+                        let settle_pause = self.with_rng(HumanRng::drag_settle_pause_ms);
+                        tokio::time::sleep(Duration::from_millis(settle_pause)).await;
+                    }
+                    let released = self
+                        .send(InputEvent::PointerButton {
+                            console_idx: req.console_idx,
+                            linux_button: button,
+                            pressed: false,
+                        })
+                        .await;
+                    if released.is_ok() {
+                        release_guard.disarm();
+                    }
+                    moved?;
+                    released?;
+                } else {
+                    self.move_smooth(cursor, hub, req.console_idx, req.from[0], req.from[1], 1, 0)
+                        .await?;
+                    let mut release_guard = InputReleaseGuard::new(&self.tx);
+                    self.send(InputEvent::PointerButton {
+                        console_idx: req.console_idx,
+                        linux_button: button,
+                        pressed: true,
+                    })
+                    .await?;
+                    let moved = self
+                        .move_smooth(
+                            cursor,
+                            hub,
+                            req.console_idx,
+                            req.to[0],
+                            req.to[1],
+                            req.steps,
+                            req.duration_ms,
+                        )
+                        .await;
+                    let released = self
+                        .send(InputEvent::PointerButton {
+                            console_idx: req.console_idx,
+                            linux_button: button,
+                            pressed: false,
+                        })
+                        .await;
+                    if released.is_ok() {
+                        release_guard.disarm();
+                    }
+                    moved?;
+                    released?;
+                }
                 Ok(
                     json!({"ok": true, "x": cursor.x, "y": cursor.y, "console_idx": req.console_idx}),
                 )
             }
             Action::Scroll(req) => {
+                let vertical_steps = req.dy.unwrap_or(0);
+                let horizontal_steps = req.dx.unwrap_or(0);
+                let max_scroll = MAX_HUMAN_SCROLL_TICKS as u32;
+                if vertical_steps.unsigned_abs() > max_scroll
+                    || horizontal_steps.unsigned_abs() > max_scroll
+                {
+                    return Err(ApiError::bad_request(format!(
+                        "scroll dx/dy must be between -{max_scroll} and {max_scroll}"
+                    )));
+                }
+                let humanize = self.should_humanize(req.humanize);
                 if req.x.is_some() || req.y.is_some() {
                     let x = req.x.unwrap_or(cursor.x as u32);
                     let y = req.y.unwrap_or(cursor.y as u32);
-                    self.move_smooth(cursor, hub, req.console_idx, x, y, 1, 0)
-                        .await?;
+                    let dist = (f64::from(x) - cursor.x).hypot(f64::from(y) - cursor.y);
+                    if humanize && dist > 3.0 {
+                        self.move_human(cursor, hub, req.console_idx, x, y).await?;
+                    } else {
+                        self.move_smooth(cursor, hub, req.console_idx, x, y, 1, 0)
+                            .await?;
+                    }
                 }
-                let vertical_steps = req.dy.unwrap_or(0);
-                let horizontal_steps = req.dx.unwrap_or(0);
-                self.send(InputEvent::PointerAxis {
-                    console_idx: req.console_idx,
-                    vertical_steps,
-                    horizontal_steps,
-                })
-                .await?;
+                if humanize && (vertical_steps != 0 || horizontal_steps != 0) {
+                    let ticks = self
+                        .with_rng(|rng| plan_human_scroll(horizontal_steps, vertical_steps, rng));
+                    for (sx, sy, delay_ms) in ticks {
+                        self.send(InputEvent::PointerAxis {
+                            console_idx: req.console_idx,
+                            vertical_steps: sy,
+                            horizontal_steps: sx,
+                        })
+                        .await?;
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                    }
+                } else {
+                    self.send(InputEvent::PointerAxis {
+                        console_idx: req.console_idx,
+                        vertical_steps,
+                        horizontal_steps,
+                    })
+                    .await?;
+                }
                 Ok(json!({"ok": true, "console_idx": req.console_idx}))
             }
             Action::Rel(req) => {
@@ -2226,7 +2419,9 @@ impl InputController {
             Action::Key(req) => {
                 let code = parse_key_code(&req.key)?;
                 let action = req.action.to_ascii_lowercase();
-                if req.hold_ms > 5000 {
+                if let Some(h) = req.hold_ms
+                    && h > 5000
+                {
                     return Err(ApiError::bad_request("hold_ms must be at most 5000"));
                 }
                 match action.as_str() {
@@ -2243,25 +2438,37 @@ impl InputController {
                         .await?;
                     }
                     "tap" => {
+                        let humanize = self.should_humanize(req.humanize);
                         let modifiers = req
                             .modifiers
                             .iter()
                             .map(|name| parse_modifier(name))
                             .collect::<Result<Vec<_>, _>>()?;
+                        let mut release_guard = InputReleaseGuard::new(&self.tx);
                         for &modifier in &modifiers {
                             self.send(InputEvent::Key {
                                 evdev_code: modifier,
                                 pressed: true,
                             })
                             .await?;
+                            if humanize {
+                                let lead = self.with_rng(HumanRng::modifier_press_lead_ms);
+                                tokio::time::sleep(Duration::from_millis(lead)).await;
+                            }
                         }
                         self.send(InputEvent::Key {
                             evdev_code: code,
                             pressed: true,
                         })
                         .await?;
-                        if req.hold_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(req.hold_ms)).await;
+                        let hold_ms = if humanize {
+                            req.hold_ms
+                                .unwrap_or_else(|| self.with_rng(HumanRng::key_tap_hold_ms))
+                        } else {
+                            req.hold_ms.unwrap_or_else(default_key_hold)
+                        };
+                        if hold_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(hold_ms)).await;
                         }
                         self.send(InputEvent::Key {
                             evdev_code: code,
@@ -2269,12 +2476,17 @@ impl InputController {
                         })
                         .await?;
                         for &modifier in modifiers.iter().rev() {
+                            if humanize {
+                                let trail = self.with_rng(HumanRng::modifier_release_trail_ms);
+                                tokio::time::sleep(Duration::from_millis(trail)).await;
+                            }
                             self.send(InputEvent::Key {
                                 evdev_code: modifier,
                                 pressed: false,
                             })
                             .await?;
                         }
+                        release_guard.disarm();
                     }
                     _ => return Err(ApiError::bad_request("action must be tap, down, or up")),
                 }
@@ -2284,6 +2496,7 @@ impl InputController {
                 if req.text.len() > MAX_TYPE_BYTES {
                     return Err(ApiError::bad_request("text must be at most 4096 bytes"));
                 }
+                let humanize = self.should_humanize(req.humanize);
                 if req.paste && hub.has_clipboard() {
                     let mod_code = match req
                         .paste_shortcut
@@ -2308,28 +2521,48 @@ impl InputController {
                         .await
                         .is_ok()
                     {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let settle_ms = if humanize {
+                            self.with_rng(HumanRng::paste_settle_ms)
+                        } else {
+                            25
+                        };
+                        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                        let mut release_guard = InputReleaseGuard::new(&self.tx);
                         self.send(InputEvent::Key {
                             evdev_code: mod_code,
                             pressed: true,
                         })
                         .await?;
+                        if humanize {
+                            let lead = self.with_rng(HumanRng::modifier_press_lead_ms);
+                            tokio::time::sleep(Duration::from_millis(lead)).await;
+                        }
                         self.send(InputEvent::Key {
                             evdev_code: 47, // KEY_V
                             pressed: true,
                         })
                         .await?;
-                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        let hold_ms = if humanize {
+                            self.with_rng(HumanRng::paste_hold_ms)
+                        } else {
+                            15
+                        };
+                        tokio::time::sleep(Duration::from_millis(hold_ms)).await;
                         self.send(InputEvent::Key {
                             evdev_code: 47,
                             pressed: false,
                         })
                         .await?;
+                        if humanize {
+                            let trail = self.with_rng(HumanRng::modifier_release_trail_ms);
+                            tokio::time::sleep(Duration::from_millis(trail)).await;
+                        }
                         self.send(InputEvent::Key {
                             evdev_code: mod_code,
                             pressed: false,
                         })
                         .await?;
+                        release_guard.disarm();
                         return Ok(json!({
                             "ok": true,
                             "chars": req.text.chars().count(),
@@ -2337,35 +2570,60 @@ impl InputController {
                         }));
                     }
                 }
+                if humanize && req.text.chars().count() > MAX_HUMAN_TYPE_CHARS {
+                    return Err(ApiError::bad_request(format!(
+                        "humanized non-paste typing supports at most {MAX_HUMAN_TYPE_CHARS} characters (use paste=true or humanize=false for longer text)"
+                    )));
+                }
                 let keys = ascii_type_plan(&req.text)?;
                 let delay = Duration::from_millis(req.key_delay_ms.min(500));
-                for (index, (code, shift)) in keys.iter().copied().enumerate() {
+                for (index, (code, shift, ch)) in keys.iter().copied().enumerate() {
+                    let mut release_guard = InputReleaseGuard::new(&self.tx);
                     if shift {
                         self.send(InputEvent::Key {
                             evdev_code: 42,
                             pressed: true,
                         })
                         .await?;
+                        if humanize {
+                            let lead = self.with_rng(HumanRng::type_shift_lead_ms);
+                            tokio::time::sleep(Duration::from_millis(lead)).await;
+                        }
                     }
                     self.send(InputEvent::Key {
                         evdev_code: code,
                         pressed: true,
                     })
                     .await?;
+                    if humanize {
+                        let dwell = self.with_rng(HumanRng::type_key_dwell_ms);
+                        tokio::time::sleep(Duration::from_millis(dwell)).await;
+                    }
                     self.send(InputEvent::Key {
                         evdev_code: code,
                         pressed: false,
                     })
                     .await?;
                     if shift {
+                        if humanize {
+                            let trail = self.with_rng(HumanRng::type_shift_trail_ms);
+                            tokio::time::sleep(Duration::from_millis(trail)).await;
+                        }
                         self.send(InputEvent::Key {
                             evdev_code: 42,
                             pressed: false,
                         })
                         .await?;
                     }
-                    if delay > Duration::ZERO && index + 1 < keys.len() {
-                        tokio::time::sleep(delay).await;
+                    release_guard.disarm();
+                    if index + 1 < keys.len() {
+                        if humanize {
+                            let pause = is_typing_pause_char(ch);
+                            let inter = self.with_rng(|rng| rng.type_inter_key_ms(pause));
+                            tokio::time::sleep(Duration::from_millis(inter)).await;
+                        } else if delay > Duration::ZERO {
+                            tokio::time::sleep(delay).await;
+                        }
                     }
                 }
                 Ok(json!({"ok": true, "characters": keys.len()}))
@@ -2501,7 +2759,7 @@ fn parse_key_code(name: &str) -> Result<u32, ApiError> {
     Ok(code)
 }
 
-fn ascii_type_plan(text: &str) -> Result<Vec<(u32, bool)>, ApiError> {
+fn ascii_type_plan(text: &str) -> Result<Vec<(u32, bool, char)>, ApiError> {
     let mut out = Vec::with_capacity(text.len());
     for (index, ch) in text.bytes().enumerate() {
         let Some((dom, shift)) = crate::keymap::ascii_text_key(ch) else {
@@ -2534,7 +2792,7 @@ fn ascii_type_plan(text: &str) -> Result<Vec<(u32, bool)>, ApiError> {
             }
             .to_string()
         };
-        out.push((parse_key_code(&name)?, shift));
+        out.push((parse_key_code(&name)?, shift, ch as char));
     }
     Ok(out)
 }
@@ -2569,6 +2827,8 @@ pub struct AutomationServerConfig {
     pub file_transfer_dir: PathBuf,
     /// Opt-in Tier 1 QEMU VM Checkpoints (`CHECKPOINTS_ENABLED`).
     pub checkpoints_enabled: bool,
+    /// Default input style (`AUTOMATION_INPUT_STYLE=deterministic|human`).
+    pub input_style: InputStyle,
 }
 
 impl AutomationServerConfig {
@@ -2592,6 +2852,7 @@ impl AutomationServerConfig {
             file_transfers: config.file_transfers,
             file_transfer_dir: PathBuf::from(&config.file_transfer_dir),
             checkpoints_enabled: config.checkpoints_enabled,
+            input_style: config.automation_input_style,
         }
     }
 }
@@ -2663,6 +2924,7 @@ impl ServerState {
 
         let display_width = config.display_width;
         let display_height = config.display_height;
+        let default_style = config.input_style;
         Self {
             config,
             hub,
@@ -2671,6 +2933,8 @@ impl ServerState {
                 cursor: Mutex::new(CursorState { x: 0.0, y: 0.0 }),
                 fallback_width: display_width,
                 fallback_height: display_height,
+                default_style,
+                rng: std::sync::Mutex::new(HumanRng::from_os()),
             },
             usb_input,
             serial,
@@ -3669,6 +3933,7 @@ async fn route_inner(
                     "files_chunk_bytes": state.transfers.config().chunk_bytes,
                     "ui_tools_enabled": state.config.enable_ui_tools,
                     "checkpoints_enabled": checkpoints_enabled,
+                    "input_style": state.config.input_style.as_str(),
                     "supported_shells": ["posix", "powershell", "cmd"],
                     "limits": {
                         "serial_ring_bytes": SERIAL_RING_CAPACITY,
@@ -3886,10 +4151,35 @@ async fn route_inner(
             let mut results = Vec::with_capacity(batch.actions.len());
             let mut steps_executed = 0usize;
             let mut cursor = state.input.cursor.lock().await;
+            let batch_deadline = Instant::now() + MAX_INPUT_REQUEST_TIMEOUT;
             for action in batch.actions {
-                let action = Action::from(action);
+                let rem = batch_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(ApiError {
+                        status: 408,
+                        message: "batch execution exceeded 30s timeout".to_string(),
+                    });
+                }
+                let mut action = Action::from(action);
+                if let Some(batch_h) = batch.humanize {
+                    match &mut action {
+                        Action::Move(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
+                        Action::Click(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
+                        Action::Drag(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
+                        Action::Scroll(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
+                        Action::Key(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
+                        Action::Type(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
+                        _ => {}
+                    }
+                }
                 let name = action_name(&action);
-                let result = state.input.execute(&mut cursor, &state.hub, action).await?;
+                let result =
+                    tokio::time::timeout(rem, state.input.execute(&mut cursor, &state.hub, action))
+                        .await
+                        .map_err(|_| ApiError {
+                            status: 408,
+                            message: "batch execution exceeded 30s timeout".to_string(),
+                        })??;
                 steps_executed += 1;
                 results.push(json!({"action": name, "result": result}));
             }
@@ -4549,6 +4839,8 @@ pub(crate) async fn inject_serial_bootstrap_hid_raw(
         cursor: Mutex::new(CursorState { x: 0.0, y: 0.0 }),
         fallback_width: 1920,
         fallback_height: 1080,
+        default_style: InputStyle::Deterministic,
+        rng: std::sync::Mutex::new(HumanRng::from_seed(0)),
     };
     let mut cursor = controller.cursor.lock().await;
     inject_serial_bootstrap_with_controller(&controller, &mut cursor, hub, spec)
@@ -4577,8 +4869,9 @@ async fn inject_serial_bootstrap_with_controller(
             key: key.to_string(),
             action: "tap".to_string(),
             modifiers: modifiers.into_iter().map(str::to_string).collect(),
-            hold_ms: 40,
+            hold_ms: Some(40),
             console_idx: 0,
+            humanize: Some(false),
         })
     };
     let type_str = |text: &str, paste: bool, key_delay_ms: u64| {
@@ -4588,6 +4881,7 @@ async fn inject_serial_bootstrap_with_controller(
             paste,
             paste_shortcut: None,
             console_idx: 0,
+            humanize: Some(false),
         })
     };
 
@@ -4695,7 +4989,15 @@ where
     let lock = state.console_lock(console_idx)?;
     let _console_guard = lock.lock().await;
     let mut cursor = state.input.cursor.lock().await;
-    let result = state.input.execute(&mut cursor, &state.hub, action).await?;
+    let result = tokio::time::timeout(
+        MAX_INPUT_REQUEST_TIMEOUT,
+        state.input.execute(&mut cursor, &state.hub, action),
+    )
+    .await
+    .map_err(|_| ApiError {
+        status: 408,
+        message: "input action exceeded 30s timeout".to_string(),
+    })??;
     Ok(json_response(200, result))
 }
 
@@ -5528,6 +5830,18 @@ impl AutomationHost for ServerState {
         button: &'a str,
         count: u8,
     ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.click_opt(console_idx, x, y, button, count, None)
+    }
+
+    fn click_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+        button: &'a str,
+        count: u8,
+        humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             let mut cursor = self.input.cursor.lock().await;
             self.input
@@ -5540,7 +5854,12 @@ impl AutomationHost for ServerState {
                         y: Some(y.max(0) as u32),
                         button: Some(button.to_string()),
                         count: Some(u32::from(count)),
-                        hold_ms: Some(20),
+                        hold_ms: if humanize == Some(true) {
+                            None
+                        } else {
+                            Some(20)
+                        },
+                        humanize,
                     }),
                 )
                 .await
@@ -5555,6 +5874,16 @@ impl AutomationHost for ServerState {
         x: i32,
         y: i32,
     ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.move_mouse_opt(console_idx, x, y, None)
+    }
+
+    fn move_mouse_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+        humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             let mut cursor = self.input.cursor.lock().await;
             self.input
@@ -5567,6 +5896,7 @@ impl AutomationHost for ServerState {
                         y: y.max(0) as u32,
                         steps: 1,
                         duration_ms: 0,
+                        humanize,
                     }),
                 )
                 .await
@@ -5585,6 +5915,20 @@ impl AutomationHost for ServerState {
         button: &'a str,
         steps: u16,
     ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.drag_opt(console_idx, from_x, from_y, to_x, to_y, button, steps, None)
+    }
+
+    fn drag_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        button: &'a str,
+        steps: u16,
+        humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             let mut cursor = self.input.cursor.lock().await;
             self.input
@@ -5598,6 +5942,7 @@ impl AutomationHost for ServerState {
                         button: Some(button.to_string()),
                         steps: u32::from(steps.clamp(1, 256)),
                         duration_ms: 80,
+                        humanize,
                     }),
                 )
                 .await
@@ -5614,6 +5959,18 @@ impl AutomationHost for ServerState {
         dx: i32,
         dy: i32,
     ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.scroll_opt(console_idx, x, y, dx, dy, None)
+    }
+
+    fn scroll_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+        humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             let mut cursor = self.input.cursor.lock().await;
             self.input
@@ -5626,6 +5983,7 @@ impl AutomationHost for ServerState {
                         y: Some(y.max(0) as u32),
                         dx: Some(dx),
                         dy: Some(dy),
+                        humanize,
                     }),
                 )
                 .await
@@ -5641,6 +5999,17 @@ impl AutomationHost for ServerState {
         action: &'a str,
         modifiers: &'a [String],
     ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.key_opt(console_idx, key, action, modifiers, None)
+    }
+
+    fn key_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        key: &'a str,
+        action: &'a str,
+        modifiers: &'a [String],
+        humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             let mut cursor = self.input.cursor.lock().await;
             self.input
@@ -5652,7 +6021,12 @@ impl AutomationHost for ServerState {
                         key: key.to_string(),
                         action: action.to_string(),
                         modifiers: modifiers.to_vec(),
-                        hold_ms: 20,
+                        hold_ms: if humanize == Some(true) {
+                            None
+                        } else {
+                            Some(20)
+                        },
+                        humanize,
                     }),
                 )
                 .await
@@ -5668,6 +6042,17 @@ impl AutomationHost for ServerState {
         paste: bool,
         key_delay_ms: u64,
     ) -> BoxFuture<'a, Result<(), HostError>> {
+        self.type_text_opt(console_idx, text, paste, key_delay_ms, None)
+    }
+
+    fn type_text_opt<'a>(
+        &'a self,
+        console_idx: u32,
+        text: &'a str,
+        paste: bool,
+        key_delay_ms: u64,
+        humanize: Option<bool>,
+    ) -> BoxFuture<'a, Result<(), HostError>> {
         Box::pin(async move {
             let mut cursor = self.input.cursor.lock().await;
             self.input
@@ -5680,6 +6065,7 @@ impl AutomationHost for ServerState {
                         key_delay_ms,
                         paste,
                         paste_shortcut: None,
+                        humanize,
                     }),
                 )
                 .await
@@ -6276,18 +6662,18 @@ mod tests {
         assert!(parse_modifier("a").is_err());
 
         let plan = ascii_type_plan("Hello, World!\n").unwrap();
-        assert_eq!(plan[0], (35, true));
-        assert_eq!(plan[1], (18, false));
-        assert_eq!(plan[5], (51, false));
-        assert_eq!(plan[6], (57, false));
-        assert_eq!(plan[7], (17, true));
-        assert_eq!(plan[12], (2, true));
-        assert_eq!(plan[13], (28, false));
+        assert_eq!(plan[0], (35, true, 'H'));
+        assert_eq!(plan[1], (18, false, 'e'));
+        assert_eq!(plan[5], (51, false, ','));
+        assert_eq!(plan[6], (57, false, ' '));
+        assert_eq!(plan[7], (17, true, 'W'));
+        assert_eq!(plan[12], (2, true, '!'));
+        assert_eq!(plan[13], (28, false, '\n'));
         for byte in 0x20..=0x7Eu8 {
             let text = String::from(char::from(byte));
             assert_eq!(ascii_type_plan(&text).unwrap().len(), 1, "ASCII {byte:#x}");
         }
-        assert_eq!(ascii_type_plan("\t").unwrap(), vec![(15, false)]);
+        assert_eq!(ascii_type_plan("\t").unwrap(), vec![(15, false, '\t')]);
         assert!(ascii_type_plan("caf\u{e9}").is_err());
         assert!(ascii_type_plan("bad\u{7}").is_err());
     }
@@ -6423,6 +6809,7 @@ mod tests {
             file_transfers: FileTransferMode::None,
             file_transfer_dir: PathBuf::from("/transfer"),
             checkpoints_enabled: false,
+            input_style: InputStyle::Deterministic,
         }
     }
 
@@ -7734,5 +8121,255 @@ mod tests {
                 assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn humanized_input_endpoints_capabilities_batch_and_plan() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut cfg = test_config(None, None);
+        cfg.display_width = 1920;
+        cfg.display_height = 1080;
+        let (state, mut input_rx) = test_state(cfg, hub);
+
+        // 1. Capabilities exposes input_style = "deterministic" by default.
+        let cap = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/capabilities".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(cap.status, 200);
+        let cap_v: Value = serde_json::from_slice(&cap.body).unwrap();
+        assert_eq!(cap_v["input_style"], "deterministic");
+
+        // 2. /api/v1/mouse/move with humanize: true emits multiple curved waypoints and lands exactly.
+        let mv = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/mouse/move".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"x": 400, "y": 300, "humanize": true})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(mv.status, 200);
+        let mut motions = Vec::new();
+        while let Ok(ev) = input_rx.try_recv() {
+            if let InputEvent::PointerMotionAbs { x, y, .. } = ev {
+                motions.push((x, y));
+            }
+        }
+        assert!(
+            motions.len() >= 8,
+            "expected >= 8 waypoints, got {}",
+            motions.len()
+        );
+        assert_eq!(*motions.last().unwrap(), (400.0, 300.0));
+
+        // 3. /api/v1/keyboard/type with humanize: true emits Shift lead + non-zero dwell + Shift trail.
+        let t0 = Instant::now();
+        let tp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"text": "Ab", "humanize": true})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(tp.status, 200);
+        assert!(t0.elapsed() >= Duration::from_millis(80));
+        let mut key_events = Vec::new();
+        while let Ok(ev) = input_rx.try_recv() {
+            if let InputEvent::Key {
+                evdev_code,
+                pressed,
+            } = ev
+            {
+                key_events.push((evdev_code, pressed));
+            }
+        }
+        // 'A' = Shift(42) down, A(30) down, A(30) up, Shift(42) up; 'b' = B(48) down, B(48) up.
+        assert_eq!(
+            key_events,
+            vec![
+                (42, true),
+                (30, true),
+                (30, false),
+                (42, false),
+                (48, true),
+                (48, false)
+            ]
+        );
+
+        // 4. /api/v1/batch with batch-level humanize: true propagates into scroll ticks.
+        let bt = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/batch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "humanize": true,
+                    "actions": [{"type": "scroll", "dy": 3}]
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(bt.status, 200);
+        let mut scroll_ticks = 0usize;
+        while let Ok(ev) = input_rx.try_recv() {
+            if let InputEvent::PointerAxis {
+                vertical_steps: 1, ..
+            } = ev
+            {
+                scroll_ticks += 1;
+            }
+        }
+        assert_eq!(scroll_ticks, 3);
+
+        // 5. /api/v1/plan accepts humanize: true and executes click step cleanly.
+        let pl = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/plan".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "humanize": true,
+                    "deadline_ms": 5000,
+                    "steps": [{"op": "click", "x": 500, "y": 400}]
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(pl.status, 200);
+        let pl_v: Value = serde_json::from_slice(&pl.body).unwrap();
+        assert_eq!(pl_v["status"], "completed");
+
+        // 6. H-01: Out-of-range scroll dy (i32::MAX / i32::MIN) rejected with 400 Bad Request.
+        for extreme_dy in [i32::MAX, i32::MIN, 101, -101] {
+            let sc = route_request(
+                Request {
+                    method: "POST".to_string(),
+                    path: "/api/v1/mouse/scroll".to_string(),
+                    query: HashMap::new(),
+                    headers: HashMap::new(),
+                    body: serde_json::to_vec(&json!({"dy": extreme_dy, "humanize": true})).unwrap(),
+                    keep_alive: false,
+                },
+                &state,
+            )
+            .await;
+            assert_eq!(sc.status, 400, "expected 400 for dy={extreme_dy}");
+        }
+
+        // 7. H-02: Oversized humanized non-paste typing (> 256 chars) rejected with 400.
+        let big_text = "a".repeat(MAX_HUMAN_TYPE_CHARS + 1);
+        let big_tp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"text": big_text, "humanize": true})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(big_tp.status, 400);
+
+        // 8. H-06: Action::Move validates steps/duration_ms even when humanize: true,
+        //    and explicit hold_ms is honored on humanized key tap.
+        let bad_mv = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/mouse/move".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "x": 100,
+                    "y": 100,
+                    "steps": 999,
+                    "humanize": true
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(bad_mv.status, 400);
+
+        let t_key = Instant::now();
+        let explicit_key = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/key".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "key": "a",
+                    "action": "tap",
+                    "hold_ms": 140,
+                    "humanize": true
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(explicit_key.status, 200);
+        assert!(t_key.elapsed() >= Duration::from_millis(120));
+
+        // 9. H-03: Cancelling a mid-flight humanized click/type future drops InputReleaseGuard
+        //    and emits InputEvent::ReleaseAll so buttons/Shift never stick down.
+        while input_rx.try_recv().is_ok() {}
+        let cancel_res = tokio::time::timeout(
+            Duration::from_millis(15),
+            route_request(
+                Request {
+                    method: "POST".to_string(),
+                    path: "/api/v1/keyboard/type".to_string(),
+                    query: HashMap::new(),
+                    headers: HashMap::new(),
+                    body: serde_json::to_vec(&json!({"text": "ABCD", "humanize": true})).unwrap(),
+                    keep_alive: false,
+                },
+                &state,
+            ),
+        )
+        .await;
+        assert!(cancel_res.is_err(), "expected timeout mid-typing");
+        let mut saw_release_all = false;
+        while let Ok(ev) = input_rx.try_recv() {
+            if matches!(ev, InputEvent::ReleaseAll) {
+                saw_release_all = true;
+            }
+        }
+        assert!(
+            saw_release_all,
+            "dropping cancelled humanized input must emit InputEvent::ReleaseAll"
+        );
     }
 }

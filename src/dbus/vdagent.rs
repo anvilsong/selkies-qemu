@@ -14,6 +14,7 @@
 //!   deduplicated `VDAgentMonitorsConfig` updates (`height` before `width` per
 //!   `<spice/vd_agent.h>`) for dynamic resize & multi-monitor layouts.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -48,9 +49,13 @@ pub const XFER_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum concurrent in-flight file transfers (`4 × 64 KiB = 256 KiB` cap).
 pub const MAX_CONCURRENT_XFERS: usize = 4;
 
-/// Hard anti-OOM cap on any incoming `VDAgentMessage` body (`16 MiB + 16 B`
-/// header overhead for selection + type prefixes), enforced BEFORE allocation.
+/// Hard anti-OOM cap on any incoming `VD_AGENT_CLIPBOARD` message body
+/// (`16 MiB + 16 B` header overhead for selection + type prefixes), enforced
+/// BEFORE allocation.
 pub const MAX_REASSEMBLY_BYTES: usize = MAX_CLIPBOARD_PNG_BYTES + 16;
+/// Anti-OOM cap on any non-clipboard incoming `VDAgentMessage` body (`128 KiB`),
+/// matching upstream `selkies-qemu` `agent/protocol.rs` bounded-frame rules.
+pub const MAX_CONTROL_MESSAGE_BYTES: usize = 128 * 1024;
 /// Maximum UTF-8 clipboard text payload accepted from the guest (`4 MiB`).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Standard 8-byte PNG signature required on `VD_AGENT_CLIPBOARD_IMAGE_PNG`.
@@ -92,6 +97,8 @@ pub const VD_AGENT_CAP_CLIPBOARD: u32 = 1 << 3;
 pub const VD_AGENT_CAP_CLIPBOARD_BY_DEMAND: u32 = 1 << 5;
 pub const VD_AGENT_CAP_CLIPBOARD_SELECTION: u32 = 1 << 6;
 pub const VD_AGENT_CAP_SPARSE_MONITORS_CONFIG: u32 = 1 << 7;
+pub const VD_AGENT_CAP_GUEST_LINEEND_LF: u32 = 1 << 8;
+pub const VD_AGENT_CAP_GUEST_LINEEND_CRLF: u32 = 1 << 9;
 pub const VD_AGENT_CAP_MAX_CLIPBOARD: u32 = 1 << 10;
 pub const VD_AGENT_CAP_MONITORS_CONFIG_POSITION: u32 = 1 << 12;
 pub const VD_AGENT_CAP_FILE_XFER_DETAILED_ERRORS: u32 = 1 << 14;
@@ -110,6 +117,107 @@ pub const HOST_VDAGENT_CAPS: u32 = VD_AGENT_CAP_MONITORS_CONFIG
 pub const VD_AGENT_CLIPBOARD_NONE: u32 = 0;
 pub const VD_AGENT_CLIPBOARD_UTF8_TEXT: u32 = 1;
 pub const VD_AGENT_CLIPBOARD_IMAGE_PNG: u32 = 2;
+pub const VD_AGENT_CLIPBOARD_IMAGE_BMP: u32 = 3;
+pub const VD_AGENT_CLIPBOARD_IMAGE_TIFF: u32 = 4;
+pub const VD_AGENT_CLIPBOARD_IMAGE_JPG: u32 = 5;
+
+/// Typed SPICE `VD_AGENT_CLIPBOARD_*` payload format with MIME mapping,
+/// preference ordering, and magic-byte validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VdAgentClipboardFormat {
+    Utf8Text = VD_AGENT_CLIPBOARD_UTF8_TEXT,
+    ImagePng = VD_AGENT_CLIPBOARD_IMAGE_PNG,
+    ImageBmp = VD_AGENT_CLIPBOARD_IMAGE_BMP,
+    ImageTiff = VD_AGENT_CLIPBOARD_IMAGE_TIFF,
+    ImageJpg = VD_AGENT_CLIPBOARD_IMAGE_JPG,
+}
+
+impl VdAgentClipboardFormat {
+    /// Preference order when a guest grab offers multiple clipboard formats
+    /// (text first, then lossless PNG/BMP/TIFF, then JPEG).
+    pub const PREFERRED: [Self; 5] = [
+        Self::Utf8Text,
+        Self::ImagePng,
+        Self::ImageBmp,
+        Self::ImageTiff,
+        Self::ImageJpg,
+    ];
+
+    /// Converts a wire `VD_AGENT_CLIPBOARD_*` type ID into a known format.
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            VD_AGENT_CLIPBOARD_UTF8_TEXT => Some(Self::Utf8Text),
+            VD_AGENT_CLIPBOARD_IMAGE_PNG => Some(Self::ImagePng),
+            VD_AGENT_CLIPBOARD_IMAGE_BMP => Some(Self::ImageBmp),
+            VD_AGENT_CLIPBOARD_IMAGE_TIFF => Some(Self::ImageTiff),
+            VD_AGENT_CLIPBOARD_IMAGE_JPG => Some(Self::ImageJpg),
+            _ => None,
+        }
+    }
+
+    /// Returns the wire `VD_AGENT_CLIPBOARD_*` type ID.
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Returns the MIME type corresponding to this SPICE clipboard format.
+    pub const fn mime(self) -> &'static str {
+        match self {
+            Self::Utf8Text => "text/plain;charset=utf-8",
+            Self::ImagePng => "image/png",
+            Self::ImageBmp => "image/bmp",
+            Self::ImageTiff => "image/tiff",
+            Self::ImageJpg => "image/jpeg",
+        }
+    }
+
+    /// Validates that `data` matches the expected header/signature for `self`.
+    pub fn matches_magic(self, data: &[u8]) -> bool {
+        match self {
+            Self::Utf8Text => std::str::from_utf8(data).is_ok(),
+            Self::ImagePng => data.starts_with(&PNG_MAGIC),
+            Self::ImageBmp => data.starts_with(b"BM"),
+            Self::ImageTiff => data.starts_with(b"II*\0") || data.starts_with(b"MM\0*"),
+            Self::ImageJpg => data.starts_with(b"\xff\xd8\xff"),
+        }
+    }
+
+    /// Returns whether this format is directly bridged to the Wayland clipboard.
+    pub const fn is_bridge_supported(self) -> bool {
+        matches!(self, Self::Utf8Text | Self::ImagePng)
+    }
+
+    /// Picks the highest-priority known format from a list of wire type IDs.
+    pub fn select_preferred(offered: &[u32]) -> Option<Self> {
+        Self::PREFERRED
+            .into_iter()
+            .find(|kind| offered.contains(&kind.as_u32()))
+    }
+}
+
+/// Adapts host clipboard UTF-8 text line endings to match the guest's advertised
+/// `VD_AGENT_CAP_GUEST_LINEEND_LF` / `VD_AGENT_CAP_GUEST_LINEEND_CRLF` capability.
+pub fn adapt_host_text_for_guest(text: &str, guest_caps: u32) -> Cow<'_, str> {
+    if (guest_caps & VD_AGENT_CAP_GUEST_LINEEND_LF) != 0 && text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else if (guest_caps & VD_AGENT_CAP_GUEST_LINEEND_CRLF) != 0 && text.contains('\n') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Normalizes guest clipboard UTF-8 text line endings (`CRLF -> LF`) for the
+/// Linux/Wayland host clipboard when the guest advertises
+/// `VD_AGENT_CAP_GUEST_LINEEND_CRLF`.
+pub fn normalize_guest_text_to_lf(text: &str, guest_caps: u32) -> Cow<'_, str> {
+    if (guest_caps & VD_AGENT_CAP_GUEST_LINEEND_CRLF) != 0 && text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
 
 /// `VD_AGENT_CLIPBOARD_SELECTION_*` IDs (`<spice/vd_agent.h>`).
 pub const VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD: u8 = 0;
@@ -272,12 +380,17 @@ pub fn encode_announce_capabilities(request: bool, caps: u32) -> Vec<u8> {
 }
 
 /// Decodes `VD_AGENT_ANNOUNCE_CAPABILITIES` into `(request, caps0)`.
+/// Accepts minimal 4-byte announcements (`caps0 = 0`) as well as standard `>= 8` bytes.
 pub fn decode_announce_capabilities(body: &[u8]) -> Option<(bool, u32)> {
-    if body.len() < 8 {
+    if body.len() < 4 {
         return None;
     }
     let req = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) != 0;
-    let caps0 = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+    let caps0 = if body.len() >= 8 {
+        u32::from_le_bytes([body[4], body[5], body[6], body[7]])
+    } else {
+        0
+    };
     Some((req, caps0))
 }
 
@@ -385,14 +498,19 @@ pub fn encode_clipboard_release(selection: u8, has_selection: bool) -> Option<Ve
 
 fn split_clipboard_selection(body: &[u8], has_selection: bool) -> Option<(u8, &[u8])> {
     if has_selection {
-        if body.len() < 4 {
-            return None;
-        }
-        let sel = body[0];
+        let sel = *body.first()?;
         if sel > VD_AGENT_CLIPBOARD_SELECTION_SECONDARY {
             return None;
         }
-        Some((sel, &body[4..]))
+        // Standard wire form is 4 bytes (`[selection, 0, 0, 0]`), but some
+        // `spice-vdagent` builds emit a 1-byte `RELEASE` without padding on exit.
+        if body.len() >= 4 {
+            Some((sel, &body[4..]))
+        } else if body.len() == 1 {
+            Some((sel, &[]))
+        } else {
+            None
+        }
     } else {
         Some((VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD, body))
     }
@@ -467,13 +585,18 @@ impl VdiChunkStreamDecoder {
                         self.hdr_buf[2],
                         self.hdr_buf[3],
                     ]);
-                    let size = u32::from_le_bytes([
+                    let size_u32 = u32::from_le_bytes([
                         self.hdr_buf[4],
                         self.hdr_buf[5],
                         self.hdr_buf[6],
                         self.hdr_buf[7],
-                    ]) as usize;
+                    ]);
                     self.hdr_len = 0;
+                    if port != VDP_CLIENT_PORT && port != VDP_SERVER_PORT {
+                        return Err(format!("invalid VDIChunkHeader port {port}"));
+                    }
+                    let size = usize::try_from(size_u32)
+                        .map_err(|_| "VDIChunkHeader size exceeds host usize".to_string())?;
                     if size > 0 {
                         self.active_chunk = Some((port, size));
                     }
@@ -515,7 +638,7 @@ impl VdiMessageReassembler {
             // Drain any already-complete messages before checking reassembly
             // capacity so back-to-back messages in a single stream never trip
             // the ceiling prematurely.
-            self.drain_complete(&mut out);
+            self.drain_complete(&mut out)?;
 
             let max_chunk = (MAX_REASSEMBLY_BYTES + 20).saturating_sub(self.buf.len());
             if max_chunk == 0 {
@@ -528,7 +651,7 @@ impl VdiMessageReassembler {
             self.buf.extend_from_slice(&payload[..take]);
             payload = &payload[take..];
 
-            self.drain_complete(&mut out);
+            self.drain_complete(&mut out)?;
         }
         if self.buf.is_empty() && self.buf.capacity() > REASSEMBLY_SHRINK_THRESHOLD {
             self.buf.shrink_to(REASSEMBLY_SHRINK_THRESHOLD);
@@ -536,19 +659,37 @@ impl VdiMessageReassembler {
         Ok(out)
     }
 
-    fn drain_complete(&mut self, out: &mut Vec<VdAgentMessage>) {
+    fn drain_complete(&mut self, out: &mut Vec<VdAgentMessage>) -> Result<(), String> {
         loop {
             if self.expected_total.is_none() {
                 if self.buf.len() < 20 {
                     break;
                 }
-                let body_len =
-                    u32::from_le_bytes([self.buf[16], self.buf[17], self.buf[18], self.buf[19]])
-                        as usize;
-                if body_len > MAX_REASSEMBLY_BYTES {
+                let protocol =
+                    u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
+                if protocol != VD_AGENT_PROTOCOL {
+                    self.buf.clear();
+                    self.buf.shrink_to(REASSEMBLY_SHRINK_THRESHOLD);
+                    return Err(format!(
+                        "invalid VDAgentMessage protocol version {protocol}"
+                    ));
+                }
+                let msg_type =
+                    u32::from_le_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]);
+                let body_len_u32 =
+                    u32::from_le_bytes([self.buf[16], self.buf[17], self.buf[18], self.buf[19]]);
+                let body_len = usize::try_from(body_len_u32)
+                    .map_err(|_| "VDAgentMessage body length exceeds host usize".to_string())?;
+                let cap = if msg_type == VD_AGENT_CLIPBOARD {
+                    MAX_REASSEMBLY_BYTES
+                } else {
+                    MAX_CONTROL_MESSAGE_BYTES
+                };
+                if body_len > cap {
                     warn!(
+                        msg_type,
                         body_len,
-                        cap = MAX_REASSEMBLY_BYTES,
+                        cap,
                         "dropping oversized incoming VDAgentMessage without disconnecting"
                     );
                     let already_buffered = self.buf.len() - 20;
@@ -560,7 +701,10 @@ impl VdiMessageReassembler {
                     self.buf.clear();
                     break;
                 }
-                self.expected_total = Some(20 + body_len);
+                let total = 20usize
+                    .checked_add(body_len)
+                    .ok_or_else(|| "VDAgentMessage total length overflow".to_string())?;
+                self.expected_total = Some(total);
             }
             let total = self.expected_total.unwrap();
             if self.buf.len() < total {
@@ -588,6 +732,7 @@ impl VdiMessageReassembler {
                 body,
             });
         }
+        Ok(())
     }
 
     fn is_empty(&self) -> bool {
@@ -707,33 +852,45 @@ impl VdAgentClipboardState {
         if rest.len() > 4 * 16 {
             return None;
         }
-        let mut has_text = false;
-        let mut has_png = false;
+        let mut offered = Vec::with_capacity(rest.len() / 4);
         let mut off = 0usize;
         while off + 4 <= rest.len() {
-            let ty = u32::from_le_bytes([rest[off], rest[off + 1], rest[off + 2], rest[off + 3]]);
-            match ty {
-                VD_AGENT_CLIPBOARD_UTF8_TEXT => has_text = true,
-                VD_AGENT_CLIPBOARD_IMAGE_PNG => has_png = true,
-                _ => {}
-            }
+            offered.push(u32::from_le_bytes([
+                rest[off],
+                rest[off + 1],
+                rest[off + 2],
+                rest[off + 3],
+            ]));
             off += 4;
         }
         self.owners.insert(sel, ClipboardOwner::Guest);
         self.local_text.remove(&sel);
         self.local_pngs.remove(&sel);
-        let chosen = if has_text {
+        let chosen = if offered.contains(&VD_AGENT_CLIPBOARD_UTF8_TEXT) {
             VD_AGENT_CLIPBOARD_UTF8_TEXT
-        } else if has_png {
+        } else if offered.contains(&VD_AGENT_CLIPBOARD_IMAGE_PNG) {
             VD_AGENT_CLIPBOARD_IMAGE_PNG
         } else {
+            if let Some(other) = VdAgentClipboardFormat::select_preferred(&offered) {
+                debug!(
+                    selection = sel,
+                    format = ?other,
+                    mime = other.mime(),
+                    "guest clipboard grab only offered non-PNG image format; skipping Wayland bridge request"
+                );
+            }
             return None;
         };
         encode_clipboard_request(sel, chosen, has_selection)
             .map(|b| (VD_AGENT_CLIPBOARD_REQUEST, b))
     }
 
-    fn handle_guest_request(&self, body: &[u8], has_selection: bool) -> Option<(u32, Vec<u8>)> {
+    fn handle_guest_request(
+        &self,
+        body: &[u8],
+        has_selection: bool,
+        guest_caps: u32,
+    ) -> Option<(u32, Vec<u8>)> {
         let (sel, rest) = split_clipboard_selection(body, has_selection)?;
         if rest.len() < 4 {
             return None;
@@ -743,10 +900,11 @@ impl VdAgentClipboardState {
             match req_type {
                 VD_AGENT_CLIPBOARD_UTF8_TEXT => {
                     if let Some(text) = self.local_text.get(&sel) {
+                        let adapted = adapt_host_text_for_guest(text, guest_caps);
                         return encode_clipboard_data(
                             sel,
                             VD_AGENT_CLIPBOARD_UTF8_TEXT,
-                            text.as_bytes(),
+                            adapted.as_bytes(),
                             has_selection,
                         )
                         .map(|b| (VD_AGENT_CLIPBOARD, b));
@@ -770,7 +928,12 @@ impl VdAgentClipboardState {
             .map(|b| (VD_AGENT_CLIPBOARD, b))
     }
 
-    fn handle_guest_data(&mut self, body: &[u8], has_selection: bool) -> Option<ClipboardEvent> {
+    fn handle_guest_data(
+        &mut self,
+        body: &[u8],
+        has_selection: bool,
+        guest_caps: u32,
+    ) -> Option<ClipboardEvent> {
         let (sel, rest) = split_clipboard_selection(body, has_selection)?;
         if rest.len() < 4 || self.owners.get(&sel).copied() != Some(ClipboardOwner::Guest) {
             return None;
@@ -792,7 +955,8 @@ impl VdAgentClipboardState {
                     );
                     return None;
                 }
-                let text = String::from_utf8_lossy(trimmed).into_owned();
+                let raw_text = String::from_utf8_lossy(trimmed);
+                let text = normalize_guest_text_to_lf(&raw_text, guest_caps).into_owned();
                 debug!(
                     selection = sel,
                     bytes = text.len(),
@@ -804,7 +968,7 @@ impl VdAgentClipboardState {
                 })
             }
             VD_AGENT_CLIPBOARD_IMAGE_PNG
-                if payload.len() >= PNG_MAGIC.len() && payload.starts_with(&PNG_MAGIC) =>
+                if VdAgentClipboardFormat::ImagePng.matches_magic(payload) =>
             {
                 debug!(
                     selection = sel,
@@ -1220,13 +1384,16 @@ pub async fn run_vdagent_session_reusable(
                             }
                             VD_AGENT_CLIPBOARD_REQUEST if cfg.clipboard.is_some() => {
                                 let sel_cap = (guest_caps & VD_AGENT_CAP_CLIPBOARD_SELECTION) != 0;
-                                if let Some((mt, body)) = clip_state.handle_guest_request(&msg.body, sel_cap) {
+                                if let Some((mt, body)) =
+                                    clip_state.handle_guest_request(&msg.body, sel_cap, guest_caps)
+                                {
                                     send_vdi_msg(&mut stream, mt, &body).await?;
                                 }
                             }
                             VD_AGENT_CLIPBOARD if cfg.clipboard.is_some() => {
                                 let sel_cap = (guest_caps & VD_AGENT_CAP_CLIPBOARD_SELECTION) != 0;
-                                if let Some(ev) = clip_state.handle_guest_data(&msg.body, sel_cap)
+                                if let Some(ev) =
+                                    clip_state.handle_guest_data(&msg.body, sel_cap, guest_caps)
                                     && let Some(ch) = cfg.clipboard.as_ref()
                                 {
                                     if let Some(hub) = cfg.automation_hub.as_ref() {
@@ -1593,7 +1760,7 @@ mod tests {
         let data_body =
             encode_clipboard_data(0, VD_AGENT_CLIPBOARD_UTF8_TEXT, b"hello", true).unwrap();
         assert_eq!(
-            st.handle_guest_data(&data_body, true),
+            st.handle_guest_data(&data_body, true, VD_AGENT_CAP_GUEST_LINEEND_LF),
             Some(ClipboardEvent::Grab {
                 selection: 0,
                 text: "hello".into(),
@@ -1944,14 +2111,14 @@ mod tests {
         big_text.extend_from_slice(&0u32.to_le_bytes()); // selection 0
         big_text.extend_from_slice(&VD_AGENT_CLIPBOARD_UTF8_TEXT.to_le_bytes());
         big_text.resize(8 + MAX_CLIPBOARD_TEXT_BYTES + 1, b'a');
-        assert!(st.handle_guest_data(&big_text, true).is_none());
+        assert!(st.handle_guest_data(&big_text, true, 0).is_none());
 
         // Non-PNG bytes claiming IMAGE_PNG are rejected.
         let mut bad_png = Vec::new();
         bad_png.extend_from_slice(&0u32.to_le_bytes());
         bad_png.extend_from_slice(&VD_AGENT_CLIPBOARD_IMAGE_PNG.to_le_bytes());
         bad_png.extend_from_slice(b"NOT_A_PNG_HEADER");
-        assert!(st.handle_guest_data(&bad_png, true).is_none());
+        assert!(st.handle_guest_data(&bad_png, true, 0).is_none());
 
         // Valid 8-byte PNG signature is accepted.
         let mut good_png = Vec::new();
@@ -1960,7 +2127,7 @@ mod tests {
         good_png.extend_from_slice(&PNG_MAGIC);
         good_png.extend_from_slice(b"rest");
         assert!(matches!(
-            st.handle_guest_data(&good_png, true),
+            st.handle_guest_data(&good_png, true, 0),
             Some(ClipboardEvent::GrabPng { selection: 0, .. })
         ));
 
@@ -2109,5 +2276,182 @@ mod tests {
 
         let _ = sd_tx.send(true);
         session_task2.await.unwrap();
+    }
+
+    #[test]
+    fn vdagent_clipboard_lineend_adaptation_windows_crlf_and_linux_lf() {
+        // Host -> Windows guest (CRLF): LF -> CRLF without doubling existing CRLF.
+        assert_eq!(
+            adapt_host_text_for_guest("a\nb\r\nc\n", VD_AGENT_CAP_GUEST_LINEEND_CRLF),
+            "a\r\nb\r\nc\r\n"
+        );
+        // Host -> Linux guest (LF): CRLF -> LF.
+        assert_eq!(
+            adapt_host_text_for_guest("a\r\nb\nc\r\n", VD_AGENT_CAP_GUEST_LINEEND_LF),
+            "a\nb\nc\n"
+        );
+        // Unknown line-end caps leave text untouched (zero-copy borrow).
+        assert!(matches!(
+            adapt_host_text_for_guest("a\nb\r\n", 0),
+            Cow::Borrowed("a\nb\r\n")
+        ));
+
+        // Guest -> Host: Windows CRLF normalized to LF; Linux LF left unchanged.
+        assert_eq!(
+            normalize_guest_text_to_lf("line1\r\nline2\r\n", VD_AGENT_CAP_GUEST_LINEEND_CRLF),
+            "line1\nline2\n"
+        );
+        assert!(matches!(
+            normalize_guest_text_to_lf("line1\r\nline2", VD_AGENT_CAP_GUEST_LINEEND_LF),
+            Cow::Borrowed("line1\r\nline2")
+        ));
+
+        // End-to-end through VdAgentClipboardState: host grab -> Windows request -> CRLF payload.
+        let mut st = VdAgentClipboardState::default();
+        st.handle_wayland_event(
+            ClipboardEvent::Grab {
+                selection: 0,
+                text: "one\ntwo\r\nthree".into(),
+            },
+            true,
+            true,
+        )
+        .unwrap();
+        let req = encode_clipboard_request(0, VD_AGENT_CLIPBOARD_UTF8_TEXT, true).unwrap();
+        let (mt, data_body) = st
+            .handle_guest_request(&req, true, VD_AGENT_CAP_GUEST_LINEEND_CRLF)
+            .unwrap();
+        assert_eq!(mt, VD_AGENT_CLIPBOARD);
+        assert_eq!(&data_body[8..], b"one\r\ntwo\r\nthree");
+
+        // Windows guest grab + CRLF data -> Wayland host receives normalized LF.
+        let grab = encode_clipboard_grab(0, &[VD_AGENT_CLIPBOARD_UTF8_TEXT], true).unwrap();
+        st.handle_guest_grab(&grab, true).unwrap();
+        let guest_data =
+            encode_clipboard_data(0, VD_AGENT_CLIPBOARD_UTF8_TEXT, b"win1\r\nwin2\0", true)
+                .unwrap();
+        assert_eq!(
+            st.handle_guest_data(&guest_data, true, VD_AGENT_CAP_GUEST_LINEEND_CRLF),
+            Some(ClipboardEvent::Grab {
+                selection: 0,
+                text: "win1\nwin2".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn vdagent_clipboard_image_formats_magic_and_negotiation() {
+        assert_eq!(
+            VdAgentClipboardFormat::from_u32(VD_AGENT_CLIPBOARD_IMAGE_BMP),
+            Some(VdAgentClipboardFormat::ImageBmp)
+        );
+        assert_eq!(
+            VdAgentClipboardFormat::from_u32(VD_AGENT_CLIPBOARD_IMAGE_TIFF),
+            Some(VdAgentClipboardFormat::ImageTiff)
+        );
+        assert_eq!(
+            VdAgentClipboardFormat::from_u32(VD_AGENT_CLIPBOARD_IMAGE_JPG),
+            Some(VdAgentClipboardFormat::ImageJpg)
+        );
+        assert_eq!(VdAgentClipboardFormat::ImagePng.mime(), "image/png");
+        assert_eq!(VdAgentClipboardFormat::ImageBmp.mime(), "image/bmp");
+        assert_eq!(VdAgentClipboardFormat::ImageTiff.mime(), "image/tiff");
+        assert_eq!(VdAgentClipboardFormat::ImageJpg.mime(), "image/jpeg");
+
+        // Magic-byte verification matches upstream e36ff2f26e protocol rules.
+        assert!(VdAgentClipboardFormat::ImagePng.matches_magic(&PNG_MAGIC));
+        assert!(!VdAgentClipboardFormat::ImagePng.matches_magic(b"BM123456"));
+        assert!(VdAgentClipboardFormat::ImageBmp.matches_magic(b"BM\x00\x00"));
+        assert!(!VdAgentClipboardFormat::ImageBmp.matches_magic(b"PNG"));
+        assert!(VdAgentClipboardFormat::ImageTiff.matches_magic(b"II*\0rest"));
+        assert!(VdAgentClipboardFormat::ImageTiff.matches_magic(b"MM\0*rest"));
+        assert!(!VdAgentClipboardFormat::ImageTiff.matches_magic(b"II\0*"));
+        assert!(VdAgentClipboardFormat::ImageJpg.matches_magic(b"\xff\xd8\xff\xe0"));
+        assert!(!VdAgentClipboardFormat::ImageJpg.matches_magic(b"\xff\xd8\x00"));
+
+        // Preferred selection order: Text > PNG > BMP > TIFF > JPEG.
+        assert_eq!(
+            VdAgentClipboardFormat::select_preferred(&[
+                VD_AGENT_CLIPBOARD_IMAGE_JPG,
+                VD_AGENT_CLIPBOARD_IMAGE_BMP,
+                VD_AGENT_CLIPBOARD_IMAGE_PNG,
+            ]),
+            Some(VdAgentClipboardFormat::ImagePng)
+        );
+        assert_eq!(
+            VdAgentClipboardFormat::select_preferred(&[
+                VD_AGENT_CLIPBOARD_IMAGE_JPG,
+                VD_AGENT_CLIPBOARD_IMAGE_TIFF,
+            ]),
+            Some(VdAgentClipboardFormat::ImageTiff)
+        );
+        assert_eq!(VdAgentClipboardFormat::select_preferred(&[99, 100]), None);
+
+        // Grab with [JPG, PNG] selects PNG; grab with only [BMP] skips Wayland request cleanly.
+        let mut st = VdAgentClipboardState::default();
+        let grab_png = encode_clipboard_grab(
+            0,
+            &[VD_AGENT_CLIPBOARD_IMAGE_JPG, VD_AGENT_CLIPBOARD_IMAGE_PNG],
+            true,
+        )
+        .unwrap();
+        let (mt, req) = st.handle_guest_grab(&grab_png, true).unwrap();
+        assert_eq!(mt, VD_AGENT_CLIPBOARD_REQUEST);
+        assert_eq!(req, vec![0, 0, 0, 0, 2, 0, 0, 0]);
+
+        let grab_bmp_only =
+            encode_clipboard_grab(0, &[VD_AGENT_CLIPBOARD_IMAGE_BMP], true).unwrap();
+        assert!(st.handle_guest_grab(&grab_bmp_only, true).is_none());
+    }
+
+    #[test]
+    fn vdagent_parser_rejects_malformed_frames_and_bounds_control_messages() {
+        // 1. Invalid VDIChunkHeader port is rejected immediately.
+        let mut decoder = VdiChunkStreamDecoder::default();
+        let mut bad_port = Vec::new();
+        bad_port.extend_from_slice(&99u32.to_le_bytes());
+        bad_port.extend_from_slice(&4u32.to_le_bytes());
+        bad_port.extend_from_slice(&[0u8; 4]);
+        assert!(decoder.push_bytes(&bad_port, |_, _| Ok(())).is_err());
+
+        // 2. Invalid VDAgentMessage protocol version is rejected before allocating body.
+        let mut reasm = VdiMessageReassembler::default();
+        let mut bad_proto = Vec::new();
+        bad_proto.extend_from_slice(&2u32.to_le_bytes()); // protocol != 1
+        bad_proto.extend_from_slice(&VD_AGENT_CLIPBOARD_RELEASE.to_le_bytes());
+        bad_proto.extend_from_slice(&0u64.to_le_bytes());
+        bad_proto.extend_from_slice(&1024u32.to_le_bytes());
+        assert!(reasm.push_chunk(&bad_proto).is_err());
+
+        // 3. Oversized non-clipboard control message (> 128 KiB) is drained in O(1) memory.
+        let mut reasm2 = VdiMessageReassembler::default();
+        let mut big_ctrl = Vec::new();
+        let oversize = MAX_CONTROL_MESSAGE_BYTES + 64;
+        big_ctrl.extend_from_slice(&VD_AGENT_PROTOCOL.to_le_bytes());
+        big_ctrl.extend_from_slice(&VD_AGENT_CLIPBOARD_GRAB.to_le_bytes());
+        big_ctrl.extend_from_slice(&0u64.to_le_bytes());
+        big_ctrl.extend_from_slice(&(oversize as u32).to_le_bytes());
+        assert!(reasm2.push_chunk(&big_ctrl).unwrap().is_empty());
+        let drain_buf = vec![0u8; 4096];
+        let mut rem = oversize;
+        while rem > 0 {
+            let take = rem.min(drain_buf.len());
+            assert!(reasm2.push_chunk(&drain_buf[..take]).unwrap().is_empty());
+            rem -= take;
+        }
+        assert!(reasm2.is_empty());
+
+        // 4. 1-byte VD_AGENT_CLIPBOARD_RELEASE (without padding) is accepted; 2-byte is rejected.
+        let mut st = VdAgentClipboardState::default();
+        st.owners.insert(1, ClipboardOwner::Guest);
+        assert_eq!(
+            st.handle_guest_release(&[1], true),
+            Some(ClipboardEvent::Release { selection: 1 })
+        );
+        assert_eq!(split_clipboard_selection(&[0, 0], true), None);
+
+        // 5. Minimal 4-byte ANNOUNCE_CAPABILITIES (caps=0) decodes; <4 bytes rejected.
+        assert_eq!(decode_announce_capabilities(&[1, 0, 0, 0]), Some((true, 0)));
+        assert_eq!(decode_announce_capabilities(&[1, 0, 0]), None);
     }
 }

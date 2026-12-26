@@ -22,6 +22,7 @@ Everything works across **Linux**, **Windows 11**, and **macOS (SIP ON, zero gue
 | `AUTOMATION_TOKEN` | _(empty)_ | Bearer token. Required when `AUTOMATION_LISTEN` is set (must be `>= 16` bytes if `AUTOMATION_ALLOW_REMOTE=1`). Redacted from debug logs. |
 | `AUTOMATION_ALLOW_REMOTE` | `0` | Set `1` to permit a non-loopback `AUTOMATION_LISTEN` bind (use a trusted network or TLS tunnel). |
 | `AUTOMATION_ENABLE_SERIAL` | `0` | Opt-in native QEMU D-Bus serial console & zero-install shell plane (`/v1/serial/*`, aliased at `/api/v1/serial/*`). **Fail-closed**: requires a non-empty `AUTOMATION_TOKEN`. |
+| `AUTOMATION_INPUT_STYLE` | `deterministic` | Default HID kinematics style: `deterministic` (exact linear/fixed timing) or `human` (curved cubic-Bezier mouse arcs, Fitts's-law easing, variable key dwell/cadence). Overridable per request via `"humanize": true\|false`. |
 | `AUTOMATION_OCR_MODEL_DIR` | _(empty)_ | Optional absolute path to SHA-256-verified `ocrs` ONNX models (`text-detection.onnx`, `text-recognition.onnx`, `SHA256SUMS`) for `--features automation-ocr`. |
 
 ### Opt-in Pure-Rust OCR Image (`Dockerfile.ocr`)
@@ -197,7 +198,7 @@ curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
   "$BASE/keyboard/type"
 ```
 
-- When `paste: false` (default): types US-QWERTY printable ASCII (`0x20..=0x7e`), `\n`, and `\t` with `key_delay_ms` (`0..=500`, default `8`) over 1000 Hz HID (max `4096` bytes).
+- When `paste: false` (default): types US-QWERTY printable ASCII (`0x20..=0x7e`), `\n`, and `\t` with `key_delay_ms` (`0..=500`, default `8`) over 1000 Hz HID (max `4096` bytes deterministic; capped at **`256` characters** when `humanize: true` to prevent console-lock starvation — use `paste: true` or `humanize: false` for longer payloads).
 - When `paste: true`: writes `text` to the guest clipboard and triggers `paste_shortcut` (defaults to `ctrl+v`), returning `503` if the clipboard bridge is unavailable (use `paste: false` on zero-agent macOS SIP ON).
 
 ---
@@ -348,16 +349,17 @@ curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
 
 ### 11. Low-Level Input & Batch Endpoints
 
-All pointer/keyboard actions accept optional `"console_idx": 0` (primary) and serialize per console to prevent interleaved cursor paths:
+All pointer/keyboard actions accept optional `"console_idx": 0` (primary) and serialize per console to prevent interleaved cursor paths. Every endpoint below (plus `POST /api/v1/plan`) also accepts optional `"humanize": true | false` to override the server-wide `AUTOMATION_INPUT_STYLE` (`deterministic` default | `human`, advertised as `"input_style"` in `GET /api/v1/capabilities`). When humanized, mouse moves/clicks/drags follow curved cubic-Bezier paths with Fitts's-law minimum-jerk easing and exact target landing, multi-notch scrolls tick naturally, and key/type actions use realistic dwell, modifier lead/trail, and typing rhythm:
 
-- `POST /api/v1/mouse/move`: `{"x":640,"y":360,"steps":12,"duration_ms":120,"console_idx":0}`
-- `POST /api/v1/mouse/click`: `{"x":640,"y":360,"button":"left","count":1,"hold_ms":25,"console_idx":0}` (`left`, `right`, `middle`, `side`/`back`, `extra`/`forward`)
-- `POST /api/v1/mouse/drag`: `{"from":[200,200],"to":[700,500],"button":"left","steps":12,"duration_ms":120,"console_idx":0}`
-- `POST /api/v1/mouse/scroll`: `{"x":640,"y":360,"dy":-3,"dx":0,"console_idx":0}`
+- `POST /api/v1/mouse/move`: `{"x":640,"y":360,"steps":12,"duration_ms":120,"console_idx":0,"humanize":true}`
+- `POST /api/v1/mouse/click`: `{"x":640,"y":360,"button":"left","count":1,"hold_ms":25,"console_idx":0,"humanize":true}` (`left`, `right`, `middle`, `side`/`back`, `extra`/`forward`)
+- `POST /api/v1/mouse/drag`: `{"from":[200,200],"to":[700,500],"button":"left","steps":12,"duration_ms":120,"console_idx":0,"humanize":true}`
+- `POST /api/v1/mouse/scroll`: `{"x":640,"y":360,"dy":-3,"dx":0,"console_idx":0,"humanize":true}` (`dx` and `dy` bounded to `-100..=100`; values outside return `400 Bad Request`)
 - `POST /api/v1/mouse/rel`: `{"dx":12.5,"dy":-4.0,"button":"left","pressed":true,"console_idx":0}`
-- `POST /api/v1/keyboard/key`: `{"key":"space","action":"tap","modifiers":["meta"],"hold_ms":20}` (`action`: `tap`|`down`|`up`; modifiers: `ctrl`/`lctrl`/`rctrl`, `shift`/`lshift`/`rshift`, `alt`/`option`/`lalt`/`ralt`, `meta`/`cmd`/`command`/`win`/`super`/`lmeta`/`rmeta`; raw codes: `evdev:<u32>`)
+- `POST /api/v1/keyboard/key`: `{"key":"space","action":"tap","modifiers":["meta"],"hold_ms":20,"humanize":true}` (`action`: `tap`|`down`|`up`; modifiers: `ctrl`/`lctrl`/`rctrl`, `shift`/`lshift`/`rshift`, `alt`/`option`/`lalt`/`ralt`, `meta`/`cmd`/`command`/`win`/`super`/`lmeta`/`rmeta`; raw codes: `evdev:<u32>`)
+- `POST /api/v1/keyboard/type`: `{"text":"hello","key_delay_ms":8,"paste":false,"console_idx":0,"humanize":true}` (non-paste humanized typing is capped at `256` chars; use `paste: true` or `humanize: false` for longer text)
 - `POST /api/v1/keyboard/release-all`: releases all held keys & mouse buttons.
-- `POST /api/v1/batch`: up to 64 sequential actions (`move`, `click`, `drag`, `scroll`, `rel`, `key`, `type`, `sleep`, `wait_change`, `release_all`).
+- `POST /api/v1/batch`: up to 64 sequential actions (`move`, `click`, `drag`, `scroll`, `rel`, `key`, `type`, `sleep`, `wait_change`, `release_all`); top-level `"humanize"` propagates as default to batch items unless overridden. Single-request and batch execution enforce a `30 s` wall-clock guard and automatically release held buttons/modifiers on error, timeout, or client disconnect.
 
 ---
 
@@ -555,5 +557,8 @@ Opt-in live VM checkpoints (RAM + CPU + devices + `qcow2` disks) via native QEMU
   - `POST .../checkpoints/{id}/restore` (`{ confirm_checkpoint_id, expected_vm_generation, allow_irreversible: true }`) → `202` (`409` stale generation, `423` busy)
   - `PATCH .../checkpoints/{id}` (`{ label?, pinned? }`) → `200 { checkpoint }`
   - `DELETE .../checkpoints/{id}` (`{ confirm_checkpoint_id, allow_irreversible: true }`) → `202` (`409` if `pinned: true` — unpin via `PATCH` first)
-- **MCP Tools (32 total)**: `vm_checkpoint_capabilities`, `vm_checkpoint_list`, `vm_checkpoint_create`, `vm_checkpoint_restore` (irreversible gate + generation guard), `vm_checkpoint_delete` (irreversible gate), `vm_checkpoint_update`, `vm_checkpoint_job`.
+- **MCP Tools (39 total)**: includes the 7 checkpoint tools (`vm_checkpoint_capabilities`, `vm_checkpoint_list`, `vm_checkpoint_create`, `vm_checkpoint_restore` with irreversible gate + generation guard, `vm_checkpoint_delete` with irreversible gate, `vm_checkpoint_update`, `vm_checkpoint_job`) plus the 7 direct HID tools (`desktop_mouse_move`, `desktop_mouse_click`, `desktop_mouse_drag`, `desktop_mouse_scroll`, `desktop_key`, `desktop_type`, `desktop_batch`).
+- **Guest Compatibility Notes**:
+  - **Windows 11 (`hv_passthrough` migration blocker)**: Stock `dockurr/windows` launches QEMU with `-cpu ...,hv_passthrough`, which causes QEMU `snapshot-save` to fail (`'hv-passthrough' CPU flag prevents migration, use explicit set of hv-* flags instead`). Replace `hv_passthrough` with explicit Hyper-V enlightenments such as `hv_relaxed,hv_vapic,hv_spinlocks=0x1fff` for full live RAM + disk checkpoints.
+  - **macOS 14.8.9 & OVMF (`pflash1`)**: Convert writable `raw` OVMF NVRAM (`pflash1`) to `qcow2` and wrap raw OS disks with a `qcow2` overlay via `scripts/prepare-checkpoint-qcow2.sh`; live checkpoints work out-of-the-box with stock macOS QEMU CPU flags (`isa-applesmc`, `vmware-svga`, OpenCore).
 - **Safety Notes**: Restoring increments `vm_generation` (invalidating stale plans, paused `resume_token`s, and revoking active serial leases), releases held HID keys before save, resets serial backlog boundaries, auto-prunes oldest unpinned checkpoints after save inside the active job lock, and reports `clock_sync: "unverified"` (resync guest clock after rollback for TLS/OAuth/JWT workloads).

@@ -42,6 +42,8 @@ pub const DBUS_USBREDIR_NAME_PREFIX: &str = "org.qemu.usbredir";
 pub const DBUS_SERIAL_CONSOLE_PREFIX: &str = "org.qemu.console.serial";
 /// QEMU `org.qemu.console.hvc` chardev FQDN prefix (virtio-console / hvc).
 pub const DBUS_HVC_CONSOLE_PREFIX: &str = "org.qemu.console.hvc";
+/// QEMU SPICE `vdagent` virtio-serial chardev FQDN (`com.redhat.spice.0`).
+pub const DBUS_SPICE_VDAGENT_CHARDEV_NAME: &str = "com.redhat.spice.0";
 
 /// Maximum nesting depth permitted when skipping unknown D-Bus variant values.
 const MAX_VARIANT_DEPTH: usize = 16;
@@ -84,6 +86,20 @@ pub fn is_serial_console_chardev(name: &str) -> bool {
         || name
             .strip_prefix(DBUS_HVC_CONSOLE_PREFIX)
             .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Returns `true` when `name` identifies the QEMU SPICE `vdagent` virtio-serial
+/// D-Bus chardev (`com.redhat.spice.0`).
+pub fn is_spice_vdagent_chardev(name: &str) -> bool {
+    name == DBUS_SPICE_VDAGENT_CHARDEV_NAME
+}
+
+/// Selects the first unowned SPICE `vdagent` (`com.redhat.spice.0`) chardev
+/// from `chardevs`, if present.
+pub fn select_spice_vdagent_chardev(chardevs: &[DBusChardevInfo]) -> Option<&DBusChardevInfo> {
+    chardevs
+        .iter()
+        .find(|c| is_spice_vdagent_chardev(&c.name) && c.owner.is_empty())
 }
 
 /// Selects the highest-priority unowned serial/hvc chardev from `chardevs`,
@@ -989,5 +1005,46 @@ mod tests {
             .expect("send break");
 
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn spice_vdagent_chardev_matching_selects_unowned_com_redhat_spice_0() {
+        assert!(is_spice_vdagent_chardev("com.redhat.spice.0"));
+        assert!(!is_spice_vdagent_chardev("com.redhat.spice.1"));
+        assert!(!is_spice_vdagent_chardev("org.qemu.usbredir"));
+
+        let owned = DBusChardevInfo {
+            object_path: "/org/qemu/Display1/Chardev_spice0".into(),
+            id: "spice0".into(),
+            name: "com.redhat.spice.0".into(),
+            fe_opened: true,
+            echo: false,
+            owner: ":1.42".into(),
+        };
+        let free = DBusChardevInfo {
+            object_path: "/org/qemu/Display1/Chardev_spice1".into(),
+            id: "spice1".into(),
+            name: "com.redhat.spice.0".into(),
+            fe_opened: true,
+            echo: false,
+            owner: String::new(),
+        };
+        let other = DBusChardevInfo {
+            object_path: "/org/qemu/Display1/Chardev_serial0".into(),
+            id: "serial0".into(),
+            name: "org.qemu.console.serial.0".into(),
+            fe_opened: true,
+            echo: false,
+            owner: String::new(),
+        };
+
+        assert_eq!(
+            select_spice_vdagent_chardev(&[other.clone(), owned.clone()]),
+            None
+        );
+        assert_eq!(
+            select_spice_vdagent_chardev(&[other, owned, free.clone()]),
+            Some(&free)
+        );
     }
 }

@@ -1,7 +1,7 @@
 # selkies-qemu
 
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.7.3-2EA043)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v1.8.0-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.1](https://img.shields.io/badge/Selkies-2.3.1-6E56CF)](https://github.com/selkies-project/selkies)
@@ -72,11 +72,11 @@ Use **`selkies-qemu`** when you want a turnkey, standalone **Apache-2.0** VM sid
 
 ## Quick Start
 
-Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.7.3` release notes:
+Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.8.0` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.7.3      # weight-free default (or :latest)
-docker pull ghcr.io/anvilsong/selkies-qemu:1.7.3-ocr  # opt-in pure-Rust OCR (or :ocr)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.8.0      # weight-free default (or :latest)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.8.0-ocr  # opt-in pure-Rust OCR (or :ocr)
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
@@ -197,6 +197,7 @@ All configuration is environment-first for container deployments.
 | `AUTOMATION_LISTEN` | _(empty)_ | No | Opt-in automation TCP listen address (`127.0.0.1`, `[::1]`, or `localhost` by default; enforces loopback `Host`/`Origin` `403` guard) on `BACKEND=dbus` or `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); requires `AUTOMATION_TOKEN`. |
 | `AUTOMATION_TOKEN` | _(empty)_ | With `AUTOMATION_LISTEN` | Non-empty Bearer token verified pre-body with constant-time comparison (`>= 16` bytes when `AUTOMATION_ALLOW_REMOTE=1`; redacted from debug output). Unix sockets use `0600` filesystem permissions instead. |
 | `AUTOMATION_ALLOW_REMOTE` | `0` | No | Set `1` to explicitly permit a non-loopback automation TCP bind; use a trusted network or authenticated TLS tunnel. |
+| `AUTOMATION_INPUT_STYLE` | `deterministic` | No | Default `:9090` HID kinematics style: `deterministic` (exact linear/fixed timing) or `human` (curved cubic-Bezier paths, Fitts's-law easing, variable key/click dwell, chunked scroll). Overridable per request via `"humanize": true\|false`. |
 | `AUTOMATION_OCR_MODEL_DIR` | _(empty)_ | No | Optional absolute path to SHA-256-verified `ocrs` ONNX weights (`SHA256SUMS`) for opt-in `--features automation-ocr` / `Dockerfile.ocr` builds (lazy-loaded, zero runtime downloads). |
 | `FASTFRAME_LISTEN` | _(empty)_ | No | Opt-in `SQFF` v1 TCP listen address (`host:port`) for 120 Hz guest capture agents ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
 | `FASTFRAME_SHM_PATH` | _(empty)_ | No | Opt-in `SQSH` v1/v2 `ivshmem-plain` backing file (e.g. `/run/vmshare/fastframe.shm`) for zero-copy guest-to-`wl_shm` 120 Hz video with SQSH v2 `wl_buffer.release` lease lifetime, demand-driven `:9090` capture (`0%` idle copy), and dedicated `250 µs` `"sqsh-poller"` OS thread ([`docs/fastframe-120hz.md`](docs/fastframe-120hz.md)). |
@@ -259,6 +260,7 @@ All configuration is environment-first for container deployments.
 | `SELKIES_VIDEO_MIN_QP` | _(empty)_ | No | Optional encoder minimum QP override passed through to Selkies (e.g. `0` for crisp CBR text/motion). |
 | `SELKIES_VIDEO_FULLCOLOR` | _(empty)_ | No | Optional H.264 4:4:4 chroma override (`true` enables full-color chroma when supported by the encoder). |
 | `SELKIES_AUDIO_FRAME_DURATION_MS` | `5` | No | Opus audio packet duration in milliseconds passed to Selkies (`5` ms default for sub-15 ms A/V sync; caller env overrides). |
+| `SELKIES_CLIPBOARD_CRLF` | `true` | No | Overridable default passed to Selkies for clipboard CRLF handling (`true` by default for Windows/guest compatibility; set `false` to override). |
 | `LOG_LEVEL` | `info` | No | Log verbosity: `debug`, `info`, `warn`, or `error`. |
 
 ---
@@ -312,7 +314,7 @@ Measured end-to-end on Linux x86_64 KVM hosts (both Zero-GPU CPU-only `x264` and
 - **Universal Zero-Driver USB Redirection ([`docs/usbredir.md`](docs/usbredir.md)):** Pure-Rust (zero `unsafe`) SPICE `usbredir` v0.7+ engine (`src/usbredir.rs`) attaching directly onto QEMU's `xhci.0` controller across macOS (SIP ON), Windows, and Linux with zero guest drivers or QEMU patches:
   - **1000 Hz Composite HID (`USBREDIR_INPUT_SOCKET`, default `0x413c:0x2113` Dell `hid-generic`):** Single-chardev High-Speed (`1 ms`) Boot Keyboard + Absolute 5-Button Tablet + Relative Mouse with automatic pre-boot QEMU D-Bus fallback and full `USBREDIR_*` / `USBREDIR_PROFILE_FILE` customization.
   - **Peripherals (`USBREDIR_SOCKET`):** Sony DualShock 4 v2 gamepad (`054C:09CC`) with `0x05` rumble JSON output, 7-byte HID relative mouse (`EV_REL`), and UVC 1.0/1.1/1.5 MJPEG webcam (`640x480` / `1280x720` @ 30 fps, decoded natively by macOS `AVFoundation`).
-- **Decision-Model-Native Host Automation & Perception API ([`docs/automation-api.md`](docs/automation-api.md)):** Opt-in, fail-closed pure-Rust HTTP/1.1 keep-alive API (`AUTOMATION_SOCKET` `0600` Unix socket and/or `AUTOMATION_LISTEN` + pre-auth Bearer `AUTOMATION_TOKEN` + loopback `Host`/`Origin` `403` guard) delivering fast JPEG Q80 & compressed PNG screenshots, `ui.1` columnar diffs, annotated multimodal crops (`/api/v1/ui-tree/crop`), icon NCC templates, bounded conditional micro-plans (`POST /api/v1/plan` + `NEEDS_DECISION → RESUME`), bidirectional clipboard (`com.redhat.spice.0` + `org.qemu.Display1.Clipboard`), atomic `/api/v1/upload`, `wait-stable`, optional pure-Rust `Dockerfile.ocr` (`ghcr.io/anvilsong/selkies-qemu:ocr`), zero-dependency MCP server & Decision-Model reference loop ([`tools/automation-mcp/`](tools/automation-mcp/README.md)), and `1000 Hz` HID control with zero guest software.
+- **Decision-Model-Native Host Automation, Humanized HID & Time Machine Checkpoints ([`docs/automation-api.md`](docs/automation-api.md)):** Opt-in, fail-closed pure-Rust HTTP/1.1 keep-alive API (`AUTOMATION_SOCKET` `0600` Unix socket and/or `AUTOMATION_LISTEN` + pre-auth Bearer `AUTOMATION_TOKEN` + loopback `Host`/`Origin` `403` guard) delivering fast JPEG Q80 & compressed PNG screenshots, `ui.1` columnar diffs, annotated multimodal crops (`/api/v1/ui-tree/crop`), icon NCC templates, bounded conditional micro-plans (`POST /api/v1/plan` + `NEEDS_DECISION → RESUME`), opt-in humanized mouse/keyboard kinematics (`AUTOMATION_INPUT_STYLE=human` / `"humanize": true`), bidirectional clipboard (`com.redhat.spice.0` + `org.qemu.Display1.Clipboard`), atomic `/api/v1/upload`, `wait-stable`, optional pure-Rust `Dockerfile.ocr` (`ghcr.io/anvilsong/selkies-qemu:ocr`), a 39-tool zero-dependency MCP server ([`tools/automation-mcp/`](tools/automation-mcp/README.md)), and live QMP `qcow2` Time Machine checkpoints (`CHECKPOINTS_ENABLED=true`). Use [`scripts/prepare-checkpoint-qcow2.sh`](scripts/prepare-checkpoint-qcow2.sh) to convert writable raw OVMF `pflash1` NVRAM to `qcow2` and wrap raw OS disks with a `qcow2` overlay; on Windows 11 (`dockurr/windows`), replace `-cpu ...,hv_passthrough` (which blocks QEMU migration/`snapshot-save`) with explicit Hyper-V flags such as `hv_relaxed,hv_vapic,hv_spinlocks=0x1fff`.
 
 ---
 
