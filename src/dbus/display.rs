@@ -75,6 +75,33 @@ pub const DBUS_LISTENER_UNIX_MAP_IFACE: &str = "org.qemu.Display1.Listener.Unix.
 pub const DBUS_LISTENER_DMABUF2_IFACE: &str = "org.qemu.Display1.Listener.Unix.ScanoutDMABUF2";
 pub const DMABUF_UPDATE_ACK_TIMEOUT: Duration = Duration::from_millis(100);
 
+/// Delay before emitting the single Windows `viogpudo` follow-up `SetUIInfo`
+/// nudge (`width_mm + 1`) after the last resize in a burst (`selkies#57`).
+pub const RESIZE_NUDGE_DELAY: Duration = Duration::from_millis(1500);
+
+/// Computes the perturbed `width_mm` for the delayed `viogpudo` resize nudge so
+/// QEMU's `dpy_set_ui_info` never deduplicates it as identical to the initial call.
+pub const fn nudge_width_mm(width_mm: u16) -> u16 {
+    if width_mm == 0 {
+        1
+    } else if width_mm == u16::MAX {
+        u16::MAX - 1
+    } else {
+        width_mm + 1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingResizeNudge {
+    deadline: tokio::time::Instant,
+    width_mm: u16,
+    height_mm: u16,
+    phys_w: u32,
+    phys_h: u32,
+    refresh_mhz: u32,
+    has_ui_info: bool,
+}
+
 /// Converts a logical Wayland viewport and fractional scale into the physical
 /// guest mode and EDID physical dimensions used by `Console.SetUIInfo`.
 pub fn compute_ui_info_geometry(
@@ -435,6 +462,7 @@ pub struct DBusInputState {
     vdagent_monitors: Option<watch::Sender<Vec<VdAgentMonitorConfig>>>,
     input_pacing: InputPacing,
     key_pacer: HidKeyPacer,
+    pending_resize_nudges: BTreeMap<u32, PendingResizeNudge>,
 }
 
 fn normalize_hid_axis(value: u32, size: u32) -> u16 {
@@ -523,6 +551,7 @@ impl DBusInputState {
             vdagent_monitors: None,
             input_pacing: InputPacing::UsbHid,
             key_pacer: HidKeyPacer::new(HID_KEY_GAP, HID_KEY_BURST),
+            pending_resize_nudges: BTreeMap::new(),
         }
     }
 
@@ -1281,6 +1310,21 @@ impl DBusInputState {
                     self.cascade_xoff_after(&mut c, console_idx).await;
                 }
                 drop(c);
+                // Schedule ONE debounced follow-up nudge 1.5 s after the last resize
+                // with `width_mm + 1` (or `1` when `width_mm == 0`) so QEMU's
+                // `dpy_set_ui_info` re-delivers the mode to Windows `viogpudo`.
+                self.pending_resize_nudges.insert(
+                    console_idx,
+                    PendingResizeNudge {
+                        deadline: tokio::time::Instant::now() + RESIZE_NUDGE_DELAY,
+                        width_mm: nudge_width_mm(width_mm),
+                        height_mm,
+                        phys_w,
+                        phys_h,
+                        refresh_mhz,
+                        has_ui_info,
+                    },
+                );
                 self.publish_vdagent_monitors();
                 Ok(true)
             }
@@ -1288,6 +1332,7 @@ impl DBusInputState {
                 if console_idx == 0 {
                     return Ok(false);
                 }
+                self.pending_resize_nudges.remove(&console_idx);
                 let prev_eff_w = self
                     .consoles
                     .get(&console_idx)
@@ -1499,8 +1544,66 @@ impl DBusInputState {
         self.release_dbus_touches().await;
     }
 
+    /// Returns the earliest pending `viogpudo` resize-nudge deadline, if any.
+    pub fn next_resize_nudge_deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending_resize_nudges
+            .values()
+            .map(|n| n.deadline)
+            .min()
+    }
+
+    /// Emits every pending `viogpudo` resize nudge whose `1.5 s` deadline has
+    /// elapsed (firing strictly once per resize burst) and returns `true` if
+    /// any nudge was sent.
+    pub async fn flush_due_resize_nudges(&mut self) -> bool {
+        self.flush_due_resize_nudges_at(tokio::time::Instant::now())
+            .await
+    }
+
+    async fn flush_due_resize_nudges_at(&mut self, now: tokio::time::Instant) -> bool {
+        let due_ids: Vec<u32> = self
+            .pending_resize_nudges
+            .iter()
+            .filter(|(_, n)| n.deadline <= now)
+            .map(|(&idx, _)| idx)
+            .collect();
+        if due_ids.is_empty() {
+            return false;
+        }
+        let mut fired = false;
+        for console_idx in due_ids {
+            let Some(nudge) = self.pending_resize_nudges.remove(&console_idx) else {
+                continue;
+            };
+            if self
+                .consoles
+                .get(&console_idx)
+                .is_some_and(|st| st.disabled)
+            {
+                continue;
+            }
+            let xoff = self.xoff_for(console_idx);
+            let mut c = self.client.lock().await;
+            send_console_ui_info(
+                &mut c,
+                console_idx,
+                nudge.has_ui_info,
+                nudge.width_mm,
+                nudge.height_mm,
+                xoff,
+                nudge.phys_w,
+                nudge.phys_h,
+                nudge.refresh_mhz,
+            )
+            .await;
+            fired = true;
+        }
+        fired
+    }
+
     /// Releases every tracked input on disconnect or focus loss, on both paths.
     pub async fn release_all(&mut self) {
+        self.pending_resize_nudges.clear();
         self.release_dbus_all().await;
         if let Some(input) = &self.usb_input {
             input.release_all();
@@ -1620,6 +1723,13 @@ async fn wait_for_key_deadline(deadline: Option<Instant>) {
     }
 }
 
+async fn wait_for_tokio_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Dedicated async input forwarding loop decoupled from the D-Bus frame-reader
 /// task so `HID_KEY_GAP` pacing and `display_tx` backpressure never stall video
 /// frames or head-of-line block mouse/keyboard input.
@@ -1733,6 +1843,11 @@ async fn run_dbus_input_loop(
                         }
                         break;
                     }
+                }
+            }
+            _ = wait_for_tokio_deadline(input_state.next_resize_nudge_deadline()) => {
+                if input_state.flush_due_resize_nudges().await {
+                    gate.notify_input();
                 }
             }
         }
@@ -7585,5 +7700,129 @@ mod tests {
         assert!(probe_console_ui_info(&mut client, 0, Duration::from_secs(1)).await);
         assert!(!probe_console_ui_info(&mut client, 0, Duration::from_secs(1)).await);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resize_nudge_fires_once_after_1500ms_and_debounces_bursts() {
+        assert_eq!(nudge_width_mm(0), 1);
+        assert_eq!(nudge_width_mm(254), 255);
+        assert_eq!(nudge_width_mm(u16::MAX), u16::MAX - 1);
+
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let mut state = DBusInputState::new(
+            Arc::new(Mutex::new(writer)),
+            Arc::new(AtomicU32::new(1920)),
+            Arc::new(AtomicU32::new(1080)),
+        );
+
+        // 1. Single resize -> initial SetUIInfo(w=1280, h=720, width_mm=254)
+        state
+            .handle_event(InputEvent::Resize {
+                console_idx: 0,
+                width: 1280,
+                height: 720,
+                scale_120: 120,
+                width_mm: 254,
+                height_mm: 143,
+                refresh_mhz: 0,
+            })
+            .await
+            .unwrap();
+        let init = qemu.read_message().await.unwrap();
+        assert_eq!(init.member, "SetUIInfo");
+        assert_eq!(u16::from_le_bytes(init.body[0..2].try_into().unwrap()), 254);
+        assert_eq!(
+            u32::from_le_bytes(init.body[12..16].try_into().unwrap()),
+            1280
+        );
+
+        let d1 = state.next_resize_nudge_deadline().unwrap();
+        // Before 1.5 s: nudge must NOT fire early.
+        assert!(
+            !state
+                .flush_due_resize_nudges_at(d1 - Duration::from_millis(1))
+                .await
+        );
+
+        // At 1.5 s: exactly ONE follow-up fires with width_mm + 1 = 255.
+        assert!(state.flush_due_resize_nudges_at(d1).await);
+        let nudge = qemu.read_message().await.unwrap();
+        assert_eq!(nudge.member, "SetUIInfo");
+        assert_eq!(
+            u16::from_le_bytes(nudge.body[0..2].try_into().unwrap()),
+            255
+        );
+        assert_eq!(
+            u32::from_le_bytes(nudge.body[12..16].try_into().unwrap()),
+            1280
+        );
+        assert_eq!(
+            u32::from_le_bytes(nudge.body[16..20].try_into().unwrap()),
+            720
+        );
+
+        // No 3rd call even 5 s later.
+        assert!(state.next_resize_nudge_deadline().is_none());
+        assert!(
+            !state
+                .flush_due_resize_nudges_at(d1 + Duration::from_secs(5))
+                .await
+        );
+
+        // 2. Burst of 3 resizes within < 1.5 s -> cancels earlier nudges and emits
+        //    ONLY 1 follow-up 1.5 s after the 3rd resize with the 3rd dimensions.
+        let mut first_deadline = None;
+        for (i, (w, h, mm)) in [(1024, 768, 200u16), (1600, 900, 300), (1920, 1080, 400)]
+            .into_iter()
+            .enumerate()
+        {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            state
+                .handle_event(InputEvent::Resize {
+                    console_idx: 0,
+                    width: w,
+                    height: h,
+                    scale_120: 120,
+                    width_mm: mm,
+                    height_mm: 225,
+                    refresh_mhz: 0,
+                })
+                .await
+                .unwrap();
+            let _ = qemu.read_message().await.unwrap();
+            if first_deadline.is_none() {
+                first_deadline = state.next_resize_nudge_deadline();
+            }
+        }
+        let first_d = first_deadline.unwrap();
+        let third_d = state.next_resize_nudge_deadline().unwrap();
+        assert!(
+            third_d > first_d,
+            "later resize must push out and supersede earlier nudge deadline"
+        );
+        // At 1st resize's deadline: earlier nudge was cancelled, so nothing fires.
+        assert!(!state.flush_due_resize_nudges_at(first_d).await);
+
+        // At 3rd resize's 1.5 s deadline: single nudge with 3rd resize (1920x1080, mm=401).
+        assert!(state.flush_due_resize_nudges_at(third_d).await);
+        let burst_nudge = qemu.read_message().await.unwrap();
+        assert_eq!(burst_nudge.member, "SetUIInfo");
+        assert_eq!(
+            u16::from_le_bytes(burst_nudge.body[0..2].try_into().unwrap()),
+            401
+        );
+        assert_eq!(
+            u32::from_le_bytes(burst_nudge.body[12..16].try_into().unwrap()),
+            1920
+        );
+        assert_eq!(
+            u32::from_le_bytes(burst_nudge.body[16..20].try_into().unwrap()),
+            1080
+        );
+        assert!(state.next_resize_nudge_deadline().is_none());
     }
 }

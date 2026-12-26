@@ -13,7 +13,7 @@ watched_paths = [
 selkies_release = "2.3.1"
 
 # Last upstream `main` commit audited and synced into anvilsong/selkies-qemu.
-qemu_crate_commit = "254c49c0ea686c372240845a64f17e97a48a6025"
+qemu_crate_commit = "30ede9603707621941854125e4627f0e13809550"
 
 # Commits after `qemu_crate_commit` already ported into selkies-qemu.
 ported = []

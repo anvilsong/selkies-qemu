@@ -674,10 +674,15 @@ pub struct VdAgentMessage {
     pub body: Vec<u8>,
 }
 
+/// Maximum UTF-8 filename byte length permitted for `VD_AGENT_FILE_XFER_START`.
+/// Capped at `200` bytes so Windows `MAX_PATH` (`260` chars) retains ample
+/// headroom for `C:\Users\<user>\Desktop\` plus ` (1)` dedup suffixes.
+pub const MAX_VDAGENT_FILENAME_BYTES: usize = 200;
+
 /// Sanitizes a host filename into a safe single-component basename suitable for
 /// `[vdagent-file-xfer]`.
 pub fn sanitize_xfer_filename(raw: &str) -> Option<String> {
-    if raw.is_empty() || raw.len() > 255 {
+    if raw.is_empty() || raw.len() > MAX_VDAGENT_FILENAME_BYTES {
         return None;
     }
     if raw.starts_with('.')
@@ -2007,6 +2012,17 @@ mod tests {
         assert_eq!(sanitize_xfer_filename("dir\\file.txt"), None);
         assert_eq!(sanitize_xfer_filename("bad\nname.txt"), None);
         assert_eq!(sanitize_xfer_filename("bad\0name.txt"), None);
+
+        // Windows MAX_PATH budget: <= 200 bytes accepted, > 200 bytes (e.g. 236/240 B) rejected.
+        let exact_200 = format!("{}.txt", "a".repeat(MAX_VDAGENT_FILENAME_BYTES - 4));
+        assert_eq!(exact_200.len(), MAX_VDAGENT_FILENAME_BYTES);
+        assert_eq!(sanitize_xfer_filename(&exact_200), Some(exact_200));
+        let over_236 = format!("{}.txt", "a".repeat(232));
+        assert_eq!(over_236.len(), 236);
+        assert_eq!(sanitize_xfer_filename(&over_236), None);
+        let over_240 = "b".repeat(240);
+        assert_eq!(sanitize_xfer_filename(&over_240), None);
+        assert!(encode_file_xfer_start(1, &over_240, 10).is_err());
     }
 
     #[test]
