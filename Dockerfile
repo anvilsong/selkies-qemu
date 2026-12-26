@@ -5,7 +5,7 @@
 # embedded Smithay Wayland compositor + patched XLibre Xvfb).
 #
 # License hygiene:
-#   - selkies-qemu Rust binary: Apache-2.0 (separate process from upstream Selkies)
+#   - selkies-qemu Rust binary: MPL-2.0 (separate process from upstream Selkies)
 #   - Selkies 2.3.1 / pixelflux / pcmflux: MPL-2.0 (official SHA-256-verified bundle)
 #   - FreeRDP 3.x: Apache-2.0
 #   - Base images: official public Docker Hub Rust & Debian images only (zero Python runtime).
@@ -46,7 +46,7 @@ ARG SELKIES_BUNDLE_SHA256_ARM64=e5be93502429a7b59723fe266add079c8e66522c97fe702a
 
 LABEL org.opencontainers.image.title="selkies-qemu" \
       org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP (Wayland 0-copy) and FreeRDP 3.x sidecar for Selkies 2.3.1" \
-      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.licenses="MPL-2.0" \
       org.opencontainers.image.source="https://github.com/selkies-qemu/selkies-qemu"
 
 # Debian trixie provides FreeRDP 3.x for both X11 (freerdp3-x11) and Wayland

@@ -5,7 +5,7 @@ Thank you for your interest in contributing to `selkies-qemu`!
 ## Design Principles
 
 1. **Pure-Rust, lean dependencies:** `selkies-qemu` stays pure Rust (`edition = "2024"`, MSRV `1.89`, zero C-FFI — `wayland-client` pure-Rust backend with no `libwayland-dev` requirement) so it compiles and tests cleanly on both Linux and macOS.
-2. **Clean license hygiene:** All code in this repository is licensed under **Apache-2.0**. Keep `selkies-qemu` out-of-process from upstream Selkies' prebuilt release bundle and never link GPL libraries into the `selkies-qemu` binary.
+2. **Clean license hygiene:** All code in this repository is licensed under **MPL-2.0** (matching upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies)). Keep `selkies-qemu` out-of-process from upstream Selkies' prebuilt release bundle and never link GPL libraries into the `selkies-qemu` binary.
 3. **Security first:**
    - Never pass guest passwords or auth tokens on process command lines (`argv`). Use `/from-stdin` pipes or mounted secret files (`RDP_PASSWORD_FILE`).
    - Keep `SELKIES_MASTER_TOKEN` and `SELKIES_BASIC_AUTH_VIEWONLY_PASSWORD` pinned empty whenever Basic auth is enabled so WebSocket upgrades cannot bypass authentication.
@@ -52,4 +52,4 @@ When bumping `SELKIES_VERSION` in `Dockerfile`:
 - Update `README.md` if you add or change environment variables, CLI flags, or Compose examples.
 - Ensure all CI checks pass before requesting review.
 
-By submitting a pull request, you agree that your contributions will be licensed under the [Apache License 2.0](LICENSE).
+By submitting a pull request, you agree that your contributions will be licensed under the [Mozilla Public License 2.0](LICENSE).

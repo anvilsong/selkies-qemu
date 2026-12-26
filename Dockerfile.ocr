@@ -55,7 +55,7 @@ ARG SELKIES_BUNDLE_SHA256_ARM64=e5be93502429a7b59723fe266add079c8e66522c97fe702a
 
 LABEL org.opencontainers.image.title="selkies-qemu-ocr" \
       org.opencontainers.image.description="Pure-Rust QEMU D-Bus/QMP & FreeRDP sidecar for Selkies 2.3.1 with opt-in pure-Rust ocrs OCR weights" \
-      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.licenses="MPL-2.0" \
       org.opencontainers.image.source="https://github.com/selkies-qemu/selkies-qemu"
 
 RUN apt-get update \

@@ -3,12 +3,12 @@
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/badge/Release-v1.9.0-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen.svg)](LICENSE)
 [![Selkies 2.3.1](https://img.shields.io/badge/Selkies-2.3.1-6E56CF)](https://github.com/selkies-project/selkies)
 
 **High-framerate (60 fps) HTML5 browser streaming for QEMU virtual machines powered by a pure-Rust sidecar and [Selkies 2.3.1](https://github.com/selkies-project/selkies) (pure-Rust server + embedded Smithay Wayland compositor + patched XLibre `Xvfb`).**
 
-`selkies-qemu` is a standalone, **pure-Rust (Apache-2.0, zero C-FFI)** sidecar that bridges either:
+`selkies-qemu` is a standalone, **pure-Rust (MPL-2.0, zero C-FFI)** sidecar that bridges either:
 
 - **QEMU's native D-Bus display + QMP (`BACKEND=dbus`)** — feeds QEMU's `ScanoutMap` (`Unix.Map` `memfd`) and `ScanoutDMABUF2` straight into Selkies 2.3.1's embedded **Smithay Wayland compositor** (`wl_shm` / `zwp_linux_dmabuf_v1`) with **zero `Xvfb`**, **zero pixel copies**, **audio-safe BQL-paced refresh**, native **`org.qemu.Display1.Audio`** + `/run/shm/audio.sock` fallback, **`CursorDefine` hardware cursor plane**, and **`Console.SetUIInfo` dynamic resize**, or
 - **FreeRDP 3.x (`BACKEND=rdp`)** — a drop-in 60 fps video + low-latency audio (`rdpsnd latency:30`) + bidirectional `CLIPRDR` clipboard + dynamic browser resize replacement for noVNC alongside Windows QEMU containers (such as [`dockurr/windows`](https://hub.docker.com/r/dockurr/windows)), supporting both `xfreerdp3` (on XLibre `Xvfb` `SELKIES-FRAMEBUFFER`, default) and `wlfreerdp3` (opt-in Wayland)
@@ -61,7 +61,7 @@ flowchart LR
 
 Core QEMU D-Bus streaming (zero-copy `ScanoutMap` / `ScanoutDMABUF2`, Wayland input, multi-head, clipboard, and audio) was upstreamed into [`selkies-project/selkies`](https://github.com/selkies-project/selkies) via [`selkies-project/selkies#753`](https://github.com/selkies-project/selkies/pull/753) (`selkies qemu`), and we continue contributing generic core improvements upstream — including [`#846`](https://github.com/selkies-project/selkies/pull/846), [`#854`](https://github.com/selkies-project/selkies/pull/854), [`#856`](https://github.com/selkies-project/selkies/pull/856), and [`#857`](https://github.com/selkies-project/selkies/pull/857) (all merged into `selkies-project/selkies:main`).
 
-Use **`selkies-qemu`** when you want a turnkey, standalone **Apache-2.0** VM sidecar and prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container image consuming official SHA-256-pinned Selkies releases with features outside upstream `selkies`' scope:
+Use **`selkies-qemu`** when you want a turnkey, standalone **MPL-2.0** VM sidecar and prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container image consuming official SHA-256-pinned Selkies releases with features outside upstream `selkies`' scope:
 
 - **Decision-Model-Native `:9090` Automation API**, pure-Rust OCR (`Dockerfile.ocr` / `:ocr`), and zero-dependency MCP server (`tools/automation-mcp/`)
 - **FreeRDP 3.x Windows backend (`BACKEND=rdp`)** with configurable guest-visible printer, drive, and hostname labels
@@ -418,18 +418,18 @@ docker build --platform linux/arm64 -t selkies-qemu:local-arm64 .
 
 ## Licensing
 
-`selkies-qemu` is licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).
+`selkies-qemu` is licensed under the **Mozilla Public License 2.0** (see [`LICENSE`](LICENSE)), matching upstream [`selkies-project/selkies`](https://github.com/selkies-project/selkies).
 
 Component license boundaries in the container image:
 
 | Component | License | Relationship |
 | --- | --- | --- |
-| `selkies-qemu` (Rust binary & harness scripts) | **Apache-2.0** | Original code in this repository; runs as a separate process |
+| `selkies-qemu` (Rust binary & harness scripts) | **MPL-2.0** | Original code in this repository; runs as a separate process |
 | [`selkies`](https://github.com/selkies-project/selkies) 2.3.1, `pixelflux`, `pcmflux` | **MPL-2.0** (+ upstream bundle codecs) | Official SHA-256-verified release bundle invoked out-of-process |
 | [`FreeRDP`](https://github.com/FreeRDP/FreeRDP) 3.x (`freerdp3-x11`, `freerdp3-wayland`) | **Apache-2.0** | Installed from Debian `trixie` packages |
 | QEMU (`org.qemu.Display1` D-Bus / QMP) | Out-of-process IPC | Communicates strictly over Unix sockets; no QEMU source is linked or bundled |
 
-Official Rust and Debian base images are used exclusively — no reciprocal-license desktop base images and no Python runtime are included.
+Official Rust and Debian base images are used exclusively — no GPL-derived desktop base images and no Python runtime are included.
 
 ---
 

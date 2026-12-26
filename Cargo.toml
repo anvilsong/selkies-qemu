@@ -3,7 +3,7 @@ name = "selkies-qemu"
 version = "1.9.0"
 edition = "2024"
 rust-version = "1.89"
-license = "Apache-2.0"
+license = "MPL-2.0"
 description = "Pure-Rust QEMU D-Bus & FreeRDP bridge to Selkies WebRTC/WebSocket streaming"
 
 [dependencies]

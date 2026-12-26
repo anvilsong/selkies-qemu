@@ -638,7 +638,7 @@ Its standard output and error both go to `/tmp/selkies-mac-agent.log`.
 
 ### 6.6 Install the 48 kHz virtual microphone and speaker
 
-`guests/macos/selkies-mac-audio-hal/` builds the Apache-2.0
+`guests/macos/selkies-mac-audio-hal/` builds the MPL-2.0
 `SelkiesAudio.driver`. This CoreAudio `AudioServerPlugIn` uses the public HAL
 API, needs no kernel extension, and loads into `coreaudiod` with SIP enabled.
 
