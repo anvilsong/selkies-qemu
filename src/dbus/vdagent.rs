@@ -60,6 +60,12 @@ pub const MAX_CONTROL_MESSAGE_BYTES: usize = 128 * 1024;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Standard 8-byte PNG signature required on `VD_AGENT_CLIPBOARD_IMAGE_PNG`.
 const PNG_MAGIC: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+/// Maximum BMP/CF_DIB width or height accepted for clipboard transcoding.
+pub const MAX_BMP_DIMENSION: u32 = 8192;
+/// Maximum total pixels accepted for BMP/CF_DIB transcoding (`16M` px = `64 MiB` RGBA cap).
+pub const MAX_BMP_PIXELS: usize = 16_777_216;
+const BMP_COMPRESSION_RGB: u32 = 0;
+const BMP_COMPRESSION_BITFIELDS: u32 = 3;
 /// Capacity shrink threshold after draining large reassembly buffers.
 const REASSEMBLY_SHRINK_THRESHOLD: usize = 64 * 1024;
 /// Maximum entries retained in the `delivered` file-xfer stamp map.
@@ -177,15 +183,18 @@ impl VdAgentClipboardFormat {
         match self {
             Self::Utf8Text => std::str::from_utf8(data).is_ok(),
             Self::ImagePng => data.starts_with(&PNG_MAGIC),
-            Self::ImageBmp => data.starts_with(b"BM"),
+            Self::ImageBmp => data.starts_with(b"BM") || is_cf_dib_header(data),
             Self::ImageTiff => data.starts_with(b"II*\0") || data.starts_with(b"MM\0*"),
             Self::ImageJpg => data.starts_with(b"\xff\xd8\xff"),
         }
     }
 
-    /// Returns whether this format is directly bridged to the Wayland clipboard.
+    /// Returns whether this format is bridged to the Wayland/Selkies clipboard
+    /// (`UTF-8` directly, `PNG` directly, and `BMP`/`CF_DIB` via pure-Rust PNG
+    /// transcoding; `TIFF` and `JPEG` are not offered by Selkies' browser
+    /// clipboard API which accepts `image/png`).
     pub const fn is_bridge_supported(self) -> bool {
-        matches!(self, Self::Utf8Text | Self::ImagePng)
+        matches!(self, Self::Utf8Text | Self::ImagePng | Self::ImageBmp)
     }
 
     /// Picks the highest-priority known format from a list of wire type IDs.
@@ -194,6 +203,364 @@ impl VdAgentClipboardFormat {
             .into_iter()
             .find(|kind| offered.contains(&kind.as_u32()))
     }
+}
+
+/// Returns `true` when `data` begins with a recognized headerless Windows
+/// `CF_DIB` (`BITMAPINFOHEADER` / V2 / V3 / V4 / V5) structure.
+fn is_cf_dib_header(data: &[u8]) -> bool {
+    if data.len() < 40 {
+        return false;
+    }
+    let dib_size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    matches!(dib_size, 40 | 52 | 56 | 108 | 124) && (dib_size as usize) <= data.len()
+}
+
+#[inline]
+fn is_contiguous_mask(mask: u32) -> bool {
+    if mask == 0 {
+        return true;
+    }
+    let shifted = mask >> mask.trailing_zeros();
+    (shifted & shifted.wrapping_add(1)) == 0
+}
+
+#[inline]
+fn extract_masked_u8(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    let raw = (pixel & mask) >> shift;
+    if max_val == 0xFF {
+        raw as u8
+    } else {
+        ((u64::from(raw) * 255 + u64::from(max_val) / 2) / u64::from(max_val)) as u8
+    }
+}
+
+fn png_crc32(chunk_type: [u8; 4], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result<(), String> {
+    let len = u32::try_from(data.len()).map_err(|_| "PNG chunk exceeds u32 length".to_string())?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+    Ok(())
+}
+
+fn encode_filtered_png(
+    width: u32,
+    height: u32,
+    color_type: u8,
+    raw_filtered: &[u8],
+) -> Result<Vec<u8>, String> {
+    let zlib = miniz_oxide::deflate::compress_to_vec_zlib(raw_filtered, 1);
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&PNG_MAGIC);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = color_type; // 2 = RGB, 6 = RGBA
+    push_png_chunk(&mut png, *b"IHDR", &ihdr)?;
+    push_png_chunk(&mut png, *b"IDAT", &zlib)?;
+    push_png_chunk(&mut png, *b"IEND", &[])?;
+    if png.len() > MAX_CLIPBOARD_PNG_BYTES {
+        return Err(format!(
+            "transcoded PNG exceeds MAX_CLIPBOARD_PNG_BYTES ({} > {MAX_CLIPBOARD_PNG_BYTES})",
+            png.len()
+        ));
+    }
+    Ok(png)
+}
+
+/// Hardened, pure-Rust **BMP / Windows `CF_DIB` → PNG** converter for clipboard
+/// image passthrough (zero `unsafe`, zero new crates).
+///
+/// Supports:
+/// - Standard 14-byte `BM` file-header BMPs and headerless Windows `CF_DIB`
+///   (`BITMAPINFOHEADER` / V2 / V3 / V4 / V5).
+/// - 24-bit BGR (`BI_RGB`) and 32-bit BGRA/BGRX (`BI_RGB` and `BI_BITFIELDS`).
+/// - Both bottom-up (`height > 0`) and top-down (`height < 0`) row orders.
+///
+/// Enforces strict dimension (`<= 8192`), total pixel (`<= 16_777_216`),
+/// stride, offset, and bitmask checks **before** allocating any pixel buffer.
+pub fn bmp_or_dib_to_png(data: &[u8]) -> Result<Vec<u8>, String> {
+    let (dib_offset, file_pixel_offset) = if data.starts_with(b"BM") {
+        if data.len() < 54 {
+            return Err("BMP file shorter than 54-byte minimum header".to_string());
+        }
+        let off_bits = u32::from_le_bytes([data[10], data[11], data[12], data[13]]) as usize;
+        if off_bits < 54 || off_bits > data.len() {
+            return Err(format!(
+                "invalid BMP bfOffBits {off_bits} for {} B payload",
+                data.len()
+            ));
+        }
+        (14usize, Some(off_bits))
+    } else {
+        if data.len() < 40 {
+            return Err("CF_DIB shorter than 40-byte BITMAPINFOHEADER".to_string());
+        }
+        (0usize, None)
+    };
+
+    let dib = &data[dib_offset..];
+    let dib_size_u32 = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+    if !matches!(dib_size_u32, 40 | 52 | 56 | 108 | 124) {
+        return Err(format!("unsupported DIB header size {dib_size_u32}"));
+    }
+    let dib_size = dib_size_u32 as usize;
+    let dib_end = dib_offset
+        .checked_add(dib_size)
+        .ok_or_else(|| "DIB header offset overflow".to_string())?;
+    if dib_end > data.len() {
+        return Err("DIB header truncated".to_string());
+    }
+
+    let width_i32 = i32::from_le_bytes([dib[4], dib[5], dib[6], dib[7]]);
+    let height_i32 = i32::from_le_bytes([dib[8], dib[9], dib[10], dib[11]]);
+    if width_i32 <= 0 || height_i32 == 0 || height_i32 == i32::MIN {
+        return Err(format!("invalid BMP dimensions {width_i32}x{height_i32}"));
+    }
+    let top_down = height_i32 < 0;
+    let width = width_i32 as u32;
+    let height = height_i32.unsigned_abs();
+    if width > MAX_BMP_DIMENSION || height > MAX_BMP_DIMENSION {
+        return Err(format!(
+            "BMP dimensions {width}x{height} exceed MAX_BMP_DIMENSION ({MAX_BMP_DIMENSION})"
+        ));
+    }
+    let total_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "BMP pixel count overflow".to_string())?;
+    if total_pixels > MAX_BMP_PIXELS {
+        return Err(format!(
+            "BMP pixel count {total_pixels} exceeds MAX_BMP_PIXELS ({MAX_BMP_PIXELS})"
+        ));
+    }
+
+    let planes = u16::from_le_bytes([dib[12], dib[13]]);
+    if planes != 1 {
+        return Err(format!("unsupported BMP planes {planes}"));
+    }
+    let bpp = u16::from_le_bytes([dib[14], dib[15]]);
+    if bpp != 24 && bpp != 32 {
+        return Err(format!("unsupported BMP bit depth {bpp}"));
+    }
+    let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
+
+    let (masks, min_pixel_offset) = match compression {
+        BMP_COMPRESSION_RGB => (None, dib_end),
+        BMP_COMPRESSION_BITFIELDS => {
+            if bpp != 32 {
+                return Err(format!(
+                    "BI_BITFIELDS only supported for 32-bpp BMP (got {bpp})"
+                ));
+            }
+            let (mask_slice, after_masks) = if dib_size >= 52 {
+                (&dib[40..dib_size], dib_end)
+            } else {
+                let end = dib_end
+                    .checked_add(12)
+                    .ok_or_else(|| "BMP bitfields offset overflow".to_string())?;
+                if end > data.len() {
+                    return Err("truncated BI_BITFIELDS masks".to_string());
+                }
+                (&data[dib_end..end], end)
+            };
+            let r_mask =
+                u32::from_le_bytes([mask_slice[0], mask_slice[1], mask_slice[2], mask_slice[3]]);
+            let g_mask =
+                u32::from_le_bytes([mask_slice[4], mask_slice[5], mask_slice[6], mask_slice[7]]);
+            let b_mask =
+                u32::from_le_bytes([mask_slice[8], mask_slice[9], mask_slice[10], mask_slice[11]]);
+            let a_mask = if mask_slice.len() >= 16 {
+                u32::from_le_bytes([
+                    mask_slice[12],
+                    mask_slice[13],
+                    mask_slice[14],
+                    mask_slice[15],
+                ])
+            } else {
+                0
+            };
+            if r_mask == 0 || g_mask == 0 || b_mask == 0 {
+                return Err("BI_BITFIELDS requires non-zero R/G/B masks".to_string());
+            }
+            if (r_mask & g_mask) != 0
+                || (r_mask & b_mask) != 0
+                || (g_mask & b_mask) != 0
+                || (a_mask != 0 && (a_mask & (r_mask | g_mask | b_mask)) != 0)
+            {
+                return Err("overlapping BI_BITFIELDS channel masks".to_string());
+            }
+            if !is_contiguous_mask(r_mask)
+                || !is_contiguous_mask(g_mask)
+                || !is_contiguous_mask(b_mask)
+                || !is_contiguous_mask(a_mask)
+            {
+                return Err("non-contiguous BI_BITFIELDS channel mask".to_string());
+            }
+            (Some((r_mask, g_mask, b_mask, a_mask)), after_masks)
+        }
+        other => {
+            return Err(format!("unsupported BMP compression {other}"));
+        }
+    };
+
+    let pixel_offset = if let Some(off_bits) = file_pixel_offset {
+        if off_bits < min_pixel_offset {
+            return Err(format!(
+                "BMP bfOffBits ({off_bits}) overlaps DIB/bitfields header ({min_pixel_offset})"
+            ));
+        }
+        off_bits
+    } else {
+        let palette_bytes = clr_used
+            .checked_mul(4)
+            .ok_or_else(|| "BMP palette size overflow".to_string())?;
+        min_pixel_offset
+            .checked_add(palette_bytes)
+            .ok_or_else(|| "BMP pixel offset overflow".to_string())?
+    };
+    if pixel_offset > data.len() {
+        return Err("BMP pixel offset exceeds payload length".to_string());
+    }
+
+    let bytes_per_pixel = usize::from(bpp / 8);
+    let unpadded_row = (width as usize)
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| "BMP row width overflow".to_string())?;
+    let row_stride = unpadded_row
+        .checked_add(3)
+        .map(|v| v & !3)
+        .ok_or_else(|| "BMP row stride overflow".to_string())?;
+    let required_pixels = row_stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| "BMP pixel buffer size overflow".to_string())?;
+    let pixels = &data[pixel_offset..];
+    if pixels.len() < required_pixels {
+        return Err(format!(
+            "truncated BMP pixel data ({} < {required_pixels})",
+            pixels.len()
+        ));
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+
+    if bpp == 24 {
+        let png_row_bytes = w
+            .checked_mul(3)
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(|| "PNG RGB row overflow".to_string())?;
+        let raw_len = png_row_bytes
+            .checked_mul(h)
+            .ok_or_else(|| "PNG RGB buffer overflow".to_string())?;
+        let mut raw = vec![0u8; raw_len];
+        for (dst_y, dst_row) in raw.chunks_exact_mut(png_row_bytes).enumerate() {
+            dst_row[0] = 0; // PNG filter None
+            let src_y = if top_down { dst_y } else { h - 1 - dst_y };
+            let src_row = &pixels[src_y * row_stride..src_y * row_stride + w * 3];
+            let dst_rgb = &mut dst_row[1..];
+            for (src_px, dst_px) in src_row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst_rgb.as_chunks_mut::<3>().0.iter_mut())
+            {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+            }
+        }
+        return encode_filtered_png(width, height, 2, &raw);
+    }
+
+    // 32-bpp (BI_RGB BGRA/BGRX or BI_BITFIELDS): detect whether any pixel has
+    // non-zero alpha so opaque Windows CF_DIB BGRX images (all alpha=0x00)
+    // encode as crisp 24-bit RGB instead of fully transparent RGBA.
+    let has_alpha = match masks {
+        None => (0..h).any(|y| {
+            let row = &pixels[y * row_stride..y * row_stride + w * 4];
+            row.as_chunks::<4>().0.iter().any(|px| px[3] != 0)
+        }),
+        Some((_, _, _, 0)) => false,
+        Some((_, _, _, a_mask)) => (0..h).any(|y| {
+            let row = &pixels[y * row_stride..y * row_stride + w * 4];
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| (u32::from_le_bytes(*px) & a_mask) != 0)
+        }),
+    };
+
+    let channels = if has_alpha { 4usize } else { 3usize };
+    let color_type = if has_alpha { 6u8 } else { 2u8 };
+    let png_row_bytes = w
+        .checked_mul(channels)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| "PNG row overflow".to_string())?;
+    let raw_len = png_row_bytes
+        .checked_mul(h)
+        .ok_or_else(|| "PNG buffer overflow".to_string())?;
+    let mut raw = vec![0u8; raw_len];
+
+    for (dst_y, dst_row) in raw.chunks_exact_mut(png_row_bytes).enumerate() {
+        dst_row[0] = 0; // PNG filter None
+        let src_y = if top_down { dst_y } else { h - 1 - dst_y };
+        let src_row = &pixels[src_y * row_stride..src_y * row_stride + w * 4];
+        let dst_pxs = &mut dst_row[1..];
+        match masks {
+            None => {
+                for (src_px, dst_px) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_pxs.chunks_exact_mut(channels))
+                {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    if has_alpha {
+                        dst_px[3] = src_px[3];
+                    }
+                }
+            }
+            Some((r_mask, g_mask, b_mask, a_mask)) => {
+                for (src_px, dst_px) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_pxs.chunks_exact_mut(channels))
+                {
+                    let word = u32::from_le_bytes(*src_px);
+                    dst_px[0] = extract_masked_u8(word, r_mask);
+                    dst_px[1] = extract_masked_u8(word, g_mask);
+                    dst_px[2] = extract_masked_u8(word, b_mask);
+                    if has_alpha {
+                        dst_px[3] = extract_masked_u8(word, a_mask);
+                    }
+                }
+            }
+        }
+    }
+
+    encode_filtered_png(width, height, color_type, &raw)
 }
 
 /// Adapts host clipboard UTF-8 text line endings to match the guest's advertised
@@ -870,13 +1237,15 @@ impl VdAgentClipboardState {
             VD_AGENT_CLIPBOARD_UTF8_TEXT
         } else if offered.contains(&VD_AGENT_CLIPBOARD_IMAGE_PNG) {
             VD_AGENT_CLIPBOARD_IMAGE_PNG
+        } else if offered.contains(&VD_AGENT_CLIPBOARD_IMAGE_BMP) {
+            VD_AGENT_CLIPBOARD_IMAGE_BMP
         } else {
             if let Some(other) = VdAgentClipboardFormat::select_preferred(&offered) {
                 debug!(
                     selection = sel,
                     format = ?other,
                     mime = other.mime(),
-                    "guest clipboard grab only offered non-PNG image format; skipping Wayland bridge request"
+                    "guest clipboard grab only offered unsupported image format; skipping Wayland bridge request"
                 );
             }
             return None;
@@ -980,6 +1349,29 @@ impl VdAgentClipboardState {
                     png: payload.to_vec(),
                 })
             }
+            VD_AGENT_CLIPBOARD_IMAGE_BMP => match bmp_or_dib_to_png(payload) {
+                Ok(png) => {
+                    debug!(
+                        selection = sel,
+                        bmp_bytes = payload.len(),
+                        png_bytes = png.len(),
+                        "vdagent guest->host BMP/CF_DIB transcoded to PNG"
+                    );
+                    Some(ClipboardEvent::GrabPng {
+                        selection: u32::from(sel),
+                        png,
+                    })
+                }
+                Err(reason) => {
+                    warn!(
+                        selection = sel,
+                        bytes = payload.len(),
+                        %reason,
+                        "discarding invalid guest vdagent BMP/CF_DIB clipboard payload"
+                    );
+                    None
+                }
+            },
             _ => None,
         }
     }
@@ -2387,7 +2779,7 @@ mod tests {
         );
         assert_eq!(VdAgentClipboardFormat::select_preferred(&[99, 100]), None);
 
-        // Grab with [JPG, PNG] selects PNG; grab with only [BMP] skips Wayland request cleanly.
+        // Grab with [JPG, PNG] selects PNG; grab with only [BMP] requests BMP; grab with only [TIFF] skips.
         let mut st = VdAgentClipboardState::default();
         let grab_png = encode_clipboard_grab(
             0,
@@ -2401,7 +2793,207 @@ mod tests {
 
         let grab_bmp_only =
             encode_clipboard_grab(0, &[VD_AGENT_CLIPBOARD_IMAGE_BMP], true).unwrap();
-        assert!(st.handle_guest_grab(&grab_bmp_only, true).is_none());
+        let (mt_bmp, req_bmp) = st.handle_guest_grab(&grab_bmp_only, true).unwrap();
+        assert_eq!(mt_bmp, VD_AGENT_CLIPBOARD_REQUEST);
+        assert_eq!(
+            req_bmp,
+            vec![0, 0, 0, 0, VD_AGENT_CLIPBOARD_IMAGE_BMP as u8, 0, 0, 0]
+        );
+        assert!(VdAgentClipboardFormat::ImageBmp.is_bridge_supported());
+        assert!(!VdAgentClipboardFormat::ImageTiff.is_bridge_supported());
+        assert!(!VdAgentClipboardFormat::ImageJpg.is_bridge_supported());
+
+        let grab_tiff_only =
+            encode_clipboard_grab(0, &[VD_AGENT_CLIPBOARD_IMAGE_TIFF], true).unwrap();
+        assert!(st.handle_guest_grab(&grab_tiff_only, true).is_none());
+    }
+
+    fn decode_test_png(png: &[u8]) -> (u32, u32, u8, Vec<u8>) {
+        assert!(png.starts_with(&PNG_MAGIC), "missing PNG magic");
+        let mut pos = 8usize;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut color_type = 0u8;
+        let mut idat = Vec::new();
+        while pos + 12 <= png.len() {
+            let len =
+                u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+            let ctype = &png[pos + 4..pos + 8];
+            let data = &png[pos + 8..pos + 8 + len];
+            match ctype {
+                b"IHDR" => {
+                    assert_eq!(len, 13);
+                    width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                    height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                    assert_eq!(data[8], 8);
+                    color_type = data[9];
+                }
+                b"IDAT" => idat.extend_from_slice(data),
+                b"IEND" => break,
+                _ => {}
+            }
+            pos += 12 + len;
+        }
+        let raw = miniz_oxide::inflate::decompress_to_vec_zlib(&idat).expect("valid zlib IDAT");
+        let ch = match color_type {
+            2 => 3usize,
+            6 => 4usize,
+            other => panic!("unexpected PNG color_type {other}"),
+        };
+        let row_bytes = width as usize * ch;
+        let mut pixels = Vec::with_capacity(row_bytes * height as usize);
+        for row in raw.chunks_exact(row_bytes + 1) {
+            assert_eq!(row[0], 0);
+            pixels.extend_from_slice(&row[1..]);
+        }
+        (width, height, color_type, pixels)
+    }
+
+    fn make_dib_header(
+        dib_size: u32,
+        width: i32,
+        height: i32,
+        bpp: u16,
+        compression: u32,
+    ) -> Vec<u8> {
+        let mut dib = vec![0u8; dib_size as usize];
+        dib[0..4].copy_from_slice(&dib_size.to_le_bytes());
+        dib[4..8].copy_from_slice(&width.to_le_bytes());
+        dib[8..12].copy_from_slice(&height.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&bpp.to_le_bytes());
+        dib[16..20].copy_from_slice(&compression.to_le_bytes());
+        dib
+    }
+
+    fn wrap_bm_file(dib_and_pixels: &[u8], pixel_offset_from_dib: usize) -> Vec<u8> {
+        let off_bits = (14 + pixel_offset_from_dib) as u32;
+        let file_size = (14 + dib_and_pixels.len()) as u32;
+        let mut out = Vec::with_capacity(14 + dib_and_pixels.len());
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&off_bits.to_le_bytes());
+        out.extend_from_slice(dib_and_pixels);
+        out
+    }
+
+    #[test]
+    fn bmp_and_cf_dib_transcode_to_png_formats() {
+        // 1. 24-bit bottom-up BMP (3x2, odd width exercises 4-byte row padding: 9 -> 12 B/row)
+        let mut dib24 = make_dib_header(40, 3, 2, 24, BMP_COMPRESSION_RGB);
+        // Bottom row (y=1): [Blue, Green, Red] in BGR + 3 padding bytes
+        dib24.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+        // Top row (y=0): [White, Black, Yellow(R=255,G=255,B=0)] in BGR + 3 padding bytes
+        dib24.extend_from_slice(&[255, 255, 255, 0, 0, 0, 0, 255, 255, 0, 0, 0]);
+        let bmp24 = wrap_bm_file(&dib24, 40);
+        let png24 = bmp_or_dib_to_png(&bmp24).expect("24-bit bottom-up BMP");
+        let (w, h, ct, px) = decode_test_png(&png24);
+        assert_eq!((w, h, ct), (3, 2, 2));
+        assert_eq!(
+            px,
+            vec![
+                255, 255, 255, 0, 0, 0, 255, 255, 0, // y=0
+                0, 0, 255, 0, 255, 0, 255, 0, 0, // y=1
+            ]
+        );
+
+        // 2. 32-bit top-down BMP (2x1, height = -1) with real alpha channel
+        let mut dib32_td = make_dib_header(40, 2, -1, 32, BMP_COMPRESSION_RGB);
+        dib32_td.extend_from_slice(&[10, 20, 30, 128, 40, 50, 60, 255]); // BGRA
+        let bmp32_td = wrap_bm_file(&dib32_td, 40);
+        let png32_td = bmp_or_dib_to_png(&bmp32_td).expect("32-bit top-down BMP");
+        let (w, h, ct, px) = decode_test_png(&png32_td);
+        assert_eq!((w, h, ct), (2, 1, 6));
+        assert_eq!(px, vec![30, 20, 10, 128, 60, 50, 40, 255]);
+
+        // 3. Raw headerless Windows CF_DIB (32-bit BGRX with all alpha=0 -> opaque RGB PNG)
+        let mut cf_dib = make_dib_header(40, 2, 1, 32, BMP_COMPRESSION_RGB);
+        cf_dib.extend_from_slice(&[1, 2, 3, 0, 4, 5, 6, 0]);
+        assert!(VdAgentClipboardFormat::ImageBmp.matches_magic(&cf_dib));
+        let png_dib = bmp_or_dib_to_png(&cf_dib).expect("headerless CF_DIB");
+        let (w, h, ct, px) = decode_test_png(&png_dib);
+        assert_eq!((w, h, ct), (2, 1, 2));
+        assert_eq!(px, vec![3, 2, 1, 6, 5, 4]);
+
+        // 4. 32-bit BI_BITFIELDS (dib_size=40 + 12-byte custom RGBX masks: R=low byte, G=byte1, B=byte2)
+        let mut bf_dib = make_dib_header(40, 1, -1, 32, BMP_COMPRESSION_BITFIELDS);
+        bf_dib.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // R
+        bf_dib.extend_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        bf_dib.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // B
+        bf_dib.extend_from_slice(&0x0033_2211u32.to_le_bytes()); // R=0x11, G=0x22, B=0x33
+        let png_bf = bmp_or_dib_to_png(&bf_dib).expect("32-bit BI_BITFIELDS CF_DIB");
+        let (w, h, ct, px) = decode_test_png(&png_bf);
+        assert_eq!((w, h, ct), (1, 1, 2));
+        assert_eq!(px, vec![0x11, 0x22, 0x33]);
+
+        // 5. End-to-end vdagent guest grab (BMP only) -> request -> CF_DIB data -> GrabPng
+        let mut st = VdAgentClipboardState::default();
+        let grab = encode_clipboard_grab(0, &[VD_AGENT_CLIPBOARD_IMAGE_BMP], true).unwrap();
+        let (mt, req) = st.handle_guest_grab(&grab, true).unwrap();
+        assert_eq!(mt, VD_AGENT_CLIPBOARD_REQUEST);
+        assert_eq!(
+            req,
+            vec![0, 0, 0, 0, VD_AGENT_CLIPBOARD_IMAGE_BMP as u8, 0, 0, 0]
+        );
+        let data_frame =
+            encode_clipboard_data(0, VD_AGENT_CLIPBOARD_IMAGE_BMP, &cf_dib, true).unwrap();
+        match st.handle_guest_data(&data_frame, true, VD_AGENT_CAP_CLIPBOARD_SELECTION) {
+            Some(ClipboardEvent::GrabPng { selection: 0, png }) => {
+                let (w, h, ct, px) = decode_test_png(&png);
+                assert_eq!((w, h, ct), (2, 1, 2));
+                assert_eq!(px, vec![3, 2, 1, 6, 5, 4]);
+            }
+            other => panic!("expected transcoded GrabPng, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bmp_transcoder_rejects_adversarial_and_malformed_inputs() {
+        // 1. i32::MIN height (negation overflow trap)
+        let bad_min_h = make_dib_header(40, 1, i32::MIN, 24, BMP_COMPRESSION_RGB);
+        assert!(bmp_or_dib_to_png(&bad_min_h).is_err());
+
+        // 2. 100000x100000 OOM attempt
+        let bad_oom = make_dib_header(40, 100_000, 100_000, 32, BMP_COMPRESSION_RGB);
+        assert!(bmp_or_dib_to_png(&bad_oom).is_err());
+
+        // 3. 8192x8192 = 67M pixels > MAX_BMP_PIXELS (16M)
+        let bad_pixels = make_dib_header(40, 8192, 8192, 32, BMP_COMPRESSION_RGB);
+        assert!(bmp_or_dib_to_png(&bad_pixels).is_err());
+
+        // 4. Truncated pixel buffer
+        let mut trunc = make_dib_header(40, 4, 4, 24, BMP_COMPRESSION_RGB);
+        trunc.extend_from_slice(&[0u8; 10]);
+        assert!(bmp_or_dib_to_png(&trunc).is_err());
+
+        // 5. Bad bfOffBits overlapping header or past EOF
+        let dib = make_dib_header(40, 1, 1, 32, BMP_COMPRESSION_RGB);
+        let mut bad_off = wrap_bm_file(&dib, 40);
+        bad_off[10..14].copy_from_slice(&20u32.to_le_bytes()); // < 54
+        assert!(bmp_or_dib_to_png(&bad_off).is_err());
+        bad_off[10..14].copy_from_slice(&9999u32.to_le_bytes()); // > len
+        assert!(bmp_or_dib_to_png(&bad_off).is_err());
+
+        // 6. Unsupported compression (BI_RLE8 = 1)
+        let mut rle = make_dib_header(40, 2, 2, 24, 1);
+        rle.extend_from_slice(&[0u8; 32]);
+        assert!(bmp_or_dib_to_png(&rle).is_err());
+
+        // 7. Overlapping and non-contiguous BI_BITFIELDS masks
+        let mut bad_mask = make_dib_header(40, 1, 1, 32, BMP_COMPRESSION_BITFIELDS);
+        bad_mask.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+        bad_mask.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // overlaps R
+        bad_mask.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        bad_mask.extend_from_slice(&[0u8; 4]);
+        assert!(bmp_or_dib_to_png(&bad_mask).is_err());
+
+        let mut non_contig = make_dib_header(40, 1, 1, 32, BMP_COMPRESSION_BITFIELDS);
+        non_contig.extend_from_slice(&0x0000_0101u32.to_le_bytes()); // non-contiguous
+        non_contig.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+        non_contig.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+        non_contig.extend_from_slice(&[0u8; 4]);
+        assert!(bmp_or_dib_to_png(&non_contig).is_err());
     }
 
     #[test]

@@ -114,6 +114,10 @@ where
                 out.overrides
                     .insert("QMP_SOCKET", next_val(inline_val, &mut iter, name)?);
             }
+            "qga-socket" => {
+                out.overrides
+                    .insert("QGA_SOCKET", next_val(inline_val, &mut iter, name)?);
+            }
             "audio-socket" => {
                 out.overrides
                     .insert("AUDIO_SOCKET", next_val(inline_val, &mut iter, name)?);
@@ -449,11 +453,14 @@ async fn run_dbus_backend(
         TransferConfig::from_config(&cfg),
     ));
     let checkpoint_manager = if cfg.checkpoints_enabled {
-        Some(Arc::new(CheckpointManager::new(
-            CheckpointConfig::from_config(&cfg),
-            Some(input_tx.clone()),
-            serial_manager.clone(),
-        )))
+        Some(Arc::new(
+            CheckpointManager::new(
+                CheckpointConfig::from_config(&cfg),
+                Some(input_tx.clone()),
+                serial_manager.clone(),
+            )
+            .with_qga_socket(cfg.qga_socket.clone()),
+        ))
     } else {
         None
     };

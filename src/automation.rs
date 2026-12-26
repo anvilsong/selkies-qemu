@@ -23,7 +23,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -61,7 +61,7 @@ use crate::human_input::{
 use crate::types::{
     CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, InputEvent,
     MAX_CLIPBOARD_PNG_BYTES, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
-    is_native_xrgb_pixman,
+    TouchKind, is_native_xrgb_pixman,
 };
 use crate::ui_proxy::stream_file_download_response;
 use crate::usbredir::UsbRedirInput;
@@ -168,6 +168,7 @@ pub struct FrameSnapshotHub {
     mapped_source: std::sync::Mutex<Option<MappedScanoutSource>>,
     clipboard_state: RwLock<AutomationClipboardSnapshot>,
     clipboard_tx: RwLock<Option<mpsc::Sender<ClipboardEvent>>>,
+    multitouch_max_slots: AtomicU32,
 }
 
 impl Default for FrameSnapshotHub {
@@ -200,6 +201,7 @@ impl FrameSnapshotHub {
             mapped_source: std::sync::Mutex::new(None),
             clipboard_state: RwLock::new(AutomationClipboardSnapshot::default()),
             clipboard_tx: RwLock::new(None),
+            multitouch_max_slots: AtomicU32::new(0),
         }
     }
 
@@ -220,7 +222,18 @@ impl FrameSnapshotHub {
             mapped_source: std::sync::Mutex::new(None),
             clipboard_state: RwLock::new(AutomationClipboardSnapshot::default()),
             clipboard_tx: RwLock::new(None),
+            multitouch_max_slots: AtomicU32::new(0),
         }
+    }
+
+    /// Records QEMU `org.qemu.Display1.MultiTouch.MaxSlots` probed at connect time.
+    pub fn set_multitouch_max_slots(&self, slots: u32) {
+        self.multitouch_max_slots.store(slots, Ordering::Relaxed);
+    }
+
+    /// Returns QEMU `org.qemu.Display1.MultiTouch.MaxSlots` (`0` if unavailable).
+    pub fn multitouch_max_slots(&self) -> u32 {
+        self.multitouch_max_slots.load(Ordering::Relaxed)
     }
 
     /// Registers or clears the guest-bound clipboard sender (wired by `vdagent.rs`).
@@ -1964,6 +1977,53 @@ struct UploadJsonRequest {
     content_base64: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TouchSequenceEvent {
+    kind: String,
+    #[serde(default)]
+    slot: u64,
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    delay_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TouchRequest {
+    #[serde(default)]
+    console_idx: u32,
+    /// `"tap"` (default when `x`/`y` supplied), `"swipe"`, `"pinch"`, or `"sequence"`.
+    #[serde(default)]
+    mode: Option<String>,
+    // `tap`
+    x: Option<f64>,
+    y: Option<f64>,
+    hold_ms: Option<u64>,
+    count: Option<u32>,
+    slot: Option<u64>,
+    // `swipe`
+    from: Option<[f64; 2]>,
+    to: Option<[f64; 2]>,
+    // `pinch`
+    center: Option<[f64; 2]>,
+    start_distance: Option<f64>,
+    end_distance: Option<f64>,
+    #[serde(default)]
+    angle_deg: f64,
+    #[serde(default)]
+    rotate_deg: f64,
+    slots: Option<[u64; 2]>,
+    // Shared motion controls (`swipe` / `pinch`)
+    duration_ms: Option<u64>,
+    steps: Option<u32>,
+    // `sequence`
+    events: Option<Vec<TouchSequenceEvent>>,
+    #[serde(default)]
+    humanize: Option<bool>,
+}
+
 #[derive(Debug)]
 enum Action {
     Move(MouseMoveRequest),
@@ -1971,6 +2031,7 @@ enum Action {
     Drag(MouseDragRequest),
     Scroll(MouseScrollRequest),
     Rel(MouseRelRequest),
+    Touch(TouchRequest),
     Key(KeyboardKeyRequest),
     Type(KeyboardTypeRequest),
     Sleep(u64),
@@ -1986,6 +2047,7 @@ enum BatchAction {
     Drag(MouseDragRequest),
     Scroll(MouseScrollRequest),
     Rel(MouseRelRequest),
+    Touch(TouchRequest),
     Key(KeyboardKeyRequest),
     Type(KeyboardTypeRequest),
     Sleep { ms: u64 },
@@ -2001,6 +2063,7 @@ impl From<BatchAction> for Action {
             BatchAction::Drag(v) => Self::Drag(v),
             BatchAction::Scroll(v) => Self::Scroll(v),
             BatchAction::Rel(v) => Self::Rel(v),
+            BatchAction::Touch(v) => Self::Touch(v),
             BatchAction::Key(v) => Self::Key(v),
             BatchAction::Type(v) => Self::Type(v),
             BatchAction::Sleep { ms } => Self::Sleep(ms),
@@ -2163,6 +2226,383 @@ impl InputController {
         Ok(())
     }
 
+    fn max_touch_slots(hub: &FrameSnapshotHub) -> u64 {
+        let probed = hub.multitouch_max_slots();
+        if probed > 0 {
+            u64::from(probed).min(10)
+        } else {
+            10
+        }
+    }
+
+    async fn send_touch(
+        &self,
+        hub: &FrameSnapshotHub,
+        console_idx: u32,
+        kind: TouchKind,
+        slot: u64,
+        x: f64,
+        y: f64,
+    ) -> Result<(), ApiError> {
+        let max_slots = Self::max_touch_slots(hub);
+        if slot >= max_slots {
+            return Err(ApiError::bad_request(format!(
+                "touch slot must be between 0 and {}",
+                max_slots - 1
+            )));
+        }
+        if !x.is_finite() || !y.is_finite() {
+            return Err(ApiError::bad_request("touch coordinates must be finite"));
+        }
+        let (width, height) = self.dimensions(hub);
+        let cx = x.clamp(0.0, f64::from(width.saturating_sub(1)));
+        let cy = y.clamp(0.0, f64::from(height.saturating_sub(1)));
+        self.send(InputEvent::Touch {
+            console_idx,
+            kind,
+            slot,
+            x: cx,
+            y: cy,
+            surface_w: width,
+            surface_h: height,
+        })
+        .await
+    }
+
+    async fn execute_touch(
+        &self,
+        hub: &FrameSnapshotHub,
+        req: TouchRequest,
+    ) -> Result<Value, ApiError> {
+        let mode = match req.mode.as_deref() {
+            Some(m) => m.trim().to_ascii_lowercase(),
+            None if req.events.is_some() => "sequence".to_string(),
+            None if req.center.is_some() => "pinch".to_string(),
+            None if req.from.is_some() && req.to.is_some() => "swipe".to_string(),
+            None => "tap".to_string(),
+        };
+        let humanize = self.should_humanize(req.humanize);
+
+        match mode.as_str() {
+            "tap" => {
+                let x = req
+                    .x
+                    .ok_or_else(|| ApiError::bad_request("touch tap requires x and y"))?;
+                let y = req
+                    .y
+                    .ok_or_else(|| ApiError::bad_request("touch tap requires x and y"))?;
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(ApiError::bad_request("touch coordinates must be finite"));
+                }
+                let slot = req.slot.unwrap_or(0);
+                let max_slots = Self::max_touch_slots(hub);
+                if slot >= max_slots {
+                    return Err(ApiError::bad_request(format!(
+                        "touch slot must be between 0 and {}",
+                        max_slots - 1
+                    )));
+                }
+                let count = req.count.unwrap_or(1);
+                if !(1..=5).contains(&count) {
+                    return Err(ApiError::bad_request("count must be between 1 and 5"));
+                }
+                if let Some(h) = req.hold_ms
+                    && h > 5000
+                {
+                    return Err(ApiError::bad_request("hold_ms must be at most 5000"));
+                }
+                let mut release_guard = InputReleaseGuard::new(&self.tx);
+                for tap_idx in 0..count {
+                    let hold_ms = if humanize {
+                        req.hold_ms
+                            .unwrap_or_else(|| self.with_rng(HumanRng::click_hold_ms))
+                    } else {
+                        req.hold_ms.unwrap_or(45)
+                    };
+                    self.send_touch(hub, req.console_idx, TouchKind::Begin, slot, x, y)
+                        .await?;
+                    if hold_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+                    }
+                    self.send_touch(hub, req.console_idx, TouchKind::End, slot, x, y)
+                        .await?;
+                    if tap_idx + 1 < count {
+                        let gap = if humanize {
+                            self.with_rng(HumanRng::click_gap_ms)
+                        } else {
+                            60
+                        };
+                        tokio::time::sleep(Duration::from_millis(gap)).await;
+                    }
+                }
+                release_guard.disarm();
+                Ok(json!({
+                    "ok": true,
+                    "mode": "tap",
+                    "slot": slot,
+                    "count": count,
+                    "x": x,
+                    "y": y,
+                    "console_idx": req.console_idx,
+                }))
+            }
+            "swipe" => {
+                let from = req
+                    .from
+                    .ok_or_else(|| ApiError::bad_request("touch swipe requires from and to"))?;
+                let to = req
+                    .to
+                    .ok_or_else(|| ApiError::bad_request("touch swipe requires from and to"))?;
+                if !from[0].is_finite()
+                    || !from[1].is_finite()
+                    || !to[0].is_finite()
+                    || !to[1].is_finite()
+                {
+                    return Err(ApiError::bad_request("touch coordinates must be finite"));
+                }
+                let slot = req.slot.unwrap_or(0);
+                let max_slots = Self::max_touch_slots(hub);
+                if slot >= max_slots {
+                    return Err(ApiError::bad_request(format!(
+                        "touch slot must be between 0 and {}",
+                        max_slots - 1
+                    )));
+                }
+                let steps = req.steps.unwrap_or(18);
+                let duration_ms = req.duration_ms.unwrap_or(260);
+                if !(1..=256).contains(&steps) {
+                    return Err(ApiError::bad_request("steps must be between 1 and 256"));
+                }
+                if duration_ms > 5000 {
+                    return Err(ApiError::bad_request("duration_ms must be at most 5000"));
+                }
+                let mut release_guard = InputReleaseGuard::new(&self.tx);
+                self.send_touch(
+                    hub,
+                    req.console_idx,
+                    TouchKind::Begin,
+                    slot,
+                    from[0],
+                    from[1],
+                )
+                .await?;
+                if humanize {
+                    let dims = self.dimensions(hub);
+                    let plan = self.with_rng(|rng| {
+                        plan_human_move((from[0], from[1]), (to[0], to[1]), dims, rng)
+                    });
+                    for step in plan.steps {
+                        if step.delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(step.delay_ms)).await;
+                        }
+                        self.send_touch(
+                            hub,
+                            req.console_idx,
+                            TouchKind::Update,
+                            slot,
+                            step.x,
+                            step.y,
+                        )
+                        .await?;
+                    }
+                } else {
+                    let delay = Duration::from_millis(duration_ms) / steps;
+                    for step in 1..=steps {
+                        let u = f64::from(step) / f64::from(steps);
+                        // Smooth cubic ease-out matches natural finger swipe deceleration.
+                        let t = 1.0 - (1.0 - u).powi(3);
+                        let px = from[0] + (to[0] - from[0]) * t;
+                        let py = from[1] + (to[1] - from[1]) * t;
+                        if duration_ms > 0 {
+                            tokio::time::sleep(delay).await;
+                        }
+                        self.send_touch(hub, req.console_idx, TouchKind::Update, slot, px, py)
+                            .await?;
+                    }
+                }
+                self.send_touch(hub, req.console_idx, TouchKind::End, slot, to[0], to[1])
+                    .await?;
+                release_guard.disarm();
+                Ok(json!({
+                    "ok": true,
+                    "mode": "swipe",
+                    "slot": slot,
+                    "from": from,
+                    "to": to,
+                    "console_idx": req.console_idx,
+                }))
+            }
+            "pinch" => {
+                let center = req
+                    .center
+                    .ok_or_else(|| ApiError::bad_request("touch pinch requires center"))?;
+                if !center[0].is_finite() || !center[1].is_finite() {
+                    return Err(ApiError::bad_request("touch center must be finite"));
+                }
+                if !req.angle_deg.is_finite() || !req.rotate_deg.is_finite() {
+                    return Err(ApiError::bad_request(
+                        "angle_deg and rotate_deg must be finite",
+                    ));
+                }
+                let start_d = req
+                    .start_distance
+                    .ok_or_else(|| ApiError::bad_request("touch pinch requires start_distance"))?;
+                let end_d = req
+                    .end_distance
+                    .ok_or_else(|| ApiError::bad_request("touch pinch requires end_distance"))?;
+                if !start_d.is_finite() || !end_d.is_finite() || start_d <= 0.0 || end_d <= 0.0 {
+                    return Err(ApiError::bad_request(
+                        "start_distance and end_distance must be positive finite numbers",
+                    ));
+                }
+                let slots = req.slots.unwrap_or([0, 1]);
+                let max_slots = Self::max_touch_slots(hub);
+                if slots[0] == slots[1] || slots[0] >= max_slots || slots[1] >= max_slots {
+                    return Err(ApiError::bad_request(format!(
+                        "pinch slots must be two distinct indices in 0..={}",
+                        max_slots - 1
+                    )));
+                }
+                let steps = req.steps.unwrap_or(20);
+                let duration_ms = req.duration_ms.unwrap_or(320);
+                if !(1..=256).contains(&steps) {
+                    return Err(ApiError::bad_request("steps must be between 1 and 256"));
+                }
+                if duration_ms > 5000 {
+                    return Err(ApiError::bad_request("duration_ms must be at most 5000"));
+                }
+                let finger_pts = |t: f64| -> ((f64, f64), (f64, f64)) {
+                    let half = 0.5 * (start_d + (end_d - start_d) * t);
+                    let rad = (req.angle_deg + req.rotate_deg * t).to_radians();
+                    let dx = half * rad.cos();
+                    let dy = half * rad.sin();
+                    (
+                        (center[0] - dx, center[1] - dy),
+                        (center[0] + dx, center[1] + dy),
+                    )
+                };
+                let (p0, p1) = finger_pts(0.0);
+                let mut release_guard = InputReleaseGuard::new(&self.tx);
+                self.send_touch(hub, req.console_idx, TouchKind::Begin, slots[0], p0.0, p0.1)
+                    .await?;
+                self.send_touch(hub, req.console_idx, TouchKind::Begin, slots[1], p1.0, p1.1)
+                    .await?;
+                let delay = Duration::from_millis(duration_ms) / steps;
+                for step in 1..=steps {
+                    let u = f64::from(step) / f64::from(steps);
+                    let t = u * u * (3.0 - 2.0 * u); // smoothstep
+                    let (q0, q1) = finger_pts(t);
+                    if duration_ms > 0 {
+                        tokio::time::sleep(delay).await;
+                    }
+                    self.send_touch(
+                        hub,
+                        req.console_idx,
+                        TouchKind::Update,
+                        slots[0],
+                        q0.0,
+                        q0.1,
+                    )
+                    .await?;
+                    self.send_touch(
+                        hub,
+                        req.console_idx,
+                        TouchKind::Update,
+                        slots[1],
+                        q1.0,
+                        q1.1,
+                    )
+                    .await?;
+                }
+                let (e0, e1) = finger_pts(1.0);
+                self.send_touch(hub, req.console_idx, TouchKind::End, slots[0], e0.0, e0.1)
+                    .await?;
+                self.send_touch(hub, req.console_idx, TouchKind::End, slots[1], e1.0, e1.1)
+                    .await?;
+                release_guard.disarm();
+                Ok(json!({
+                    "ok": true,
+                    "mode": "pinch",
+                    "slots": slots,
+                    "center": center,
+                    "start_distance": start_d,
+                    "end_distance": end_d,
+                    "console_idx": req.console_idx,
+                }))
+            }
+            "sequence" => {
+                const MAX_SEQUENCE_TOTAL_DELAY_MS: u64 = 30_000;
+                let events = req
+                    .events
+                    .ok_or_else(|| ApiError::bad_request("touch sequence requires events array"))?;
+                if events.is_empty() || events.len() > 512 {
+                    return Err(ApiError::bad_request(
+                        "touch sequence must contain between 1 and 512 events",
+                    ));
+                }
+                // Pre-flight validate every event (kind, slot, coordinates, per-event and
+                // cumulative delay budget) BEFORE emitting any `TouchKind::Begin` to QEMU.
+                let max_slots = Self::max_touch_slots(hub);
+                let mut total_delay_ms: u64 = 0;
+                let mut parsed = Vec::with_capacity(events.len());
+                for ev in events {
+                    if ev.delay_ms > 5000 {
+                        return Err(ApiError::bad_request("event delay_ms must be at most 5000"));
+                    }
+                    total_delay_ms = total_delay_ms
+                        .checked_add(ev.delay_ms)
+                        .filter(|&sum| sum <= MAX_SEQUENCE_TOTAL_DELAY_MS)
+                        .ok_or_else(|| {
+                            ApiError::bad_request(
+                                "touch sequence total delay_ms must be at most 30000",
+                            )
+                        })?;
+                    if ev.slot >= max_slots {
+                        return Err(ApiError::bad_request(format!(
+                            "touch slot must be between 0 and {}",
+                            max_slots - 1
+                        )));
+                    }
+                    if !ev.x.is_finite() || !ev.y.is_finite() {
+                        return Err(ApiError::bad_request("touch coordinates must be finite"));
+                    }
+                    let kind = match ev.kind.trim().to_ascii_lowercase().as_str() {
+                        "begin" | "down" => TouchKind::Begin,
+                        "update" | "move" => TouchKind::Update,
+                        "end" | "up" => TouchKind::End,
+                        "cancel" => TouchKind::Cancel,
+                        other => {
+                            return Err(ApiError::bad_request(format!(
+                                "invalid touch event kind {other:?} (expected begin|update|end|cancel)"
+                            )));
+                        }
+                    };
+                    parsed.push((kind, ev.slot, ev.x, ev.y, ev.delay_ms));
+                }
+                let mut release_guard = InputReleaseGuard::new(&self.tx);
+                let mut sent = 0usize;
+                for (kind, slot, x, y, delay_ms) in parsed {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    self.send_touch(hub, req.console_idx, kind, slot, x, y)
+                        .await?;
+                    sent += 1;
+                }
+                release_guard.disarm();
+                Ok(json!({
+                    "ok": true,
+                    "mode": "sequence",
+                    "events_sent": sent,
+                    "console_idx": req.console_idx,
+                }))
+            }
+            other => Err(ApiError::bad_request(format!(
+                "invalid touch mode {other:?} (expected tap|swipe|pinch|sequence)"
+            ))),
+        }
+    }
+
     async fn execute(
         &self,
         cursor: &mut CursorState,
@@ -2170,6 +2610,7 @@ impl InputController {
         action: Action,
     ) -> Result<Value, ApiError> {
         match action {
+            Action::Touch(req) => self.execute_touch(hub, req).await,
             Action::Move(req) => {
                 if !(1..=256).contains(&req.steps) {
                     return Err(ApiError::bad_request("steps must be between 1 and 256"));
@@ -3933,6 +4374,8 @@ async fn route_inner(
                     "files_chunk_bytes": state.transfers.config().chunk_bytes,
                     "ui_tools_enabled": state.config.enable_ui_tools,
                     "checkpoints_enabled": checkpoints_enabled,
+                    "multitouch_enabled": state.hub.multitouch_max_slots() > 0,
+                    "multitouch_max_slots": state.hub.multitouch_max_slots(),
                     "input_style": state.config.input_style.as_str(),
                     "supported_shells": ["posix", "powershell", "cmd"],
                     "limits": {
@@ -3967,6 +4410,7 @@ async fn route_inner(
                     "backend": state.config.backend.as_str(),
                     "input_transport": if ready { "usbredir-1000hz" } else { state.config.default_input_transport },
                     "usbredir_ready": ready,
+                    "multitouch_max_slots": state.hub.multitouch_max_slots(),
                     "frame_seq": state.hub.frame_seq(),
                     "frame_age_ms": frame_age_ms,
                     "version": VERSION,
@@ -4129,6 +4573,7 @@ async fn route_inner(
         ("POST", "/api/v1/mouse/drag") => execute_single(request, state, Action::Drag).await,
         ("POST", "/api/v1/mouse/scroll") => execute_single(request, state, Action::Scroll).await,
         ("POST", "/api/v1/mouse/rel") => execute_single(request, state, Action::Rel).await,
+        ("POST", "/api/v1/touch") => execute_single(request, state, Action::Touch).await,
         ("POST", "/api/v1/keyboard/key") => execute_single(request, state, Action::Key).await,
         ("POST", "/api/v1/keyboard/type") => execute_single(request, state, Action::Type).await,
         ("POST", "/api/v1/keyboard/release-all") => {
@@ -4167,6 +4612,7 @@ async fn route_inner(
                         Action::Click(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
                         Action::Drag(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
                         Action::Scroll(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
+                        Action::Touch(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
                         Action::Key(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
                         Action::Type(r) if r.humanize.is_none() => r.humanize = Some(batch_h),
                         _ => {}
@@ -4968,6 +5414,7 @@ fn is_api_path(path: &str) -> bool {
             | "/api/v1/mouse/drag"
             | "/api/v1/mouse/scroll"
             | "/api/v1/mouse/rel"
+            | "/api/v1/touch"
             | "/api/v1/keyboard/key"
             | "/api/v1/keyboard/type"
             | "/api/v1/keyboard/release-all"
@@ -5008,6 +5455,7 @@ fn action_console_idx(action: &Action) -> u32 {
         Action::Drag(r) => r.console_idx,
         Action::Scroll(r) => r.console_idx,
         Action::Rel(r) => r.console_idx,
+        Action::Touch(r) => r.console_idx,
         Action::Key(_)
         | Action::Type(_)
         | Action::Sleep(_)
@@ -5023,6 +5471,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Drag(_) => "drag",
         Action::Scroll(_) => "scroll",
         Action::Rel(_) => "rel",
+        Action::Touch(_) => "touch",
         Action::Key(_) => "key",
         Action::Type(_) => "type",
         Action::Sleep(_) => "sleep",
@@ -8371,5 +8820,211 @@ mod tests {
             saw_release_all,
             "dropping cancelled humanized input must emit InputEvent::ReleaseAll"
         );
+    }
+
+    #[tokio::test]
+    async fn touch_endpoint_tap_swipe_pinch_sequence_and_info_slots() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (state, mut input_rx) = test_state(test_config(None, None), hub);
+        state.hub.set_multitouch_max_slots(10);
+
+        // 1. /api/v1/info exposes multitouch_max_slots
+        let info_resp = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/info".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(info_resp.status, 200);
+        let info_json: Value = serde_json::from_slice(&info_resp.body).unwrap();
+        assert_eq!(info_json["multitouch_max_slots"], 10);
+
+        // 2. Tap mode emits Begin + End on slot 0
+        let tap_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"mode": "tap", "x": 120, "y": 240, "hold_ms": 0}))
+                    .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(tap_resp.status, 200);
+        let evs = drain_events(&mut input_rx);
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(
+            evs[0],
+            InputEvent::Touch {
+                kind: TouchKind::Begin,
+                slot: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evs[1],
+            InputEvent::Touch {
+                kind: TouchKind::End,
+                slot: 0,
+                ..
+            }
+        ));
+
+        // 3. Swipe mode emits Begin + N Updates + End
+        let swipe_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "mode": "swipe",
+                    "from": [100, 300],
+                    "to": [100, 50],
+                    "steps": 4,
+                    "duration_ms": 0
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(swipe_resp.status, 200);
+        let evs = drain_events(&mut input_rx);
+        assert_eq!(evs.len(), 6);
+        assert!(matches!(
+            evs[0],
+            InputEvent::Touch {
+                kind: TouchKind::Begin,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evs[5],
+            InputEvent::Touch {
+                kind: TouchKind::End,
+                ..
+            }
+        ));
+
+        // 4. Pinch mode emits simultaneous 2-slot Begin, Update pairs, and End
+        let pinch_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "mode": "pinch",
+                    "center": [200, 200],
+                    "start_distance": 60,
+                    "end_distance": 160,
+                    "steps": 3,
+                    "duration_ms": 0
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(pinch_resp.status, 200);
+        let evs = drain_events(&mut input_rx);
+        assert_eq!(evs.len(), 2 + 3 * 2 + 2);
+        assert!(matches!(
+            evs[0],
+            InputEvent::Touch {
+                kind: TouchKind::Begin,
+                slot: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evs[1],
+            InputEvent::Touch {
+                kind: TouchKind::Begin,
+                slot: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evs[evs.len() - 2],
+            InputEvent::Touch {
+                kind: TouchKind::End,
+                slot: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evs[evs.len() - 1],
+            InputEvent::Touch {
+                kind: TouchKind::End,
+                slot: 1,
+                ..
+            }
+        ));
+
+        // 5. Reject out-of-range slot (>= 10), probed max_slots (< 10), and excessive sequence delay
+        let bad = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"mode": "tap", "x": 10, "y": 10, "slot": 10}))
+                    .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(bad.status, 400);
+
+        // Probed max_slots=4 rejects slot=4 before emitting any event.
+        state.hub.set_multitouch_max_slots(4);
+        let bad_probed = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"mode": "tap", "x": 10, "y": 10, "slot": 4}))
+                    .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(bad_probed.status, 400);
+        assert!(drain_events(&mut input_rx).is_empty());
+
+        // Sequence exceeding 30 s cumulative delay budget fails pre-flight without emitting Begin.
+        let long_seq: Vec<Value> = (0..7)
+            .map(|_| json!({"kind": "begin", "slot": 0, "x": 10, "y": 10, "delay_ms": 5000}))
+            .collect();
+        let bad_seq = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"mode": "sequence", "events": long_seq})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(bad_seq.status, 400);
+        assert!(drain_events(&mut input_rx).is_empty());
     }
 }

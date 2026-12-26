@@ -146,11 +146,17 @@ pub fn evdev_to_qemu_key_number(evdev_code: u32) -> Option<u32> {
         113 => Some(0x100 | 0x20),        // KEY_MUTE
         114 => Some(0x100 | 0x2E),        // KEY_VOLUMEDOWN
         115 => Some(0x100 | 0x30),        // KEY_VOLUMEUP
+        116 => Some(0x100 | 0x5E),        // KEY_POWER (Q_KEY_CODE_POWER)
         117 => Some(0x59),                // KEY_KPEQUAL
         119 => Some(0x100 | 0x46),        // KEY_PAUSE
         125 => Some(QEMU_KEY_META_LEFT),  // KEY_LEFTMETA (0xDB / E0 5B)
         126 => Some(QEMU_KEY_META_RIGHT), // KEY_RIGHTMETA (0xDC / E0 5C)
         127 => Some(0x100 | 0x5D),        // KEY_COMPOSE (ContextMenu)
+        139 => Some(0x100 | 0x1E),        // KEY_MENU (Q_KEY_CODE_MENU)
+        142 => Some(0x100 | 0x5F),        // KEY_SLEEP (Q_KEY_CODE_SLEEP)
+        143 => Some(0x100 | 0x63),        // KEY_WAKEUP (Q_KEY_CODE_WAKE)
+        158 => Some(0x100 | 0x6A),        // KEY_BACK (Q_KEY_CODE_AC_BACK)
+        172 => Some(0x100 | 0x32),        // KEY_HOMEPAGE (Q_KEY_CODE_AC_HOME)
         183 => Some(0x5D),                // KEY_F13
         184 => Some(0x5E),                // KEY_F14
         185 => Some(0x5F),                // KEY_F15

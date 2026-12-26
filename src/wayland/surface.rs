@@ -2089,9 +2089,10 @@ impl WaylandState {
             self.finish_clipboard_read(selection, None);
             return;
         };
-        let (mime, is_png) = match mime {
-            ClipboardOfferMime::Text(mime) => (mime, false),
-            ClipboardOfferMime::Png(mime) => (mime, true),
+        let (mime, kind) = match mime {
+            ClipboardOfferMime::Text(mime) => (mime, ClipboardOfferKind::Text),
+            ClipboardOfferMime::Png(mime) => (mime, ClipboardOfferKind::Png),
+            ClipboardOfferMime::Bmp(mime) => (mime, ClipboardOfferKind::Bmp),
         };
         debug!(
             target: "wayland",
@@ -2106,20 +2107,33 @@ impl WaylandState {
         }
 
         let handle = tokio::spawn(async move {
-            let cap = if is_png {
-                MAX_CLIPBOARD_PNG_BYTES
-            } else {
-                MAX_CLIPBOARD_BYTES
+            let cap = match kind {
+                ClipboardOfferKind::Text => MAX_CLIPBOARD_BYTES,
+                ClipboardOfferKind::Png | ClipboardOfferKind::Bmp => MAX_CLIPBOARD_PNG_BYTES,
             };
             let buf = read_clipboard_payload(&mut read_stream, cap).await?;
-            if is_png {
-                Some(ClipboardEvent::GrabPng {
+            match kind {
+                ClipboardOfferKind::Png => Some(ClipboardEvent::GrabPng {
                     selection,
                     png: buf,
-                })
-            } else {
-                let text = String::from_utf8_lossy(&buf).into_owned();
-                Some(ClipboardEvent::Grab { selection, text })
+                }),
+                ClipboardOfferKind::Bmp => match crate::dbus::vdagent::bmp_or_dib_to_png(&buf) {
+                    Ok(png) => Some(ClipboardEvent::GrabPng { selection, png }),
+                    Err(reason) => {
+                        warn!(
+                            target: "wayland",
+                            selection,
+                            bytes = buf.len(),
+                            %reason,
+                            "discarding invalid host Wayland image/bmp clipboard payload"
+                        );
+                        None
+                    }
+                },
+                ClipboardOfferKind::Text => {
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    Some(ClipboardEvent::Grab { selection, text })
+                }
             }
         });
         self.reading_clipboard = Some((selection, handle));
@@ -3367,16 +3381,32 @@ pub(crate) fn pick_utf8_mime(mimes: &[String]) -> Option<&str> {
 enum ClipboardOfferMime<'a> {
     Text(&'a str),
     Png(&'a str),
+    Bmp(&'a str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardOfferKind {
+    Text,
+    Png,
+    Bmp,
 }
 
 fn pick_clipboard_mime(mimes: &[String]) -> Option<ClipboardOfferMime<'_>> {
     if let Some(mime) = pick_utf8_mime(mimes) {
         return Some(ClipboardOfferMime::Text(mime));
     }
-    mimes
+    if let Some(mime) = mimes
         .iter()
         .find(|mime| mime.eq_ignore_ascii_case(CLIPBOARD_MIME_PNG))
-        .map(|mime| ClipboardOfferMime::Png(mime.as_str()))
+    {
+        return Some(ClipboardOfferMime::Png(mime.as_str()));
+    }
+    for bmp_mime in ["image/bmp", "image/x-bmp", "image/x-MS-bmp"] {
+        if let Some(mime) = mimes.iter().find(|m| m.eq_ignore_ascii_case(bmp_mime)) {
+            return Some(ClipboardOfferMime::Bmp(mime.as_str()));
+        }
+    }
+    None
 }
 
 async fn read_clipboard_payload<R: AsyncRead + Unpin>(
@@ -4666,6 +4696,14 @@ mod tests {
         assert_eq!(
             pick_clipboard_mime(&["image/png".into()]),
             Some(ClipboardOfferMime::Png("image/png"))
+        );
+        assert_eq!(
+            pick_clipboard_mime(&["image/bmp".into(), "image/png".into()]),
+            Some(ClipboardOfferMime::Png("image/png"))
+        );
+        assert_eq!(
+            pick_clipboard_mime(&["image/bmp".into()]),
+            Some(ClipboardOfferMime::Bmp("image/bmp"))
         );
         assert_eq!(
             pick_clipboard_mime(&["image/png".into(), "text/plain".into()]),

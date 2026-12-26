@@ -248,6 +248,19 @@ pub fn parse_dbus_variant_bool(body: &[u8]) -> Option<bool> {
     Some(val != 0)
 }
 
+/// Decodes a little-endian D-Bus variant (`v`) containing an `i32` (`i`) or
+/// `u32` (`u`) as returned by `org.freedesktop.DBus.Properties.Get(..., "MaxSlots")`.
+pub fn parse_dbus_variant_i32(body: &[u8]) -> Option<i32> {
+    if body.len() < 8 || body[0] != 1 || body[2] != 0 {
+        return None;
+    }
+    match body[1] {
+        b'i' => Some(i32::from_le_bytes(body[4..8].try_into().ok()?)),
+        b'u' => i32::try_from(u32::from_le_bytes(body[4..8].try_into().ok()?)).ok(),
+        _ => None,
+    }
+}
+
 /// Optional bidirectional clipboard channels owned by the D-Bus side of the bridge.
 pub struct DbusClipboardChannels {
     pub from_wayland: mpsc::Receiver<ClipboardEvent>,
@@ -406,6 +419,10 @@ pub struct DBusInputState {
     client: Arc<Mutex<DBusWriter>>,
     pressed_keys: HashSet<u32>,
     pressed_buttons: HashSet<(u32, u32)>,
+    active_touch_slots: BTreeMap<(u32, u64), (f64, f64)>,
+    pointer_to_touch: bool,
+    ptr_touch_pos: BTreeMap<u32, (f64, f64)>,
+    ptr_touch_down: HashSet<u32>,
     consoles: BTreeMap<u32, ConsoleState>,
     mouse_is_absolute: bool,
     rel_mouse: Option<RelativeMouseHandle>,
@@ -490,6 +507,10 @@ impl DBusInputState {
             client,
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
+            active_touch_slots: BTreeMap::new(),
+            pointer_to_touch: false,
+            ptr_touch_pos: BTreeMap::new(),
+            ptr_touch_down: HashSet::new(),
             consoles: map,
             mouse_is_absolute,
             rel_mouse,
@@ -510,6 +531,17 @@ impl DBusInputState {
     /// bypass USB HID queue pacing completely.
     pub fn set_input_pacing(&mut self, pacing: InputPacing) {
         self.input_pacing = pacing;
+    }
+
+    /// Enables or disables cursor-free pointer-to-touch translation (routing
+    /// pointer drag/click events to `org.qemu.Display1.MultiTouch` slot 0).
+    pub fn set_pointer_to_touch(&mut self, enabled: bool) {
+        self.pointer_to_touch = enabled;
+    }
+
+    /// Returns whether pointer-to-touch translation is currently active.
+    pub fn pointer_to_touch(&self) -> bool {
+        self.pointer_to_touch
     }
 
     /// Returns the active keyboard pacing policy.
@@ -836,6 +868,16 @@ impl DBusInputState {
                 surface_h,
                 delta,
             } => {
+                if self.pointer_to_touch && !tab_usb {
+                    let (gx, gy) = self.scale_pointer_f64(console_idx, x, y, surface_w, surface_h);
+                    self.ptr_touch_pos.insert(console_idx, (gx, gy));
+                    if self.ptr_touch_down.contains(&console_idx) {
+                        self.send_touch_event(console_idx, TouchKind::Update, 0, gx, gy)
+                            .await?;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
                 let (gx, gy) = self.scale_pointer(console_idx, x, y, surface_w, surface_h);
                 if !tab_usb && !self.mouse_is_absolute {
                     // Relative-only QEMU guest (no USB/virtio tablet attached):
@@ -1043,6 +1085,28 @@ impl DBusInputState {
                     .get(&console_idx)
                     .is_some_and(|st| st.usb_relative);
                 let use_ptr_usb = if is_relative { mouse_usb } else { tab_usb };
+                if self.pointer_to_touch && !use_ptr_usb {
+                    if linux_button != 0x110 {
+                        return Ok(false);
+                    }
+                    let (gx, gy) = self
+                        .ptr_touch_pos
+                        .get(&console_idx)
+                        .copied()
+                        .unwrap_or((0.0, 0.0));
+                    if pressed {
+                        if self.ptr_touch_down.insert(console_idx) {
+                            self.send_touch_event(console_idx, TouchKind::Begin, 0, gx, gy)
+                                .await?;
+                            return Ok(true);
+                        }
+                    } else if self.ptr_touch_down.remove(&console_idx) {
+                        self.send_touch_event(console_idx, TouchKind::End, 0, gx, gy)
+                            .await?;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
                 if use_ptr_usb {
                     if let (Some(input), Some(btn)) =
                         (&self.usb_input, linux_button_to_hid(linux_button))
@@ -1158,22 +1222,9 @@ impl DBusInputState {
                 surface_h,
             } => {
                 let (gx, gy) = self.scale_pointer_f64(console_idx, x, y, surface_w, surface_h);
-                let obj = dbus_console_path(console_idx);
-                let mut c = self.client.lock().await;
-                c.call_no_reply(
-                    &obj,
-                    DBUS_MULTITOUCH_IFACE,
-                    "SendEvent",
-                    "utdd",
-                    &[
-                        DBusVal::Uint32(kind.as_u32()),
-                        DBusVal::Uint64(slot),
-                        DBusVal::Double(gx),
-                        DBusVal::Double(gy),
-                    ],
-                )
-                .await?;
-                Ok(!matches!(kind, TouchKind::End | TouchKind::Cancel))
+                self.send_touch_event(console_idx, kind, slot, gx, gy)
+                    .await?;
+                Ok(true)
             }
             InputEvent::Resize {
                 console_idx,
@@ -1375,10 +1426,77 @@ impl DBusInputState {
         }
     }
 
-    /// Releases every key and button held on the legacy D-Bus path.
+    /// Emits a `MultiTouch.SendEvent` call and updates tracked active slots.
+    async fn send_touch_event(
+        &mut self,
+        console_idx: u32,
+        kind: TouchKind,
+        slot: u64,
+        gx: f64,
+        gy: f64,
+    ) -> Result<(), String> {
+        match kind {
+            TouchKind::Begin | TouchKind::Update => {
+                self.active_touch_slots
+                    .insert((console_idx, slot), (gx, gy));
+            }
+            TouchKind::End | TouchKind::Cancel => {
+                self.active_touch_slots.remove(&(console_idx, slot));
+            }
+        }
+        let obj = dbus_console_path(console_idx);
+        let mut c = self.client.lock().await;
+        c.call_no_reply(
+            &obj,
+            DBUS_MULTITOUCH_IFACE,
+            "SendEvent",
+            "utdd",
+            &[
+                DBusVal::Uint32(kind.as_u32()),
+                DBusVal::Uint64(slot),
+                DBusVal::Double(gx),
+                DBusVal::Double(gy),
+            ],
+        )
+        .await
+    }
+
+    /// Releases every active touch contact via `TouchKind::End` so no phantom
+    /// finger remains pressed on QEMU (`ui/input.c` cleanly clears `tracking_id`
+    /// on `End`).
+    async fn release_dbus_touches(&mut self) {
+        self.ptr_touch_down.clear();
+        let slots: Vec<((u32, u64), (f64, f64))> = std::mem::take(&mut self.active_touch_slots)
+            .into_iter()
+            .collect();
+        if slots.is_empty() {
+            return;
+        }
+        let mut c = self.client.lock().await;
+        for ((console_idx, slot), (gx, gy)) in slots {
+            let obj = dbus_console_path(console_idx);
+            let _ = c
+                .call_no_reply(
+                    &obj,
+                    DBUS_MULTITOUCH_IFACE,
+                    "SendEvent",
+                    "utdd",
+                    &[
+                        DBusVal::Uint32(TouchKind::End.as_u32()),
+                        DBusVal::Uint64(slot),
+                        DBusVal::Double(gx),
+                        DBusVal::Double(gy),
+                    ],
+                )
+                .await;
+        }
+    }
+
+    /// Releases every key, button, and touch slot held on the legacy D-Bus path.
     async fn release_dbus_all(&mut self) {
         self.release_dbus_keys().await;
         self.release_dbus_buttons().await;
+        self.release_dbus_touches().await;
     }
 
     /// Releases every tracked input on disconnect or focus loss, on both paths.
@@ -2617,6 +2735,10 @@ async fn run_dbus_session(
         qmp.ensure_xhci_tablet().await;
     }
     let mouse_is_absolute = probe_mouse_is_absolute(&mut client).await;
+    let multitouch_max_slots = probe_multitouch_max_slots(&mut client).await;
+    if let Some(hub) = automation_hub.as_ref() {
+        hub.set_multitouch_max_slots(multitouch_max_slots);
+    }
     let extra_console_ids = if cfg.enable_second_screen {
         let vm_ids = probe_vm_console_ids(&mut client).await;
         let fallback_c1 = if vm_ids.is_none() {
@@ -3076,6 +3198,8 @@ async fn run_dbus_session(
     info!(
         qmp = %cfg.qmp_socket,
         mouse_is_absolute,
+        multitouch_max_slots,
+        pointer_to_touch = cfg.pointer_to_touch || (cfg.enable_multitouch && !mouse_is_absolute && multitouch_max_slots > 0),
         second_console = has_console_1,
         console_0_ui_info,
         console_1_ui_info,
@@ -3220,6 +3344,10 @@ async fn run_dbus_session(
     input_state.set_usb_mouse(effective_usb_mouse);
     input_state.set_usb_input(effective_usb_input);
     input_state.set_input_pacing(cfg.qemu_input_pacing);
+    input_state.set_pointer_to_touch(
+        cfg.pointer_to_touch
+            || (cfg.enable_multitouch && !mouse_is_absolute && multitouch_max_slots > 0),
+    );
     input_state.set_fastframe_resize(fastframe.and_then(|l| l.resize_tx.clone()));
     input_state.set_vdagent_monitors(vdagent_mon_tx);
     input_state.release_meta().await;
@@ -3977,6 +4105,44 @@ async fn probe_mouse_is_absolute(client: &mut DBusConn) -> bool {
             parse_dbus_variant_bool(&reply.body).unwrap_or(true)
         }
         _ => true,
+    }
+}
+
+async fn probe_multitouch_max_slots(client: &mut DBusConn) -> u32 {
+    let Ok(serial) = client
+        .call(
+            DBUS_CONSOLE_OBJ,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            "ss",
+            &[
+                DBusVal::Str(DBUS_MULTITOUCH_IFACE),
+                DBusVal::Str("MaxSlots"),
+            ],
+            None,
+        )
+        .await
+    else {
+        return 0;
+    };
+
+    let wait_res = timeout(Duration::from_secs(1), async {
+        loop {
+            let msg = client.read_message().await?;
+            if msg.reply_serial == serial {
+                return Ok::<DBusMessage, String>(msg);
+            }
+        }
+    })
+    .await;
+
+    match wait_res {
+        Ok(Ok(reply)) if reply.msg_type == DBUS_TYPE_METHOD_RETURN => {
+            parse_dbus_variant_i32(&reply.body)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0)
+        }
+        _ => 0,
     }
 }
 
@@ -5598,6 +5764,84 @@ mod tests {
         );
         assert_eq!(parse_dbus_variant_bool(&[1, b'u', 0, 0, 1, 0, 0, 0]), None);
         assert_eq!(parse_dbus_variant_bool(&[1, b'b', 0]), None);
+        assert_eq!(
+            parse_dbus_variant_i32(&[1, b'i', 0, 0, 10, 0, 0, 0]),
+            Some(10)
+        );
+        assert_eq!(
+            parse_dbus_variant_i32(&[1, b'u', 0, 0, 5, 0, 0, 0]),
+            Some(5)
+        );
+        assert_eq!(parse_dbus_variant_i32(&[1, b's', 0, 0, 1, 0, 0, 0]), None);
+    }
+
+    #[tokio::test]
+    async fn pointer_to_touch_routes_left_drag_to_multitouch_and_releases_on_release_all() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let mut state = DBusInputState::new_multi(
+            Arc::new(Mutex::new(writer)),
+            [Arc::new(AtomicU32::new(1280)), Arc::new(AtomicU32::new(0))],
+            [Arc::new(AtomicU32::new(2856)), Arc::new(AtomicU32::new(0))],
+            false,
+            None,
+        );
+        state.set_pointer_to_touch(true);
+
+        // Hover motion without press emits NO D-Bus messages (cursor-free!).
+        assert!(
+            !state
+                .handle_event(InputEvent::PointerMotionAbs {
+                    console_idx: 0,
+                    x: 400.0,
+                    y: 800.0,
+                    surface_w: 1280,
+                    surface_h: 2856,
+                    delta: None,
+                })
+                .await
+                .unwrap()
+        );
+        // Left press -> MultiTouch.SendEvent(Begin=0, slot=0, 400.0, 800.0)
+        assert!(
+            state
+                .handle_event(InputEvent::PointerButton {
+                    console_idx: 0,
+                    linux_button: 0x110,
+                    pressed: true,
+                })
+                .await
+                .unwrap()
+        );
+        let m1 = qemu.read_message().await.unwrap();
+        assert_eq!(m1.iface, DBUS_MULTITOUCH_IFACE);
+        assert_eq!(m1.member, "SendEvent");
+        assert_eq!(u32::from_le_bytes(m1.body[0..4].try_into().unwrap()), 0);
+
+        // Motion while held -> MultiTouch.SendEvent(Update=1, slot=0, 450.0, 600.0)
+        assert!(
+            state
+                .handle_event(InputEvent::PointerMotionAbs {
+                    console_idx: 0,
+                    x: 450.0,
+                    y: 600.0,
+                    surface_w: 1280,
+                    surface_h: 2856,
+                    delta: None,
+                })
+                .await
+                .unwrap()
+        );
+        let m2 = qemu.read_message().await.unwrap();
+        assert_eq!(m2.iface, DBUS_MULTITOUCH_IFACE);
+        assert_eq!(u32::from_le_bytes(m2.body[0..4].try_into().unwrap()), 1);
+
+        // ReleaseAll cleanly emits MultiTouch.SendEvent(End=2, slot=0, ...)
+        state.release_all().await;
+        let m3 = qemu.read_message().await.unwrap();
+        assert_eq!(m3.iface, DBUS_MULTITOUCH_IFACE);
+        assert_eq!(u32::from_le_bytes(m3.body[0..4].try_into().unwrap()), 2);
     }
 
     #[tokio::test]

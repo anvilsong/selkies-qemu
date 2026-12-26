@@ -1,7 +1,7 @@
 # selkies-qemu
 
 [![CI](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml/badge.svg)](https://github.com/anvilsong/selkies-qemu/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/Release-v1.8.0-2EA043)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v1.9.0-2EA043)](CHANGELOG.md)
 [![Rust 1.89+ | Edition 2024](https://img.shields.io/badge/Rust-1.89%2B%20%7C%20Edition%202024-DEA584?logo=rust&logoColor=white)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Selkies 2.3.1](https://img.shields.io/badge/Selkies-2.3.1-6E56CF)](https://github.com/selkies-project/selkies)
@@ -72,11 +72,11 @@ Use **`selkies-qemu`** when you want a turnkey, standalone **Apache-2.0** VM sid
 
 ## Quick Start
 
-Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.8.0` release notes:
+Prebuilt multi-arch (`linux/amd64` + `linux/arm64`) container images (with BuildKit SBOM and provenance attestations) are published to GitHub Container Registry — see [`CHANGELOG.md`](CHANGELOG.md) for full `v1.9.0` release notes:
 
 ```bash
-docker pull ghcr.io/anvilsong/selkies-qemu:1.8.0      # weight-free default (or :latest)
-docker pull ghcr.io/anvilsong/selkies-qemu:1.8.0-ocr  # opt-in pure-Rust OCR (or :ocr)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.9.0      # weight-free default (or :latest)
+docker pull ghcr.io/anvilsong/selkies-qemu:1.9.0-ocr  # opt-in pure-Rust OCR (or :ocr)
 ```
 
 ### Mode 1: QEMU D-Bus + QMP (`BACKEND=dbus`, Wayland Zero-Copy Default)
@@ -181,6 +181,7 @@ All configuration is environment-first for container deployments.
 | `BACKEND` | `dbus` | No | Capture/render backend: `dbus` (QEMU D-Bus + QMP) or `rdp` (FreeRDP 3.x). |
 | `DBUS_DISPLAY_SERVER` | `wayland` | No | Display server for `BACKEND=dbus`: `wayland` (embedded Smithay 0-copy, 0 `Xvfb`, default) or `x11`. |
 | `QMP_SOCKET` | _(empty)_ | When `BACKEND=dbus` | Path to QEMU's QMP Unix socket (e.g. `/run/vmshare/qmp.sock`). |
+| `QGA_SOCKET` | _(empty)_ | No | Optional QEMU Guest Agent Unix socket for automatic post-restore guest UTC clock sync (`guest-sync-delimited` + `guest-set-time`, `3 s` timeout, non-fatal `qga_failed` fallback). |
 | `QEMU_AUDIO_MODE` | `auto` | No | Guest audio mode for `BACKEND=dbus`: `auto` (probes `org.qemu.Display1.Audio` asynchronously with 500 ms timeout, falls back to `AUDIO_SOCKET` with RAII dual-feeder guard so socket audio never collides with active D-Bus audio), `socket`, or `dbus`. |
 | `QEMU_AUDIO_LATENCY_MSEC` | `4` | No | PulseAudio target stream latency in milliseconds (`4`–`200`, clamped; paired with native `48 kHz` `sq_audio` and `4 KiB` `pacat` pipe). |
 | `QEMU_AUDIO_PROCESS_TIME_MSEC` | `2` | No | PulseAudio request/fragment period in milliseconds (`2`–`50`, clamped). |
@@ -236,7 +237,8 @@ All configuration is environment-first for container deployments.
 | `ENABLE_MICROPHONE` | `1` | No | Browser microphone uplink (`SelkiesVirtualMic` PulseAudio source -> FreeRDP `/microphone:sys:pulse` or QEMU `AudioInListener`). Set `0`/`false` to lock off. |
 | `ENABLE_WEBCAM` | `1` (`dbus`) / `0` (`rdp`) | No | Browser webcam uplink (defaults to `1` on `BACKEND=dbus` via `selkies_webcam0.sock` / UVC `usbredir`, `0` on `BACKEND=rdp` via `selkies_v4l2_interposer.so` + `/dvc:rdpecam`). Set `0`/`false` to lock off. |
 | `ENABLE_PRINTING` | `0` | No | Set `1` to enable bundled Selkies CUPS PDF print-to-browser (`SELKIES_PRINTING_ENABLED=true`) + FreeRDP `/printer:<RDP_PRINTER_NAME>` (`BACKEND=rdp`). |
-| `ENABLE_MULTITOUCH` | `0` | No | Set `1` to enable multi-touch input (`+multitouch` on FreeRDP, `wl_touch` -> `org.qemu.Display1.MultiTouch` on QEMU D-Bus with `virtio-multitouch-pci`). |
+| `ENABLE_MULTITOUCH` | `0` | No | Set `1` to enable multi-touch input (`+multitouch` on FreeRDP, `wl_touch` & `:9090` `POST /api/v1/touch` -> `org.qemu.Display1.MultiTouch` on QEMU D-Bus with `virtio-multitouch-pci`). |
+| `POINTER_TO_TOUCH` | `0` | No | Set `1` (with `ENABLE_MULTITOUCH=1`) to route pointer clicks/drags onto `org.qemu.Display1.MultiTouch` for cursor-free touchscreen guests without a `usb-tablet`. |
 | `ENABLE_GAMEPAD` | `0` | No | Set `1` on `BACKEND=dbus` (Linux/Windows guests) to bridge Selkies private gamepad sockets (`selkies_event1000..1003.sock`) into per-VM `/dev/uinput` nodes and QMP-hotplug `virtio-input-host-pci` (requires `/dev/uinput` on sidecar and `/dev/input` + `c 13:* rwm` on QEMU). Always locked off on `BACKEND=rdp` and macOS. |
 | `GAMEPAD_PROFILE` | `xbox360` | No | Virtual gamepad profile when `ENABLE_GAMEPAD=1`: `xbox360` (Linux `virtio-input.ko`: `BTN_A..BTN_THUMBR` + 8 axes) or `windows-joystick` (Windows `vioinput` `HidJoystick.c`: 15 buttons in `0x120..0x12E` including D-pad + 6 axes). |
 | `QEMU_GAMEPAD_BUS` | `sq-rp0` | No | Q35 PCIe root-port `id` passed to QMP `device_add driver=virtio-input-host-pci,bus=<id>` (e.g. `-device pcie-root-port,id=sq-rp0,chassis=10`). Empty omits `bus=`. |

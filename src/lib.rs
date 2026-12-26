@@ -11,6 +11,7 @@ pub mod files_api;
 pub mod gamepad;
 pub mod human_input;
 pub mod keymap;
+pub mod qga;
 pub mod qmp;
 pub mod rdp;
 pub mod selkies;

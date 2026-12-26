@@ -4,6 +4,31 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.9.0] - 2026-12-26
+
+**Native MultiTouch Automation (`POST /api/v1/touch`), Cursor-Free `POINTER_TO_TOUCH`, Proactive `hv-passthrough` Pre-Flight, `QGA_SOCKET` Post-Restore Clock Sync, Bidirectional BMP/`CF_DIB` Clipboard & Node 24 Actions** — adds full multi-finger touch gesture automation (`tap`, `swipe`, `pinch`, `sequence`) and cursor-free `POINTER_TO_TOUCH` over `org.qemu.Display1.MultiTouch`, proactive QOM `hv-passthrough` checkpoint pre-flight detection, automatic post-restore guest clock sync via `QGA_SOCKET`, hardened pure-Rust BMP / Windows `CF_DIB` → PNG clipboard transcoding, and Node 24-native GitHub Actions workflows — with **zero new Rust crates**.
+
+### Added
+
+- **Native MultiTouch Automation & Cursor-Free `POINTER_TO_TOUCH` (`src/automation.rs`, `src/dbus/display.rs`, `src/config.rs`, `docs/automation-api.md`)**:
+  - Added `POST /api/v1/touch` supporting `tap`, `swipe`, 2-finger `pinch` (zoom/rotate), and multi-finger `sequence` gestures, plus `BatchAction::Touch` in `POST /api/v1/batch`, and exposed `multitouch_enabled` / `multitouch_max_slots` in `GET /api/v1/capabilities`.
+  - Added opt-in `POINTER_TO_TOUCH` routing mouse clicks/drags onto `org.qemu.Display1.MultiTouch` (`-device virtio-multitouch-pci`) for cursor-free touchscreen guests with zero `usb-tablet` attached.
+  - Enforced pre-flight validation of finite coordinates, probed `max_slots` (`<= 10`), and cumulative `sequence` delay budget (`<= 30 s`), RAII `InputReleaseGuard` + `release_dbus_touches()` slot cleanup on error/timeout/disconnect, and `TouchKind::End` display refresh wake.
+  - Visually E2E verified on QEMU 11.1.4 KVM (`virtio-multitouch-pci`, `multitouch_max_slots=10`, tap, swipe, 2-finger pinch zoom, 3-finger sequence, cursor-free `pointer_to_touch`, and `400` negative bounds).
+- **Proactive `hv-passthrough` Checkpoints Pre-Flight Detection (`src/qmp.rs`, `src/checkpoints.rs`)**:
+  - Added `QmpClient::query_cpus_fast()` and `QmpClient::qom_get(path, property)` and wired `CheckpointManager::discover_capabilities()` to probe the first vCPU's `hv-passthrough` QOM property before save is attempted, surfacing an actionable `hv_passthrough_cpu` blocker (`hv_relaxed,hv_vapic,hv_spinlocks=0x1fff`) while failing open cleanly on non-Hyper-V/macOS/Linux VMs.
+- **Post-Restore Guest Clock Sync via `QGA_SOCKET` (`src/qga.rs`, `src/config.rs`, `src/checkpoints.rs`, `src/main.rs`)**:
+  - Added pure-Rust `#![forbid(unsafe_code)]` `qga::sync_guest_clock()` implementing `0xFF` sentinel + `guest-sync-delimited` + `guest-set-time` (host UTC epoch nanoseconds) with a strict `3 s` overall deadline and `64 KiB` pre-sentinel/line anti-OOM caps.
+  - Runs outside the checkpoint state mutex after `snapshot-load`, setting `clock_sync: "synced"` on success or non-fatal `clock_sync: "qga_failed"` + `warning` on error (preserving `"unverified"` when `QGA_SOCKET` is unset).
+- **Bidirectional BMP / Windows `CF_DIB` → PNG Clipboard Bridge (`src/dbus/vdagent.rs`, `src/wayland/surface.rs`)**:
+  - Added hardened pure-Rust `bmp_or_dib_to_png()` (supporting 14-byte `BM` files, headerless Windows `CF_DIB` V1–V5, 24-bit BGR, 32-bit BGRA/BGRX, `BI_BITFIELDS`, bottom-up/top-down rows, and opaque `BGRX` detection) with strict pre-allocation `8192` dimension, `16_777_216` pixel, and `16 MiB` PNG output caps.
+  - Wired Guest → Host `VD_AGENT_CLIPBOARD_IMAGE_BMP` and Host → Guest Wayland `image/bmp` fallback transcoding cleanly into `ClipboardEvent::GrabPng`.
+
+### Changed
+
+- **Node 24-Native GitHub Actions Workflows (`.github/workflows/{ci,release,upstream-watch}.yml`)**:
+  - Upgraded all 7 workflow actions to verified Node 24-native majors (`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `docker/setup-buildx-action@v4`, `docker/login-action@v4`, `docker/metadata-action@v6`, `docker/build-push-action@v7`), eliminating Node 20 deprecation warnings.
+
 ## [1.8.0] - 2026-12-26
 
 **Humanized HID Kinematics, Phase 2 Multi-OS Checkpoints Hardening, 20/20 Red-Team Closure & Upstream Sync (`254c49c0ea`)** — adds an opt-in pure-Rust humanized mouse/keyboard input engine (`AUTOMATION_INPUT_STYLE=deterministic|human` + per-request `"humanize"` across `:9090` and 39-tool MCP), hardens live `qcow2` Time Machine checkpoints for Windows 11 Pro and macOS 14.8.9 on QEMU 11.1.4 (with `scripts/prepare-checkpoint-qcow2.sh`), closes all **20/20** pre-release red-team findings (1 P0, 3 P1, 12 P2, 4 P3), and syncs upstream `selkies-project/selkies` improvements through `254c49c0ea` — with **zero new Rust crates**.

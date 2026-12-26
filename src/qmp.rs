@@ -469,6 +469,19 @@ impl QmpClient {
         Ok(())
     }
 
+    /// Queries live vCPU descriptors via QMP `query-cpus-fast`.
+    pub async fn query_cpus_fast(&self) -> Result<Value, String> {
+        self.cmd("query-cpus-fast", None).await
+    }
+
+    /// Reads a single QOM property via QMP `qom-get`.
+    pub async fn qom_get(&self, path: &str, property: &str) -> Result<Value, String> {
+        let mut args = Map::new();
+        args.insert("path".to_string(), Value::String(path.to_string()));
+        args.insert("property".to_string(), Value::String(property.to_string()));
+        self.cmd("qom-get", Some(args)).await
+    }
+
     /// Returns `true` if a named peripheral device `id` currently exists under
     /// `/machine/peripheral`.
     pub async fn has_peripheral_device(&self, id: &str) -> bool {

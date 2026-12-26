@@ -613,6 +613,11 @@ pub struct Config {
     pub enable_webcam: bool,
     pub enable_printing: bool,
     pub enable_multitouch: bool,
+    /// Route pointer events (`wl_pointer` / `/api/v1/mouse/*`) to QEMU
+    /// `org.qemu.Display1.MultiTouch` slot 0 for cursor-free mobile touch
+    /// (`POINTER_TO_TOUCH=1`, or auto-enabled when `ENABLE_MULTITOUCH=1` and
+    /// no absolute mouse/tablet device is attached).
+    pub pointer_to_touch: bool,
     pub enable_gamepad: bool,
     pub gamepad_profile: GamepadProfile,
     pub gamepad_pci_bus: String,
@@ -679,6 +684,9 @@ pub struct Config {
     pub checkpoint_min_free_bytes: u64,
     /// Auto-prune oldest unpinned checkpoint after successful save (`CHECKPOINT_AUTO_PRUNE`).
     pub checkpoint_auto_prune: bool,
+    /// Optional QEMU Guest Agent Unix socket for post-restore guest clock sync
+    /// (`QGA_SOCKET`, default `None`).
+    pub qga_socket: Option<PathBuf>,
 
     /// Transparent `:8080` UI proxy injecting the unified Shell Drawer +
     /// inline Files UI (`/sq/*`, default `true`).
@@ -795,6 +803,7 @@ impl fmt::Debug for Config {
             .field("enable_webcam", &self.enable_webcam)
             .field("enable_printing", &self.enable_printing)
             .field("enable_multitouch", &self.enable_multitouch)
+            .field("pointer_to_touch", &self.pointer_to_touch)
             .field("enable_gamepad", &self.enable_gamepad)
             .field("gamepad_profile", &self.gamepad_profile)
             .field("gamepad_pci_bus", &self.gamepad_pci_bus)
@@ -829,6 +838,7 @@ impl fmt::Debug for Config {
             .field("checkpoint_max_pinned", &self.checkpoint_max_pinned)
             .field("checkpoint_min_free_bytes", &self.checkpoint_min_free_bytes)
             .field("checkpoint_auto_prune", &self.checkpoint_auto_prune)
+            .field("qga_socket", &self.qga_socket)
             .field("enable_ui_tools", &self.enable_ui_tools)
             .field("ui_tools_auth", &self.ui_tools_auth)
             .field("selkies_internal_port", &self.selkies_internal_port)
@@ -1196,6 +1206,7 @@ impl Config {
                 &get("ENABLE_MULTITOUCH"),
                 false,
             )?,
+            pointer_to_touch: parse_bool_env("POINTER_TO_TOUCH", &get("POINTER_TO_TOUCH"), false)?,
             enable_gamepad: parse_bool_env("ENABLE_GAMEPAD", &get("ENABLE_GAMEPAD"), false)?,
             gamepad_profile,
             gamepad_pci_bus,
@@ -1322,6 +1333,7 @@ impl Config {
                 &get("CHECKPOINT_AUTO_PRUNE"),
                 true,
             )?,
+            qga_socket: parse_optional_socket_env("QGA_SOCKET", getenv("QGA_SOCKET"))?,
             enable_ui_tools: parse_bool_env("ENABLE_UI_TOOLS", &get("ENABLE_UI_TOOLS"), true)?,
             ui_tools_auth: UiToolsAuthMode::parse(&get("UI_TOOLS_AUTH"))?,
             selkies_internal_port: match getenv("SELKIES_INTERNAL_PORT")
@@ -1673,6 +1685,10 @@ impl Config {
 }
 
 fn parse_automation_socket(raw: Option<String>) -> Result<Option<PathBuf>, String> {
+    parse_optional_socket_env("AUTOMATION_SOCKET", raw)
+}
+
+fn parse_optional_socket_env(name: &str, raw: Option<String>) -> Result<Option<PathBuf>, String> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -1681,7 +1697,7 @@ fn parse_automation_socket(raw: Option<String>) -> Result<Option<PathBuf>, Strin
         return Ok(None);
     }
     if path.contains('\0') {
-        return Err("AUTOMATION_SOCKET must not contain a NUL byte".to_string());
+        return Err(format!("{name} must not contain a NUL byte"));
     }
     Ok(Some(PathBuf::from(path)))
 }
@@ -3175,5 +3191,20 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn qga_socket_env_parsing_accepts_path_ignores_empty_and_rejects_nul() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+        let unset = Config::load(map_env(&[qmp])).unwrap();
+        assert_eq!(unset.qga_socket, None);
+
+        let empty = Config::load(map_env(&[qmp, ("QGA_SOCKET", "   ")])).unwrap();
+        assert_eq!(empty.qga_socket, None);
+
+        let set = Config::load(map_env(&[qmp, ("QGA_SOCKET", "/run/shm/qga.sock")])).unwrap();
+        assert_eq!(set.qga_socket, Some(PathBuf::from("/run/shm/qga.sock")));
+
+        assert!(Config::load(map_env(&[qmp, ("QGA_SOCKET", "/run/shm/\0bad.sock")])).is_err());
     }
 }

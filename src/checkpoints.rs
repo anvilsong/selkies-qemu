@@ -148,6 +148,8 @@ pub struct CheckpointJobView {
     pub status: String,
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub clock_sync: Option<String>,
     pub vm_generation: u64,
 }
@@ -193,6 +195,7 @@ impl CheckpointState {
 
 pub struct CheckpointManager {
     cfg: CheckpointConfig,
+    qga_socket: Option<PathBuf>,
     qmp: RwLock<Option<Arc<QmpClient>>>,
     input_tx: Option<mpsc::Sender<InputEvent>>,
     serial: Option<Arc<SerialConsoleManager>>,
@@ -210,6 +213,7 @@ impl CheckpointManager {
         let vm_gen = persisted.vm_generation.max(1);
         Self {
             cfg,
+            qga_socket: None,
             qmp: RwLock::new(None),
             input_tx,
             serial,
@@ -222,6 +226,13 @@ impl CheckpointManager {
                 vmstate_storage_path: None,
             }),
         }
+    }
+
+    /// Configures an optional QEMU Guest Agent Unix socket (`QGA_SOCKET`) used
+    /// for post-restore guest wall-clock synchronization (`guest-set-time`).
+    pub fn with_qga_socket(mut self, qga_socket: Option<PathBuf>) -> Self {
+        self.qga_socket = qga_socket;
+        self
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -421,6 +432,23 @@ impl CheckpointManager {
             }
         }
 
+        // 4. Best-effort pre-flight probe of the first vCPU for `hv-passthrough`
+        //    (x86 Hyper-V enlightenment passthrough blocks QEMU migration/snapshots).
+        //    Fail-open on `PropertyNotFound` / `GenericError` / non-Hyper-V VMs.
+        if let Ok(Value::Array(cpus)) = qmp.query_cpus_fast().await
+            && let Some(qom_path) = cpus
+                .first()
+                .and_then(|cpu| cpu.get("qom-path"))
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+            && let Ok(Value::Bool(true)) = qmp.qom_get(qom_path, "hv-passthrough").await
+            && !blockers.iter().any(|b| b.starts_with("hv_passthrough_cpu"))
+        {
+            blockers.push(
+                "hv_passthrough_cpu: vCPU has 'hv-passthrough' enabled which blocks QEMU migration/snapshots; replace with explicit Hyper-V flags (e.g. hv_relaxed,hv_vapic,hv_spinlocks=0x1fff)".to_string(),
+            );
+        }
+
         if let Some(path) = vmstate_file.clone() {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.vmstate_storage_path = Some(path);
@@ -591,6 +619,7 @@ impl CheckpointManager {
                 checkpoint_id: checkpoint_id.clone(),
                 status: "running".to_string(),
                 error: None,
+                warning: None,
                 clock_sync: None,
                 vm_generation: self.vm_generation(),
             });
@@ -759,6 +788,7 @@ impl CheckpointManager {
                 checkpoint_id: rec.id.clone(),
                 status: "running".to_string(),
                 error: None,
+                warning: None,
                 clock_sync: None,
                 vm_generation: cur_gen,
             });
@@ -779,6 +809,41 @@ impl CheckpointManager {
             );
 
             let outcome = run_qmp_job(&qmp, "snapshot-load", args, &jid).await;
+            let (clock_sync, clock_warning) = if outcome.is_ok() {
+                match mgr.qga_socket.as_deref() {
+                    Some(sock) => {
+                        match crate::qga::sync_guest_clock(sock, crate::qga::QGA_DEFAULT_TIMEOUT)
+                            .await
+                        {
+                            Ok(()) => {
+                                info!(
+                                    target: "checkpoints",
+                                    checkpoint_id = %cid,
+                                    qga_socket = %sock.display(),
+                                    "post-restore guest clock synced via QGA"
+                                );
+                                ("synced".to_string(), None)
+                            }
+                            Err(err) => {
+                                warn!(
+                                    target: "checkpoints",
+                                    checkpoint_id = %cid,
+                                    qga_socket = %sock.display(),
+                                    err = %err,
+                                    "post-restore QGA guest clock sync failed (non-fatal)"
+                                );
+                                (
+                                    "qga_failed".to_string(),
+                                    Some(format!("post-restore QGA clock sync failed: {err}")),
+                                )
+                            }
+                        }
+                    }
+                    None => ("unverified".to_string(), None),
+                }
+            } else {
+                ("unverified".to_string(), None)
+            };
             let mut guard = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
             match outcome {
                 Ok(()) => {
@@ -791,7 +856,8 @@ impl CheckpointManager {
                     if let Some(job) = guard.jobs.get_mut(&jid) {
                         job.status = "succeeded".to_string();
                         job.vm_generation = new_gen;
-                        job.clock_sync = Some("unverified".to_string());
+                        job.clock_sync = Some(clock_sync);
+                        job.warning = clock_warning;
                     }
                     info!(
                         target: "checkpoints",
@@ -866,6 +932,7 @@ impl CheckpointManager {
                 checkpoint_id: rec.id.clone(),
                 status: "running".to_string(),
                 error: None,
+                warning: None,
                 clock_sync: None,
                 vm_generation: self.vm_generation(),
             });
@@ -1589,6 +1656,239 @@ mod tests {
         let enriched =
             enrich_snapshot_save_error("'hv-passthrough' CPU flag prevents migration".to_string());
         assert!(enriched.contains("hv_relaxed,hv_vapic,hv_spinlocks=0x1fff"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn capabilities_proactively_detects_hv_passthrough_and_fails_open_otherwise() {
+        #[derive(Clone, Copy)]
+        enum HvMode {
+            True,
+            False,
+            PropertyNotFound,
+        }
+
+        async fn spawn_hv_qmp(mode: HvMode) -> Arc<QmpClient> {
+            let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+            tokio::spawn(async move {
+                let _ = server_sock
+                    .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                    .await;
+                let mut reader = BufReader::new(server_sock);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let id = val.get("id").cloned().unwrap_or(Value::Null);
+                    let exec = val.get("execute").and_then(Value::as_str).unwrap_or("");
+                    let reply = match exec {
+                        "query-commands" => json!({
+                            "return": [
+                                {"name": "snapshot-save"},
+                                {"name": "snapshot-load"},
+                                {"name": "snapshot-delete"}
+                            ],
+                            "id": id
+                        }),
+                        "query-block" => json!({
+                            "return": [{
+                                "device": "virtio0",
+                                "inserted": {"ro": false, "drv": "qcow2", "node-name": "drive0"}
+                            }],
+                            "id": id
+                        }),
+                        "qom-list" => json!({"return": [], "id": id}),
+                        "query-cpus-fast" => json!({
+                            "return": [{"cpu-index": 0, "qom-path": "/machine/unattached/device[0]"}],
+                            "id": id
+                        }),
+                        "qom-get" => match mode {
+                            HvMode::True => json!({"return": true, "id": id}),
+                            HvMode::False => json!({"return": false, "id": id}),
+                            HvMode::PropertyNotFound => json!({
+                                "error": {
+                                    "class": "PropertyNotFound",
+                                    "desc": "Property 'host-x86_64-cpu.hv-passthrough' not found"
+                                },
+                                "id": id
+                            }),
+                        },
+                        _ => json!({"return": {}, "id": id}),
+                    };
+                    let mut out = serde_json::to_vec(&reply).unwrap();
+                    out.push(b'\n');
+                    if reader.get_mut().write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Arc::new(QmpClient::from_stream(client_sock).await.unwrap())
+        }
+
+        let dir = temp_state_dir("hv-preflight");
+        let mgr = CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: dir.clone(),
+                max_unpinned: 3,
+                max_pinned: 5,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            None,
+            None,
+        );
+
+        // 1. hv-passthrough == true -> blocked proactively with actionable message.
+        mgr.set_qmp(Some(spawn_hv_qmp(HvMode::True).await)).await;
+        let blocked = mgr.discover_capabilities().await;
+        assert!(!blocked.full.available);
+        assert!(
+            blocked
+                .full
+                .blockers
+                .iter()
+                .any(|b| b.starts_with("hv_passthrough_cpu")
+                    && b.contains("hv_relaxed,hv_vapic,hv_spinlocks=0x1fff")),
+            "expected hv_passthrough_cpu blocker, got {:?}",
+            blocked.full.blockers
+        );
+
+        // 2. hv-passthrough == false -> available.
+        mgr.set_qmp(Some(spawn_hv_qmp(HvMode::False).await)).await;
+        let ok_false = mgr.discover_capabilities().await;
+        assert!(ok_false.full.available);
+        assert!(ok_false.full.blockers.is_empty());
+
+        // 3. PropertyNotFound (non-Hyper-V / macOS / Linux VM) -> fail-open, available.
+        mgr.set_qmp(Some(spawn_hv_qmp(HvMode::PropertyNotFound).await))
+            .await;
+        let ok_missing = mgr.discover_capabilities().await;
+        assert!(ok_missing.full.available);
+        assert!(ok_missing.full.blockers.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_syncs_guest_clock_via_qga_and_warns_non_fatally_on_failure() {
+        use tokio::net::UnixListener;
+
+        let dir = temp_state_dir("qga-restore");
+        let qga_ok_sock = dir.join("qga-ok.sock");
+        let listener = UnixListener::bind(&qga_ok_sock).unwrap();
+        let qga_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut sync_line = Vec::new();
+            let _ = reader.read_until(b'\n', &mut sync_line).await.unwrap();
+            let json_start = sync_line.iter().position(|&b| b == b'{').unwrap();
+            let req: Value = serde_json::from_slice(&sync_line[json_start..]).unwrap();
+            let id = req["arguments"]["id"].as_i64().unwrap();
+            let mut reply = vec![0xFFu8];
+            reply.extend_from_slice(format!("{{\"return\":{id}}}\n").as_bytes());
+            reader.get_mut().write_all(&reply).await.unwrap();
+
+            let mut set_line = String::new();
+            reader.read_line(&mut set_line).await.unwrap();
+            let set_req: Value = serde_json::from_str(&set_line).unwrap();
+            assert_eq!(set_req["execute"], "guest-set-time");
+            assert!(set_req["arguments"]["time"].as_i64().unwrap() > 0);
+            reader
+                .get_mut()
+                .write_all(b"{\"return\":{}}\n")
+                .await
+                .unwrap();
+        });
+
+        let mgr_ok = Arc::new(
+            CheckpointManager::new(
+                CheckpointConfig {
+                    enabled: true,
+                    state_dir: dir.clone(),
+                    max_unpinned: 3,
+                    max_pinned: 5,
+                    min_free_bytes: 0,
+                    auto_prune: true,
+                },
+                None,
+                None,
+            )
+            .with_qga_socket(Some(qga_ok_sock.clone())),
+        );
+        mgr_ok.set_qmp(Some(spawn_mock_qmp(false).await)).await;
+
+        let save = mgr_ok
+            .start_create(Some("before-qga".into()), false)
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if mgr_ok.get_job(&save.job_id).unwrap().status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let restore = mgr_ok
+            .start_restore(&save.checkpoint_id, &save.checkpoint_id, 1, true)
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if mgr_ok.get_job(&restore.job_id).unwrap().status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let job = mgr_ok.get_job(&restore.job_id).unwrap();
+        assert_eq!(job.status, "succeeded");
+        assert_eq!(job.clock_sync.as_deref(), Some("synced"));
+        assert!(job.warning.is_none());
+        assert!(job.error.is_none());
+        qga_server.await.unwrap();
+
+        // Missing QGA socket must NOT fail the restore — reports clock_sync="qga_failed" + warning.
+        let mgr_fail = Arc::new(
+            CheckpointManager::new(
+                CheckpointConfig {
+                    enabled: true,
+                    state_dir: dir.clone(),
+                    max_unpinned: 3,
+                    max_pinned: 5,
+                    min_free_bytes: 0,
+                    auto_prune: true,
+                },
+                None,
+                None,
+            )
+            .with_qga_socket(Some(dir.join("missing-qga.sock"))),
+        );
+        mgr_fail.set_qmp(Some(spawn_mock_qmp(false).await)).await;
+        let cur_gen = mgr_fail.vm_generation();
+        let restore2 = mgr_fail
+            .start_restore(&save.checkpoint_id, &save.checkpoint_id, cur_gen, true)
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if mgr_fail.get_job(&restore2.job_id).unwrap().status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let job2 = mgr_fail.get_job(&restore2.job_id).unwrap();
+        assert_eq!(job2.status, "succeeded");
+        assert_eq!(job2.clock_sync.as_deref(), Some("qga_failed"));
+        assert!(job2.error.is_none());
+        assert!(
+            job2.warning
+                .as_deref()
+                .is_some_and(|w| w.contains("post-restore QGA clock sync failed"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
