@@ -514,6 +514,24 @@ impl QmpClient {
         self.cmd("qom-get", Some(args)).await
     }
 
+    /// Lists child QOM objects at `path` via QMP `qom-list`, returning `(name, type)` pairs.
+    pub async fn qom_list(&self, path: &str) -> Result<Vec<(String, String)>, String> {
+        let mut args = Map::new();
+        args.insert("path".to_string(), Value::String(path.to_string()));
+        let raw = self.cmd("qom-list", Some(args)).await?;
+        let Some(arr) = raw.as_array() else {
+            return Ok(Vec::new());
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|item| {
+                let name = item.get("name").and_then(Value::as_str)?.to_string();
+                let ty = item.get("type").and_then(Value::as_str)?.to_string();
+                Some((name, ty))
+            })
+            .collect())
+    }
+
     /// Returns `true` if a named peripheral device `id` currently exists under
     /// `/machine/peripheral`.
     pub async fn has_peripheral_device(&self, id: &str) -> bool {
@@ -1376,6 +1394,53 @@ mod tests {
         assert_eq!(qmp.system_reset().await, Ok(()));
         let err = qmp.system_powerdown().await.unwrap_err();
         assert_eq!(err, "qmp system_powerdown: denied");
+        drop(qmp);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn qom_list_returns_name_and_type_pairs() {
+        let (client_end, server_end) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            let mut r = BufReader::new(server_end);
+            r.get_mut()
+                .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            r.get_mut()
+                .write_all(format!("{{\"return\":{{}},\"id\":{}}}\n", req["id"]).as_bytes())
+                .await
+                .unwrap();
+
+            line.clear();
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["execute"], "qom-list");
+            assert_eq!(req["arguments"]["path"], "/machine/peripheral-anon");
+            let reply = json!({
+                "id": req["id"],
+                "return": [
+                    {"name": "device[0]", "type": "child<isa-applesmc>"},
+                    {"name": "device[1]", "type": "child<vmware-svga>"}
+                ]
+            });
+            let mut out = serde_json::to_vec(&reply).unwrap();
+            out.push(b'\n');
+            r.get_mut().write_all(&out).await.unwrap();
+        });
+
+        let qmp = QmpClient::from_stream(client_end).await.unwrap();
+        let items = qmp.qom_list("/machine/peripheral-anon").await.unwrap();
+        assert_eq!(
+            items,
+            vec![
+                ("device[0]".to_string(), "child<isa-applesmc>".to_string()),
+                ("device[1]".to_string(), "child<vmware-svga>".to_string()),
+            ]
+        );
         drop(qmp);
         server.await.unwrap();
     }

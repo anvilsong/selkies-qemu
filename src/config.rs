@@ -687,6 +687,9 @@ pub struct Config {
     /// Optional QEMU Guest Agent Unix socket for post-restore guest clock sync
     /// (`QGA_SOCKET`, default `None`).
     pub qga_socket: Option<PathBuf>,
+    /// Optional explicit guest OS hint (`GUEST_OS=windows|macos|linux|auto`,
+    /// default `None` for automatic QMP/backend detection).
+    pub guest_os: Option<String>,
 
     /// Transparent `:8080` UI proxy injecting the unified Shell Drawer +
     /// inline Files UI (`/sq/*`, default `true`).
@@ -839,6 +842,7 @@ impl fmt::Debug for Config {
             .field("checkpoint_min_free_bytes", &self.checkpoint_min_free_bytes)
             .field("checkpoint_auto_prune", &self.checkpoint_auto_prune)
             .field("qga_socket", &self.qga_socket)
+            .field("guest_os", &self.guest_os)
             .field("enable_ui_tools", &self.enable_ui_tools)
             .field("ui_tools_auth", &self.ui_tools_auth)
             .field("selkies_internal_port", &self.selkies_internal_port)
@@ -1334,6 +1338,7 @@ impl Config {
                 true,
             )?,
             qga_socket: parse_optional_socket_env("QGA_SOCKET", getenv("QGA_SOCKET"))?,
+            guest_os: parse_guest_os_env(getenv("GUEST_OS"))?,
             enable_ui_tools: parse_bool_env("ENABLE_UI_TOOLS", &get("ENABLE_UI_TOOLS"), true)?,
             ui_tools_auth: UiToolsAuthMode::parse(&get("UI_TOOLS_AUTH"))?,
             selkies_internal_port: match getenv("SELKIES_INTERNAL_PORT")
@@ -1700,6 +1705,20 @@ fn parse_optional_socket_env(name: &str, raw: Option<String>) -> Result<Option<P
         return Err(format!("{name} must not contain a NUL byte"));
     }
     Ok(Some(PathBuf::from(path)))
+}
+
+fn parse_guest_os_env(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let v = raw.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" | "auto" => Ok(None),
+        "windows" | "macos" | "linux" => Ok(Some(v)),
+        other => Err(format!(
+            "invalid GUEST_OS={other:?} (expected windows, macos, linux, or auto)"
+        )),
+    }
 }
 
 fn parse_optional_abs_path(name: &str, raw: Option<String>) -> Result<Option<PathBuf>, String> {
@@ -3206,5 +3225,39 @@ mod tests {
         assert_eq!(set.qga_socket, Some(PathBuf::from("/run/shm/qga.sock")));
 
         assert!(Config::load(map_env(&[qmp, ("QGA_SOCKET", "/run/shm/\0bad.sock")])).is_err());
+    }
+
+    #[test]
+    fn guest_os_env_parsing_accepts_known_os_auto_and_rejects_invalid() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+        assert_eq!(Config::load(map_env(&[qmp])).unwrap().guest_os, None);
+        assert_eq!(
+            Config::load(map_env(&[qmp, ("GUEST_OS", "auto")]))
+                .unwrap()
+                .guest_os,
+            None
+        );
+        assert_eq!(
+            Config::load(map_env(&[qmp, ("GUEST_OS", "Windows")]))
+                .unwrap()
+                .guest_os
+                .as_deref(),
+            Some("windows")
+        );
+        assert_eq!(
+            Config::load(map_env(&[qmp, ("GUEST_OS", "macOS")]))
+                .unwrap()
+                .guest_os
+                .as_deref(),
+            Some("macos")
+        );
+        assert_eq!(
+            Config::load(map_env(&[qmp, ("GUEST_OS", "linux")]))
+                .unwrap()
+                .guest_os
+                .as_deref(),
+            Some("linux")
+        );
+        assert!(Config::load(map_env(&[qmp, ("GUEST_OS", "solaris")])).is_err());
     }
 }

@@ -441,12 +441,64 @@
     }
   }
 
+  function createExpandToggleButton(onToggleExpand) {
+    const btn = el(
+      "button",
+      {
+        type: "button",
+        className: "sq-btn",
+        "aria-pressed": "false",
+        title: "Expand to full viewport",
+      },
+      "⤢ Expand"
+    );
+    btn.addEventListener("click", () => onToggleExpand());
+    return {
+      btn,
+      setExpanded(expanded) {
+        const isExp = Boolean(expanded);
+        btn.setAttribute("aria-pressed", String(isExp));
+        btn.textContent = isExp ? "⤡ Restore" : "⤢ Expand";
+        btn.title = isExp ? "Restore drawer height" : "Expand to full viewport";
+      },
+    };
+  }
+
+  function shellOptionsForOs(detectedOs) {
+    if (detectedOs === "windows") {
+      return [
+        ["windows:powershell", "PowerShell (COM1)"],
+        ["windows:cmd", "Command Prompt (COM1)"],
+      ];
+    }
+    if (detectedOs === "macos") {
+      return [
+        ["macos:zsh", "zsh (cu.serial1)"],
+        ["macos:sh", "sh (cu.serial1)"],
+        ["macos:bash", "bash (cu.serial1)"],
+      ];
+    }
+    if (detectedOs === "linux") {
+      return [
+        ["linux:bash", "bash (ttyS0)"],
+        ["linux:sh", "sh (ttyS0)"],
+        ["linux:zsh", "zsh (ttyS0)"],
+      ];
+    }
+    return [
+      ["windows:powershell", "Windows — PowerShell (COM1)"],
+      ["windows:cmd", "Windows — Command Prompt (COM1)"],
+      ["macos:zsh", "macOS — zsh (cu.serial1)"],
+      ["linux:bash", "Linux — bash (ttyS0)"],
+    ];
+  }
+
   /* ------------------------------------------------------------------ */
   /* Serial Console Component (Drawer tab + Standalone ./sq/serial)      */
   /* ------------------------------------------------------------------ */
   function createSerialPanel(container, opts) {
     const owner = opts.owner || "web-drawer";
-    const showPopout = Boolean(opts.showPopout);
+    const onToggleExpand = typeof opts.onToggleExpand === "function" ? opts.onToggleExpand : null;
     const meta = opts.meta || {};
     const isBasicAuth = meta.auth_mode === "basic";
     const serialTokenRequired = !isBasicAuth && meta.serial_auth_required !== false;
@@ -469,13 +521,9 @@
     const rightGroup = el("div", { className: "sq-toolbar-group" });
     const osSelect = el("select", {
       className: "sq-select",
-      "aria-label": "Bootstrap target OS",
+      "aria-label": "Target shell",
     });
-    for (const [val, label] of [
-      ["windows", "Windows (COM1)"],
-      ["macos", "macOS (cu.serial1)"],
-      ["linux", "Linux (ttyS0)"],
-    ]) {
+    for (const [val, label] of shellOptionsForOs(meta.detected_os)) {
       osSelect.appendChild(el("option", { value: val }, label));
     }
     const bootBtn = el("button", { type: "button", className: "sq-btn", disabled: true }, "Bootstrap");
@@ -484,19 +532,9 @@
     const toggleBtn = el("button", { type: "button", className: "sq-btn" }, "Connect");
 
     rightGroup.append(osSelect, bootBtn, breakBtn, clearBtn, toggleBtn);
-    if (showPopout) {
-      const popoutBtn = el(
-        "button",
-        { type: "button", className: "sq-btn", title: "Release lease and open in a new tab" },
-        "↗ Open in New Tab"
-      );
-      popoutBtn.addEventListener("click", () => {
-        releaseAndClose();
-        setTimeout(() => {
-          window.open(sqUrl("serial"), "_blank");
-        }, 120);
-      });
-      rightGroup.append(popoutBtn);
+    const expandCtrl = onToggleExpand ? createExpandToggleButton(onToggleExpand) : null;
+    if (expandCtrl) {
+      rightGroup.append(expandCtrl.btn);
     }
     toolbar.append(leftGroup, rightGroup);
 
@@ -717,8 +755,7 @@
 
     bootBtn.addEventListener("click", () => {
       if (!connected) return;
-      const os = osSelect.value;
-      const shell = os === "windows" ? "powershell" : os === "macos" ? "zsh" : "bash";
+      const [os, shell] = osSelect.value.split(":");
       sendJson({ type: "bootstrap", os, shell });
       setBanner(`Bootstrapping ${os} (${shell})…`, false, false);
       screen.focus();
@@ -798,6 +835,9 @@
         if (authBar.hidden) screen.focus();
         else tokenInput.focus();
       },
+      setExpanded(expanded) {
+        if (expandCtrl) expandCtrl.setExpanded(expanded);
+      },
     };
   }
 
@@ -805,7 +845,7 @@
   /* Inline Files View Component (Drawer tab + Standalone ./sq/files)    */
   /* ------------------------------------------------------------------ */
   function createFilesPanel(container, opts) {
-    const showPopout = Boolean(opts.showPopout);
+    const onToggleExpand = typeof opts.onToggleExpand === "function" ? opts.onToggleExpand : null;
     const meta = opts.meta || {};
     const filesMode = meta.files_mode || "none";
     const filesEnabled = Boolean(meta.files_enabled) && filesMode !== "none";
@@ -849,12 +889,9 @@
     const refreshBtn = el("button", { type: "button", className: "sq-btn" }, "Refresh");
     rightGroup.append(fileInput, uploadBtn, mkdirBtn, refreshBtn);
 
-    if (showPopout) {
-      const popoutBtn = el("button", { type: "button", className: "sq-btn" }, "↗ Open in New Tab");
-      popoutBtn.addEventListener("click", () => {
-        window.open(sqUrl("files"), "_blank");
-      });
-      rightGroup.append(popoutBtn);
+    const expandCtrl = onToggleExpand ? createExpandToggleButton(onToggleExpand) : null;
+    if (expandCtrl) {
+      rightGroup.append(expandCtrl.btn);
     }
     toolbar.append(leftGroup, rightGroup);
 
@@ -1594,6 +1631,9 @@
       refresh() {
         return loadDir(currentPath);
       },
+      setExpanded(expanded) {
+        if (expandCtrl) expandCtrl.setExpanded(expanded);
+      },
     };
   }
 
@@ -1601,7 +1641,7 @@
   /* Time Machine / Checkpoints Component (Drawer + ./sq/checkpoints)    */
   /* ------------------------------------------------------------------ */
   function createCheckpointsPanel(container, opts) {
-    const showPopout = Boolean(opts.showPopout);
+    const onToggleExpand = typeof opts.onToggleExpand === "function" ? opts.onToggleExpand : null;
     const meta = opts.meta || {};
     const cpEnabled = Boolean(meta.checkpoints_enabled);
     const isBasicAuth = meta.auth_mode === "basic";
@@ -1633,12 +1673,9 @@
     const refreshBtn = el("button", { type: "button", className: "sq-btn" }, "Refresh");
     rightGroup.append(saveToggleBtn, refreshBtn);
 
-    if (showPopout) {
-      const popoutBtn = el("button", { type: "button", className: "sq-btn" }, "↗ Open in New Tab");
-      popoutBtn.addEventListener("click", () => {
-        window.open(sqUrl("checkpoints"), "_blank");
-      });
-      rightGroup.append(popoutBtn);
+    const expandCtrl = onToggleExpand ? createExpandToggleButton(onToggleExpand) : null;
+    if (expandCtrl) {
+      rightGroup.append(expandCtrl.btn);
     }
     toolbar.append(leftGroup, rightGroup);
 
@@ -2046,6 +2083,9 @@
 
     return {
       refresh: refreshAll,
+      setExpanded(expanded) {
+        if (expandCtrl) expandCtrl.setExpanded(expanded);
+      },
     };
   }
 
@@ -2343,18 +2383,38 @@
     root.append(pill, drawer);
     document.body.appendChild(root);
 
-    const serialCtrl = meta.serial_enabled
-      ? createSerialPanel(panelShell, { owner: "web-drawer", showPopout: true, meta, autoConnect: false })
-      : null;
-    const filesCtrl = meta.files_enabled
-      ? createFilesPanel(panelFiles, { showPopout: true, meta })
-      : null;
-    const cpCtrl = meta.checkpoints_enabled
-      ? createCheckpointsPanel(panelCp, { showPopout: true, meta })
-      : null;
-
     let activeTab = meta.serial_enabled ? "shell" : meta.files_enabled ? "files" : "checkpoints";
     let isOpen = false;
+    let isExpanded = false;
+    let serialCtrl = null;
+    let filesCtrl = null;
+    let cpCtrl = null;
+
+    function setExpanded(expanded) {
+      isExpanded = Boolean(expanded);
+      drawer.classList.toggle("sq-drawer-expanded", isExpanded);
+      resizeHandle.hidden = isExpanded;
+      if (serialCtrl) serialCtrl.setExpanded(isExpanded);
+      if (filesCtrl) filesCtrl.setExpanded(isExpanded);
+      if (cpCtrl) cpCtrl.setExpanded(isExpanded);
+      if (activeTab === "shell" && serialCtrl) {
+        serialCtrl.focus();
+      }
+    }
+
+    function toggleExpanded() {
+      setExpanded(!isExpanded);
+    }
+
+    serialCtrl = meta.serial_enabled
+      ? createSerialPanel(panelShell, { owner: "web-drawer", onToggleExpand: toggleExpanded, meta, autoConnect: false })
+      : null;
+    filesCtrl = meta.files_enabled
+      ? createFilesPanel(panelFiles, { onToggleExpand: toggleExpanded, meta })
+      : null;
+    cpCtrl = meta.checkpoints_enabled
+      ? createCheckpointsPanel(panelCp, { onToggleExpand: toggleExpanded, meta })
+      : null;
 
     function selectTab(name) {
       if (name === "shell" && !meta.serial_enabled) name = meta.files_enabled ? "files" : "checkpoints";
@@ -2426,6 +2486,7 @@
 
     // Pointer drag resize (20%–75% viewport height, persisted in localStorage)
     resizeHandle.addEventListener("pointerdown", (e) => {
+      if (isExpanded) return;
       e.preventDefault();
       resizeHandle.setPointerCapture(e.pointerId);
       const onMove = (ev) => {
@@ -2462,12 +2523,12 @@
       return;
     }
     if (kind === "serial") {
-      createSerialPanel(bodyEl, { owner: "web-tab", showPopout: false, meta, autoConnect: true });
+      createSerialPanel(bodyEl, { owner: "web-tab", meta, autoConnect: true });
     } else if (kind === "files") {
-      const ctrl = createFilesPanel(bodyEl, { showPopout: false, meta });
+      const ctrl = createFilesPanel(bodyEl, { meta });
       ctrl.refresh();
     } else if (kind === "checkpoints") {
-      const ctrl = createCheckpointsPanel(bodyEl, { showPopout: false, meta });
+      const ctrl = createCheckpointsPanel(bodyEl, { meta });
       ctrl.refresh();
     }
   }

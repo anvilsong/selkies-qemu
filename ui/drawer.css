@@ -187,9 +187,27 @@ body.sq-standalone {
   background: var(--sq-bg);
   border-top: 1px solid var(--sq-border-strong);
   box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.55);
+  transition: height 0.16s ease;
 }
 
-.sq-drawer[hidden] {
+.sq-drawer.sq-drawer-expanded {
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 100dvh;
+  max-height: 100dvh;
+  border-top: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sq-drawer {
+    transition: none;
+  }
+}
+
+.sq-drawer[hidden],
+.sq-resize-handle[hidden] {
   display: none;
 }
 

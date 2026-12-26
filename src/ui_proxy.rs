@@ -29,7 +29,7 @@ use sha1::{Digest, Sha1};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::automation::{FrameSnapshotHub, inject_serial_bootstrap_hid_raw};
@@ -75,6 +75,8 @@ pub struct UiProxyConfig {
     pub auth_mode: UiToolsAuthMode,
     pub files: JailedFiles,
     pub qmp_socket: Option<PathBuf>,
+    pub backend: Backend,
+    pub guest_os: Option<String>,
 }
 
 impl UiProxyConfig {
@@ -110,6 +112,8 @@ impl UiProxyConfig {
             auth_mode: cfg.ui_tools_auth,
             files: JailedFiles::new(PathBuf::from(&cfg.file_transfer_dir), cfg.file_transfers),
             qmp_socket: (!cfg.qmp_socket.is_empty()).then(|| PathBuf::from(&cfg.qmp_socket)),
+            backend: cfg.backend,
+            guest_os: cfg.guest_os.clone(),
         }
     }
 
@@ -129,6 +133,7 @@ pub struct UiProxyState {
     pub input_tx: Option<mpsc::Sender<InputEvent>>,
     pub qmp_socket: Option<PathBuf>,
     pub shared_qmp: Option<Arc<SharedQmp>>,
+    pub detected_os_cache: RwLock<Option<&'static str>>,
 }
 
 /// Runs the `:8080` transparent UI proxy until `shutdown` triggers.
@@ -207,6 +212,7 @@ pub async fn run_ui_proxy_with_qmp(
         input_tx,
         qmp_socket,
         shared_qmp,
+        detected_os_cache: RwLock::new(None),
     });
 
     let conn_sem = Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS));
@@ -955,10 +961,12 @@ async fn handle_sq_route(
             let files_auth_required =
                 has_token || state.config.basic_auth.is_some() || basic_misconfigured;
             let checkpoints_enabled = state.checkpoints.as_ref().is_some_and(|c| c.is_enabled());
+            let detected_os = detect_guest_os(&state).await;
             let body = json!({
                 "ui_tools": true,
                 "auth_mode": auth_mode,
                 "token_required": token_required,
+                "detected_os": detected_os,
                 "serial_enabled": state.config.serial_enabled,
                 "serial_attached": serial_attached,
                 "serial_auth_required": !effective_basic,
@@ -1713,6 +1721,122 @@ impl VmPowerAction {
 }
 
 const VM_POWER_QMP_TIMEOUT: Duration = Duration::from_secs(5);
+const GUEST_OS_DETECT_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Detects the running guest OS (`"windows" | "macos" | "linux" | "unknown"`)
+/// without requiring any guest agent, caching any non-`"unknown"` result in
+/// `state.detected_os_cache` so subsequent `GET /sq/meta` calls stay `< 1 ms`.
+async fn detect_guest_os(state: &UiProxyState) -> &'static str {
+    // Priority 1: Explicit GUEST_OS override.
+    if let Some(explicit) = state.config.guest_os.as_deref() {
+        match explicit.trim().to_ascii_lowercase().as_str() {
+            "windows" => return "windows",
+            "macos" => return "macos",
+            "linux" => return "linux",
+            _ => {}
+        }
+    }
+    // Priority 2: BACKEND=rdp always targets Windows.
+    if state.config.backend == Backend::Rdp {
+        return "windows";
+    }
+    // Fast cached path.
+    if let Some(cached) = *state.detected_os_cache.read().await {
+        return cached;
+    }
+    // Priority 3: Zero-agent QMP hardware & block fingerprint via SharedQmp.
+    let Some(shared) = state.shared_qmp.as_ref() else {
+        return "unknown";
+    };
+    let Some(qmp) = shared.get().await else {
+        return "unknown";
+    };
+    let detected = tokio::time::timeout(GUEST_OS_DETECT_TIMEOUT, probe_guest_os_via_qmp(&qmp))
+        .await
+        .unwrap_or("unknown");
+    if detected != "unknown" {
+        *state.detected_os_cache.write().await = Some(detected);
+    }
+    detected
+}
+
+async fn probe_guest_os_via_qmp(qmp: &QmpClient) -> &'static str {
+    // 1. macOS hardware fingerprint: isa-applesmc on peripheral QOM trees.
+    for path in ["/machine/peripheral", "/machine/peripheral-anon"] {
+        if let Ok(items) = qmp.qom_list(path).await
+            && items
+                .iter()
+                .any(|(_, ty)| ty.to_ascii_lowercase().contains("applesmc"))
+        {
+            return "macos";
+        }
+    }
+
+    // 2. Windows Hyper-V vCPU enlightenment fingerprint on first vCPU.
+    if let Ok(Value::Array(cpus)) = qmp.query_cpus_fast().await
+        && let Some(qom_path) = cpus
+            .first()
+            .and_then(|cpu| cpu.get("qom-path"))
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+    {
+        for prop in ["hv-passthrough", "hv-relaxed", "hv-vapic", "hv-time"] {
+            if matches!(qmp.qom_get(qom_path, prop).await, Ok(Value::Bool(true))) {
+                return "windows";
+            }
+        }
+    }
+
+    // 3. Block device filename / node-name fingerprint.
+    let mut block_hints: Vec<String> = Vec::new();
+    if let Ok(Value::Array(blocks)) = qmp.cmd("query-block", None).await {
+        for blk in blocks {
+            if let Some(dev) = blk.get("device").and_then(Value::as_str) {
+                block_hints.push(dev.to_ascii_lowercase());
+            }
+            if let Some(ins) = blk.get("inserted") {
+                for key in ["node-name", "file"] {
+                    if let Some(s) = ins.get(key).and_then(Value::as_str) {
+                        block_hints.push(s.to_ascii_lowercase());
+                    }
+                }
+                if let Some(fname) = ins
+                    .get("image")
+                    .and_then(|img| img.get("filename"))
+                    .and_then(Value::as_str)
+                {
+                    block_hints.push(fname.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let has_any_hint = |needles: &[&str]| {
+        block_hints
+            .iter()
+            .any(|h| needles.iter().any(|n| h.contains(n)))
+    };
+    if has_any_hint(&["macos", "opencore", "darwin", "osx"]) {
+        return "macos";
+    }
+    if has_any_hint(&["windows", "win11", "win10", "win20", "virtio-win"]) {
+        return "windows";
+    }
+
+    // 4. Linux direct kernel boot or distro disk hint.
+    if let Ok(Value::String(kernel)) = qmp.qom_get("/machine", "kernel").await
+        && !kernel.trim().is_empty()
+    {
+        return "linux";
+    }
+    if has_any_hint(&[
+        "linux", "debian", "ubuntu", "fedora", "arch", "alpine", "centos", "rocky", "alma",
+        "nixos", "vmlinuz", "cloudimg",
+    ]) {
+        return "linux";
+    }
+
+    "unknown"
+}
 
 async fn handle_vm_power(
     mut stream: TcpStream,
@@ -2881,6 +3005,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
             qmp_socket: None,
+            backend: Backend::DBus,
+            guest_os: None,
         };
         let proxy_sd = sd_rx.clone();
         tokio::spawn(async move {
@@ -3059,6 +3185,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
             qmp_socket: None,
+            backend: Backend::DBus,
+            guest_os: None,
         };
         let transfers = Arc::new(TransferManager::new(
             cfg.files.clone(),
@@ -3305,6 +3433,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Basic,
             files: basic_files,
             qmp_socket: None,
+            backend: Backend::DBus,
+            guest_os: None,
         };
         tokio::spawn(run_ui_proxy_full(
             basic_cfg,
@@ -3336,6 +3466,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Bearer,
             files: bearer_files,
             qmp_socket: None,
+            backend: Backend::DBus,
+            guest_os: None,
         };
         tokio::spawn(run_ui_proxy_full(
             bearer_cfg,
@@ -3366,6 +3498,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Basic,
             files: fc_files,
             qmp_socket: None,
+            backend: Backend::DBus,
+            guest_os: None,
         };
         assert!(!fc_cfg.effective_basic_ui_auth());
         tokio::spawn(run_ui_proxy_full(
@@ -3690,6 +3824,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Basic,
             files: nc_files,
             qmp_socket: None,
+            backend: Backend::DBus,
+            guest_os: None,
         };
         tokio::spawn(run_ui_proxy_full(
             nc_cfg,
@@ -3992,6 +4128,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
             qmp_socket: None,
+            backend: Backend::DBus,
+            guest_os: None,
         };
         tokio::spawn(run_ui_proxy(cfg, None, None, None, sd_rx));
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -4235,6 +4373,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Basic,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::None),
             qmp_socket: Some(qmp_path.clone()),
+            backend: Backend::DBus,
+            guest_os: None,
         };
         tokio::spawn(run_ui_proxy(cfg_a, None, None, None, sd_rx.clone()));
 
@@ -4252,6 +4392,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::None),
             qmp_socket: None,
+            backend: Backend::DBus,
+            guest_os: None,
         };
         tokio::spawn(run_ui_proxy(cfg_b, None, None, None, sd_rx));
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -4440,6 +4582,8 @@ mod tests {
             auth_mode: UiToolsAuthMode::Bearer,
             files: JailedFiles::new(tmp_dir.clone(), crate::config::FileTransferMode::Both),
             qmp_socket: Some(qmp_path.clone()),
+            backend: Backend::DBus,
+            guest_os: None,
         };
         let transfers = Arc::new(TransferManager::new(
             cfg.files.clone(),
@@ -4481,5 +4625,176 @@ mod tests {
         qmp_task.abort();
         let _ = sd_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn detect_guest_os_covers_override_rdp_qmp_fingerprints_and_caching() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::UnixStream;
+
+        #[derive(Clone, Copy)]
+        enum MockOs {
+            MacOsAppleSmc,
+            WindowsHvRelaxed,
+            WindowsBlockVars,
+            LinuxKernelProp,
+            LinuxDebianBlock,
+            Unknown,
+        }
+
+        async fn spawn_os_qmp(mode: MockOs) -> (Arc<QmpClient>, Arc<AtomicUsize>) {
+            let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+            let qmp_calls = Arc::new(AtomicUsize::new(0));
+            let calls_bg = Arc::clone(&qmp_calls);
+            tokio::spawn(async move {
+                let _ = server_sock
+                    .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                    .await;
+                let mut reader = BufReader::new(server_sock);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let id = val.get("id").cloned().unwrap_or(Value::Null);
+                    let exec = val.get("execute").and_then(Value::as_str).unwrap_or("");
+                    if exec != "qmp_capabilities" {
+                        calls_bg.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let reply = match exec {
+                        "qmp_capabilities" => json!({"return": {}, "id": id}),
+                        "qom-list" => {
+                            let path = val["arguments"]["path"].as_str().unwrap_or("");
+                            if matches!(mode, MockOs::MacOsAppleSmc)
+                                && path == "/machine/peripheral-anon"
+                            {
+                                json!({"return": [{"name": "device[0]", "type": "child<isa-applesmc>"}], "id": id})
+                            } else {
+                                json!({"return": [], "id": id})
+                            }
+                        }
+                        "query-cpus-fast" => json!({
+                            "return": [{"cpu-index": 0, "qom-path": "/machine/unattached/device[0]"}],
+                            "id": id
+                        }),
+                        "qom-get" => {
+                            let path = val["arguments"]["path"].as_str().unwrap_or("");
+                            let prop = val["arguments"]["property"].as_str().unwrap_or("");
+                            if matches!(mode, MockOs::WindowsHvRelaxed) && prop == "hv-relaxed" {
+                                json!({"return": true, "id": id})
+                            } else if matches!(mode, MockOs::LinuxKernelProp)
+                                && path == "/machine"
+                                && prop == "kernel"
+                            {
+                                json!({"return": "/boot/vmlinuz-6.12", "id": id})
+                            } else {
+                                json!({"error": {"class": "PropertyNotFound", "desc": "not found"}, "id": id})
+                            }
+                        }
+                        "query-block" => {
+                            let blocks = match mode {
+                                MockOs::WindowsBlockVars => json!([{
+                                    "device": "pflash1",
+                                    "inserted": {"file": "/srv/vm/windows.vars", "node-name": "pf1"}
+                                }]),
+                                MockOs::LinuxDebianBlock => json!([{
+                                    "device": "virtio0",
+                                    "inserted": {"file": "/srv/vm/debian-12.qcow2", "node-name": "os0"}
+                                }]),
+                                _ => json!([{
+                                    "device": "virtio0",
+                                    "inserted": {"file": "/srv/vm/data.img", "node-name": "drive0"}
+                                }]),
+                            };
+                            json!({"return": blocks, "id": id})
+                        }
+                        _ => json!({"return": {}, "id": id}),
+                    };
+                    let mut out = serde_json::to_vec(&reply).unwrap();
+                    out.push(b'\n');
+                    if reader.get_mut().write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            (
+                Arc::new(QmpClient::from_stream(client_sock).await.unwrap()),
+                qmp_calls,
+            )
+        }
+
+        fn make_state(
+            backend: Backend,
+            guest_os: Option<&str>,
+            shared_qmp: Option<Arc<SharedQmp>>,
+        ) -> UiProxyState {
+            let files =
+                JailedFiles::new(std::env::temp_dir(), crate::config::FileTransferMode::None);
+            UiProxyState {
+                config: UiProxyConfig {
+                    listen_addr: "127.0.0.1:0".into(),
+                    upstream_addr: "127.0.0.1:1".into(),
+                    serial_enabled: false,
+                    token: None,
+                    basic_auth: None,
+                    viewonly_password: None,
+                    auth_mode: UiToolsAuthMode::Bearer,
+                    files: files.clone(),
+                    qmp_socket: None,
+                    backend,
+                    guest_os: guest_os.map(str::to_string),
+                },
+                serial: None,
+                transfers: Arc::new(TransferManager::new(files, TransferConfig::default())),
+                checkpoints: None,
+                hub: None,
+                input_tx: None,
+                qmp_socket: None,
+                shared_qmp,
+                detected_os_cache: RwLock::new(None),
+            }
+        }
+
+        // 1. Explicit GUEST_OS override wins over everything.
+        assert_eq!(
+            detect_guest_os(&make_state(Backend::Rdp, Some("linux"), None)).await,
+            "linux"
+        );
+        // 2. BACKEND=rdp defaults to "windows".
+        assert_eq!(
+            detect_guest_os(&make_state(Backend::Rdp, None, None)).await,
+            "windows"
+        );
+        // 3. QMP fingerprints.
+        for (mode, expected) in [
+            (MockOs::MacOsAppleSmc, "macos"),
+            (MockOs::WindowsHvRelaxed, "windows"),
+            (MockOs::WindowsBlockVars, "windows"),
+            (MockOs::LinuxKernelProp, "linux"),
+            (MockOs::LinuxDebianBlock, "linux"),
+            (MockOs::Unknown, "unknown"),
+        ] {
+            let (qmp, calls) = spawn_os_qmp(mode).await;
+            let shared = SharedQmp::new();
+            shared.set(Some(qmp)).await;
+            let state = make_state(Backend::DBus, None, Some(shared));
+            assert_eq!(detect_guest_os(&state).await, expected);
+
+            // Non-"unknown" results are cached so a second call issues ZERO QMP commands.
+            let before_second = calls.load(Ordering::Relaxed);
+            assert_eq!(detect_guest_os(&state).await, expected);
+            let after_second = calls.load(Ordering::Relaxed);
+            if expected != "unknown" {
+                assert_eq!(
+                    before_second, after_second,
+                    "expected cached {expected} without extra QMP calls"
+                );
+            }
+        }
     }
 }
