@@ -2362,6 +2362,25 @@ pub async fn run_pacat_sink(queue: Arc<PcmDropOldestQueue>, shutdown: watch::Rec
     run_pacat_sink_with_tuning(queue, PulseAudioTuning::default(), shutdown).await;
 }
 
+/// Reads up to 4 KiB from a failed `pacat` child's piped stderr and returns
+/// its last non-empty trimmed line (diagnosing why guest sound is not played).
+async fn read_last_stderr_line(stderr: Option<tokio::process::ChildStderr>) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+    let err = stderr?;
+    let mut buf = Vec::with_capacity(256);
+    let _ = tokio::time::timeout(
+        Duration::from_millis(100),
+        err.take(4096).read_to_end(&mut buf),
+    )
+    .await;
+    String::from_utf8_lossy(&buf)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
 /// Minimum interval between consecutive `pacat` respawns (including guest
 /// audio format switches) so a malicious guest toggling format at high rate
 /// cannot trigger a fork/exec storm.
@@ -2410,7 +2429,7 @@ pub async fn run_pacat_sink_with_tuning(
             .env("MALLOC_TRIM_THRESHOLD_", "131072")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
         {
@@ -2444,10 +2463,13 @@ pub async fn run_pacat_sink_with_tuning(
                 return;
             }
             Some(Err(err)) => {
-                warn!(err = %err, "pacat prime write failed — retrying");
                 drop(stdin);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                let why = read_last_stderr_line(child.stderr.take())
+                    .await
+                    .unwrap_or_default();
+                warn!(err = %err, stderr = %why, "pacat prime write failed — retrying");
                 tokio::select! {
                     _ = sleep(Duration::from_millis(500)) => {}
                     _ = wait_for_shutdown(&mut shutdown) => return,
@@ -2490,7 +2512,10 @@ pub async fn run_pacat_sink_with_tuning(
                     }
                 }
                 status = child.wait() => {
-                    warn!(result = ?status, "pacat exited unexpectedly — restarting");
+                    let why = read_last_stderr_line(child.stderr.take())
+                        .await
+                        .unwrap_or_default();
+                    warn!(result = ?status, stderr = %why, "pacat exited unexpectedly — restarting");
                     break;
                 }
                 maybe = queue.pop_with_pre_bytes() => {
@@ -2546,7 +2571,10 @@ pub async fn run_pacat_sink_with_tuning(
                                         return;
                                     }
                                     Some(Err(err)) => {
-                                        warn!(err = %err, "pacat write failed — restarting");
+                                        let why = read_last_stderr_line(child.stderr.take())
+                                            .await
+                                            .unwrap_or_default();
+                                        warn!(err = %err, stderr = %why, "pacat write failed — restarting");
                                         break;
                                     }
                                     Some(Ok(())) => {}
@@ -3921,5 +3949,22 @@ mod tests {
         assert_eq!(ring.format(), f48);
         ring.push(&[3, 4]);
         assert_eq!(streams.read(1, 2), vec![3, 4]);
+    }
+
+    #[tokio::test]
+    async fn pacat_last_stderr_line_extracts_failure_reason() {
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "echo 'first line' >&2; echo 'Stream error: No such entity' >&2; exit 1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.wait().await;
+        let line = read_last_stderr_line(child.stderr.take()).await;
+        assert_eq!(line.as_deref(), Some("Stream error: No such entity"));
     }
 }

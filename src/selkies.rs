@@ -421,6 +421,9 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
             "false|locked".into(),
         ));
     }
+    // Browser WebMIDI devices cannot reach inside a QEMU guest; lock MIDI off
+    // so Selkies 2.3.x does not expose a dead sidebar control.
+    set.push(("SELKIES_MIDI_ENABLED".into(), "false|locked".into()));
 
     // In BACKEND=dbus, Selkies 2.3.0 exports browser camera frames over a
     // `SKWC` shared-memory socket (`selkies_webcam0.sock`) defaulting to I420.
@@ -1296,6 +1299,10 @@ mod tests {
             Some("false|locked")
         );
         assert_eq!(
+            env.get("SELKIES_MIDI_ENABLED").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
             env.get("SELKIES_COMMAND_ENABLED").map(String::as_str),
             Some("false|locked")
         );
@@ -1454,6 +1461,10 @@ mod tests {
         );
         assert_eq!(
             env.get("SELKIES_GAMEPAD_ENABLED").map(String::as_str),
+            Some("false|locked")
+        );
+        assert_eq!(
+            env.get("SELKIES_MIDI_ENABLED").map(String::as_str),
             Some("false|locked")
         );
         // Caller WebRTC / STUN / TURN variables pass through untouched.

@@ -81,8 +81,9 @@ use crate::dbus::display::compute_ui_info_geometry;
 use crate::types::{
     CLIPBOARD_MIME_PNG, CLIPBOARD_MIME_UTF8, CLIPBOARD_SELECTION_CLIPBOARD,
     CLIPBOARD_SELECTION_PRIMARY, ClipboardEvent, ClipboardSyncGate, DisplayEvent, InputEvent,
-    MAX_CLIPBOARD_PNG_BYTES, PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8,
-    PIXMAN_R8G8B8X8, PIXMAN_X8R8G8B8, ScanoutLease, is_native_xrgb_pixman,
+    MAX_CLIPBOARD_PNG_BYTES, PIXMAN_A8B8G8R8, PIXMAN_A8R8G8B8, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8,
+    PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8, PIXMAN_X8B8G8R8, PIXMAN_X8R8G8B8, ScanoutLease,
+    is_native_xrgb_pixman,
 };
 use crate::wayland::seat::{InputOutbox, SeatInputState};
 
@@ -1368,7 +1369,7 @@ pub(crate) struct WaylandState {
     pub(crate) closed: bool,
     pub(crate) enable_resize: bool,
     pub(crate) enable_second_screen: bool,
-    dmabuf_warned: bool,
+    dmabuf_warned: String,
     dmabuf_enabled: bool,
     dmabuf_protocol_ok: bool,
     dmabuf_available: Arc<AtomicBool>,
@@ -1485,7 +1486,7 @@ impl WaylandState {
             closed: false,
             enable_resize,
             enable_second_screen,
-            dmabuf_warned: false,
+            dmabuf_warned: String::new(),
             dmabuf_enabled: enable_dmabuf,
             dmabuf_protocol_ok: false,
             dmabuf_available,
@@ -2652,6 +2653,16 @@ impl WaylandState {
             .retain(|(buf_id, _)| !destroyed.iter().any(|d| d == buf_id));
     }
 
+    fn warn_dmabuf_refused(&mut self, why: &str) {
+        if self.dmabuf_warned != why {
+            why.clone_into(&mut self.dmabuf_warned);
+            warn!(
+                target: "wayland",
+                "guest GPU DMA-BUF buffers are not shown: {why}. Run QEMU on the GPU Selkies uses, or disable gl=on"
+            );
+        }
+    }
+
     fn destroy_scanout_pool(&mut self, console_idx: u32) {
         if let Some(cached) = usize::try_from(console_idx)
             .ok()
@@ -3278,24 +3289,12 @@ impl WaylandState {
         }
         self.destroy_scanout_pool(console_idx);
         let Some(ref dmabuf) = self.dmabuf else {
-            if !self.dmabuf_warned {
-                self.dmabuf_warned = true;
-                warn!(
-                    target: "wayland",
-                    "compositor does not advertise zwp_linux_dmabuf_v1 (CPU Pixman renderer); ignoring DMA-BUF scanout"
-                );
-            }
+            self.warn_dmabuf_refused("the compositor does not advertise zwp_linux_dmabuf_v1");
             return;
         };
         if dmabuf.version() < 2 {
-            if !self.dmabuf_warned {
-                self.dmabuf_warned = true;
-                warn!(
-                    target: "wayland",
-                    version = dmabuf.version(),
-                    "zwp_linux_dmabuf_v1 < v2 lacks create_immed; ignoring DMA-BUF scanout"
-                );
-            }
+            let ver = dmabuf.version();
+            self.warn_dmabuf_refused(&format!("zwp_linux_dmabuf_v1 v{ver} lacks create_immed"));
             return;
         }
         let (Ok(backing_width_i32), Ok(backing_height_i32)) =
@@ -3335,13 +3334,14 @@ impl WaylandState {
             fourcc,
             modifier,
         ) {
-            warn!(
-                target: "wayland",
-                console_idx,
-                fourcc = format_args!("{fourcc:#x}"),
-                modifier = format_args!("{modifier:#x}"),
-                "compositor does not advertise DMA-BUF format/modifier; declining import"
-            );
+            self.warn_dmabuf_refused(&format!(
+                "the compositor does not advertise format 0x{fourcc:08x} with modifier 0x{modifier:016x}"
+            ));
+            return;
+        }
+        let is_cropped = x != 0 || y != 0 || width != backing_width || height != backing_height;
+        if is_cropped && self.viewporter.is_none() {
+            self.warn_dmabuf_refused("cropped DMA-BUF scanout requires wp_viewporter");
             return;
         }
 
@@ -3862,25 +3862,16 @@ fn swizzle_row_to_xrgb(pixman_format: u32, src: &[u8], dst: &mut [u8]) {
                 .iter()
                 .zip(dst.as_chunks_mut::<4>().0.iter_mut())
             {
-                match pixman_format {
-                    PIXMAN_B8G8R8X8 | PIXMAN_B8G8R8A8 => {
-                        // Memory: [X/A, R, G, B]
-                        dp[0] = sp[3];
-                        dp[1] = sp[2];
-                        dp[2] = sp[1];
-                        dp[3] = 0xFF;
-                    }
-                    PIXMAN_R8G8B8X8 | PIXMAN_R8G8B8A8 => {
-                        // Memory: [X/A, B, G, R]
-                        dp[0] = sp[1];
-                        dp[1] = sp[2];
-                        dp[2] = sp[3];
-                        dp[3] = 0xFF;
-                    }
-                    _ => {
-                        *dp = *sp;
-                    }
-                }
+                let [first, second, third, fourth] = *sp;
+                *dp = match pixman_format {
+                    PIXMAN_X8B8G8R8 => [third, second, first, 0xFF],
+                    PIXMAN_A8B8G8R8 => [third, second, first, fourth],
+                    PIXMAN_B8G8R8X8 => [fourth, third, second, 0xFF],
+                    PIXMAN_B8G8R8A8 => [fourth, third, second, first],
+                    PIXMAN_R8G8B8X8 => [second, third, fourth, 0xFF],
+                    PIXMAN_R8G8B8A8 => [second, third, fourth, first],
+                    _ => *sp,
+                };
             }
         }
     }
@@ -6790,5 +6781,39 @@ mod tests {
         assert!(!tracker.poll_grace(1280, 800, 1281, 801, t2 + Duration::from_millis(3499)));
         assert!(tracker.poll_grace(1280, 800, 1281, 801, t2 + FIXED_MODE_GRACE));
         assert!(tracker.active);
+    }
+
+    #[test]
+    fn every_32bit_pixman_channel_order_swizzles_accurately_and_bottom_up_damage_maps() {
+        // Upstream 442466ddfe: PIXMAN_FORMAT(32, order, alpha, 8, 8, 8) for all 4 orders.
+        // Pixel has R=1, G=2, B=3, A=4 -> Wayland XRGB8888/ARGB8888 memory is [B=3, G=2, R=1, A].
+        let code = |order: u32, alpha: u32| (32 << 24) | (order << 16) | (alpha << 12) | 0x888;
+        for (order, pixel) in [
+            (2, [3u8, 2, 1, 4]), // ARGB (X8R8G8B8 / A8R8G8B8)
+            (3, [1u8, 2, 3, 4]), // ABGR (X8B8G8R8 / A8B8G8R8)
+            (8, [4u8, 1, 2, 3]), // BGRA (B8G8R8X8 / B8G8R8A8)
+            (9, [4u8, 3, 2, 1]), // RGBA (R8G8B8X8 / R8G8B8A8)
+        ] {
+            for alpha in [0u32, 8] {
+                let fmt = code(order, alpha);
+                assert_eq!(crate::types::pixman_bpp(fmt), Some(4), "{fmt:#x}");
+                let mut dst = [0u8; 8];
+                blit_rows_to_xrgb(fmt, &pixel, 4, &mut dst, 8, 1, 0, 1, 1);
+                assert_eq!(&dst[4..7], &[3, 2, 1], "RGB mismatch for {fmt:#x}");
+                if alpha > 0 {
+                    assert_eq!(dst[7], 4, "alpha mismatch for {fmt:#x}");
+                }
+            }
+        }
+
+        // Upstream aa45fc8939: bottom-up partial redraw maps top rows to the bottom of backing memory.
+        assert_eq!(
+            dmabuf_map_damage_rect((0, 0, 64, 8), 0, 0, 128, true),
+            (0, 120, 64, 8)
+        );
+        assert_eq!(
+            dmabuf_map_damage_rect((0, 0, 64, 64), 0, 0, 128, true),
+            (0, 64, 64, 64)
+        );
     }
 }

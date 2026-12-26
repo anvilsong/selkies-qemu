@@ -119,22 +119,26 @@ pub const HOST_VDAGENT_CAPS: u32 = VD_AGENT_CAP_MONITORS_CONFIG
     | VD_AGENT_CAP_MONITORS_CONFIG_POSITION
     | VD_AGENT_CAP_FILE_XFER_DETAILED_ERRORS;
 
-/// Returns the host `VD_AGENT_CAP_*` bitmask for a session, masking out
-/// clipboard capabilities when clipboard bridging is disabled so uploads
-/// (`VD_AGENT_FILE_XFER_*`) still run cleanly without spurious guest grabs.
+/// Returns the host `VD_AGENT_CAP_*` bitmask for a session.
+///
+/// Even when clipboard bridging is disabled, `CLIPBOARD_BY_DEMAND` and
+/// `CLIPBOARD_SELECTION` remain advertised so Linux `spice-vdagentd` answers
+/// `SECONDARY` selection backpressure probes during large file uploads
+/// (regular `CLIPBOARD` grabs/requests are still ignored when clipboard is off).
 pub const fn host_vdagent_caps(clipboard_enabled: bool) -> u32 {
     if clipboard_enabled {
         HOST_VDAGENT_CAPS
     } else {
-        HOST_VDAGENT_CAPS
-            & !(VD_AGENT_CAP_CLIPBOARD_BY_DEMAND
-                | VD_AGENT_CAP_CLIPBOARD_SELECTION
-                | VD_AGENT_CAP_MAX_CLIPBOARD)
+        HOST_VDAGENT_CAPS & !VD_AGENT_CAP_MAX_CLIPBOARD
     }
 }
 
-/// Clears any guest-owned clipboard selections (e.g. on guest disconnect/reboot)
-/// and returns `ClipboardEvent::Release` events to clear stale host clipboard state.
+/// Clears any guest-owned clipboard selections (e.g. on guest disconnect/reboot).
+///
+/// If the guest had already delivered a copy (`local_text` / `local_pngs`),
+/// promotes it to host ownership so the host keeps what the guest copied last
+/// and re-offers it after an in-place agent restart. Unfulfilled guest grabs
+/// emit `ClipboardEvent::Release` to clear stale host clipboard state.
 impl VdAgentClipboardState {
     pub fn clear_guest_owners(&mut self) -> Vec<ClipboardEvent> {
         let guest_sels: Vec<u8> = self
@@ -144,10 +148,15 @@ impl VdAgentClipboardState {
             .collect();
         let mut releases = Vec::with_capacity(guest_sels.len());
         for sel in guest_sels {
-            self.owners.remove(&sel);
-            releases.push(ClipboardEvent::Release {
-                selection: u32::from(sel),
-            });
+            self.pending_request.remove(&sel);
+            if self.local_text.contains_key(&sel) || self.local_pngs.contains_key(&sel) {
+                self.owners.insert(sel, ClipboardOwner::Host);
+            } else {
+                self.owners.remove(&sel);
+                releases.push(ClipboardEvent::Release {
+                    selection: u32::from(sel),
+                });
+            }
         }
         releases
     }
@@ -1210,6 +1219,9 @@ pub struct VdAgentClipboardState {
     owners: HashMap<u8, ClipboardOwner>,
     local_text: HashMap<u8, String>,
     local_pngs: HashMap<u8, Vec<u8>>,
+    /// Outstanding `VD_AGENT_CLIPBOARD_REQUEST` format per selection so stale
+    /// replies from an earlier guest grab never discard a newer copy.
+    pending_request: HashMap<u8, u32>,
 }
 
 impl VdAgentClipboardState {
@@ -1339,8 +1351,10 @@ impl VdAgentClipboardState {
                     "guest clipboard grab only offered unsupported image format; skipping Wayland bridge request"
                 );
             }
+            self.pending_request.remove(&sel);
             return None;
         };
+        self.pending_request.insert(sel, chosen);
         encode_clipboard_request(sel, chosen, has_selection)
             .map(|b| (VD_AGENT_CLIPBOARD_REQUEST, b))
     }
@@ -1400,6 +1414,19 @@ impl VdAgentClipboardState {
         }
         let data_type = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
         let payload = &rest[4..];
+        if let Some(&expected) = self.pending_request.get(&sel)
+            && data_type != expected
+        {
+            // Stale answer for an earlier grab (or NONE): keep `pending_request`
+            // alive so the latest grab's real reply is still accepted.
+            if data_type == VD_AGENT_CLIPBOARD_NONE {
+                return Some(ClipboardEvent::Release {
+                    selection: u32::from(sel),
+                });
+            }
+            return None;
+        }
+        self.pending_request.remove(&sel);
         if payload.len() > MAX_CLIPBOARD_PNG_BYTES {
             return None;
         }
@@ -1422,6 +1449,8 @@ impl VdAgentClipboardState {
                     bytes = text.len(),
                     "vdagent guest->host text clipboard data"
                 );
+                self.local_pngs.remove(&sel);
+                self.local_text.insert(sel, text.clone());
                 Some(ClipboardEvent::Grab {
                     selection: u32::from(sel),
                     text,
@@ -1435,9 +1464,12 @@ impl VdAgentClipboardState {
                     bytes = payload.len(),
                     "vdagent guest->host PNG clipboard data"
                 );
+                let png = payload.to_vec();
+                self.local_text.remove(&sel);
+                self.local_pngs.insert(sel, png.clone());
                 Some(ClipboardEvent::GrabPng {
                     selection: u32::from(sel),
-                    png: payload.to_vec(),
+                    png,
                 })
             }
             VD_AGENT_CLIPBOARD_IMAGE_BMP => match bmp_or_dib_to_png(payload) {
@@ -1448,6 +1480,8 @@ impl VdAgentClipboardState {
                         png_bytes = png.len(),
                         "vdagent guest->host BMP/CF_DIB transcoded to PNG"
                     );
+                    self.local_text.remove(&sel);
+                    self.local_pngs.insert(sel, png.clone());
                     Some(ClipboardEvent::GrabPng {
                         selection: u32::from(sel),
                         png,
@@ -1474,6 +1508,9 @@ impl VdAgentClipboardState {
         }
         debug!(selection = sel, "vdagent guest->host Release");
         self.owners.insert(sel, ClipboardOwner::None);
+        self.local_text.remove(&sel);
+        self.local_pngs.remove(&sel);
+        self.pending_request.remove(&sel);
         Some(ClipboardEvent::Release {
             selection: u32::from(sel),
         })
@@ -1495,6 +1532,14 @@ enum TransferPhase {
     AwaitingSuccess,
 }
 
+/// Bytes of `VD_AGENT_FILE_XFER_DATA` sent before probing a Linux guest
+/// (`VD_AGENT_CAP_CLIPBOARD_SELECTION`) via `SECONDARY` clipboard request so
+/// `spice-vdagentd` cannot buffer unbounded file data in guest RAM and host
+/// clipboard grabs stay responsive during large uploads.
+const FILE_XFER_BACKPRESSURE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FILE_XFER_BACKPRESSURE_PINGS: u8 = 2;
+const FILE_XFER_BACKPRESSURE_FALLBACK: Duration = Duration::from_secs(10);
+
 struct ActiveTransfer {
     id: u32,
     filename: String,
@@ -1505,6 +1550,10 @@ struct ActiveTransfer {
     phase: TransferPhase,
     last_activity: Instant,
     chunk_buf: Vec<u8>,
+    backpressure_enabled: bool,
+    backpressure_since: u64,
+    backpressure_out: u8,
+    backpressure_wait_since: Option<Instant>,
 }
 
 const VDAGENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1740,16 +1789,56 @@ pub async fn run_vdagent_session_reusable(
             }
         }
 
-        // Stream one bounded chunk per active `Streaming` transfer so clipboard
+        let has_selection = (guest_caps & VD_AGENT_CAP_CLIPBOARD_SELECTION) != 0;
+
+        // Prioritize any queued host clipboard events BEFORE sending the next
+        // file-xfer chunk so a fresh host copy never stalls behind a file upload.
+        if let Some(ch) = cfg.clipboard.as_mut() {
+            while let Ok(ev) = ch.from_wayland.try_recv() {
+                let send_res = if let Some((mt, body)) =
+                    clip_state.handle_wayland_event(ev, has_selection, guest_caps_known)
+                {
+                    send_vdi_msg(&mut stream, mt, &body).await
+                } else {
+                    Ok(())
+                };
+                if let Some(gate) = ch.sync_gate.as_ref() {
+                    gate.note_grab_flushed();
+                }
+                send_res?;
+            }
+        }
+
+        // Release any backpressure-paused transfer whose guest did not answer
+        // the `SECONDARY` probe within `FILE_XFER_BACKPRESSURE_FALLBACK`.
+        for xfer in active.values_mut() {
+            if xfer.backpressure_out >= MAX_FILE_XFER_BACKPRESSURE_PINGS
+                && xfer.backpressure_wait_since.is_some_and(|at| {
+                    now.saturating_duration_since(at) >= FILE_XFER_BACKPRESSURE_FALLBACK
+                })
+            {
+                xfer.backpressure_enabled = false;
+                xfer.backpressure_out = 0;
+                xfer.backpressure_wait_since = None;
+            }
+        }
+
+        // Stream one bounded chunk per active `Streaming` transfer that is not
+        // paused on Linux `spice-vdagentd` `SECONDARY` backpressure so clipboard
         // and monitor messages interleave cleanly between 64 KiB chunks.
         let streaming_ids: Vec<u32> = active
             .values()
-            .filter(|t| t.phase == TransferPhase::Streaming)
+            .filter(|t| {
+                t.phase == TransferPhase::Streaming
+                    && (!t.backpressure_enabled
+                        || t.backpressure_out < MAX_FILE_XFER_BACKPRESSURE_PINGS)
+            })
             .map(|t| t.id)
             .collect();
         for id in streaming_ids {
             let mut finished_sending = false;
             let mut cancel_reason: Option<String> = None;
+            let mut send_backpressure_probe = false;
             let data_body = if let Some(xfer) = active.get_mut(&id) {
                 if xfer.total_size == 0 {
                     finished_sending = true;
@@ -1766,6 +1855,18 @@ pub async fn run_vdagent_session_reusable(
                         Ok(n) => {
                             xfer.sent_bytes = xfer.sent_bytes.saturating_add(n as u64);
                             xfer.last_activity = Instant::now();
+                            if xfer.backpressure_enabled && xfer.sent_bytes < xfer.total_size {
+                                xfer.backpressure_since =
+                                    xfer.backpressure_since.saturating_add(n as u64);
+                                if xfer.backpressure_since >= FILE_XFER_BACKPRESSURE_BYTES {
+                                    xfer.backpressure_since = 0;
+                                    xfer.backpressure_out = xfer.backpressure_out.saturating_add(1);
+                                    if xfer.backpressure_out >= MAX_FILE_XFER_BACKPRESSURE_PINGS {
+                                        xfer.backpressure_wait_since = Some(Instant::now());
+                                    }
+                                    send_backpressure_probe = true;
+                                }
+                            }
                             if xfer.sent_bytes >= xfer.total_size {
                                 finished_sending = true;
                             }
@@ -1791,14 +1892,26 @@ pub async fn run_vdagent_session_reusable(
             if let Some(body) = data_body {
                 send_vdi_msg(&mut stream, VD_AGENT_FILE_XFER_DATA, &body).await?;
             }
+            if send_backpressure_probe
+                && let Some(probe) = encode_clipboard_request(
+                    VD_AGENT_CLIPBOARD_SELECTION_SECONDARY,
+                    VD_AGENT_CLIPBOARD_UTF8_TEXT,
+                    true,
+                )
+            {
+                send_vdi_msg(&mut stream, VD_AGENT_CLIPBOARD_REQUEST, &probe).await?;
+            }
             if finished_sending && let Some(xfer) = active.get_mut(&id) {
                 xfer.phase = TransferPhase::AwaitingSuccess;
                 xfer.last_activity = Instant::now();
             }
         }
 
-        let has_streaming = active.values().any(|t| t.phase == TransferPhase::Streaming);
-        let has_selection = (guest_caps & VD_AGENT_CAP_CLIPBOARD_SELECTION) != 0;
+        let has_streaming = active.values().any(|t| {
+            t.phase == TransferPhase::Streaming
+                && (!t.backpressure_enabled
+                    || t.backpressure_out < MAX_FILE_XFER_BACKPRESSURE_PINGS)
+        });
 
         tokio::select! {
             biased;
@@ -1896,10 +2009,28 @@ pub async fn run_vdagent_session_reusable(
                                     send_vdi_msg(&mut stream, mt, &body).await?;
                                 }
                             }
-                            VD_AGENT_CLIPBOARD if cfg.clipboard.is_some() => {
+                            VD_AGENT_CLIPBOARD => {
                                 let sel_cap = (guest_caps & VD_AGENT_CAP_CLIPBOARD_SELECTION) != 0;
-                                if let Some(ev) =
-                                    clip_state.handle_guest_data(&msg.body, sel_cap, guest_caps)
+                                // Handle `SECONDARY` backpressure probe replies even when
+                                // clipboard bridging is disabled (`cfg.clipboard.is_none()`).
+                                if sel_cap
+                                    && let Some((VD_AGENT_CLIPBOARD_SELECTION_SECONDARY, _)) =
+                                        split_clipboard_selection(&msg.body, true)
+                                {
+                                    if let Some(xfer) =
+                                        active.values_mut().find(|t| t.backpressure_out > 0)
+                                    {
+                                        xfer.backpressure_out -= 1;
+                                        if xfer.backpressure_out < MAX_FILE_XFER_BACKPRESSURE_PINGS
+                                        {
+                                            xfer.backpressure_wait_since = None;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if cfg.clipboard.is_some()
+                                    && let Some(ev) =
+                                        clip_state.handle_guest_data(&msg.body, sel_cap, guest_caps)
                                     && let Some(ch) = cfg.clipboard.as_ref()
                                 {
                                     if let Some(hub) = cfg.automation_hub.as_ref() {
@@ -2050,6 +2181,10 @@ pub async fn run_vdagent_session_reusable(
                                 phase: TransferPhase::AwaitingCanSend,
                                 last_activity: Instant::now(),
                                 chunk_buf: vec![0u8; XFER_CHUNK_BYTES],
+                                backpressure_enabled: has_selection,
+                                backpressure_since: 0,
+                                backpressure_out: 0,
+                                backpressure_wait_since: None,
                             },
                         );
                     }
@@ -3232,13 +3367,58 @@ mod tests {
         assert!(st.clear_guest_owners().is_empty());
         assert_eq!(st.reannounce_host_grabs(true).len(), 1);
 
-        // When clipboard is disabled, host_vdagent_caps masks out clipboard capability bits
-        // while keeping monitors + file-xfer detailed errors intact.
+        // When clipboard is disabled, host_vdagent_caps retains CLIPBOARD_BY_DEMAND +
+        // CLIPBOARD_SELECTION so Linux spice-vdagentd answers SECONDARY file-xfer
+        // backpressure probes, while masking MAX_CLIPBOARD and keeping monitors +
+        // file-xfer detailed errors intact.
         let no_clip = host_vdagent_caps(false);
-        assert_eq!(no_clip & VD_AGENT_CAP_CLIPBOARD_BY_DEMAND, 0);
-        assert_eq!(no_clip & VD_AGENT_CAP_CLIPBOARD_SELECTION, 0);
+        assert_ne!(no_clip & VD_AGENT_CAP_CLIPBOARD_BY_DEMAND, 0);
+        assert_ne!(no_clip & VD_AGENT_CAP_CLIPBOARD_SELECTION, 0);
         assert_eq!(no_clip & VD_AGENT_CAP_MAX_CLIPBOARD, 0);
         assert_ne!(no_clip & VD_AGENT_CAP_FILE_XFER_DETAILED_ERRORS, 0);
         assert_ne!(no_clip & VD_AGENT_CAP_MONITORS_CONFIG, 0);
+    }
+
+    #[test]
+    fn vdagent_keeps_last_guest_copy_across_restart_and_ignores_stale_reply() {
+        let mut st = VdAgentClipboardState::default();
+
+        // Guest grabs PNG, then immediately grabs UTF-8 before the PNG reply arrives.
+        let grab_png = encode_clipboard_grab(0, &[VD_AGENT_CLIPBOARD_IMAGE_PNG], true).unwrap();
+        let (mt1, _) = st.handle_guest_grab(&grab_png, true).unwrap();
+        assert_eq!(mt1, VD_AGENT_CLIPBOARD_REQUEST);
+
+        let grab_txt = encode_clipboard_grab(0, &[VD_AGENT_CLIPBOARD_UTF8_TEXT], true).unwrap();
+        let (mt2, _) = st.handle_guest_grab(&grab_txt, true).unwrap();
+        assert_eq!(mt2, VD_AGENT_CLIPBOARD_REQUEST);
+
+        // Stale PNG reply for the earlier grab is ignored without clearing pending_request!
+        let stale_png =
+            encode_clipboard_data(0, VD_AGENT_CLIPBOARD_IMAGE_PNG, b"\x89PNG\r\n\x1a\nx", true)
+                .unwrap();
+        assert!(st.handle_guest_data(&stale_png, true, 0).is_none());
+
+        // Real UTF-8 reply for the latest grab still lands!
+        let fresh_txt =
+            encode_clipboard_data(0, VD_AGENT_CLIPBOARD_UTF8_TEXT, "한😀".as_bytes(), true)
+                .unwrap();
+        assert_eq!(
+            st.handle_guest_data(&fresh_txt, true, 0),
+            Some(ClipboardEvent::Grab {
+                selection: 0,
+                text: "한😀".into(),
+            })
+        );
+
+        // On guest agent restart/disconnect, delivered guest copy is promoted to Host
+        // (no spurious Release) and re-announced to the restarted guest!
+        assert!(st.clear_guest_owners().is_empty());
+        let reannounced = st.reannounce_host_grabs(true);
+        assert_eq!(reannounced.len(), 1);
+        assert_eq!(reannounced[0].0, VD_AGENT_CLIPBOARD_GRAB);
+        let req = encode_clipboard_request(0, VD_AGENT_CLIPBOARD_UTF8_TEXT, true).unwrap();
+        let (resp_mt, resp_body) = st.handle_guest_request(&req, true, 0).unwrap();
+        assert_eq!(resp_mt, VD_AGENT_CLIPBOARD);
+        assert!(resp_body.ends_with("한😀".as_bytes()));
     }
 }

@@ -389,8 +389,9 @@ async fn run_session(
         .map_err(|e| format!("dup wayland connection fd: {e}"))?;
     // SAFETY: `dup_fd` is an exclusively owned `OwnedFd` that remains open and
     // valid for the entire lifetime of `async_fd`.
-    let async_fd = unsafe { AsyncFd::register_with_interest(dup_fd, Interest::READABLE) }
-        .map_err(|e| format!("register wayland AsyncFd: {e}"))?;
+    let async_fd =
+        unsafe { AsyncFd::register_with_interest(dup_fd, Interest::READABLE | Interest::WRITABLE) }
+            .map_err(|e| format!("register wayland AsyncFd: {e}"))?;
     let mut display_batch = Vec::with_capacity(33);
     let mut automation_poll_deadline: Option<Instant> = None;
     let mut needs_flush = false;
@@ -425,7 +426,7 @@ async fn run_session(
 
         // Bound consecutive socket reads during pointer storms so incoming
         // 120 Hz video frames are never starved behind `biased;` input priority.
-        if readable_streak >= 4 {
+        if !needs_flush && readable_streak >= 4 {
             readable_streak = 0;
             display_batch.clear();
             drain_display_rx_batch(None, display_rx, display_mailbox, &mut display_batch);
@@ -498,7 +499,14 @@ async fn run_session(
                     }
                 }
             }
-            maybe_ev = display_rx.recv() => {
+            writable = async_fd.writable(), if needs_flush => {
+                drop(read_guard);
+                readable_streak = 0;
+                writable
+                    .map_err(|e| format!("wayland AsyncFd writable: {e}"))?
+                    .clear_ready();
+            }
+            maybe_ev = display_rx.recv(), if !needs_flush => {
                 drop(read_guard);
                 readable_streak = 0;
                 match maybe_ev {
@@ -524,7 +532,7 @@ async fn run_session(
                     }
                 }
             }
-            _ = display_mailbox.notified() => {
+            _ = display_mailbox.notified(), if !needs_flush => {
                 drop(read_guard);
                 readable_streak = 0;
                 display_batch.clear();
@@ -563,7 +571,7 @@ async fn run_session(
                 state.flush_input();
                 needs_flush = true;
             }
-            maybe_clip = recv_guest_clipboard(clipboard) => {
+            maybe_clip = recv_guest_clipboard(clipboard), if !needs_flush => {
                 drop(read_guard);
                 readable_streak = 0;
                 match maybe_clip {

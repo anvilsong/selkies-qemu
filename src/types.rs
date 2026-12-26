@@ -8,15 +8,18 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 /// Pixman format codes emitted by QEMU `org.qemu.Display1.Listener` (`Scanout`
-/// and `ScanoutMap`). On little-endian hosts, `PIXMAN_X8R8G8B8` and
-/// `PIXMAN_A8R8G8B8` match Wayland `wl_shm::Format::Xrgb8888` / `Argb8888`
-/// byte-for-byte with zero pixel swizzling.
+/// and `ScanoutMap`), matching Pixman's `PIXMAN_FORMAT(bpp, type, a, r, g, b)`
+/// encoding. Each names its channels from a pixel's highest byte down, so on
+/// little-endian hosts `PIXMAN_X8R8G8B8` and `PIXMAN_A8R8G8B8` match Wayland
+/// `wl_shm::Format::Xrgb8888` / `Argb8888` byte-for-byte with zero swizzling.
 pub const PIXMAN_X8R8G8B8: u32 = 0x2002_0888;
 pub const PIXMAN_A8R8G8B8: u32 = 0x2002_8888;
-pub const PIXMAN_B8G8R8X8: u32 = 0x2003_0888;
-pub const PIXMAN_B8G8R8A8: u32 = 0x2003_8888;
-pub const PIXMAN_R8G8B8X8: u32 = 0x2005_0888;
-pub const PIXMAN_R8G8B8A8: u32 = 0x2005_8888;
+pub const PIXMAN_X8B8G8R8: u32 = 0x2003_0888;
+pub const PIXMAN_A8B8G8R8: u32 = 0x2003_8888;
+pub const PIXMAN_B8G8R8X8: u32 = 0x2008_0888;
+pub const PIXMAN_B8G8R8A8: u32 = 0x2008_8888;
+pub const PIXMAN_R8G8B8X8: u32 = 0x2009_0888;
+pub const PIXMAN_R8G8B8A8: u32 = 0x2009_8888;
 
 /// QEMU `org.qemu.Display1.Clipboard` selection constants.
 pub const CLIPBOARD_SELECTION_CLIPBOARD: u32 = 0;
@@ -378,8 +381,8 @@ pub fn is_native_xrgb_pixman(pixman_format: u32) -> bool {
 /// if unsupported.
 pub fn pixman_bpp(pixman_format: u32) -> Option<u32> {
     match pixman_format {
-        PIXMAN_X8R8G8B8 | PIXMAN_A8R8G8B8 | PIXMAN_B8G8R8X8 | PIXMAN_B8G8R8A8 | PIXMAN_R8G8B8X8
-        | PIXMAN_R8G8B8A8 => Some(4),
+        PIXMAN_X8R8G8B8 | PIXMAN_A8R8G8B8 | PIXMAN_X8B8G8R8 | PIXMAN_A8B8G8R8 | PIXMAN_B8G8R8X8
+        | PIXMAN_B8G8R8A8 | PIXMAN_R8G8B8X8 | PIXMAN_R8G8B8A8 => Some(4),
         _ => None,
     }
 }
