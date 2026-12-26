@@ -3549,6 +3549,21 @@ fn install_buffer_damage(
     (0, 0, width as i32, height as i32)
 }
 
+/// Additional non-32-bit QEMU Pixman formats (`<pixman.h>`) converted into
+/// little-endian `Xrgb8888` on inline software scanouts/updates.
+pub(crate) const PIXMAN_R8G8B8: u32 = 0x1802_0888;
+pub(crate) const PIXMAN_B8G8R8: u32 = 0x1803_0888;
+pub(crate) const PIXMAN_R5G6B5: u32 = 0x1002_0565;
+
+#[inline]
+fn pixman_bytes_per_pixel(pixman_format: u32) -> usize {
+    match pixman_format {
+        PIXMAN_R8G8B8 | PIXMAN_B8G8R8 => 3,
+        PIXMAN_R5G6B5 => 2,
+        _ => 4,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn blit_rows_to_xrgb(
     pixman_format: u32,
@@ -3561,8 +3576,10 @@ pub(crate) fn blit_rows_to_xrgb(
     width: usize,
     height: usize,
 ) {
-    let row_bytes = width.saturating_mul(4);
-    if row_bytes == 0 {
+    let src_bpp = pixman_bytes_per_pixel(pixman_format);
+    let src_row_bytes = width.saturating_mul(src_bpp);
+    let dst_row_bytes = width.saturating_mul(4);
+    if dst_row_bytes == 0 || src_row_bytes == 0 {
         return;
     }
     let native = is_native_xrgb_pixman(pixman_format);
@@ -3572,11 +3589,13 @@ pub(crate) fn blit_rows_to_xrgb(
             .saturating_add(row)
             .saturating_mul(dst_stride)
             .saturating_add(dst_x.saturating_mul(4));
-        if s_off + row_bytes > src.len() || d_off + row_bytes > dst.len() {
+        if s_off.saturating_add(src_row_bytes) > src.len()
+            || d_off.saturating_add(dst_row_bytes) > dst.len()
+        {
             break;
         }
-        let s_row = &src[s_off..s_off + row_bytes];
-        let d_row = &mut dst[d_off..d_off + row_bytes];
+        let s_row = &src[s_off..s_off + src_row_bytes];
+        let d_row = &mut dst[d_off..d_off + dst_row_bytes];
         if native {
             d_row.copy_from_slice(s_row);
         } else {
@@ -3586,30 +3605,80 @@ pub(crate) fn blit_rows_to_xrgb(
 }
 
 fn swizzle_row_to_xrgb(pixman_format: u32, src: &[u8], dst: &mut [u8]) {
-    for (sp, dp) in src
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
-    {
-        // Target little-endian Xrgb8888 memory order: [B, G, R, A/X].
-        match pixman_format {
-            PIXMAN_B8G8R8X8 | PIXMAN_B8G8R8A8 => {
-                // Memory: [X/A, R, G, B]
-                dp[0] = sp[3];
-                dp[1] = sp[2];
-                dp[2] = sp[1];
+    // Target little-endian Xrgb8888 memory order: [B, G, R, A/X].
+    match pixman_format {
+        PIXMAN_R8G8B8 => {
+            // 24-bit little-endian Pixman R8G8B8 memory: [B, G, R].
+            for (sp, dp) in src
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dp[0] = sp[0];
+                dp[1] = sp[1];
+                dp[2] = sp[2];
                 dp[3] = 0xFF;
             }
-            PIXMAN_R8G8B8X8 | PIXMAN_R8G8B8A8 => {
-                // Memory: [X/A, B, G, R]
-                dp[0] = sp[1];
-                dp[1] = sp[2];
-                dp[2] = sp[3];
+        }
+        PIXMAN_B8G8R8 => {
+            // 24-bit little-endian Pixman B8G8R8 memory: [R, G, B].
+            for (sp, dp) in src
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dp[0] = sp[2];
+                dp[1] = sp[1];
+                dp[2] = sp[0];
                 dp[3] = 0xFF;
             }
-            _ => {
-                *dp = *sp;
+        }
+        PIXMAN_R5G6B5 => {
+            // 16-bit little-endian RGB565: bits 15..11 = R, 10..5 = G, 4..0 = B.
+            for (sp, dp) in src
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let v = u16::from_le_bytes(*sp);
+                let r5 = ((v >> 11) & 0x1F) as u8;
+                let g6 = ((v >> 5) & 0x3F) as u8;
+                let b5 = (v & 0x1F) as u8;
+                dp[0] = (b5 << 3) | (b5 >> 2);
+                dp[1] = (g6 << 2) | (g6 >> 4);
+                dp[2] = (r5 << 3) | (r5 >> 2);
+                dp[3] = 0xFF;
+            }
+        }
+        _ => {
+            for (sp, dp) in src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                match pixman_format {
+                    PIXMAN_B8G8R8X8 | PIXMAN_B8G8R8A8 => {
+                        // Memory: [X/A, R, G, B]
+                        dp[0] = sp[3];
+                        dp[1] = sp[2];
+                        dp[2] = sp[1];
+                        dp[3] = 0xFF;
+                    }
+                    PIXMAN_R8G8B8X8 | PIXMAN_R8G8B8A8 => {
+                        // Memory: [X/A, B, G, R]
+                        dp[0] = sp[1];
+                        dp[1] = sp[2];
+                        dp[2] = sp[3];
+                        dp[3] = 0xFF;
+                    }
+                    _ => {
+                        *dp = *sp;
+                    }
+                }
             }
         }
     }
@@ -4676,6 +4745,42 @@ mod tests {
         );
         assert_eq!(pixman_to_native_wl_shm_format(PIXMAN_B8G8R8X8), None);
         assert_eq!(pixman_to_native_wl_shm_format(0), None);
+
+        // 24-bit R8G8B8 ([B, G, R]), 24-bit B8G8R8 ([R, G, B]), and 16-bit R5G6B5
+        // convert cleanly to little-endian Xrgb8888 ([B, G, R, 0xFF]).
+        let mut dst = [0u8; 8];
+        blit_rows_to_xrgb(
+            PIXMAN_R8G8B8,
+            &[0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
+            6,
+            &mut dst,
+            8,
+            0,
+            0,
+            2,
+            1,
+        );
+        assert_eq!(dst, [0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF]);
+
+        let mut dst_bgr = [0u8; 4];
+        blit_rows_to_xrgb(
+            PIXMAN_B8G8R8,
+            &[0xAA, 0xBB, 0xCC],
+            3,
+            &mut dst_bgr,
+            4,
+            0,
+            0,
+            1,
+            1,
+        );
+        assert_eq!(dst_bgr, [0xCC, 0xBB, 0xAA, 0xFF]);
+
+        // Pure red (R=31, G=0, B=0 -> 0xF800) and pure green (R=0, G=63, B=0 -> 0x07E0)
+        let mut dst_565 = [0u8; 8];
+        let src_565 = [0x00, 0xF8, 0xE0, 0x07];
+        blit_rows_to_xrgb(PIXMAN_R5G6B5, &src_565, 4, &mut dst_565, 8, 0, 0, 2, 1);
+        assert_eq!(dst_565, [0x00, 0x00, 0xFF, 0xFF, 0x00, 0xFF, 0x00, 0xFF]);
     }
 
     #[test]

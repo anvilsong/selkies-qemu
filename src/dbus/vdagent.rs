@@ -119,6 +119,40 @@ pub const HOST_VDAGENT_CAPS: u32 = VD_AGENT_CAP_MONITORS_CONFIG
     | VD_AGENT_CAP_MONITORS_CONFIG_POSITION
     | VD_AGENT_CAP_FILE_XFER_DETAILED_ERRORS;
 
+/// Returns the host `VD_AGENT_CAP_*` bitmask for a session, masking out
+/// clipboard capabilities when clipboard bridging is disabled so uploads
+/// (`VD_AGENT_FILE_XFER_*`) still run cleanly without spurious guest grabs.
+pub const fn host_vdagent_caps(clipboard_enabled: bool) -> u32 {
+    if clipboard_enabled {
+        HOST_VDAGENT_CAPS
+    } else {
+        HOST_VDAGENT_CAPS
+            & !(VD_AGENT_CAP_CLIPBOARD_BY_DEMAND
+                | VD_AGENT_CAP_CLIPBOARD_SELECTION
+                | VD_AGENT_CAP_MAX_CLIPBOARD)
+    }
+}
+
+/// Clears any guest-owned clipboard selections (e.g. on guest disconnect/reboot)
+/// and returns `ClipboardEvent::Release` events to clear stale host clipboard state.
+impl VdAgentClipboardState {
+    pub fn clear_guest_owners(&mut self) -> Vec<ClipboardEvent> {
+        let guest_sels: Vec<u8> = self
+            .owners
+            .iter()
+            .filter_map(|(&sel, &owner)| (owner == ClipboardOwner::Guest).then_some(sel))
+            .collect();
+        let mut releases = Vec::with_capacity(guest_sels.len());
+        for sel in guest_sels {
+            self.owners.remove(&sel);
+            releases.push(ClipboardEvent::Release {
+                selection: u32::from(sel),
+            });
+        }
+        releases
+    }
+}
+
 /// `VD_AGENT_CLIPBOARD_*` data type IDs (`<spice/vd_agent.h>`).
 pub const VD_AGENT_CLIPBOARD_NONE: u32 = 0;
 pub const VD_AGENT_CLIPBOARD_UTF8_TEXT: u32 = 1;
@@ -1652,7 +1686,8 @@ pub async fn run_vdagent_session_reusable(
         "unified vdagent session started on com.redhat.spice.0"
     );
 
-    let caps_body = encode_announce_capabilities(true, HOST_VDAGENT_CAPS);
+    let host_caps = host_vdagent_caps(cfg.clipboard.is_some());
+    let caps_body = encode_announce_capabilities(true, host_caps);
     send_vdi_msg(&mut stream, VD_AGENT_ANNOUNCE_CAPABILITIES, &caps_body).await?;
 
     let mut chunk_decoder = VdiChunkStreamDecoder::default();
@@ -1775,6 +1810,16 @@ pub async fn run_vdagent_session_reusable(
             read_res = stream.read(&mut rx_buf) => {
                 let n = read_res.map_err(|err| format!("vdagent stream read: {err}"))?;
                 if n == 0 {
+                    // Release any guest-owned clipboard selections so a pre-reboot
+                    // guest copy never lingers on the host after disconnect/reset.
+                    if let Some(ch) = cfg.clipboard.as_ref() {
+                        for ev in clip_state.clear_guest_owners() {
+                            if let Some(hub) = cfg.automation_hub.as_ref() {
+                                hub.record_guest_clipboard(&ev);
+                            }
+                            let _ = ch.to_wayland.try_send(ev);
+                        }
+                    }
                     if !chunk_decoder.is_empty() || !reassembler.is_empty() {
                         return Err("vdagent stream EOF mid-frame".to_string());
                     }
@@ -1799,11 +1844,23 @@ pub async fn run_vdagent_session_reusable(
                                     guest_caps = caps;
                                     guest_caps_known = true;
                                     if req {
-                                        let reply = encode_announce_capabilities(false, HOST_VDAGENT_CAPS);
+                                        let reply = encode_announce_capabilities(false, host_caps);
                                         send_vdi_msg(&mut stream, VD_AGENT_ANNOUNCE_CAPABILITIES, &reply).await?;
                                         last_sent_monitors.clear();
+                                        // Guest agent restarted in-place: release any stale guest-owned
+                                        // clipboard selections before re-announcing host grabs.
+                                        if let Some(ch) = cfg.clipboard.as_ref() {
+                                            for ev in clip_state.clear_guest_owners() {
+                                                if let Some(hub) = cfg.automation_hub.as_ref() {
+                                                    hub.record_guest_clipboard(&ev);
+                                                }
+                                                let _ = ch.to_wayland.try_send(ev);
+                                            }
+                                        }
                                     }
-                                    if (guest_caps & VD_AGENT_CAP_MAX_CLIPBOARD) != 0 {
+                                    if cfg.clipboard.is_some()
+                                        && (guest_caps & VD_AGENT_CAP_MAX_CLIPBOARD) != 0
+                                    {
                                         let max_body = (MAX_CLIPBOARD_PNG_BYTES as i32).to_le_bytes();
                                         send_vdi_msg(&mut stream, VD_AGENT_MAX_CLIPBOARD, &max_body).await?;
                                     }
@@ -3148,5 +3205,40 @@ mod tests {
         // 5. Minimal 4-byte ANNOUNCE_CAPABILITIES (caps=0) decodes; <4 bytes rejected.
         assert_eq!(decode_announce_capabilities(&[1, 0, 0, 0]), Some((true, 0)));
         assert_eq!(decode_announce_capabilities(&[1, 0, 0]), None);
+    }
+
+    #[test]
+    fn vdagent_clears_stale_guest_clipboard_on_reset_and_masks_caps_when_clipboard_off() {
+        let mut st = VdAgentClipboardState::default();
+        // Guest owns selection 0; host owns selection 1.
+        let grab0 = encode_clipboard_grab(0, &[VD_AGENT_CLIPBOARD_UTF8_TEXT], true).unwrap();
+        st.handle_guest_grab(&grab0, true).unwrap();
+        st.handle_wayland_event(
+            ClipboardEvent::Grab {
+                selection: 1,
+                text: "host-sel".into(),
+            },
+            true,
+            true,
+        )
+        .unwrap();
+
+        // Guest disconnect/reset clears ONLY guest-owned selection 0 and emits Release(0),
+        // while preserving host-owned selection 1 for re-announcement.
+        assert_eq!(
+            st.clear_guest_owners(),
+            vec![ClipboardEvent::Release { selection: 0 }]
+        );
+        assert!(st.clear_guest_owners().is_empty());
+        assert_eq!(st.reannounce_host_grabs(true).len(), 1);
+
+        // When clipboard is disabled, host_vdagent_caps masks out clipboard capability bits
+        // while keeping monitors + file-xfer detailed errors intact.
+        let no_clip = host_vdagent_caps(false);
+        assert_eq!(no_clip & VD_AGENT_CAP_CLIPBOARD_BY_DEMAND, 0);
+        assert_eq!(no_clip & VD_AGENT_CAP_CLIPBOARD_SELECTION, 0);
+        assert_eq!(no_clip & VD_AGENT_CAP_MAX_CLIPBOARD, 0);
+        assert_ne!(no_clip & VD_AGENT_CAP_FILE_XFER_DETAILED_ERRORS, 0);
+        assert_ne!(no_clip & VD_AGENT_CAP_MONITORS_CONFIG, 0);
     }
 }

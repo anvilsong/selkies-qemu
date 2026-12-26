@@ -302,6 +302,17 @@ async fn wait_for_automation_notify(notify: Option<&Notify>) {
     }
 }
 
+/// Flushes outbound Wayland requests without treating transient socket-buffer
+/// backpressure (`WouldBlock`) during a compositor stall as a fatal error.
+/// Returns `Ok(true)` when flushed, `Ok(false)` when deferred (`WouldBlock`).
+fn flush_nonblocking(conn: &Connection, ctx: &str) -> Result<bool, String> {
+    match conn.flush() {
+        Ok(()) => Ok(true),
+        Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+        Err(e) => Err(format!("{ctx}: {e}")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     cfg: &Config,
@@ -403,9 +414,12 @@ async fn run_session(
         let now_tick = Instant::now();
         state.flush_due_clipboard_releases(now_tick);
         if dispatched > 0 || needs_flush {
-            conn.flush().map_err(|e| format!("wayland flush: {e}"))?;
-            state.notify_frames_flushed();
-            needs_flush = false;
+            if flush_nonblocking(&conn, "wayland flush")? {
+                state.notify_frames_flushed();
+                needs_flush = false;
+            } else {
+                needs_flush = true;
+            }
         }
         state.flush_input();
 
@@ -424,9 +438,11 @@ async fn run_session(
                     }
                 });
                 state.sync_fastframe_cursor();
-                conn.flush()
-                    .map_err(|e| format!("wayland flush after interleaved display batch: {e}"))?;
-                state.notify_frames_flushed();
+                if flush_nonblocking(&conn, "wayland flush after interleaved display batch")? {
+                    state.notify_frames_flushed();
+                } else {
+                    needs_flush = true;
+                }
             }
         }
 
@@ -497,8 +513,11 @@ async fn run_session(
                             }
                         });
                         state.sync_fastframe_cursor();
-                        conn.flush().map_err(|e| format!("wayland flush after display event: {e}"))?;
-                        state.notify_frames_flushed();
+                        if flush_nonblocking(&conn, "wayland flush after display event")? {
+                            state.notify_frames_flushed();
+                        } else {
+                            needs_flush = true;
+                        }
                     }
                     None => {
                         return Ok(SessionExit::ChannelClosed);
@@ -521,8 +540,11 @@ async fn run_session(
                         }
                     });
                     state.sync_fastframe_cursor();
-                    conn.flush().map_err(|e| format!("wayland flush after mailbox frame: {e}"))?;
-                    state.notify_frames_flushed();
+                    if flush_nonblocking(&conn, "wayland flush after mailbox frame")? {
+                        state.notify_frames_flushed();
+                    } else {
+                        needs_flush = true;
+                    }
                 }
             }
             (selection, clip_ev) = poll_clipboard_read(&mut state.reading_clipboard) => {

@@ -1790,8 +1790,29 @@ fn default_key_action() -> String {
     "tap".to_string()
 }
 
+/// Default inter-key gap (ms) for deterministic `POST /api/v1/keyboard/type`
+/// (paired with [`DEFAULT_TYPE_KEY_HOLD_MS`] = 12 ms -> ~41.7 chars/sec, keeping
+/// QEMU's 16-slot `usb-kbd` FIFO 100% lossless against macOS `xhci` 8–10 ms polling).
+const DEFAULT_TYPE_KEY_DELAY_MS: u64 = 12;
+/// Default per-key hold duration (ms) for deterministic `POST /api/v1/keyboard/type`
+/// when `hold_ms` is omitted and `key_delay_ms > 0`.
+const DEFAULT_TYPE_KEY_HOLD_MS: u64 = 12;
+const MAX_TYPE_KEY_PACING_MS: u64 = 500;
+
 fn default_type_delay() -> u64 {
-    8
+    DEFAULT_TYPE_KEY_DELAY_MS
+}
+
+/// Resolves the deterministic per-key down->up hold duration (ms) for
+/// `Action::Type`. Explicit `hold_ms` is respected (clamped to 500 ms); when
+/// omitted, defaults to `key_delay_ms.min(DEFAULT_TYPE_KEY_HOLD_MS)` so
+/// default `key_delay_ms=12` yields `12 ms` hold + `12 ms` gap (~41.7 chars/sec)
+/// while explicit `key_delay_ms=0` remains instant.
+fn resolve_type_key_hold_ms(hold_ms: Option<u64>, key_delay_ms: u64) -> u64 {
+    match hold_ms {
+        Some(h) => h.min(MAX_TYPE_KEY_PACING_MS),
+        None => key_delay_ms.min(DEFAULT_TYPE_KEY_HOLD_MS),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1889,6 +1910,8 @@ struct KeyboardTypeRequest {
     text: String,
     #[serde(default = "default_type_delay")]
     key_delay_ms: u64,
+    #[serde(default)]
+    hold_ms: Option<u64>,
     #[serde(default)]
     paste: bool,
     #[serde(default)]
@@ -3009,7 +3032,9 @@ impl InputController {
                     )));
                 }
                 let keys = ascii_type_plan(&req.text)?;
-                let delay = Duration::from_millis(req.key_delay_ms.min(500));
+                let delay = Duration::from_millis(req.key_delay_ms.min(MAX_TYPE_KEY_PACING_MS));
+                let hold =
+                    Duration::from_millis(resolve_type_key_hold_ms(req.hold_ms, req.key_delay_ms));
                 for (index, (code, shift, ch)) in keys.iter().copied().enumerate() {
                     let mut release_guard = InputReleaseGuard::new(&self.tx);
                     if shift {
@@ -3031,6 +3056,8 @@ impl InputController {
                     if humanize {
                         let dwell = self.with_rng(HumanRng::type_key_dwell_ms);
                         tokio::time::sleep(Duration::from_millis(dwell)).await;
+                    } else if hold > Duration::ZERO {
+                        tokio::time::sleep(hold).await;
                     }
                     self.send(InputEvent::Key {
                         evdev_code: code,
@@ -5322,6 +5349,7 @@ async fn inject_serial_bootstrap_with_controller(
         Action::Type(KeyboardTypeRequest {
             text: text.to_string(),
             key_delay_ms,
+            hold_ms: None,
             paste,
             paste_shortcut: None,
             console_idx: 0,
@@ -6510,6 +6538,7 @@ impl AutomationHost for ServerState {
                         console_idx,
                         text: text.to_string(),
                         key_delay_ms,
+                        hold_ms: None,
                         paste,
                         paste_shortcut: None,
                         humanize,
@@ -9024,5 +9053,62 @@ mod tests {
         .await;
         assert_eq!(bad_seq.status, 400);
         assert!(drain_events(&mut input_rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn keyboard_type_default_usb_kbd_pacing_floor_and_overrides() {
+        // Default safe usb-kbd pacing: 12 ms hold + 12 ms inter-key gap (~41.7 chars/sec)
+        assert_eq!(default_type_delay(), 12);
+        assert_eq!(resolve_type_key_hold_ms(None, default_type_delay()), 12);
+        // Explicit key_delay_ms=0 stays instant; faster explicit delay is respected
+        assert_eq!(resolve_type_key_hold_ms(None, 0), 0);
+        assert_eq!(resolve_type_key_hold_ms(None, 5), 5);
+        assert_eq!(resolve_type_key_hold_ms(None, 25), 12);
+        // Explicit hold_ms overrides default and clamps at 500 ms
+        assert_eq!(resolve_type_key_hold_ms(Some(0), 12), 0);
+        assert_eq!(resolve_type_key_hold_ms(Some(20), 12), 20);
+        assert_eq!(resolve_type_key_hold_ms(Some(9999), 12), 500);
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (state, mut input_rx) = test_state(test_config(None, None), hub);
+
+        // Default omitted key_delay_ms/hold_ms on 2 chars takes >= 24 ms (2*12 hold + 12 gap = 36 ms)
+        let t0 = Instant::now();
+        let resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"text": "ab"})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert_eq!(resp.status, 200);
+        assert!(
+            elapsed >= Duration::from_millis(24),
+            "expected default usb-kbd safe pacing >= 24 ms for 2 chars, got {elapsed:?}"
+        );
+        let evs = drain_events(&mut input_rx);
+        assert_eq!(evs.len(), 4);
+
+        // Explicit key_delay_ms=0 stays fast
+        let resp_fast = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"text": "cd", "key_delay_ms": 0})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(resp_fast.status, 200);
+        assert_eq!(drain_events(&mut input_rx).len(), 4);
     }
 }

@@ -189,7 +189,7 @@ curl -fsS "${AUTH[@]}" -H 'X-Filename: sample.bin' \
 ```bash
 # Fast-HID typing (works everywhere, including BIOS & zero-agent macOS SIP ON)
 curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
-  -d '{"text":"Hello, World!\n","key_delay_ms":8,"paste":false}' \
+  -d '{"text":"Hello, World!\n","key_delay_ms":12,"paste":false}' \
   "$BASE/keyboard/type"
 
 # Instant clipboard paste (when clipboard bridge is active; optional paste_shortcut e.g. "ctrl+v" or "meta+v")
@@ -198,7 +198,8 @@ curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
   "$BASE/keyboard/type"
 ```
 
-- When `paste: false` (default): types US-QWERTY printable ASCII (`0x20..=0x7e`), `\n`, and `\t` with `key_delay_ms` (`0..=500`, default `8`) over 1000 Hz HID (max `4096` bytes deterministic; capped at **`256` characters** when `humanize: true` to prevent console-lock starvation — use `paste: true` or `humanize: false` for longer payloads).
+- When `paste: false` (default): types US-QWERTY printable ASCII (`0x20..=0x7e`), `\n`, and `\t` with `key_delay_ms` (`0..=500`, default **`12`**) and optional `hold_ms` (`0..=500`, defaults to `min(key_delay_ms, 12)`) over HID (max `4096` bytes deterministic; capped at **`256` characters** when `humanize: true` to prevent console-lock starvation — use `paste: true` or `humanize: false` for longer payloads).
+  - **QEMU `usb-kbd` FIFO / macOS `xhci` pacing note:** QEMU's emulated `usb-kbd` has a 16-slot FIFO and macOS `xhci` polls USB HID at `8–10 ms`. The default `12 ms` hold + `12 ms` inter-key gap (`~41 chars/sec` / ~500 WPM) is empirically 100% lossless on macOS `xhci` and Windows `usb-kbd`; avoid lowering `key_delay_ms`/`hold_ms` below `12 ms` on long bursts without `usbredir-1000hz` or `paste: true`.
 - When `paste: true`: writes `text` to the guest clipboard and triggers `paste_shortcut` (defaults to `ctrl+v`), returning `503` if the clipboard bridge is unavailable (use `paste: false` on zero-agent macOS SIP ON).
 
 ---
@@ -363,7 +364,7 @@ All pointer/keyboard actions accept optional `"console_idx": 0` (primary) and se
   - `sequence`: `{"mode":"sequence","events":[{"kind":"begin","slot":0,"x":100,"y":200,"delay_ms":0},{"kind":"end","slot":0,"x":100,"y":200,"delay_ms":40}]}` (`1..=512` events, per-event `delay_ms <= 5000`, total `delay_ms <= 30000`; slots bounded to `0..min(multitouch_max_slots, 10)`). Active touch slots are automatically released on error, timeout, or `POST /api/v1/keyboard/release-all`.
   - Discovery & Pointer Translation: `GET /api/v1/capabilities` exposes `multitouch_enabled` and `multitouch_max_slots` (also on `/api/v1/info`). Set `ENABLE_MULTITOUCH=true` / `POINTER_TO_TOUCH=true` to route pointer drag/click events to `MultiTouch` slot 0 for cursor-free mobile touch.
 - `POST /api/v1/keyboard/key`: `{"key":"space","action":"tap","modifiers":["meta"],"hold_ms":20,"humanize":true}` (`action`: `tap`|`down`|`up`; modifiers: `ctrl`/`lctrl`/`rctrl`, `shift`/`lshift`/`rshift`, `alt`/`option`/`lalt`/`ralt`, `meta`/`cmd`/`command`/`win`/`super`/`lmeta`/`rmeta`; raw codes: `evdev:<u32>`)
-- `POST /api/v1/keyboard/type`: `{"text":"hello","key_delay_ms":8,"paste":false,"console_idx":0,"humanize":true}` (non-paste humanized typing is capped at `256` chars; use `paste: true` or `humanize: false` for longer text)
+- `POST /api/v1/keyboard/type`: `{"text":"hello","key_delay_ms":12,"hold_ms":12,"paste":false,"console_idx":0,"humanize":true}` (default `12 ms` hold + `12 ms` gap keeps QEMU's 16-slot `usb-kbd` FIFO lossless on macOS `xhci` `8–10 ms` polling; non-paste humanized typing is capped at `256` chars; use `paste: true` or `humanize: false` for longer text)
 - `POST /api/v1/keyboard/release-all`: releases all held keys, mouse buttons, and active touch slots.
 - `POST /api/v1/batch`: up to 64 sequential actions (`move`, `click`, `drag`, `scroll`, `rel`, `touch`, `key`, `type`, `sleep`, `wait_change`, `release_all`); top-level `"humanize"` propagates as default to batch items unless overridden. Single-request and batch execution enforce a `30 s` wall-clock guard and automatically release held buttons/modifiers/touch slots on error, timeout, or client disconnect.
 
