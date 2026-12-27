@@ -578,6 +578,7 @@ async fn run_dbus_backend(
         let (to_wl_tx, from_guest_rx) = mpsc::channel::<ClipboardEvent>(16);
         if let Some(sm) = serial_manager.as_ref() {
             sm.set_clipboard_to_wayland(Some(to_wl_tx.clone()));
+            sm.set_automation_hub(automation_hub.clone());
         }
         let ff = fastframe.as_mut().filter(|_| ff_tcp);
         let dbus_from_wl = match ff {

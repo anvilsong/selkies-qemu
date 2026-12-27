@@ -4903,13 +4903,12 @@ async fn route_serial(
                     }
                     if !stage2_sent
                         && acc.contains(BOOTSTRAP_STAGE1_SENTINEL)
-                        && let Some(stage2) = spec.stage2_serial_line.as_deref()
+                        && spec.stage2_serial_line.is_some()
                     {
-                        let (_, next_cursor) = serial
-                            .write(&req.lease_id, stage2.as_bytes())
+                        serial
+                            .send_stage2_payload(&req.lease_id, &spec, &mut cursor)
                             .await
                             .map_err(api_error_from_serial)?;
-                        cursor = cursor.max(next_cursor);
                         stage2_sent = true;
                     }
                     if stage2_sent && acc.contains(BOOTSTRAP_READY_SENTINEL) {
@@ -5349,7 +5348,7 @@ async fn inject_serial_bootstrap_with_controller(
         Action::Type(KeyboardTypeRequest {
             text: text.to_string(),
             key_delay_ms,
-            hold_ms: None,
+            hold_ms: Some(15),
             paste,
             paste_shortcut: None,
             console_idx: 0,
@@ -5364,35 +5363,40 @@ async fn inject_serial_bootstrap_with_controller(
                 .await?;
             input.execute(cursor, hub, Action::Sleep(500)).await?;
             input
-                .execute(
-                    cursor,
-                    hub,
-                    type_str(&spec.command_line, hub.has_clipboard(), 4),
-                )
+                .execute(cursor, hub, type_str(&spec.command_line, false, 20))
                 .await?;
-            input.execute(cursor, hub, Action::Sleep(100)).await?;
+            input.execute(cursor, hub, Action::Sleep(150)).await?;
             input
                 .execute(cursor, hub, tap_key("Return", vec![]))
                 .await?;
         }
         BootstrapOs::Macos => {
-            // Spotlight -> Terminal -> pure-ASCII /bin/zsh serial bridge (no clipboard required).
+            // Finder Go to Folder (Cmd+Shift+G) -> /System/Applications/Utilities/Terminal.app
+            // -> Return -> Cmd+O (deterministic on fresh Sonoma snapshots; avoids Spotlight Web Search!).
             input
-                .execute(cursor, hub, tap_key("space", vec!["meta"]))
+                .execute(cursor, hub, tap_key("g", vec!["meta", "shift"]))
                 .await?;
-            input.execute(cursor, hub, Action::Sleep(450)).await?;
+            input.execute(cursor, hub, Action::Sleep(400)).await?;
             input
-                .execute(cursor, hub, type_str("Terminal", false, 15))
+                .execute(
+                    cursor,
+                    hub,
+                    type_str("/System/Applications/Utilities/Terminal.app", false, 20),
+                )
                 .await?;
-            input.execute(cursor, hub, Action::Sleep(250)).await?;
+            input.execute(cursor, hub, Action::Sleep(150)).await?;
             input
                 .execute(cursor, hub, tap_key("Return", vec![]))
                 .await?;
+            input.execute(cursor, hub, Action::Sleep(350)).await?;
+            input
+                .execute(cursor, hub, tap_key("o", vec!["meta"]))
+                .await?;
             input.execute(cursor, hub, Action::Sleep(1200)).await?;
             input
-                .execute(cursor, hub, type_str(&spec.command_line, false, 4))
+                .execute(cursor, hub, type_str(&spec.command_line, false, 20))
                 .await?;
-            input.execute(cursor, hub, Action::Sleep(100)).await?;
+            input.execute(cursor, hub, Action::Sleep(150)).await?;
             input
                 .execute(cursor, hub, tap_key("Return", vec![]))
                 .await?;
@@ -5403,13 +5407,9 @@ async fn inject_serial_bootstrap_with_controller(
                 .await?;
             input.execute(cursor, hub, Action::Sleep(900)).await?;
             input
-                .execute(
-                    cursor,
-                    hub,
-                    type_str(&spec.command_line, hub.has_clipboard(), 4),
-                )
+                .execute(cursor, hub, type_str(&spec.command_line, false, 20))
                 .await?;
-            input.execute(cursor, hub, Action::Sleep(100)).await?;
+            input.execute(cursor, hub, Action::Sleep(150)).await?;
             input
                 .execute(cursor, hub, tap_key("Return", vec![]))
                 .await?;

@@ -4230,9 +4230,12 @@ async fn run_dbus_session(
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
-            }, if clip_state.is_some() && auto_clip_rx.is_some() => {
+            }, if (clip_state.is_some() || serial_manager.is_some()) && auto_clip_rx.is_some() => {
                 match auto_clip {
                     Some(ev) => {
+                        if let Some(sm) = serial_manager.as_ref() {
+                            sm.notify_host_clipboard(&ev);
+                        }
                         if let Some(ref mut st) = clip_state
                             && let Err(err) = st.handle_wayland_event(ev).await
                         {

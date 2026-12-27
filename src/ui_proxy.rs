@@ -2429,7 +2429,11 @@ async fn handle_serial_ws(
                                     .get("guest_to_host")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(true);
-                                serial.set_clipboard_sync(enabled, guest_to_host);
+                                serial.set_clipboard_sync_for_lease(
+                                    Some(&lease_id),
+                                    enabled,
+                                    guest_to_host,
+                                );
                                 if ws_write_text(
                                     &mut stream,
                                     &json!({
@@ -2528,10 +2532,12 @@ async fn run_ws_bootstrap(
             acc.push_str(&String::from_utf8_lossy(&chunk.bytes));
             if !stage2_sent
                 && acc.contains(BOOTSTRAP_STAGE1_SENTINEL)
-                && let Some(stage2) = spec.stage2_serial_line.as_deref()
-                && let Ok((_, next_cur)) = serial.write(lease_id, stage2.as_bytes()).await
+                && spec.stage2_serial_line.is_some()
+                && serial
+                    .send_stage2_payload(lease_id, &spec, rx_cursor)
+                    .await
+                    .is_ok()
             {
-                *rx_cursor = (*rx_cursor).max(next_cur);
                 stage2_sent = true;
             }
             if stage2_sent && acc.contains(BOOTSTRAP_READY_SENTINEL) {
