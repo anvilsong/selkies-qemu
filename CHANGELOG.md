@@ -4,6 +4,25 @@ All notable changes to `selkies-qemu` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/SemanticVersioning).
 
+## [1.10.1] - 2026-12-26
+
+**12-Commit Upstream Sync (`5c443e7b89`) & Live-Verified Zero-Install `SQC1` Bootstrap/Clipboard Fixes** — backports `@ehfd`'s full 12-commit `crates/selkies-qemu` hardening batch (`442466ddfe..5c443e7b89`) and fixes all 4 zero-agent bootstrap & `SQC1` clipboard bugs uncovered during live macOS 14.8.9 & Windows 11 Pro KVM E2E (`427/427` Rust tests, `0` clippy warnings, zero new crates).
+
+### Fixed
+
+- **Zero-Install `SQC1` Bootstrap & Live Bidirectional Clipboard (`src/dbus/serial.rs`, `src/automation.rs`, `src/dbus/display.rs`, `src/main.rs`, `src/ui_proxy.rs`)**:
+  - **Chicken-and-egg `bootstrap` paste bug**: Always passes `paste: false` and `key_delay_ms = 20` (`hold_ms = 15`) during serial bootstrap so `QEMU_DBUS_CLIPBOARD=1` without `vdagent` never pastes an empty clipboard into `Win+R` or drops characters on `usb-kbd`.
+  - **Windows `COM1`/`COM2` auto-discovery & CLR `PreserveSig`**: Windows Stage-1 (`257 <= 259 B`) now probes `[IO.Ports.SerialPort]::GetPortNames()` (`COM1`, `COM2`, etc.) automatically for `dockurr/windows` compatibility, and sets `SetImplementationFlags('PreserveSig')` on `GetClipboardSequenceNumber` so guest→host polling fires reliably with zero `csc.exe` / `.cs` / `.dll` temp files.
+  - **macOS & Linux 2-stage bootstrap + BSD `stty` fix**: Converted macOS (`141 B` Stage-1 probing `/dev/cu.serial*(N)`) and Linux (`124 B` Stage-1) to 2-stage serial delivery; runs `exec<$d>$d 2>&1` BEFORE `stty 115200 raw -echo clocal` so BSD does not reset termios on FD close (proving 10/10 exact 2,000-char unpaced `exec` and restoring full `64 KiB` UTF-8 + `256 KiB` PNG H→G on macOS); base64-encodes JXA scripts (verified by `/bin/zsh -n` in unit tests) and launches `Terminal.app` deterministically via Finder (`Cmd+Option+Space` → `Cmd+Shift+U` → `Terminal` → `Cmd+O`).
+  - **`bridge_ready` / `__SQ_BYE__` gate & `:9090` wiring**: Gates all host→guest `SQC1` / `__SQ_CLIP_ON__` writes on `bridge_ready` (zero serial bytes before `__SQ_READY__` or after `__SQ_BYE__`), scopes `clipboard_sync` to its WS write lease, auto-sends `__SQ_CLIP_ON__` on `__SQ_READY__`, and wires `:9090` `POST`/`GET /api/v1/clipboard` bidirectionally into `SQC1` — live-verified on macOS 14.8.9 (`"Hello 日本語 🚀\nLine 2"`, `A→B→A`, zero temp files, `HIDIdleTime < 30 s`, zero post-`__SQ_BYE__` TX).
+
+### Changed
+
+- **Upstream `selkies-project/selkies` Sync Through `5c443e7b89` (`src/types.rs`, `src/wayland/{surface,mod}.rs`, `src/dbus/{vdagent,audio}.rs`, `src/selkies.rs`, `UPSTREAM_SYNC.toml`)**:
+  - Backported `442466ddfe` (exact 32-bit Pixman channel codes & 8-order swizzling), `aa45fc8939` (bottom-up partial damage tests), `413d0f37c5` (`AsyncFd(READABLE | WRITABLE)` pausing frame drains cleanly during compositor backpressure), `e99b2578e2` (log-once GPU DMA-BUF refusal reasons).
+  - Backported `fbe46bc864` & `b056af8e69` (draining host clipboard before each 64 KiB `vdagent` upload chunk so copy/paste never stalls behind uploads + `SECONDARY` selection backpressure with clipboard off), `077c2dae86` (preserving last guest copy across resets & ignoring stale replies), `dfd0c1dc82` (`pacat` stderr failure diagnostics), and `5c443e7b89` (`SELKIES_MIDI_ENABLED=false|locked`).
+  - Advanced `UPSTREAM_SYNC.toml` watermark to `5c443e7b89` (`0` un-triaged commits).
+
 ## [1.10.0] - 2026-12-26
 
 **Zero-Agent RSI Breakthroughs (Aspect-Safe Fixed-Mode Viewport, In-Band `SQC1` Zero-Install Clipboard, Zero-Bootstrap `Paste Text`, Adaptive Frame Pacing & Viewer-Gated Anti-Sleep Keepalive), QEMU Edge-Case Hardening & Graduated `selkies-mac-agent`** — closes the remaining zero-guest-install UX gaps with **zero new Rust crates** and **zero VM hardware / `loadvm` breakage** (`423/423` Rust tests, `21/21` MCP, `8/8` sync, `0` clippy warnings, live-verified on macOS 14.8.9 KVM).

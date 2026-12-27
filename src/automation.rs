@@ -5371,24 +5371,21 @@ async fn inject_serial_bootstrap_with_controller(
                 .await?;
         }
         BootstrapOs::Macos => {
-            // Finder Go to Folder (Cmd+Shift+G) -> /System/Applications/Utilities/Terminal.app
-            // -> Return -> Cmd+O (deterministic on fresh Sonoma snapshots; avoids Spotlight Web Search!).
+            // Bring Finder frontmost from any app (Cmd+Option+Space), open Utilities
+            // (Cmd+Shift+U), select "Terminal", and open (Cmd+O) — deterministic on
+            // fresh Sonoma snapshots without touching Spotlight Web Search.
             input
-                .execute(cursor, hub, tap_key("g", vec!["meta", "shift"]))
+                .execute(cursor, hub, tap_key("space", vec!["meta", "alt"]))
+                .await?;
+            input.execute(cursor, hub, Action::Sleep(600)).await?;
+            input
+                .execute(cursor, hub, tap_key("u", vec!["meta", "shift"]))
                 .await?;
             input.execute(cursor, hub, Action::Sleep(400)).await?;
             input
-                .execute(
-                    cursor,
-                    hub,
-                    type_str("/System/Applications/Utilities/Terminal.app", false, 20),
-                )
+                .execute(cursor, hub, type_str("Terminal", false, 20))
                 .await?;
-            input.execute(cursor, hub, Action::Sleep(150)).await?;
-            input
-                .execute(cursor, hub, tap_key("Return", vec![]))
-                .await?;
-            input.execute(cursor, hub, Action::Sleep(350)).await?;
+            input.execute(cursor, hub, Action::Sleep(250)).await?;
             input
                 .execute(cursor, hub, tap_key("o", vec!["meta"]))
                 .await?;

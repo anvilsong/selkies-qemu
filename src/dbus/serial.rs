@@ -59,18 +59,8 @@ pub const BOOTSTRAP_CLIP_OFF_CMD: &str = "__SQ_CLIP_OFF__";
 
 /// In-band serial clipboard frame prefix (`SQC1 T/P/R ...`).
 pub const SQC1_PREFIX: &[u8] = b"SQC1 ";
-/// Dedicated in-band ACK line emitted by macOS Stage-1/Stage-2 and stripped by
-/// [`Sqc1Demuxer`] before shell/exec RX buffers (zero terminal/exec pollution).
-pub const SQC1_ACK_LINE: &str = "SQC1 A";
 /// Maximum decoded UTF-8 clipboard text carried over in-band `SQC1` (`64 KiB`).
 pub const SQC1_MAX_TEXT_BYTES: usize = 64 * 1024;
-/// Maximum decoded UTF-8 clipboard text carried Host→Guest on macOS
-/// flow-control-less `Apple16X50Serial` (`8 KiB`; G→H retains full `64 KiB`).
-pub const SQC1_MACOS_MAX_TEXT_BYTES: usize = 8 * 1024;
-/// Maximum bytes per stop-and-wait `+`-ACKed chunk sent over macOS
-/// `Apple16X50Serial` (16-byte UART FIFO without hardware flow control).
-const MACOS_UART_STAGE2_CHUNK_BYTES: usize = 12;
-const MACOS_UART_CLIP_CHUNK_BYTES: usize = 10;
 /// Maximum decoded PNG clipboard image carried over in-band `SQC1` (`256 KiB`).
 pub const SQC1_MAX_PNG_BYTES: usize = 256 * 1024;
 /// Hard anti-OOM cap on any single `SQC1 ` line before `\n` (`400 KiB`).
@@ -376,12 +366,8 @@ pub struct BootstrapSpec {
     /// For Windows `Win+R`, this is strictly `<= 259` chars (`MAX_PATH`) Stage 1.
     pub command_line: String,
     /// Optional Stage-2 line sent over the serial stream once Stage 1 emits
-    /// [`BOOTSTRAP_STAGE1_SENTINEL`] (used on Windows so `Win+R` never truncates).
+    /// [`BOOTSTRAP_STAGE1_SENTINEL`] (used so HID typing stays short and lossless).
     pub stage2_serial_line: Option<String>,
-    /// When true (macOS `Apple16X50Serial` 16-byte FIFO without flow control),
-    /// Stage 2 is base64-encoded and sent in `<= 12 B` `+`-ACKed chunks terminated
-    /// by `.\n`.
-    pub stage2_chunked_ack: bool,
 }
 
 /// Builds the zero-install, pure-ASCII ephemeral serial bridge command line for
@@ -472,7 +458,6 @@ pub fn build_bootstrap_spec(
                 exec_shell: SerialShell::Powershell,
                 command_line,
                 stage2_serial_line: Some(stage2_serial_line),
-                stage2_chunked_ack: false,
             })
         }
         BootstrapOs::Macos => {
@@ -490,23 +475,21 @@ pub fn build_bootstrap_spec(
                 }
             };
             // Two-stage zero-install macOS bootstrap (ZERO Python/Swift/CLT, ZERO disk files!):
-            // - Stage 1 (<= 220 chars typed via HID): probes `/dev/cu.serial*`
+            // - Stage 1 (<= 160 chars typed via HID): probes `/dev/cu.serial*(N)`
             //   (`serial2` on `dockurr/macos`, `serial1` on 1-serial QEMU), opens
             //   the FD BEFORE `stty` (so BSD never resets termios to 1024 B ICANON),
-            //   emits `__SQ_S1__`, reads `<= 12 B` `+`-ACKed base64 chunks up to `.`,
-            //   and `eval`s the decoded Stage-2 script in-memory.
+            //   emits `__SQ_S1__`, reads Stage 2 over raw-mode serial, and `eval`s it.
             // - Stage 2: stock `/bin/zsh` owns the single-writer loop + base64-encoded
             //   JXA `coproc` clipboard watcher (zero unescaped `$(...)` in double quotes!)
-            //   and `Q+`/`Q=` `+`-ACKed H->G clipboard chunks (`<= 13 B` < 16 B FIFO).
+            //   supporting full 64 KiB UTF-8 and full 256 KiB PNG bidirectionally.
             let exec_cmd = if shell == "zsh" {
                 "eval \"$l\"".to_string()
             } else {
                 format!("/bin/{shell} -c \"$l\"")
             };
             let command_line = format!(
-                "zsh -c 'for d in /dev/cu.serial*(N);do (exec<$d>$d 2>&1;stty 115200 raw -echo clocal;echo {s1};s=;while read -rt3 c;do [[ $c = . ]]&&break;s+=$c;echo {ack};done;[[ $s ]]&&eval \"$(echo $s|base64 -D)\")&&break;done' &",
+                "zsh -c 'for d in /dev/cu.serial*(N);do (exec<$d>$d 2>&1;stty 115200 raw -echo clocal;echo {s1};IFS= read -rt5 s&&eval \"$s\")&&break;done' &",
                 s1 = BOOTSTRAP_STAGE1_SENTINEL,
-                ack = SQC1_ACK_LINE,
             );
             let jxa_watcher = concat!(
                 "ObjC.import('AppKit');ObjC.import('Foundation');",
@@ -536,7 +519,7 @@ pub fn build_bootstrap_spec(
             let png_jxa_b64 = sqc1_base64_encode(jxa_png_set.as_bytes());
             let stage2_serial_line = format!(
                 concat!(
-                    "__sq_cpid=0; __sq_idle=0; __sq_ct=''; ",
+                    "__sq_cpid=0; __sq_idle=0; ",
                     "trap '[ $__sq_cpid -gt 0 ] && kill $__sq_cpid 2>/dev/null; printf \"{bye}\\n\"' EXIT; ",
                     "printf '{ready}\\n'; ",
                     "while [ $__sq_idle -lt {idle_ticks} ]; do ",
@@ -545,9 +528,6 @@ pub fn build_bootstrap_spec(
                     "[ \"$l\" = '{exit_cmd}' ] && break; ",
                     "if [ \"$l\" = '{clip_on}' ]; then [ $__sq_cpid -eq 0 ] && {{ coproc /usr/bin/osascript -l JavaScript -e \"$(printf '%s' '{jxa_b64}' | /usr/bin/base64 -D)\" 2>/dev/null; __sq_cpid=$!; }}; continue; fi; ",
                     "if [ \"$l\" = '{clip_off}' ]; then [ $__sq_cpid -gt 0 ] && {{ kill $__sq_cpid 2>/dev/null; __sq_cpid=0; }}; continue; fi; ",
-                    "if [ \"$l\" = 'Q-' ]; then __sq_ct=''; printf '{ack}\\n'; continue; fi; ",
-                    "if [[ \"$l\" == 'Q+'* ]]; then __sq_ct+=\"${{l#Q+}}\"; printf '{ack}\\n'; continue; fi; ",
-                    "if [ \"$l\" = 'Q=' ]; then printf '%s' \"$__sq_ct\" | /usr/bin/base64 -D | LANG=en_US.UTF-8 /usr/bin/pbcopy 2>/dev/null; __sq_ct=''; printf '{ack}\\n'; continue; fi; ",
                     "if [[ \"$l\" == 'SQC1 T '* ]]; then printf '%s' \"${{l#SQC1 T }}\" | /usr/bin/base64 -D | LANG=en_US.UTF-8 /usr/bin/pbcopy 2>/dev/null; continue; fi; ",
                     "if [[ \"$l\" == 'SQC1 P '* ]]; then printf '%s' \"${{l#SQC1 P }}\" | /usr/bin/base64 -D | /usr/bin/osascript -l JavaScript -e \"$(printf '%s' '{png_jxa_b64}' | /usr/bin/base64 -D)\" 2>/dev/null; continue; fi; ",
                     "[ -z \"$l\" ] && continue; {exec_cmd}; ",
@@ -557,7 +537,6 @@ pub fn build_bootstrap_spec(
                 ),
                 ready = BOOTSTRAP_READY_SENTINEL,
                 bye = BOOTSTRAP_BYE_SENTINEL,
-                ack = SQC1_ACK_LINE,
                 idle_ticks = idle.saturating_mul(4),
                 exit_cmd = BOOTSTRAP_EXIT_CMD,
                 clip_on = BOOTSTRAP_CLIP_ON_CMD,
@@ -572,7 +551,6 @@ pub fn build_bootstrap_spec(
                 exec_shell: SerialShell::Posix,
                 command_line,
                 stage2_serial_line: Some(stage2_serial_line),
-                stage2_chunked_ack: true,
             })
         }
         BootstrapOs::Linux => {
@@ -612,7 +590,6 @@ pub fn build_bootstrap_spec(
                 exec_shell: SerialShell::Posix,
                 command_line,
                 stage2_serial_line: Some(stage2_serial_line),
-                stage2_chunked_ack: false,
             })
         }
     }
@@ -690,15 +667,6 @@ struct SerialLeaseState {
     expires_at: Instant,
 }
 
-#[derive(Debug, Clone)]
-enum SerialWriteItem {
-    Raw(Vec<u8>),
-    /// Stop-and-wait chunked frame (e.g. macOS H→G `Q-`/`Q+`/`Q=` clipboard
-    /// text) queued as a single channel item and expanded in `write_loop` with
-    /// per-line `SQC1 A` ACK pacing so 8 KiB payloads never overflow the channel.
-    AckedLines(Vec<Vec<u8>>),
-}
-
 struct SerialState {
     enabled: bool,
     attached: bool,
@@ -708,7 +676,7 @@ struct SerialState {
     tx_bytes: u64,
     rx_bytes: u64,
     lease: Option<SerialLeaseState>,
-    writer_tx: Option<mpsc::Sender<SerialWriteItem>>,
+    writer_tx: Option<mpsc::Sender<Vec<u8>>>,
     break_tx: Option<BreakSender>,
     /// Tracks whether the active session was bootstrapped with a PowerShell COM1
     /// bridge so `shell="cmd"` can transparently dispatch `cmd.exe /d /c ...`.
@@ -717,10 +685,6 @@ struct SerialState {
     /// neither `__SQ_BYE__`, `__SQ_EXIT__`, lease revoke, nor disconnect occurred).
     /// Gates all host→guest `SQC1` / `__SQ_CLIP_*` serial writes.
     bridge_ready: bool,
-    /// True when the active Stage-2 bridge is macOS (`Apple16X50Serial` 16-byte
-    /// FIFO without hardware flow control): H→G text uses `<= 13 B` `+`-ACKed
-    /// `Q+`/`Q=` chunks capped at `8 KiB`, and H→G PNG is disabled.
-    macos_uart_mode: bool,
     /// Optional host clipboard sink (`to_wayland`) for in-band `SQC1` guest→host sync.
     clipboard_to_wayland: Option<mpsc::Sender<ClipboardEvent>>,
     /// Optional automation hub so guest→host `SQC1` updates also populate `:9090 GET /api/v1/clipboard`.
@@ -795,8 +759,6 @@ impl SerialState {
 pub struct SerialConsoleManager {
     state: Mutex<SerialState>,
     rx_notify: Notify,
-    ack_seq: std::sync::atomic::AtomicU64,
-    ack_notify: Notify,
 }
 
 impl SerialConsoleManager {
@@ -815,7 +777,6 @@ impl SerialConsoleManager {
                 break_tx: None,
                 bootstrapped_powershell: false,
                 bridge_ready: false,
-                macos_uart_mode: false,
                 clipboard_to_wayland: None,
                 automation_hub: None,
                 clipboard_sync_enabled: false,
@@ -825,28 +786,6 @@ impl SerialConsoleManager {
                 last_guest_clip_digest: None,
             }),
             rx_notify: Notify::new(),
-            ack_seq: std::sync::atomic::AtomicU64::new(0),
-            ack_notify: Notify::new(),
-        }
-    }
-
-    async fn wait_for_ack_since(&self, before: u64, timeout: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let notified = self.ack_notify.notified();
-            if self.ack_seq.load(std::sync::atomic::Ordering::Acquire) > before {
-                return true;
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            if tokio::time::timeout(deadline - now, notified)
-                .await
-                .is_err()
-            {
-                return self.ack_seq.load(std::sync::atomic::Ordering::Acquire) > before;
-            }
         }
     }
 
@@ -941,7 +880,7 @@ impl SerialConsoleManager {
             } else {
                 format!("{BOOTSTRAP_CLIP_OFF_CMD}\n")
             };
-            if tx.try_send(SerialWriteItem::Raw(cmd.into_bytes())).is_err() {
+            if tx.try_send(cmd.into_bytes()).is_err() {
                 debug!(target: "serial", "SQC1 control send skipped: writer queue full/closed");
             }
         }
@@ -956,7 +895,7 @@ impl SerialConsoleManager {
             return false;
         };
         let wire_len = wire.len();
-        let (writer_tx, macos_uart) = {
+        let writer_tx = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.clipboard_sync_enabled {
                 debug!(
@@ -974,28 +913,6 @@ impl SerialConsoleManager {
                 );
                 return false;
             }
-            if guard.macos_uart_mode {
-                match ev {
-                    ClipboardEvent::GrabPng { .. } => {
-                        debug!(
-                            target: "serial",
-                            wire_bytes = wire_len,
-                            "SQC1 H->G PNG disabled on macOS flow-control-less UART"
-                        );
-                        return false;
-                    }
-                    ClipboardEvent::Grab { text, .. } if text.len() > SQC1_MACOS_MAX_TEXT_BYTES => {
-                        debug!(
-                            target: "serial",
-                            text_bytes = text.len(),
-                            cap = SQC1_MACOS_MAX_TEXT_BYTES,
-                            "SQC1 H->G text exceeds macOS 8 KiB UART cap"
-                        );
-                        return false;
-                    }
-                    _ => {}
-                }
-            }
             if guard.last_guest_clip_digest == Some(digest)
                 || guard.last_host_clip_digest == Some(digest)
             {
@@ -1008,40 +925,10 @@ impl SerialConsoleManager {
             }
             guard.last_host_clip_digest = Some(digest);
             guard.last_guest_clip_digest = None;
-            (guard.writer_tx.clone(), guard.macos_uart_mode)
+            guard.writer_tx.clone()
         };
-        if macos_uart && let ClipboardEvent::Grab { text, .. } = ev {
-            let Some(tx) = writer_tx else {
-                debug!(
-                    target: "serial",
-                    wire_bytes = wire_len,
-                    "SQC1 H->G skipped: serial stream detached"
-                );
-                return false;
-            };
-            let b64 = sqc1_base64_encode(text.as_bytes());
-            let mut chunks =
-                Vec::with_capacity(b64.len().div_ceil(MACOS_UART_CLIP_CHUNK_BYTES) + 2);
-            chunks.push(b"Q-\n".to_vec());
-            for c in b64.as_bytes().chunks(MACOS_UART_CLIP_CHUNK_BYTES) {
-                let mut line = Vec::with_capacity(c.len() + 3);
-                line.extend_from_slice(b"Q+");
-                line.extend_from_slice(c);
-                line.push(b'\n');
-                chunks.push(line);
-            }
-            chunks.push(b"Q=\n".to_vec());
-            let ok = tx.try_send(SerialWriteItem::AckedLines(chunks)).is_ok();
-            debug!(
-                target: "serial",
-                text_bytes = text.len(),
-                queued = ok,
-                "SQC1 H->G macOS chunked text queued"
-            );
-            return ok;
-        }
         match writer_tx {
-            Some(tx) => match tx.try_send(SerialWriteItem::Raw(wire)) {
+            Some(tx) => match tx.try_send(wire) {
                 Ok(()) => {
                     debug!(
                         target: "serial",
@@ -1136,7 +1023,6 @@ impl SerialConsoleManager {
         }
         guard.bootstrapped_powershell = false;
         guard.bridge_ready = false;
-        guard.macos_uart_mode = false;
         guard.clipboard_sync_enabled = false;
         guard.clipboard_sync_lease_id = None;
     }
@@ -1259,9 +1145,7 @@ impl SerialConsoleManager {
                 guard.clipboard_sync_enabled = false;
                 guard.clipboard_sync_lease_id = None;
                 if was_ready && let Some(tx) = guard.writer_tx.as_ref() {
-                    let _ = tx.try_send(SerialWriteItem::Raw(
-                        format!("{BOOTSTRAP_CLIP_OFF_CMD}\n").into_bytes(),
-                    ));
+                    let _ = tx.try_send(format!("{BOOTSTRAP_CLIP_OFF_CMD}\n").into_bytes());
                 }
             }
             return true;
@@ -1300,7 +1184,7 @@ impl SerialConsoleManager {
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<(), String> {
         let (mut reader, mut writer) = stream.into_split();
-        let (tx, mut rx) = mpsc::channel::<SerialWriteItem>(64);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
 
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1316,31 +1200,9 @@ impl SerialConsoleManager {
         );
 
         let write_loop = async {
-            while let Some(item) = rx.recv().await {
-                match item {
-                    SerialWriteItem::Raw(bytes) => {
-                        if let Err(err) = writer.write_all(&bytes).await {
-                            return Err(format!("serial stream write error: {err}"));
-                        }
-                    }
-                    SerialWriteItem::AckedLines(lines) => {
-                        for line in lines {
-                            let before = self.ack_seq.load(std::sync::atomic::Ordering::Acquire);
-                            if let Err(err) = writer.write_all(&line).await {
-                                return Err(format!("serial stream write error: {err}"));
-                            }
-                            if !self
-                                .wait_for_ack_since(before, Duration::from_millis(500))
-                                .await
-                            {
-                                debug!(
-                                    target: "serial",
-                                    "SQC1 macOS H->G chunk ACK timeout; aborting remaining chunks"
-                                );
-                                break;
-                            }
-                        }
-                    }
+            while let Some(chunk) = rx.recv().await {
+                if let Err(err) = writer.write_all(&chunk).await {
+                    return Err(format!("serial stream write error: {err}"));
                 }
             }
             Ok::<(), String>(())
@@ -1363,12 +1225,6 @@ impl SerialConsoleManager {
                         sqc1_lines.clear();
                         demux.push(&buf[..n], &mut shell_chunk, &mut sqc1_lines);
                         for line in sqc1_lines.drain(..) {
-                            if line == SQC1_ACK_LINE {
-                                self.ack_seq
-                                    .fetch_add(1, std::sync::atomic::Ordering::Release);
-                                self.ack_notify.notify_waiters();
-                                continue;
-                            }
                             let _ = self.handle_guest_sqc1_line(&line);
                         }
                         if !shell_chunk.is_empty() {
@@ -1409,9 +1265,8 @@ impl SerialConsoleManager {
                                     target: "serial",
                                     "SQC1 guest ready detected; sending __SQ_CLIP_ON__"
                                 );
-                                let _ = tx.try_send(SerialWriteItem::Raw(
-                                    format!("{BOOTSTRAP_CLIP_ON_CMD}\n").into_bytes(),
-                                ));
+                                let _ =
+                                    tx.try_send(format!("{BOOTSTRAP_CLIP_ON_CMD}\n").into_bytes());
                             }
                             self.rx_notify.notify_waiters();
                         }
@@ -1446,7 +1301,6 @@ impl SerialConsoleManager {
             guard.break_tx = None;
             guard.bootstrapped_powershell = false;
             guard.bridge_ready = false;
-            guard.macos_uart_mode = false;
             guard.clipboard_sync_enabled = false;
             guard.clipboard_sync_lease_id = None;
         }
@@ -1467,9 +1321,7 @@ impl SerialConsoleManager {
     }
 
     /// Sends Stage 2 of a 2-stage [`BootstrapSpec`] after [`BOOTSTRAP_STAGE1_SENTINEL`]
-    /// is observed. Uses stop-and-wait `<= 12 B` `+`-ACKed base64 chunks when
-    /// `spec.stage2_chunked_ack` is true (macOS `Apple16X50Serial` 16-byte FIFO),
-    /// or a single unchunked write on Windows/Linux.
+    /// is observed.
     pub async fn send_stage2_payload(
         &self,
         lease_id: &str,
@@ -1479,33 +1331,7 @@ impl SerialConsoleManager {
         let Some(stage2) = spec.stage2_serial_line.as_deref() else {
             return Ok(());
         };
-        if !spec.stage2_chunked_ack {
-            let (_, next_cur) = self.write(lease_id, stage2.as_bytes()).await?;
-            *rx_cursor = (*rx_cursor).max(next_cur);
-            return Ok(());
-        }
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.macos_uart_mode = true;
-        }
-        let b64 = sqc1_base64_encode(stage2.as_bytes());
-        for chunk in b64.as_bytes().chunks(MACOS_UART_STAGE2_CHUNK_BYTES) {
-            let mut line = Vec::with_capacity(chunk.len() + 1);
-            line.extend_from_slice(chunk);
-            line.push(b'\n');
-            let before = self.ack_seq.load(std::sync::atomic::Ordering::Acquire);
-            let (_, next_cur) = self.write(lease_id, &line).await?;
-            *rx_cursor = (*rx_cursor).max(next_cur);
-            if !self
-                .wait_for_ack_since(before, Duration::from_secs(2))
-                .await
-            {
-                return Err(SerialError::Unavailable(
-                    "macOS Stage-2 chunk ACK timeout on serial port".to_string(),
-                ));
-            }
-        }
-        let (_, next_cur) = self.write(lease_id, b".\n").await?;
+        let (_, next_cur) = self.write(lease_id, stage2.as_bytes()).await?;
         *rx_cursor = (*rx_cursor).max(next_cur);
         Ok(())
     }
@@ -1547,7 +1373,7 @@ impl SerialConsoleManager {
         }
 
         writer_tx
-            .send(SerialWriteItem::Raw(data.to_vec()))
+            .send(data.to_vec())
             .await
             .map_err(|_| SerialError::Unavailable("serial console writer closed".to_string()))?;
 
@@ -2101,8 +1927,8 @@ mod tests {
         let mac_zsh = build_bootstrap_spec(BootstrapOs::Macos, Some("zsh"), 300).unwrap();
         assert!(mac_zsh.command_line.is_ascii());
         assert!(
-            mac_zsh.command_line.len() <= 220,
-            "macOS Stage-1 must stay <= 220 chars, got {}",
+            mac_zsh.command_line.len() <= 160,
+            "macOS Stage-1 must stay <= 160 chars, got {}",
             mac_zsh.command_line.len()
         );
         assert!(mac_zsh.command_line.contains("/dev/cu.serial*"));
@@ -2119,7 +1945,6 @@ mod tests {
             "BSD stty must run AFTER exec opens the serial FD"
         );
         assert!(mac_zsh.command_line.contains(BOOTSTRAP_STAGE1_SENTINEL));
-        assert!(mac_zsh.stage2_chunked_ack);
         let mac_s2 = mac_zsh
             .stage2_serial_line
             .as_deref()
@@ -2327,9 +2152,7 @@ mod tests {
             };
             // Host -> guest sends once; guest echoing same payload back is suppressed.
             assert!(mgr.notify_host_clipboard(&ev));
-            let SerialWriteItem::Raw(wire) = ser_rx.try_recv().unwrap() else {
-                panic!("expected raw SQC1 frame");
-            };
+            let wire = ser_rx.try_recv().unwrap();
             let line = std::str::from_utf8(&wire).unwrap().trim_end();
             assert!(!mgr.handle_guest_sqc1_line(line));
             assert!(wl_rx.try_recv().is_err());
@@ -2492,199 +2315,5 @@ mod tests {
 
         let _ = sd_tx.send(true);
         let _ = task.await;
-    }
-
-    #[tokio::test]
-    async fn macos_chunked_ack_stage2_and_uart_caps() {
-        let mgr = Arc::new(SerialConsoleManager::new(true));
-        let (host_stream, mut guest_stream) = UnixStream::pair().unwrap();
-        let (sd_tx, mut sd_rx) = watch::channel(false);
-        let mgr_session = Arc::clone(&mgr);
-        let session = tokio::spawn(async move {
-            let _ = mgr_session
-                .run_session(
-                    "org.qemu.console.serial.0".to_string(),
-                    host_stream,
-                    None,
-                    &mut sd_rx,
-                )
-                .await;
-        });
-        tokio::time::sleep(Duration::from_millis(25)).await;
-
-        let lease = mgr
-            .acquire_or_renew_lease("mac-boot", None, Some(10_000))
-            .unwrap();
-        let spec = BootstrapSpec {
-            os: BootstrapOs::Macos,
-            shell: "zsh",
-            exec_shell: SerialShell::Posix,
-            command_line: "stage1".into(),
-            stage2_serial_line: Some("echo hello-stage2-ok\n".into()),
-            stage2_chunked_ack: true,
-        };
-
-        // Guest echoes 'SQC1 A\n' for every <= 12-byte base64 chunk until '.' terminator.
-        let guest_task = tokio::spawn(async move {
-            let mut acc = String::new();
-            let mut line = Vec::new();
-            let mut b = [0u8; 1];
-            loop {
-                guest_stream.read_exact(&mut b).await.unwrap();
-                if b[0] == b'\n' {
-                    let s = std::str::from_utf8(&line).unwrap();
-                    if s == "." {
-                        break;
-                    }
-                    assert!(
-                        s.len() <= MACOS_UART_STAGE2_CHUNK_BYTES,
-                        "chunk len {} > {}",
-                        s.len(),
-                        MACOS_UART_STAGE2_CHUNK_BYTES
-                    );
-                    acc.push_str(s);
-                    line.clear();
-                    guest_stream
-                        .write_all(format!("{SQC1_ACK_LINE}\n").as_bytes())
-                        .await
-                        .unwrap();
-                } else {
-                    line.push(b[0]);
-                }
-            }
-            sqc1_base64_decode(&acc, 1024).unwrap()
-        });
-
-        let mut cursor = mgr.status().rx_cursor;
-        mgr.send_stage2_payload(&lease.lease_id, &spec, &mut cursor)
-            .await
-            .unwrap();
-        let decoded = guest_task.await.unwrap();
-        assert_eq!(decoded, b"echo hello-stage2-ok\n");
-        // Verify SQC1 A lines were stripped and NEVER polluted the shell RX ring!
-        let ring = mgr.read(0, 0, 4096).await;
-        assert!(
-            ring.bytes.is_empty(),
-            "SQC1 A polluted shell ring: {:?}",
-            ring.bytes
-        );
-
-        // Verify macOS UART H->G caps: PNG disabled, text > 8 KiB skipped.
-        {
-            let mut g = mgr.state.lock().unwrap();
-            g.bridge_ready = true;
-            g.clipboard_sync_enabled = true;
-        }
-        let mut png = SQC1_PNG_MAGIC.to_vec();
-        png.extend_from_slice(b"data");
-        assert!(!mgr.notify_host_clipboard(&ClipboardEvent::GrabPng { selection: 0, png }));
-        assert!(!mgr.notify_host_clipboard(&ClipboardEvent::Grab {
-            selection: 0,
-            text: "a".repeat(SQC1_MACOS_MAX_TEXT_BYTES + 1),
-        }));
-
-        let _ = sd_tx.send(true);
-        let _ = session.await;
-    }
-
-    #[tokio::test]
-    async fn macos_8kib_chunked_clipboard_and_concurrent_exec_with_plus_is_byte_exact() {
-        let mgr = Arc::new(SerialConsoleManager::new(true));
-        let (host_stream, mut guest_stream) = UnixStream::pair().unwrap();
-        let (sd_tx, mut sd_rx) = watch::channel(false);
-        let mgr_session = Arc::clone(&mgr);
-        let session = tokio::spawn(async move {
-            let _ = mgr_session
-                .run_session(
-                    "org.qemu.console.serial.0".to_string(),
-                    host_stream,
-                    None,
-                    &mut sd_rx,
-                )
-                .await;
-        });
-        tokio::time::sleep(Duration::from_millis(25)).await;
-
-        {
-            let mut g = mgr.state.lock().unwrap();
-            g.bridge_ready = true;
-            g.macos_uart_mode = true;
-            g.clipboard_sync_enabled = true;
-        }
-
-        // Full 8 KiB payload (~1,095 Q+ chunks, far exceeding channel capacity 64!).
-        let payload: String = (0..SQC1_MACOS_MAX_TEXT_BYTES)
-            .map(|i| (b'A' + (i % 26) as u8) as char)
-            .collect();
-        assert!(mgr.notify_host_clipboard(&ClipboardEvent::Grab {
-            selection: 0,
-            text: payload.clone(),
-        }));
-
-        // Guest reads Q-, verifies '+' in shell output does NOT release the next chunk,
-        // then ACKs every Q-/Q+/Q= with `SQC1 A\n` while emitting `+++plus+++\n` shell output.
-        let guest_task = tokio::spawn(async move {
-            let mut line = Vec::new();
-            let mut b = [0u8; 1];
-            let mut read_line = async |s: &mut UnixStream| -> String {
-                line.clear();
-                loop {
-                    s.read_exact(&mut b).await.unwrap();
-                    if b[0] == b'\n' {
-                        return String::from_utf8(line.clone()).unwrap();
-                    }
-                    line.push(b[0]);
-                }
-            };
-
-            let first = read_line(&mut guest_stream).await;
-            assert_eq!(first, "Q-");
-
-            // Emit '+' in shell output -> must NOT release the first Q+ chunk!
-            guest_stream.write_all(b"+++plus+++\n").await.unwrap();
-            let mut probe = [0u8; 1];
-            assert!(
-                tokio::time::timeout(Duration::from_millis(60), guest_stream.read(&mut probe))
-                    .await
-                    .is_err(),
-                "a '+' in shell output must NEVER release the next chunk!"
-            );
-
-            // Now send real SQC1 A ACK and collect all Q+ chunks until Q=.
-            guest_stream
-                .write_all(format!("{SQC1_ACK_LINE}\n").as_bytes())
-                .await
-                .unwrap();
-
-            let mut b64_acc = String::new();
-            loop {
-                let l = read_line(&mut guest_stream).await;
-                guest_stream
-                    .write_all(format!("{SQC1_ACK_LINE}\n").as_bytes())
-                    .await
-                    .unwrap();
-                if l == "Q=" {
-                    break;
-                }
-                let chunk = l.strip_prefix("Q+").expect("expected Q+ chunk");
-                assert!(chunk.len() <= MACOS_UART_CLIP_CHUNK_BYTES);
-                b64_acc.push_str(chunk);
-            }
-            String::from_utf8(sqc1_base64_decode(&b64_acc, SQC1_MACOS_MAX_TEXT_BYTES).unwrap())
-                .unwrap()
-        });
-
-        let decoded = tokio::time::timeout(Duration::from_secs(10), guest_task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(decoded, payload);
-
-        // Shell RX ring contains ONLY `+++plus+++\n` (zero `SQC1 A` pollution!).
-        let ring = mgr.read(0, 0, 4096).await;
-        assert_eq!(ring.bytes, b"+++plus+++\n");
-
-        let _ = sd_tx.send(true);
-        let _ = session.await;
     }
 }
