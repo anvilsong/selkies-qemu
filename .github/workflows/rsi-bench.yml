@@ -73,6 +73,11 @@ on:
         required: false
         default: ""
         type: string
+      boot_timeout_s:
+        description: "Seconds to wait for the VM to reach running status (default 600)"
+        required: false
+        default: "600"
+        type: string
   repository_dispatch:
     types: [rsi-bench]
 
@@ -100,6 +105,7 @@ jobs:
           IN_TARGET: ${{ inputs.target }}
           IN_EGRESS_MODE: ${{ inputs.egress_mode }}
           IN_EGRESS_COUNTRY: ${{ inputs.egress_country }}
+          IN_BOOT_TIMEOUT_S: ${{ inputs.boot_timeout_s }}
           PL_OS: ${{ github.event.client_payload.os }}
           PL_PROFILE: ${{ github.event.client_payload.profile }}
           PL_SUITE: ${{ github.event.client_payload.suite }}
@@ -111,6 +117,7 @@ jobs:
           PL_TARGET: ${{ github.event.client_payload.target }}
           PL_EGRESS_MODE: ${{ github.event.client_payload.egress_mode }}
           PL_EGRESS_COUNTRY: ${{ github.event.client_payload.egress_country }}
+          PL_BOOT_TIMEOUT_S: ${{ github.event.client_payload.boot_timeout_s }}
         run: |
           set -euo pipefail
           strip_nl() {
@@ -141,6 +148,7 @@ jobs:
             TARGET="$(pick "$PL_TARGET" "" "")"
             EGRESS_MODE="$(pick "$PL_EGRESS_MODE" "" "")"
             EGRESS_COUNTRY="$(pick "$PL_EGRESS_COUNTRY" "" "")"
+            BOOT_TIMEOUT_S="$(pick "$PL_BOOT_TIMEOUT_S" "" "600")"
           else
             OS="$(pick "$IN_OS" "" "windows")"
             PROFILE="$(pick "$IN_PROFILE" "" "quick")"
@@ -153,6 +161,7 @@ jobs:
             TARGET="$(pick "$IN_TARGET" "" "")"
             EGRESS_MODE="$(pick "$IN_EGRESS_MODE" "" "")"
             EGRESS_COUNTRY="$(pick "$IN_EGRESS_COUNTRY" "" "")"
+            BOOT_TIMEOUT_S="$(pick "$IN_BOOT_TIMEOUT_S" "" "600")"
           fi
           # Fail-safe: anything other than explicit "false" stays dry-run.
           if [[ "$DRY_RUN" != "false" ]]; then
@@ -179,6 +188,7 @@ jobs:
           write_out "target" "$TARGET"
           write_out "egress_mode" "$EGRESS_MODE"
           write_out "egress_country" "$EGRESS_COUNTRY"
+          write_out "boot_timeout_s" "$BOOT_TIMEOUT_S"
 
       - name: Checkout
         uses: actions/checkout@v7
@@ -205,6 +215,7 @@ jobs:
           CFG_TARGET: ${{ steps.cfg.outputs.target }}
           CFG_EGRESS_MODE: ${{ steps.cfg.outputs.egress_mode }}
           CFG_EGRESS_COUNTRY: ${{ steps.cfg.outputs.egress_country }}
+          CFG_BOOT_TIMEOUT_S: ${{ steps.cfg.outputs.boot_timeout_s }}
         run: |
           set -euo pipefail
           set +x
@@ -215,6 +226,7 @@ jobs:
             --suite "$CFG_SUITE"
             --rounds "$CFG_ROUNDS"
             --size "$CFG_SIZE"
+            --boot-timeout-s "$CFG_BOOT_TIMEOUT_S"
             --out "${GITHUB_WORKSPACE}/rsi-scorecard.json"
           )
           if [[ "$CFG_DRY_RUN" == "true" ]]; then
@@ -234,9 +246,18 @@ jobs:
           fi
           "${CMD[@]}"
 
-      - name: Upload RSI scorecard artifact
-        if: always()
+      - name: Upload RSI scorecard artifact (GitHub)
+        if: always() && github.server_url == 'https://github.com'
         uses: actions/upload-artifact@v7
+        with:
+          name: rsi-scorecard-${{ steps.cfg.outputs.os }}-${{ steps.cfg.outputs.suite }}
+          path: rsi-scorecard.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload RSI scorecard artifact (Forgejo/Gitea)
+        if: always() && github.server_url != 'https://github.com'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@v3.1.3
         with:
           name: rsi-scorecard-${{ steps.cfg.outputs.os }}-${{ steps.cfg.outputs.suite }}
           path: rsi-scorecard.json
