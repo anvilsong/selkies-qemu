@@ -1000,8 +1000,14 @@ async fn handle_sq_route(
         ("GET" | "HEAD", p)
             if matches!(
                 p,
-                "/sq/mobile" | "/sq/mobile/" | "/sq/mobile.css" | "/sq/mobile.js" | "/sq/mobile/meta"
-            ) || (p == "/sq/mobile/frame" || p == "/sq/mobile/stream" || p == "/sq/mobile/clipboard") =>
+                "/sq/mobile"
+                    | "/sq/mobile/"
+                    | "/sq/mobile.css"
+                    | "/sq/mobile.js"
+                    | "/sq/mobile/meta"
+            ) || (p == "/sq/mobile/frame"
+                || p == "/sq/mobile/stream"
+                || p == "/sq/mobile/clipboard") =>
         {
             let mstate = crate::mobile_console::MobileConsoleState {
                 layout: crate::mobile_console::UiLayout::Mobile,

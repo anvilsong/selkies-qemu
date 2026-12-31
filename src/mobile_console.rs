@@ -193,8 +193,7 @@ pub fn binary_exists(name: &str) -> bool {
 
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
 }
 
 /// Resolves [`UiMode`] against the live host environment.
@@ -202,7 +201,8 @@ pub fn effective_ui_mode(mode: UiMode) -> UiMode {
     if mode != UiMode::Auto {
         return mode;
     }
-    let has_selkies = binary_exists(crate::selkies::DEFAULT_SELKIES_BIN) || binary_exists("selkies");
+    let has_selkies =
+        binary_exists(crate::selkies::DEFAULT_SELKIES_BIN) || binary_exists("selkies");
     let has_pulse = binary_exists("pulseaudio");
     resolve_ui_mode(mode, has_selkies, has_pulse)
 }
@@ -241,9 +241,12 @@ impl MobileConsoleConfig {
         } else {
             format!("{host}:{}", cfg.selkies_port)
         };
-        let basic_auth = cfg
-            .auth_enabled()
-            .then(|| (cfg.selkies_auth_user.clone(), cfg.selkies_auth_password.clone()));
+        let basic_auth = cfg.auth_enabled().then(|| {
+            (
+                cfg.selkies_auth_user.clone(),
+                cfg.selkies_auth_password.clone(),
+            )
+        });
         let viewonly_password =
             (!cfg.viewonly_password.is_empty()).then(|| cfg.viewonly_password.clone());
         Self {
@@ -574,7 +577,14 @@ pub async fn handle_mobile_route(
         ("POST", "/sq/mobile/type") => handle_type(&mut stream, body, &state).await,
         ("GET", "/sq/mobile/clipboard") => handle_get_clipboard(&mut stream, &state).await,
         ("POST", "/sq/mobile/clipboard") => handle_set_clipboard(&mut stream, body, &state).await,
-        _ => write_json(&mut stream, 404, json!({"error": "mobile endpoint not found"})).await,
+        _ => {
+            write_json(
+                &mut stream,
+                404,
+                json!({"error": "mobile endpoint not found"}),
+            )
+            .await
+        }
     }
 }
 
@@ -607,8 +617,9 @@ async fn handle_frame(
 
     let seq_str = snap.frame_seq.to_string();
     let encoded = tokio::task::spawn_blocking(move || match format.as_str() {
-        "png" => encode_png(snap.width, snap.height, &snap.pixels, None, scale)
-            .map(|b| ("image/png", b)),
+        "png" => {
+            encode_png(snap.width, snap.height, &snap.pixels, None, scale).map(|b| ("image/png", b))
+        }
         _ => encode_jpeg(snap.width, snap.height, &snap.pixels, None, scale, quality)
             .map(|b| ("image/jpeg", b)),
     })
@@ -759,7 +770,9 @@ async fn handle_touch(
     };
     let req: TouchReq = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await,
+        Err(e) => {
+            return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await;
+        }
     };
     let (hub_w, hub_h) = state
         .hub
@@ -861,7 +874,9 @@ async fn handle_key(
     };
     let req: KeyReq = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await,
+        Err(e) => {
+            return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await;
+        }
     };
     let code = match (req.evdev_code, req.key.as_deref()) {
         (Some(c), _) => c,
@@ -939,19 +954,18 @@ async fn handle_type(
 ) -> io::Result<()> {
     let req: TypeReq = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await,
+        Err(e) => {
+            return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await;
+        }
     };
     let normalized = req.text.replace("\r\n", "\n");
     if normalized.is_empty() || normalized.len() > 4096 {
-        return write_json(
-            stream,
-            400,
-            json!({"error": "text must be 1..=4096 bytes"}),
-        )
-        .await;
+        return write_json(stream, 400, json!({"error": "text must be 1..=4096 bytes"})).await;
     }
 
-    let all_ascii = normalized.chars().all(|c| paste_ascii_to_evdev(c).is_some());
+    let all_ascii = normalized
+        .chars()
+        .all(|c| paste_ascii_to_evdev(c).is_some());
     if req.paste || !all_ascii {
         let Some(hub) = state.hub.as_ref() else {
             return write_json(stream, 503, json!({"error": "clipboard hub unavailable"})).await;
@@ -1081,7 +1095,9 @@ async fn handle_set_clipboard(
     };
     let req: ClipReq = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await,
+        Err(e) => {
+            return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await;
+        }
     };
     match hub
         .send_clipboard(ClipboardEvent::Grab {
@@ -1220,7 +1236,10 @@ fn check_basic_role(
     let Some(raw) = header else {
         return AuthRole::None;
     };
-    let Some(b64) = raw.strip_prefix("Basic ").or_else(|| raw.strip_prefix("basic ")) else {
+    let Some(b64) = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))
+    else {
         return AuthRole::None;
     };
     let Some(decoded) = decode_base64(b64.trim()) else {
@@ -1264,7 +1283,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -1374,8 +1396,14 @@ mod tests {
 
     #[test]
     fn resolves_ui_mode_cleanly() {
-        assert_eq!(resolve_ui_mode(UiMode::Builtin, true, true), UiMode::Builtin);
-        assert_eq!(resolve_ui_mode(UiMode::Selkies, false, false), UiMode::Selkies);
+        assert_eq!(
+            resolve_ui_mode(UiMode::Builtin, true, true),
+            UiMode::Builtin
+        );
+        assert_eq!(
+            resolve_ui_mode(UiMode::Selkies, false, false),
+            UiMode::Selkies
+        );
         assert_eq!(resolve_ui_mode(UiMode::Auto, true, true), UiMode::Selkies);
         assert_eq!(resolve_ui_mode(UiMode::Auto, true, false), UiMode::Builtin);
         assert_eq!(resolve_ui_mode(UiMode::Auto, false, true), UiMode::Builtin);
@@ -1393,7 +1421,10 @@ mod tests {
         assert_eq!(UiLayout::parse("mobile").unwrap(), UiLayout::Mobile);
         assert!(UiLayout::parse("tv").is_err());
 
-        assert_eq!(DeviceFormFactor::parse("").unwrap(), DeviceFormFactor::Phone);
+        assert_eq!(
+            DeviceFormFactor::parse("").unwrap(),
+            DeviceFormFactor::Phone
+        );
         assert_eq!(
             DeviceFormFactor::parse("tablet").unwrap(),
             DeviceFormFactor::Tablet

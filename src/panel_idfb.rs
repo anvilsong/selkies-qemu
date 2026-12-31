@@ -297,58 +297,58 @@ pub fn evdev_to_hid(evdev_code: u32) -> Option<(u32, u32)> {
     }
     // Common USB HID Keyboard/Keypad page (0x07) usages for text & navigation.
     let kbd_usage = match evdev_code {
-        30 => 0x04, // A
-        48 => 0x05, // B
-        46 => 0x06, // C
-        32 => 0x07, // D
-        18 => 0x08, // E
-        33 => 0x09, // F
-        34 => 0x0A, // G
-        35 => 0x0B, // H
-        23 => 0x0C, // I
-        36 => 0x0D, // J
-        37 => 0x0E, // K
-        38 => 0x0F, // L
-        50 => 0x10, // M
-        49 => 0x11, // N
-        24 => 0x12, // O
-        25 => 0x13, // P
-        16 => 0x14, // Q
-        19 => 0x15, // R
-        31 => 0x16, // S
-        20 => 0x17, // T
-        22 => 0x18, // U
-        47 => 0x19, // V
-        17 => 0x1A, // W
-        45 => 0x1B, // X
-        21 => 0x1C, // Y
-        44 => 0x1D, // Z
-        2 => 0x1E,  // 1
-        3 => 0x1F,  // 2
-        4 => 0x20,  // 3
-        5 => 0x21,  // 4
-        6 => 0x22,  // 5
-        7 => 0x23,  // 6
-        8 => 0x24,  // 7
-        9 => 0x25,  // 8
-        10 => 0x26, // 9
-        11 => 0x27, // 0
-        28 => 0x28, // ENTER
-        1 => 0x29,  // ESC
-        14 => 0x2A, // BACKSPACE
-        15 => 0x2B, // TAB
-        57 => 0x2C, // SPACE
-        12 => 0x2D, // MINUS
-        13 => 0x2E, // EQUAL
-        26 => 0x2F, // LEFTBRACE
-        27 => 0x30, // RIGHTBRACE
-        43 => 0x31, // BACKSLASH
-        39 => 0x33, // SEMICOLON
-        40 => 0x34, // APOSTROPHE
-        41 => 0x35, // GRAVE
-        51 => 0x36, // COMMA
-        52 => 0x37, // DOT
-        53 => 0x38, // SLASH
+        30 => 0x04,  // A
+        48 => 0x05,  // B
+        46 => 0x06,  // C
+        32 => 0x07,  // D
+        18 => 0x08,  // E
+        33 => 0x09,  // F
+        34 => 0x0A,  // G
+        35 => 0x0B,  // H
+        23 => 0x0C,  // I
+        36 => 0x0D,  // J
+        37 => 0x0E,  // K
+        38 => 0x0F,  // L
+        50 => 0x10,  // M
+        49 => 0x11,  // N
+        24 => 0x12,  // O
+        25 => 0x13,  // P
+        16 => 0x14,  // Q
+        19 => 0x15,  // R
+        31 => 0x16,  // S
+        20 => 0x17,  // T
+        22 => 0x18,  // U
+        47 => 0x19,  // V
+        17 => 0x1A,  // W
+        45 => 0x1B,  // X
+        21 => 0x1C,  // Y
+        44 => 0x1D,  // Z
+        2 => 0x1E,   // 1
+        3 => 0x1F,   // 2
+        4 => 0x20,   // 3
+        5 => 0x21,   // 4
+        6 => 0x22,   // 5
+        7 => 0x23,   // 6
+        8 => 0x24,   // 7
+        9 => 0x25,   // 8
+        10 => 0x26,  // 9
+        11 => 0x27,  // 0
+        28 => 0x28,  // ENTER
+        1 => 0x29,   // ESC
+        14 => 0x2A,  // BACKSPACE
+        15 => 0x2B,  // TAB
+        57 => 0x2C,  // SPACE
+        12 => 0x2D,  // MINUS
+        13 => 0x2E,  // EQUAL
+        26 => 0x2F,  // LEFTBRACE
+        27 => 0x30,  // RIGHTBRACE
+        43 => 0x31,  // BACKSLASH
+        39 => 0x33,  // SEMICOLON
+        40 => 0x34,  // APOSTROPHE
+        41 => 0x35,  // GRAVE
+        51 => 0x36,  // COMMA
+        52 => 0x37,  // DOT
+        53 => 0x38,  // SLASH
         111 => 0x4C, // DELETE
         106 => 0x4F, // RIGHT
         105 => 0x50, // LEFT
@@ -503,7 +503,8 @@ pub fn bind_panel_unix_listener(path: &Path) -> Result<UnixListener, String> {
                     "PANEL_SOCKET {path:?} refuses symlink or directory"
                 ));
             }
-            fs::remove_file(path).map_err(|e| format!("remove stale PANEL_SOCKET {path:?}: {e}"))?;
+            fs::remove_file(path)
+                .map_err(|e| format!("remove stale PANEL_SOCKET {path:?}: {e}"))?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("stat PANEL_SOCKET {path:?}: {e}")),
@@ -729,7 +730,15 @@ pub async fn run_panel_backend(
     let panel_subs = Arc::clone(&subscriber_count);
     let panel_sd = shutdown_rx.clone();
     let panel_task = tokio::spawn(async move {
-        run_panel_client(socket_path, panel_hub, input_rx, panel_subs, power_state, panel_sd).await;
+        run_panel_client(
+            socket_path,
+            panel_hub,
+            input_rx,
+            panel_subs,
+            power_state,
+            panel_sd,
+        )
+        .await;
     });
 
     let console_cfg = MobileConsoleConfig::from_config(&cfg);
@@ -825,14 +834,8 @@ mod tests {
             u32::from_le_bytes(tc[8..12].try_into().unwrap()),
             TOUCH_MOVE
         );
-        assert_eq!(
-            f32::from_le_bytes(tc[12..16].try_into().unwrap()),
-            0.25
-        );
-        assert_eq!(
-            f32::from_le_bytes(tc[16..20].try_into().unwrap()),
-            0.75
-        );
+        assert_eq!(f32::from_le_bytes(tc[12..16].try_into().unwrap()), 0.25);
+        assert_eq!(f32::from_le_bytes(tc[16..20].try_into().unwrap()), 0.75);
 
         // NaN and out-of-range coordinates clamp safely into [0, 1].
         let clamped = encode_idtc(0, TOUCH_DOWN, f32::NAN, 2.5);
@@ -894,7 +897,10 @@ mod tests {
             surface_h: 2400,
         });
         assert_eq!(touch_pkts.len(), 1);
-        assert_eq!(touch_pkts[0].as_bytes(), &encode_idtc(1, TOUCH_DOWN, 0.5, 0.5));
+        assert_eq!(
+            touch_pkts[0].as_bytes(),
+            &encode_idtc(1, TOUCH_DOWN, 0.5, 0.5)
+        );
 
         let key_pkts = input_event_to_packets(&InputEvent::Key {
             evdev_code: 172,
@@ -931,10 +937,8 @@ mod tests {
         assert!(validate_panel_socket_path(Path::new("[::]:9999")).is_err());
         assert!(validate_panel_socket_path(Path::new("tcp://127.0.0.1:9999")).is_err());
 
-        let sock = std::env::temp_dir().join(format!(
-            "sq-panel-bind-test-{}.sock",
-            std::process::id()
-        ));
+        let sock =
+            std::env::temp_dir().join(format!("sq-panel-bind-test-{}.sock", std::process::id()));
         let _ = fs::remove_file(&sock);
         let listener = bind_panel_unix_listener(&sock).expect("bind 0600 unix socket");
         let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
@@ -945,10 +949,8 @@ mod tests {
 
     #[tokio::test]
     async fn panel_client_receives_idfb_toggles_idnp_and_sends_idtc_idky() {
-        let sock = std::env::temp_dir().join(format!(
-            "sq-panel-e2e-test-{}.sock",
-            std::process::id()
-        ));
+        let sock =
+            std::env::temp_dir().join(format!("sq-panel-e2e-test-{}.sock", std::process::id()));
         let _ = fs::remove_file(&sock);
         let listener = bind_panel_unix_listener(&sock).expect("bind test panel socket");
 

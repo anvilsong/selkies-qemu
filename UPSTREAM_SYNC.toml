@@ -19,7 +19,16 @@ qemu_crate_commit = "5c443e7b893e35a4dc113f3f68710154656efe7a"
 ported = []
 
 # Commits after `qemu_crate_commit` intentionally not ported (e.g. monorepo-only).
-skipped = []
+skipped = [
+  { sha = "505eeaf6ebabaffb603a72d9722d46d77e689986", reason = "monorepo-only OwnSound helper (src/selkies.rs already supervises PulseAudio and skips it in builtin console mode); parec->pacat --record deferred because pulseaudio-utils provides parec and audio.rs exports parec_mic_args APIs" },
+  { sha = "04700ac0f5d7ba45861b4e7db2daf627a8364194", reason = "already satisfied: src/dbus/display.rs registers com.redhat.spice.0 unconditionally without gating on FEOpened" },
+  { sha = "f762d9bdaf22eebba458f221da4a2902a2e7d944", reason = "already satisfied by architecture: src/usbredir.rs runs SKWC reconnect in run_webcam_mjpeg_feeder independently of run_session, so USB control requests are never blocked" },
+  { sha = "5cfc6eb9015d908f04f3275eb764b2903a5a50eb", reason = "docs-only upstream README section for experimental test-signed Windows vgpu3d Venus setup" },
+  { sha = "f2901eead4f9d1e230338f91833a856dd43ee94d", reason = "deferred: requires selkies 2.3.2+ SELKIES_RENDER_DRI/SELKIES_ENCODE_DRI wiring and startup-order refactor (src/main.rs spawns selkies before QMP connect; DRINODE passthrough already supported)" },
+  { sha = "ff60390864f90a7e849fe9c35c1624ec56eb76a9", reason = "docs-only upstream README follow-up to 5cfc6eb901 for experimental Windows Venus setup" },
+  { sha = "5e8607de6c7d74d9cd9b07066d64f606b6ce6b7d", reason = "deferred: spawn_blocking follow-up to f2901eead4 (qmp::render_node not ported yet)" },
+  { sha = "6316d58944c260cf278e08974701343e3a7522b8", reason = "already satisfied: selkies-qemu uses a custom bulk wire reader (src/dbus/wire.rs::parse_message_into + take_payload) instead of zbus/zvariant per-byte serde decoding" },
+]
 
 [path_map]
 "crates/selkies-qemu/src/agent/mod.rs" = "src/dbus/vdagent.rs"
