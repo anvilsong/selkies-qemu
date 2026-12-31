@@ -50,6 +50,12 @@ pub fn active_viewers_fn(port: u16) -> ViewerCountFn {
     Arc::new(move || counter.lock().map(|mut c| c.count()).unwrap_or_default())
 }
 
+/// Returns a cross-platform viewer counter backed by an atomic subscriber count
+/// (used in `UI_MODE=builtin` / `BACKEND=panel` where Linux `/proc/net/tcp` is absent).
+pub fn atomic_viewers_fn(subscriber_count: Arc<std::sync::atomic::AtomicUsize>) -> ViewerCountFn {
+    Arc::new(move || subscriber_count.load(std::sync::atomic::Ordering::Acquire))
+}
+
 struct TcpPeerCounter {
     port: u16,
     ttl: Duration,
@@ -142,8 +148,16 @@ pub async fn wait_pulse_ready(shutdown: &mut watch::Receiver<bool>) -> Result<()
 /// and Selkies 2.3.1 until `shutdown` becomes `true`.
 pub async fn run_selkies_stack(
     cfg: &Config,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    if crate::mobile_console::should_use_builtin_console(cfg) {
+        info!(
+            ui_mode = %cfg.ui_mode,
+            "skipping external selkies/pulseaudio/Xvfb stack (built-in console active)"
+        );
+        wait_shutdown(&mut shutdown).await;
+        return Ok(());
+    }
     if cfg.uses_wayland() || cfg.enable_printing || cfg.enable_webcam || cfg.enable_gamepad {
         // Bundled cupsd drops privileges to user `lp` to execute
         // `$XDG_RUNTIME_DIR/selkies-cups/bin/backend/selkies`, requiring
@@ -564,6 +578,7 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     let dynamic_resize = match cfg.backend {
         Backend::Rdp => cfg.rdp_resize,
         Backend::DBus => cfg.qemu_dbus_resize,
+        Backend::Panel => false,
     };
 
     if dynamic_resize {

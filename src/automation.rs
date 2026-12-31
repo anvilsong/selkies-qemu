@@ -9,6 +9,9 @@
 //! Opt-in host-side screenshots and input automation for the QEMU D-Bus backend.
 //! No guest agent, browser, encoder, or unsafe code is involved in this module.
 
+#[path = "frame_guard.rs"]
+pub mod frame_guard;
+
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io;
@@ -161,6 +164,7 @@ pub struct FrameSnapshotHub {
     clipboard_state: RwLock<AutomationClipboardSnapshot>,
     clipboard_tx: RwLock<Option<mpsc::Sender<ClipboardEvent>>>,
     multitouch_max_slots: AtomicU32,
+    thumb_ring: RwLock<frame_guard::ThumbRing>,
 }
 
 impl Default for FrameSnapshotHub {
@@ -194,6 +198,7 @@ impl FrameSnapshotHub {
             clipboard_state: RwLock::new(AutomationClipboardSnapshot::default()),
             clipboard_tx: RwLock::new(None),
             multitouch_max_slots: AtomicU32::new(0),
+            thumb_ring: RwLock::new(frame_guard::ThumbRing::default()),
         }
     }
 
@@ -215,7 +220,48 @@ impl FrameSnapshotHub {
             clipboard_state: RwLock::new(AutomationClipboardSnapshot::default()),
             clipboard_tx: RwLock::new(None),
             multitouch_max_slots: AtomicU32::new(0),
+            thumb_ring: RwLock::new(frame_guard::ThumbRing::default()),
         }
+    }
+
+    /// Subscribes to monotonic `frame_seq` updates for change-driven streaming.
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.change_tx.subscribe()
+    }
+
+    fn record_thumb(&self, frame_seq: u64, width: u32, height: u32, pixels: &[u8]) {
+        if let Some(thumb) = frame_guard::Thumbnail::from_bgra(frame_seq, width, height, pixels) {
+            self.thumb_ring
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(thumb);
+        }
+    }
+
+    /// Returns a cloned thumbnail for `frame_seq` if still retained in the ring.
+    pub fn thumb_snapshot(&self, frame_seq: u64) -> Option<frame_guard::Thumbnail> {
+        self.thumb_ring
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(frame_seq)
+            .cloned()
+    }
+
+    /// Returns the most recently recorded thumbnail in the ring.
+    pub fn latest_thumb(&self) -> Option<frame_guard::Thumbnail> {
+        self.thumb_ring
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest()
+            .cloned()
+    }
+
+    /// Returns the current number of thumbnails retained in the ring.
+    pub fn thumb_ring_len(&self) -> usize {
+        self.thumb_ring
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Records QEMU `org.qemu.Display1.MultiTouch.MaxSlots` probed at connect time.
@@ -566,6 +612,7 @@ impl FrameSnapshotHub {
 
     fn publish(&self, guard: &mut Option<StoredFrame>, width: u32, height: u32, pixels: Vec<u8>) {
         let frame_seq = guard.as_ref().map_or(1, |f| f.frame_seq.wrapping_add(1));
+        self.record_thumb(frame_seq, width, height, &pixels);
         *guard = Some(StoredFrame {
             width,
             height,
@@ -645,6 +692,7 @@ impl FrameSnapshotHub {
             frame.frame_seq = frame.frame_seq.wrapping_add(1);
             frame.updated_at = Instant::now();
             let frame_seq = frame.frame_seq;
+            self.record_thumb(frame_seq, width, height, buf);
             drop(guard);
             self.change_tx.send_replace(frame_seq);
             return Ok(());
@@ -717,6 +765,7 @@ impl FrameSnapshotHub {
         frame.frame_seq = frame.frame_seq.wrapping_add(1);
         frame.updated_at = Instant::now();
         let frame_seq = frame.frame_seq;
+        self.record_thumb(frame_seq, frame.width, frame.height, &frame.pixels);
         drop(guard);
         self.change_tx.send_replace(frame_seq);
         Ok(())
@@ -1768,6 +1817,317 @@ impl ApiError {
             message: message.into(),
         }
     }
+
+    fn frame_changed(message: impl Into<String>) -> Self {
+        Self {
+            status: 409,
+            message: format!("frame_changed: {}", message.into()),
+        }
+    }
+}
+
+const MAX_SETTLE_PHASE_MS: u64 = 15_000;
+const MAX_SETTLE_TIMEOUT_MS: u64 = 30_000;
+
+fn default_settle_first_ms() -> u64 {
+    1200
+}
+
+fn default_settle_quiet_ms() -> u64 {
+    500
+}
+
+fn default_settle_timeout_ms() -> u64 {
+    6000
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettleOptions {
+    #[serde(default = "default_settle_first_ms")]
+    first_ms: u64,
+    #[serde(default = "default_settle_quiet_ms")]
+    quiet_ms: u64,
+    #[serde(default = "default_settle_timeout_ms")]
+    timeout_ms: u64,
+}
+
+fn validate_settle_options(opts: SettleOptions) -> Result<SettleOptions, ApiError> {
+    if opts.first_ms > MAX_SETTLE_PHASE_MS {
+        return Err(ApiError::bad_request(
+            "settle.first_ms must be at most 15000",
+        ));
+    }
+    if opts.quiet_ms > MAX_SETTLE_PHASE_MS {
+        return Err(ApiError::bad_request(
+            "settle.quiet_ms must be at most 15000",
+        ));
+    }
+    if opts.timeout_ms > MAX_SETTLE_TIMEOUT_MS {
+        return Err(ApiError::bad_request(
+            "settle.timeout_ms must be at most 30000",
+        ));
+    }
+    Ok(opts)
+}
+
+fn validate_region_tol(tol: Option<f32>) -> Result<f32, ApiError> {
+    match tol {
+        None => Ok(frame_guard::DEFAULT_REGION_TOL),
+        Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => Ok(v),
+        Some(_) => Err(ApiError::bad_request(
+            "region_tol must be a finite number in 0.0..=1.0",
+        )),
+    }
+}
+
+fn check_expected_frame(
+    hub: &FrameSnapshotHub,
+    expected_frame: u64,
+    point: Option<(f64, f64)>,
+    tol: f32,
+) -> Result<(), ApiError> {
+    let latest_seq = hub.frame_seq();
+    if latest_seq == expected_frame {
+        return Ok(());
+    }
+    let Some(expected) = hub.thumb_snapshot(expected_frame) else {
+        return Err(ApiError::frame_changed(format!(
+            "expected frame {expected_frame} not in thumbnail ring (current={latest_seq})"
+        )));
+    };
+    let Some(current) = hub.latest_thumb() else {
+        return Err(ApiError::frame_changed(format!(
+            "current framebuffer unavailable (expected={expected_frame}, current={latest_seq})"
+        )));
+    };
+    let diff = match point {
+        Some((x, y)) => frame_guard::region_diff(
+            &expected,
+            &current,
+            x,
+            y,
+            frame_guard::DEFAULT_REGION_RADIUS,
+        ),
+        None => frame_guard::full_diff(&expected, &current),
+    };
+    if diff > tol {
+        return Err(ApiError::frame_changed(format!(
+            "expected frame {expected_frame}, current is {latest_seq} (diff={diff:.4} > tol={tol:.4})"
+        )));
+    }
+    Ok(())
+}
+
+async fn settle_after_action(
+    hub: &FrameSnapshotHub,
+    baseline_thumb: Option<frame_guard::Thumbnail>,
+    baseline_seq: u64,
+    opts: SettleOptions,
+) -> (u64, bool, bool) {
+    let started = tokio::time::Instant::now();
+    let total_deadline = started + Duration::from_millis(opts.timeout_ms);
+    let first_deadline = (started + Duration::from_millis(opts.first_ms)).min(total_deadline);
+    if opts.timeout_ms == 0 {
+        return (hub.frame_seq(), false, true);
+    }
+
+    hub.active_waiters.fetch_add(1, Ordering::AcqRel);
+    let _waiter_guard = ActiveWaiterGuard {
+        counter: &hub.active_waiters,
+    };
+    if let Some(notify) = hub.refresh_notify.as_ref() {
+        notify.notify_one();
+    }
+    let mut changes = hub.change_tx.subscribe();
+    let _ = changes.borrow_and_update();
+
+    let mut current_seq = hub.frame_seq();
+    let mut current_thumb = hub.latest_thumb();
+    let mut changed = false;
+
+    // Check if frame already changed during action dispatch.
+    if current_seq != baseline_seq {
+        changed = match (&baseline_thumb, &current_thumb) {
+            (Some(b), Some(c)) => frame_guard::frames_differ(
+                b,
+                c,
+                frame_guard::DEFAULT_CELL_DELTA,
+                frame_guard::DEFAULT_DIFF_RATIO,
+            ),
+            _ => true,
+        };
+    }
+
+    // Phase 1: wait up to `first_ms` for the first differing frame.
+    while !changed {
+        let now = tokio::time::Instant::now();
+        if now >= first_deadline {
+            return (hub.frame_seq(), false, true);
+        }
+        let woke = tokio::select! {
+            biased;
+            res = changes.changed() => res.is_ok(),
+            _ = tokio::time::sleep_until(first_deadline) => false,
+        };
+        if !woke {
+            let seq = hub.frame_seq();
+            if seq == current_seq {
+                return (seq, false, true);
+            }
+            current_seq = seq;
+        } else {
+            current_seq = *changes.borrow_and_update();
+        }
+        if current_seq != baseline_seq {
+            let next_thumb = hub.latest_thumb();
+            let differs = match (&baseline_thumb, &next_thumb) {
+                (Some(b), Some(c)) => frame_guard::frames_differ(
+                    b,
+                    c,
+                    frame_guard::DEFAULT_CELL_DELTA,
+                    frame_guard::DEFAULT_DIFF_RATIO,
+                ),
+                _ => true,
+            };
+            current_thumb = next_thumb;
+            if differs {
+                changed = true;
+            }
+        }
+    }
+
+    // Phase 2: wait until no further differing frame arrives for `quiet_ms`.
+    let quiet = Duration::from_millis(opts.quiet_ms);
+    let mut quiet_since = tokio::time::Instant::now();
+    loop {
+        let now = tokio::time::Instant::now();
+        let quiet_deadline = quiet_since + quiet;
+        if now >= quiet_deadline {
+            return (hub.frame_seq(), true, true);
+        }
+        if now >= total_deadline {
+            return (hub.frame_seq(), true, false);
+        }
+        let wake_at = quiet_deadline.min(total_deadline);
+        let woke = tokio::select! {
+            biased;
+            res = changes.changed() => res.is_ok(),
+            _ = tokio::time::sleep_until(wake_at) => false,
+        };
+        if !woke {
+            continue;
+        }
+        let seq = *changes.borrow_and_update();
+        if seq != current_seq {
+            let next_thumb = hub.latest_thumb();
+            let differs = match (&current_thumb, &next_thumb) {
+                (Some(prev), Some(next)) => frame_guard::frames_differ(
+                    prev,
+                    next,
+                    frame_guard::DEFAULT_CELL_DELTA,
+                    frame_guard::DEFAULT_DIFF_RATIO,
+                ),
+                _ => true,
+            };
+            if differs {
+                quiet_since = tokio::time::Instant::now();
+            }
+            current_seq = seq;
+            current_thumb = next_thumb;
+        }
+    }
+}
+
+struct ActionGuardParams {
+    expected_frame: Option<u64>,
+    region_tol: Option<f32>,
+    settle: Option<SettleOptions>,
+    point: Option<(f64, f64)>,
+}
+
+fn action_guard_params(action: &Action) -> ActionGuardParams {
+    match action {
+        Action::Touch(r) => {
+            let point =
+                r.x.zip(r.y)
+                    .or_else(|| r.from.map(|[x, y]| (x, y)))
+                    .or_else(|| r.center.map(|[x, y]| (x, y)))
+                    .or_else(|| {
+                        r.events
+                            .as_ref()
+                            .and_then(|evs| evs.first())
+                            .map(|e| (e.x, e.y))
+                    });
+            ActionGuardParams {
+                expected_frame: r.expected_frame,
+                region_tol: r.region_tol,
+                settle: r.settle,
+                point,
+            }
+        }
+        Action::Click(r) => ActionGuardParams {
+            expected_frame: r.expected_frame,
+            region_tol: r.region_tol,
+            settle: r.settle,
+            point: r.x.zip(r.y).map(|(x, y)| (f64::from(x), f64::from(y))),
+        },
+        Action::Key(r) => ActionGuardParams {
+            expected_frame: r.expected_frame,
+            region_tol: r.region_tol,
+            settle: r.settle,
+            point: None,
+        },
+        Action::Type(r) => ActionGuardParams {
+            expected_frame: r.expected_frame,
+            region_tol: r.region_tol,
+            settle: r.settle,
+            point: None,
+        },
+        _ => ActionGuardParams {
+            expected_frame: None,
+            region_tol: None,
+            settle: None,
+            point: None,
+        },
+    }
+}
+
+async fn execute_guarded(
+    input: &InputController,
+    cursor: &mut CursorState,
+    hub: &Arc<FrameSnapshotHub>,
+    action: Action,
+    input_budget: Duration,
+) -> Result<Value, ApiError> {
+    let params = action_guard_params(&action);
+    let tol = validate_region_tol(params.region_tol)?;
+    let settle = params.settle.map(validate_settle_options).transpose()?;
+    if let Some(exp) = params.expected_frame {
+        check_expected_frame(hub, exp, params.point, tol)?;
+    }
+    let baseline_seq = hub.frame_seq();
+    let baseline_thumb = if settle.is_some() {
+        hub.latest_thumb()
+    } else {
+        None
+    };
+    let mut result = tokio::time::timeout(input_budget, input.execute(cursor, hub, action))
+        .await
+        .map_err(|_| ApiError {
+            status: 408,
+            message: "input action exceeded 30s timeout".to_string(),
+        })??;
+    if let Some(opts) = settle {
+        let (frame_seq, changed, settled) =
+            settle_after_action(hub, baseline_thumb, baseline_seq, opts).await;
+        if let Value::Object(ref mut map) = result {
+            map.insert("frame_seq".to_string(), json!(frame_seq));
+            map.insert("changed".to_string(), json!(changed));
+            map.insert("settled".to_string(), json!(settled));
+        }
+    }
+    Ok(result)
 }
 
 fn default_move_steps() -> u32 {
@@ -1842,6 +2202,12 @@ struct MouseClickRequest {
     hold_ms: Option<u64>,
     #[serde(default)]
     humanize: Option<bool>,
+    #[serde(default)]
+    expected_frame: Option<u64>,
+    #[serde(default)]
+    region_tol: Option<f32>,
+    #[serde(default)]
+    settle: Option<SettleOptions>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1899,6 +2265,12 @@ struct KeyboardKeyRequest {
     hold_ms: Option<u64>,
     #[serde(default)]
     humanize: Option<bool>,
+    #[serde(default)]
+    expected_frame: Option<u64>,
+    #[serde(default)]
+    region_tol: Option<f32>,
+    #[serde(default)]
+    settle: Option<SettleOptions>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1917,7 +2289,15 @@ struct KeyboardTypeRequest {
     #[serde(default)]
     paste_shortcut: Option<String>,
     #[serde(default)]
+    paste_fallback: Option<String>,
+    #[serde(default)]
     humanize: Option<bool>,
+    #[serde(default)]
+    expected_frame: Option<u64>,
+    #[serde(default)]
+    region_tol: Option<f32>,
+    #[serde(default)]
+    settle: Option<SettleOptions>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2037,6 +2417,12 @@ struct TouchRequest {
     events: Option<Vec<TouchSequenceEvent>>,
     #[serde(default)]
     humanize: Option<bool>,
+    #[serde(default)]
+    expected_frame: Option<u64>,
+    #[serde(default)]
+    region_tol: Option<f32>,
+    #[serde(default)]
+    settle: Option<SettleOptions>,
 }
 
 #[derive(Debug)]
@@ -2953,7 +3339,27 @@ impl InputController {
                     return Err(ApiError::bad_request("text must be at most 4096 bytes"));
                 }
                 let humanize = self.should_humanize(req.humanize);
-                if req.paste && hub.has_clipboard() {
+                let paste_fallback = match req
+                    .paste_fallback
+                    .as_deref()
+                    .unwrap_or("never")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "never" => 0u8,
+                    "auto" => 1u8,
+                    "always" => 2u8,
+                    _ => {
+                        return Err(ApiError::bad_request(
+                            "paste_fallback must be auto, never, or always",
+                        ));
+                    }
+                };
+                let non_ascii = !req.text.is_ascii();
+                let want_fallback_paste = paste_fallback == 2 || (paste_fallback == 1 && non_ascii);
+                let should_paste = (req.paste && hub.has_clipboard()) || want_fallback_paste;
+                if should_paste {
                     let mod_code = match req
                         .paste_shortcut
                         .as_deref()
@@ -2969,61 +3375,116 @@ impl InputController {
                             ));
                         }
                     };
-                    if hub
-                        .send_clipboard(ClipboardEvent::Grab {
+                    if want_fallback_paste && !hub.has_clipboard() {
+                        return Err(ApiError::unavailable(if paste_fallback == 2 {
+                            "paste_fallback=always requires a connected guest clipboard bridge"
+                        } else {
+                            "text contains non-ASCII characters and guest clipboard bridge is not connected"
+                        }));
+                    }
+                    let (paste_body, trailing_returns) = if want_fallback_paste {
+                        let body = req.text.trim_end_matches('\n');
+                        (body, req.text.len() - body.len())
+                    } else {
+                        (req.text.as_str(), 0)
+                    };
+                    let clipboard_ok = if paste_body.is_empty() {
+                        Ok(())
+                    } else {
+                        hub.send_clipboard(ClipboardEvent::Grab {
                             selection: CLIPBOARD_SELECTION_CLIPBOARD,
-                            text: req.text.clone(),
+                            text: paste_body.to_string(),
                         })
                         .await
-                        .is_ok()
-                    {
-                        let settle_ms = if humanize {
-                            self.with_rng(HumanRng::paste_settle_ms)
-                        } else {
-                            25
-                        };
-                        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                        .map(|_| ())
+                    };
+                    if want_fallback_paste && let Err(err) = clipboard_ok.as_ref() {
+                        return Err(ApiError::unavailable(err.clone()));
+                    }
+                    if clipboard_ok.is_ok() {
                         let mut release_guard = InputReleaseGuard::new(&self.tx);
-                        self.send(InputEvent::Key {
-                            evdev_code: mod_code,
-                            pressed: true,
-                        })
-                        .await?;
-                        if humanize {
-                            let lead = self.with_rng(HumanRng::modifier_press_lead_ms);
-                            tokio::time::sleep(Duration::from_millis(lead)).await;
+                        if !paste_body.is_empty() {
+                            let settle_ms = if humanize {
+                                self.with_rng(HumanRng::paste_settle_ms)
+                            } else {
+                                25
+                            };
+                            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                            self.send(InputEvent::Key {
+                                evdev_code: mod_code,
+                                pressed: true,
+                            })
+                            .await?;
+                            if humanize {
+                                let lead = self.with_rng(HumanRng::modifier_press_lead_ms);
+                                tokio::time::sleep(Duration::from_millis(lead)).await;
+                            }
+                            self.send(InputEvent::Key {
+                                evdev_code: 47, // KEY_V
+                                pressed: true,
+                            })
+                            .await?;
+                            let hold_ms = if humanize {
+                                self.with_rng(HumanRng::paste_hold_ms)
+                            } else {
+                                15
+                            };
+                            tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+                            self.send(InputEvent::Key {
+                                evdev_code: 47,
+                                pressed: false,
+                            })
+                            .await?;
+                            if humanize {
+                                let trail = self.with_rng(HumanRng::modifier_release_trail_ms);
+                                tokio::time::sleep(Duration::from_millis(trail)).await;
+                            }
+                            self.send(InputEvent::Key {
+                                evdev_code: mod_code,
+                                pressed: false,
+                            })
+                            .await?;
                         }
-                        self.send(InputEvent::Key {
-                            evdev_code: 47, // KEY_V
-                            pressed: true,
-                        })
-                        .await?;
-                        let hold_ms = if humanize {
-                            self.with_rng(HumanRng::paste_hold_ms)
-                        } else {
-                            15
-                        };
-                        tokio::time::sleep(Duration::from_millis(hold_ms)).await;
-                        self.send(InputEvent::Key {
-                            evdev_code: 47,
-                            pressed: false,
-                        })
-                        .await?;
-                        if humanize {
-                            let trail = self.with_rng(HumanRng::modifier_release_trail_ms);
-                            tokio::time::sleep(Duration::from_millis(trail)).await;
+                        for idx in 0..trailing_returns {
+                            if !paste_body.is_empty() || idx > 0 {
+                                let gap_ms = if humanize {
+                                    self.with_rng(|rng| rng.type_inter_key_ms(false))
+                                } else {
+                                    15
+                                };
+                                tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+                            }
+                            self.send(InputEvent::Key {
+                                evdev_code: 28, // KEY_ENTER
+                                pressed: true,
+                            })
+                            .await?;
+                            let hold_ms = if humanize {
+                                self.with_rng(HumanRng::type_key_dwell_ms)
+                            } else {
+                                default_key_hold()
+                            };
+                            if hold_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(hold_ms)).await;
+                            }
+                            self.send(InputEvent::Key {
+                                evdev_code: 28, // KEY_ENTER
+                                pressed: false,
+                            })
+                            .await?;
                         }
-                        self.send(InputEvent::Key {
-                            evdev_code: mod_code,
-                            pressed: false,
-                        })
-                        .await?;
                         release_guard.disarm();
-                        return Ok(json!({
+                        let mut resp = json!({
                             "ok": true,
                             "chars": req.text.chars().count(),
                             "method": "clipboard_paste",
-                        }));
+                        });
+                        if trailing_returns > 0
+                            && let Value::Object(ref mut map) = resp
+                        {
+                            map.insert("trailing_returns".to_string(), json!(trailing_returns));
+                        }
+                        return Ok(resp);
                     }
                 }
                 if humanize && req.text.chars().count() > MAX_HUMAN_TYPE_CHARS {
@@ -3193,14 +3654,19 @@ fn parse_key_code(name: &str) -> Result<u32, ApiError> {
         "numlock" => 69,
         "scrolllock" => 70,
         "printscreen" | "prtsc" => 99,
+        "mute" => 113,
+        "volumedown" | "voldown" => 114,
+        "volumeup" | "volup" => 115,
         "pause" => 119,
-        "power" => 116,
+        "power" | "lock" => 116,
         "menu" | "compose" => 127,
         "android_menu" | "app_menu" => 139,
         "sleep" => 142,
         "wakeup" | "wake" => 143,
         "back" | "android_back" => 158,
+        "play_pause" | "playpause" => 164,
         "homepage" | "android_home" => 172,
+        "app_switcher" | "recents" => 580,
         "ctrl" | "lctrl" => 29,
         "rctrl" => 97,
         "shift" | "lshift" => 42,
@@ -3308,6 +3774,7 @@ impl AutomationServerConfig {
             default_input_transport: match config.backend {
                 Backend::DBus => "qemu-dbus",
                 Backend::Rdp => "x11-xtest",
+                Backend::Panel => "panel-idfb",
             },
             display_width: config.display_width,
             display_height: config.display_height,
@@ -4291,6 +4758,12 @@ fn json_error(status: u16, message: impl Into<String>) -> HttpResponse {
 }
 
 fn api_error(err: ApiError) -> HttpResponse {
+    if err.status == 409 && err.message.starts_with("frame_changed:") {
+        return json_response(
+            err.status,
+            json!({"error": err.message, "code": "frame_changed"}),
+        );
+    }
     json_error(err.status, err.message)
 }
 
@@ -4401,6 +4874,9 @@ async fn route_inner(
                     "checkpoints_enabled": checkpoints_enabled,
                     "multitouch_enabled": state.hub.multitouch_max_slots() > 0,
                     "multitouch_max_slots": state.hub.multitouch_max_slots(),
+                    "frame_guard": true,
+                    "paste_fallback": true,
+                    "thumb_ring_capacity": frame_guard::THUMB_RING_CAPACITY,
                     "input_style": state.config.input_style.as_str(),
                     "supported_shells": ["posix", "powershell", "cmd"],
                     "limits": {
@@ -4645,12 +5121,7 @@ async fn route_inner(
                 }
                 let name = action_name(&action);
                 let result =
-                    tokio::time::timeout(rem, state.input.execute(&mut cursor, &state.hub, action))
-                        .await
-                        .map_err(|_| ApiError {
-                            status: 408,
-                            message: "batch execution exceeded 30s timeout".to_string(),
-                        })??;
+                    execute_guarded(&state.input, &mut cursor, &state.hub, action, rem).await?;
                 steps_executed += 1;
                 results.push(json!({"action": name, "result": result}));
             }
@@ -5342,6 +5813,9 @@ async fn inject_serial_bootstrap_with_controller(
             hold_ms: Some(40),
             console_idx: 0,
             humanize: Some(false),
+            expected_frame: None,
+            region_tol: None,
+            settle: None,
         })
     };
     let type_str = |text: &str, paste: bool, key_delay_ms: u64| {
@@ -5351,8 +5825,12 @@ async fn inject_serial_bootstrap_with_controller(
             hold_ms: Some(15),
             paste,
             paste_shortcut: None,
+            paste_fallback: None,
             console_idx: 0,
             humanize: Some(false),
+            expected_frame: None,
+            region_tol: None,
+            settle: None,
         })
     };
 
@@ -5459,15 +5937,14 @@ where
     let lock = state.console_lock(console_idx)?;
     let _console_guard = lock.lock().await;
     let mut cursor = state.input.cursor.lock().await;
-    let result = tokio::time::timeout(
+    let result = execute_guarded(
+        &state.input,
+        &mut cursor,
+        &state.hub,
+        action,
         MAX_INPUT_REQUEST_TIMEOUT,
-        state.input.execute(&mut cursor, &state.hub, action),
     )
-    .await
-    .map_err(|_| ApiError {
-        status: 408,
-        message: "input action exceeded 30s timeout".to_string(),
-    })??;
+    .await?;
     Ok(json_response(200, result))
 }
 
@@ -6332,6 +6809,9 @@ impl AutomationHost for ServerState {
                             Some(20)
                         },
                         humanize,
+                        expected_frame: None,
+                        region_tol: None,
+                        settle: None,
                     }),
                 )
                 .await
@@ -6499,6 +6979,9 @@ impl AutomationHost for ServerState {
                             Some(20)
                         },
                         humanize,
+                        expected_frame: None,
+                        region_tol: None,
+                        settle: None,
                     }),
                 )
                 .await
@@ -6538,7 +7021,11 @@ impl AutomationHost for ServerState {
                         hold_ms: None,
                         paste,
                         paste_shortcut: None,
+                        paste_fallback: None,
                         humanize,
+                        expected_frame: None,
+                        region_tol: None,
+                        settle: None,
                     }),
                 )
                 .await
@@ -9107,5 +9594,399 @@ mod tests {
         .await;
         assert_eq!(resp_fast.status, 200);
         assert_eq!(drain_events(&mut input_rx).len(), 4);
+    }
+
+    #[test]
+    fn mobile_key_aliases_map_to_expected_evdev_codes() {
+        assert_eq!(parse_key_code("volumeup").unwrap(), 115);
+        assert_eq!(parse_key_code("volup").unwrap(), 115);
+        assert_eq!(parse_key_code("VOLUP").unwrap(), 115);
+        assert_eq!(parse_key_code("volumedown").unwrap(), 114);
+        assert_eq!(parse_key_code("voldown").unwrap(), 114);
+        assert_eq!(parse_key_code("mute").unwrap(), 113);
+        assert_eq!(parse_key_code("play_pause").unwrap(), 164);
+        assert_eq!(parse_key_code("playpause").unwrap(), 164);
+        assert_eq!(parse_key_code("app_switcher").unwrap(), 580);
+        assert_eq!(parse_key_code("recents").unwrap(), 580);
+        assert_eq!(parse_key_code("lock").unwrap(), 116);
+    }
+
+    #[tokio::test]
+    async fn keyboard_type_paste_fallback_auto_never_always_and_trailing_newlines() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (clip_tx, mut clip_rx) = mpsc::channel(8);
+        hub.set_clipboard_tx(Some(clip_tx));
+        let (state, mut input_rx) = test_state(test_config(None, None), Arc::clone(&hub));
+
+        // Default ("never") rejects non-ASCII with 400.
+        let r_never = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"text": "café"})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_never.status, 400);
+
+        // Invalid paste_fallback value returns 400.
+        let r_bad = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({"text": "hi", "paste_fallback": "maybe"}))
+                    .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_bad.status, 400);
+
+        // "auto" delegates non-ASCII via clipboard + Ctrl+V and preserves trailing \n as Return.
+        let r_auto_non_ascii = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "text": "你好\n",
+                    "paste_fallback": "auto",
+                    "paste_shortcut": "meta"
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_auto_non_ascii.status, 200);
+        let j: Value = serde_json::from_slice(&r_auto_non_ascii.body).unwrap();
+        assert_eq!(j["method"], "clipboard_paste");
+        assert_eq!(j["trailing_returns"], 1);
+        assert_eq!(j["chars"], 3);
+        match clip_rx.try_recv().unwrap() {
+            ClipboardEvent::Grab { text, .. } => assert_eq!(text, "你好"),
+            other => panic!("expected clipboard text grab, got {other:?}"),
+        }
+        let evs = drain_events(&mut input_rx);
+        // Meta down, V down, V up, Meta up, Enter down, Enter up
+        assert_eq!(evs.len(), 6);
+        assert!(matches!(
+            evs[0],
+            InputEvent::Key {
+                evdev_code: 125,
+                pressed: true
+            }
+        ));
+        assert!(matches!(
+            evs[1],
+            InputEvent::Key {
+                evdev_code: 47,
+                pressed: true
+            }
+        ));
+        assert!(matches!(
+            evs[4],
+            InputEvent::Key {
+                evdev_code: 28,
+                pressed: true
+            }
+        ));
+        assert!(matches!(
+            evs[5],
+            InputEvent::Key {
+                evdev_code: 28,
+                pressed: false
+            }
+        ));
+
+        // "auto" on pure ASCII uses direct key typing (not clipboard).
+        let r_auto_ascii = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "text": "ok",
+                    "key_delay_ms": 0,
+                    "paste_fallback": "auto"
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_auto_ascii.status, 200);
+        let ja: Value = serde_json::from_slice(&r_auto_ascii.body).unwrap();
+        assert_eq!(ja["characters"], 2);
+        assert!(clip_rx.try_recv().is_err());
+        let _ = drain_events(&mut input_rx);
+
+        // "always" pastes ASCII even when paste=false.
+        let r_always = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "text": "abc",
+                    "paste_fallback": "always"
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_always.status, 200);
+        let jw: Value = serde_json::from_slice(&r_always.body).unwrap();
+        assert_eq!(jw["method"], "clipboard_paste");
+        match clip_rx.try_recv().unwrap() {
+            ClipboardEvent::Grab { text, .. } => assert_eq!(text, "abc"),
+            other => panic!("expected clipboard text grab, got {other:?}"),
+        }
+        let _ = drain_events(&mut input_rx);
+
+        // Without clipboard bridge, "auto" on non-ASCII returns 503.
+        hub.set_clipboard_tx(None);
+        let r_no_clip = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/type".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "text": "日本語",
+                    "paste_fallback": "auto"
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_no_clip.status, 503);
+    }
+
+    #[tokio::test]
+    async fn expected_frame_region_tol_and_inline_settle() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let mut frame1 = vec![20u8; 200 * 200 * 4];
+        for px in frame1.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        hub.update_full_bgra(200, 200, 200 * 4, &frame1).unwrap();
+        assert_eq!(hub.frame_seq(), 1);
+        assert_eq!(hub.thumb_ring_len(), 1);
+
+        // Paint bright square in top-left corner only for frame 2.
+        let mut frame2 = frame1.clone();
+        for y in 0..60 {
+            for x in 0..60 {
+                let off = (y * 200 + x) * 4;
+                frame2[off] = 250;
+                frame2[off + 1] = 250;
+                frame2[off + 2] = 250;
+            }
+        }
+        hub.update_full_bgra(200, 200, 200 * 4, &frame2).unwrap();
+        assert_eq!(hub.frame_seq(), 2);
+
+        let (state, mut input_rx) = test_state(test_config(None, None), Arc::clone(&hub));
+
+        // Invalid region_tol rejected with 400.
+        let r_bad_tol = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "mode": "tap",
+                    "x": 20,
+                    "y": 20,
+                    "expected_frame": 1,
+                    "region_tol": 1.5
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_bad_tol.status, 400);
+
+        // Tap inside changed top-left region against expected_frame=1 returns 409 frame_changed.
+        let r_drift = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "mode": "tap",
+                    "x": 20,
+                    "y": 20,
+                    "hold_ms": 0,
+                    "expected_frame": 1,
+                    "region_tol": 0.08
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_drift.status, 409);
+        let jd: Value = serde_json::from_slice(&r_drift.body).unwrap();
+        assert_eq!(jd["code"], "frame_changed");
+        assert!(drain_events(&mut input_rx).is_empty());
+
+        // Tap in unchanged bottom-right corner against expected_frame=1 succeeds (local diff = 0).
+        let r_local_ok = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "mode": "tap",
+                    "x": 180,
+                    "y": 180,
+                    "hold_ms": 0,
+                    "expected_frame": 1,
+                    "region_tol": 0.05
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_local_ok.status, 200);
+        let _ = drain_events(&mut input_rx);
+
+        // Missing/evicted expected_frame returns 409 frame_changed.
+        let r_missing = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/mouse/click".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "x": 50,
+                    "y": 50,
+                    "hold_ms": 0,
+                    "expected_frame": 999
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_missing.status, 409);
+        let jm: Value = serde_json::from_slice(&r_missing.body).unwrap();
+        assert_eq!(jm["code"], "frame_changed");
+
+        // Inline settle with static screen returns changed=false, settled=true.
+        let r_static_settle = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/keyboard/key".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "key": "enter",
+                    "hold_ms": 0,
+                    "expected_frame": 2,
+                    "settle": { "first_ms": 60, "quiet_ms": 40, "timeout_ms": 300 }
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_static_settle.status, 200);
+        let js: Value = serde_json::from_slice(&r_static_settle.body).unwrap();
+        assert_eq!(js["frame_seq"], 2);
+        assert_eq!(js["changed"], false);
+        assert_eq!(js["settled"], true);
+        let _ = drain_events(&mut input_rx);
+
+        // Inline settle observes frame change and settles once quiet.
+        let hub_bg = Arc::clone(&hub);
+        let mut frame3 = vec![240u8; 200 * 200 * 4];
+        for px in frame3.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            hub_bg.update_full_bgra(200, 200, 200 * 4, &frame3).unwrap();
+        });
+        let r_changed_settle = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/touch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "mode": "tap",
+                    "x": 100,
+                    "y": 100,
+                    "hold_ms": 0,
+                    "expected_frame": 2,
+                    "settle": { "first_ms": 400, "quiet_ms": 50, "timeout_ms": 800 }
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(r_changed_settle.status, 200);
+        let jc: Value = serde_json::from_slice(&r_changed_settle.body).unwrap();
+        assert_eq!(jc["frame_seq"], 3);
+        assert_eq!(jc["changed"], true);
+        assert_eq!(jc["settled"], true);
+        let _ = drain_events(&mut input_rx);
+
+        // subscribe_changes receives updates.
+        let mut rx = hub.subscribe_changes();
+        assert_eq!(*rx.borrow_and_update(), 3);
+        hub.update_full_bgra(200, 200, 200 * 4, &frame1).unwrap();
+        rx.changed().await.unwrap();
+        assert_eq!(*rx.borrow_and_update(), 4);
+
+        // Capabilities advertises frame_guard and paste_fallback.
+        let caps = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/capabilities".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(caps.status, 200);
+        let jcaps: Value = serde_json::from_slice(&caps.body).unwrap();
+        assert_eq!(jcaps["frame_guard"], true);
+        assert_eq!(jcaps["paste_fallback"], true);
+        assert_eq!(jcaps["thumb_ring_capacity"], 40);
     }
 }

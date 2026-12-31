@@ -69,11 +69,15 @@ pub const FASTFRAME_MAX_FRAME_BYTES_MIN: usize = 1024 * 1024;
 /// Maximum (and default) `FASTFRAME_MAX_FRAME_BYTES` (64 MiB).
 pub const FASTFRAME_MAX_FRAME_BYTES_MAX: usize = crate::fastframe::MAX_FRAME_BYTES;
 
+pub use crate::mobile_console::{DeviceFormFactor, UiLayout, UiMode};
+pub use crate::panel_idfb::PanelProtocol;
+
 /// Display/input backend mode (`BACKEND`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     DBus,
     Rdp,
+    Panel,
 }
 
 impl Backend {
@@ -81,6 +85,7 @@ impl Backend {
         match self {
             Self::DBus => "dbus",
             Self::Rdp => "rdp",
+            Self::Panel => "panel",
         }
     }
 }
@@ -728,6 +733,17 @@ pub struct Config {
     /// (`AUTOMATION_INPUT_STYLE=deterministic|human`, default `deterministic`).
     pub automation_input_style: crate::human_input::InputStyle,
 
+    /// Built-in vs external Selkies UI runtime mode (`UI_MODE`).
+    pub ui_mode: UiMode,
+    /// Console layout preset (`UI_LAYOUT`).
+    pub ui_layout: UiLayout,
+    /// Generic mobile bezel form factor (`DEVICE_FORM_FACTOR`).
+    pub device_form_factor: DeviceFormFactor,
+    /// Panel wire protocol (`PANEL_PROTOCOL`, `idfb`).
+    pub panel_protocol: PanelProtocol,
+    /// Optional Unix domain socket path for `BACKEND=panel` (`PANEL_SOCKET`).
+    pub panel_socket: Option<PathBuf>,
+
     // Logging.
     pub log_level: LogLevel,
 }
@@ -869,6 +885,11 @@ impl fmt::Debug for Config {
             .field("automation_enable_serial", &self.automation_enable_serial)
             .field("automation_ocr_model_dir", &self.automation_ocr_model_dir)
             .field("automation_input_style", &self.automation_input_style)
+            .field("ui_mode", &self.ui_mode)
+            .field("ui_layout", &self.ui_layout)
+            .field("device_form_factor", &self.device_form_factor)
+            .field("panel_protocol", &self.panel_protocol)
+            .field("panel_socket", &self.panel_socket)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -903,6 +924,7 @@ impl Config {
         match self.backend {
             Backend::DBus => self.dbus_display_server == DbusDisplayServer::Wayland,
             Backend::Rdp => self.rdp_display_server == RdpDisplayServer::Wayland,
+            Backend::Panel => false,
         }
     }
 
@@ -926,7 +948,12 @@ impl Config {
         let backend = match backend_raw.as_str() {
             "dbus" => Backend::DBus,
             "rdp" => Backend::Rdp,
-            other => return Err(format!("BACKEND {other:?} must be \"dbus\" or \"rdp\"")),
+            "panel" => Backend::Panel,
+            other => {
+                return Err(format!(
+                    "BACKEND {other:?} must be \"dbus\", \"rdp\", or \"panel\""
+                ));
+            }
         };
 
         let rdp_gfx_raw = env_or(&get, "RDP_GFX_MODE", "rfx")
@@ -1401,6 +1428,11 @@ impl Config {
             automation_input_style: crate::human_input::InputStyle::parse(&get(
                 "AUTOMATION_INPUT_STYLE",
             ))?,
+            ui_mode: UiMode::parse(&get("UI_MODE"))?,
+            ui_layout: UiLayout::parse(&get("UI_LAYOUT"))?,
+            device_form_factor: DeviceFormFactor::parse(&get("DEVICE_FORM_FACTOR"))?,
+            panel_protocol: PanelProtocol::parse(&get("PANEL_PROTOCOL"))?,
+            panel_socket: parse_optional_socket_env("PANEL_SOCKET", getenv("PANEL_SOCKET"))?,
             log_level,
         };
 
@@ -1511,6 +1543,12 @@ impl Config {
                     return Err("RDP_PORT must be between 1 and 65535".to_string());
                 }
             }
+            Backend::Panel => {
+                let Some(ref sock) = self.panel_socket else {
+                    return Err("PANEL_SOCKET is required when BACKEND=panel".to_string());
+                };
+                crate::panel_idfb::validate_panel_socket_path(sock)?;
+            }
         }
 
         validate_display_num(&self.display_num)?;
@@ -1611,7 +1649,7 @@ impl Config {
         }
         if self.automation_enabled() {
             match self.backend {
-                Backend::DBus => {}
+                Backend::DBus | Backend::Panel => {}
                 Backend::Rdp if self.rdp_display_server == RdpDisplayServer::X11 => {}
                 Backend::Rdp => {
                     return Err(
@@ -2396,6 +2434,43 @@ mod tests {
             )
             .is_err()
         );
+        // BACKEND=panel requires PANEL_SOCKET and rejects TCP wildcards.
+        assert!(
+            Config::load_with_reader(map_env(&[("BACKEND", "panel")]), |_| Ok(vec![])).is_err()
+        );
+        assert!(
+            Config::load_with_reader(
+                map_env(&[("BACKEND", "panel"), ("PANEL_SOCKET", "0.0.0.0:9999")]),
+                |_| Ok(vec![]),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_mobile_console_and_panel_backend_options() {
+        let cfg = Config::load_with_reader(
+            map_env(&[
+                ("BACKEND", "panel"),
+                ("PANEL_SOCKET", "/tmp/test-panel.sock"),
+                ("PANEL_PROTOCOL", "idfb"),
+                ("UI_MODE", "builtin"),
+                ("UI_LAYOUT", "mobile"),
+                ("DEVICE_FORM_FACTOR", "tablet"),
+            ]),
+            |_| Ok(vec![]),
+        )
+        .expect("valid panel config");
+        assert_eq!(cfg.backend, Backend::Panel);
+        assert_eq!(cfg.panel_protocol, PanelProtocol::Idfb);
+        assert_eq!(
+            cfg.panel_socket.as_deref(),
+            Some(Path::new("/tmp/test-panel.sock"))
+        );
+        assert_eq!(cfg.ui_mode, UiMode::Builtin);
+        assert_eq!(cfg.ui_layout, UiLayout::Mobile);
+        assert_eq!(cfg.device_form_factor, DeviceFormFactor::Tablet);
+        assert!(!cfg.uses_wayland());
     }
 
     #[test]

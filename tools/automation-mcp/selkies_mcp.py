@@ -137,7 +137,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "desktop_mouse_click",
-        "description": "Click a mouse button at (x, y); optional humanize=true uses curved approach and natural dwell.",
+        "description": "Click a mouse button at (x, y); optional humanize=true uses curved approach and natural dwell, expected_frame/region_tol guard stale actions, and settle waits inline.",
         "inputSchema": {
             "type": "object",
             "required": ["x", "y"],
@@ -149,6 +149,17 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "hold_ms": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 25},
                 "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
                 "humanize": {"type": "boolean"},
+                "expected_frame": {"type": "integer", "minimum": 0},
+                "region_tol": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "settle": {
+                    "type": "object",
+                    "properties": {
+                        "first_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
+                        "quiet_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
+                        "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000},
+                    },
+                    "additionalProperties": False,
+                },
             },
             "additionalProperties": False,
         },
@@ -189,8 +200,48 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "desktop_touch",
+        "description": "Inject multi-touch gestures (tap, swipe, pinch, or raw sequence) with optional humanize, expected_frame/region_tol stale-tap guard, and inline settle.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["tap", "swipe", "pinch", "sequence"]},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "hold_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
+                "count": {"type": "integer", "minimum": 1, "maximum": 5},
+                "slot": {"type": "integer", "minimum": 0, "maximum": 9},
+                "from": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "to": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "center": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                "start_distance": {"type": "number"},
+                "end_distance": {"type": "number"},
+                "angle_deg": {"type": "number"},
+                "rotate_deg": {"type": "number"},
+                "slots": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 9}, "minItems": 2, "maxItems": 2},
+                "duration_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
+                "steps": {"type": "integer", "minimum": 1, "maximum": 256},
+                "events": {"type": "array", "items": {"type": "object"}},
+                "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
+                "humanize": {"type": "boolean"},
+                "expected_frame": {"type": "integer", "minimum": 0},
+                "region_tol": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "settle": {
+                    "type": "object",
+                    "properties": {
+                        "first_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
+                        "quiet_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
+                        "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "desktop_key",
-        "description": "Send a keyboard key event (tap, down, or up) with optional modifiers and humanize cadence.",
+        "description": "Send a keyboard key event (tap, down, or up) including mobile aliases (volumeup/volup, volumedown/voldown, mute, play_pause, app_switcher/recents, lock), optional expected_frame/region_tol guard, and inline settle.",
         "inputSchema": {
             "type": "object",
             "required": ["key"],
@@ -201,13 +252,24 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "hold_ms": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 20},
                 "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
                 "humanize": {"type": "boolean"},
+                "expected_frame": {"type": "integer", "minimum": 0},
+                "region_tol": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "settle": {
+                    "type": "object",
+                    "properties": {
+                        "first_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
+                        "quiet_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
+                        "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000},
+                    },
+                    "additionalProperties": False,
+                },
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "desktop_type",
-        "description": "Type or paste text into the focused guest control; optional humanize=true adds natural key dwell and rhythm.",
+        "description": "Type or paste text into the focused guest control; paste_fallback=auto delegates non-ASCII via clipboard and preserves trailing newlines as Return.",
         "inputSchema": {
             "type": "object",
             "required": ["text"],
@@ -216,8 +278,20 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "key_delay_ms": {"type": "integer", "minimum": 0, "maximum": 500, "default": 8},
                 "paste": {"type": "boolean", "default": False},
                 "paste_shortcut": {"type": "string"},
+                "paste_fallback": {"type": "string", "enum": ["auto", "never", "always"]},
                 "console_idx": {"type": "integer", "minimum": 0, "maximum": 64, "default": 0},
                 "humanize": {"type": "boolean"},
+                "expected_frame": {"type": "integer", "minimum": 0},
+                "region_tol": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                "settle": {
+                    "type": "object",
+                    "properties": {
+                        "first_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
+                        "quiet_ms": {"type": "integer", "minimum": 0, "maximum": 15000},
+                        "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000},
+                    },
+                    "additionalProperties": False,
+                },
             },
             "additionalProperties": False,
         },
@@ -649,6 +723,7 @@ class McpServer:
             "desktop_mouse_click": self._tool_mouse_click,
             "desktop_mouse_drag": self._tool_mouse_drag,
             "desktop_mouse_scroll": self._tool_mouse_scroll,
+            "desktop_touch": self._tool_touch,
             "desktop_key": self._tool_key,
             "desktop_type": self._tool_type,
             "desktop_batch": self._tool_batch,
@@ -912,6 +987,9 @@ class McpServer:
             hold_ms=_require_int(args.get("hold_ms", 25), "hold_ms", min_val=0, max_val=5000),
             console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
             humanize=self._opt_humanize(args),
+            expected_frame=args.get("expected_frame"),
+            region_tol=args.get("region_tol"),
+            settle=args.get("settle"),
         )
         return _json_text_result(res)
 
@@ -953,6 +1031,33 @@ class McpServer:
         )
         return _json_text_result(res)
 
+    def _tool_touch(self, args: dict[str, Any]) -> dict[str, Any]:
+        res = self._client.touch(
+            mode=args.get("mode"),
+            x=args.get("x"),
+            y=args.get("y"),
+            hold_ms=args.get("hold_ms"),
+            count=args.get("count"),
+            slot=args.get("slot"),
+            src=args.get("from"),
+            dst=args.get("to"),
+            center=args.get("center"),
+            start_distance=args.get("start_distance"),
+            end_distance=args.get("end_distance"),
+            angle_deg=args.get("angle_deg"),
+            rotate_deg=args.get("rotate_deg"),
+            slots=args.get("slots"),
+            duration_ms=args.get("duration_ms"),
+            steps=args.get("steps"),
+            events=args.get("events"),
+            console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
+            humanize=self._opt_humanize(args),
+            expected_frame=args.get("expected_frame"),
+            region_tol=args.get("region_tol"),
+            settle=args.get("settle"),
+        )
+        return _json_text_result(res)
+
     def _tool_key(self, args: dict[str, Any]) -> dict[str, Any]:
         key = args.get("key")
         if not isinstance(key, str) or not key:
@@ -973,6 +1078,9 @@ class McpServer:
             hold_ms=_require_int(args.get("hold_ms", 20), "hold_ms", min_val=0, max_val=5000),
             console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
             humanize=self._opt_humanize(args),
+            expected_frame=args.get("expected_frame"),
+            region_tol=args.get("region_tol"),
+            settle=args.get("settle"),
         )
         return _json_text_result(res)
 
@@ -991,8 +1099,12 @@ class McpServer:
             key_delay_ms=_require_int(args.get("key_delay_ms", 8), "key_delay_ms", min_val=0, max_val=500),
             paste=paste,
             paste_shortcut=paste_shortcut,
+            paste_fallback=args.get("paste_fallback"),
             console_idx=_require_int(args.get("console_idx", 0), "console_idx", min_val=0, max_val=64),
             humanize=self._opt_humanize(args),
+            expected_frame=args.get("expected_frame"),
+            region_tol=args.get("region_tol"),
+            settle=args.get("settle"),
         )
         return _json_text_result(res)
 

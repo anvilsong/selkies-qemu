@@ -123,6 +123,62 @@ def _opt_humanize(val: Any) -> bool | None:
 
 
 _VALID_KEY_ACTIONS = frozenset({"tap", "down", "up"})
+_VALID_PASTE_FALLBACKS = frozenset({"auto", "never", "always"})
+_VALID_TOUCH_MODES = frozenset({"tap", "swipe", "pinch", "sequence"})
+_VALID_SETTLE_KEYS = frozenset({"first_ms", "quiet_ms", "timeout_ms"})
+
+
+def _opt_expected_frame(val: Any) -> int | None:
+    if val is None:
+        return None
+    return _require_int(val, "expected_frame", min_val=0)
+
+
+def _opt_region_tol(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"region_tol must be a number (got {type(val).__name__})")
+    fval = float(val)
+    if not (0.0 <= fval <= 1.0):
+        raise ValueError(f"region_tol must be in 0.0..=1.0 (got {val})")
+    return fval
+
+
+def _opt_settle(val: Any) -> dict[str, int] | None:
+    if val is None:
+        return None
+    if not isinstance(val, Mapping):
+        raise ValueError(f"settle must be an object (got {type(val).__name__})")
+    unknown = sorted(k for k in val if k not in _VALID_SETTLE_KEYS)
+    if unknown:
+        raise ValueError(f"unknown settle field(s): {', '.join(str(k) for k in unknown)}")
+    out: dict[str, int] = {}
+    if "first_ms" in val and val["first_ms"] is not None:
+        out["first_ms"] = _require_int(val["first_ms"], "settle.first_ms", min_val=0, max_val=15000)
+    if "quiet_ms" in val and val["quiet_ms"] is not None:
+        out["quiet_ms"] = _require_int(val["quiet_ms"], "settle.quiet_ms", min_val=0, max_val=15000)
+    if "timeout_ms" in val and val["timeout_ms"] is not None:
+        out["timeout_ms"] = _require_int(val["timeout_ms"], "settle.timeout_ms", min_val=0, max_val=30000)
+    return out
+
+
+def _apply_frame_guard(
+    payload: dict[str, Any],
+    *,
+    expected_frame: int | None = None,
+    region_tol: float | None = None,
+    settle: Mapping[str, Any] | None = None,
+) -> None:
+    ef = _opt_expected_frame(expected_frame)
+    if ef is not None:
+        payload["expected_frame"] = ef
+    tol = _opt_region_tol(region_tol)
+    if tol is not None:
+        payload["region_tol"] = tol
+    st = _opt_settle(settle)
+    if st is not None:
+        payload["settle"] = st
 
 
 def _parse_int_header(headers: Mapping[str, str], name: str) -> int | None:
@@ -744,6 +800,9 @@ class AutomationClient:
         hold_ms: int = 25,
         console_idx: int = 0,
         humanize: bool | None = None,
+        expected_frame: int | None = None,
+        region_tol: float | None = None,
+        settle: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(button, str) or not button.strip():
             raise ValueError("button must be a non-empty string")
@@ -758,6 +817,12 @@ class AutomationClient:
         hum = _opt_humanize(humanize)
         if hum is not None:
             payload["humanize"] = hum
+        _apply_frame_guard(
+            payload,
+            expected_frame=expected_frame,
+            region_tol=region_tol,
+            settle=settle,
+        )
         return self.request_json("POST", "/api/v1/mouse/click", payload=payload)
 
     def mouse_drag(
@@ -838,6 +903,88 @@ class AutomationClient:
             payload["pressed"] = _require_bool(pressed, "pressed")
         return self.request_json("POST", "/api/v1/mouse/rel", payload=payload)
 
+    def touch(
+        self,
+        *,
+        mode: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        hold_ms: int | None = None,
+        count: int | None = None,
+        slot: int | None = None,
+        src: Sequence[float] | None = None,
+        dst: Sequence[float] | None = None,
+        center: Sequence[float] | None = None,
+        start_distance: float | None = None,
+        end_distance: float | None = None,
+        angle_deg: float | None = None,
+        rotate_deg: float | None = None,
+        slots: Sequence[int] | None = None,
+        duration_ms: int | None = None,
+        steps: int | None = None,
+        events: Sequence[Mapping[str, Any]] | None = None,
+        console_idx: int = 0,
+        humanize: bool | None = None,
+        expected_frame: int | None = None,
+        region_tol: float | None = None,
+        settle: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "console_idx": _require_int(console_idx, "console_idx", min_val=0, max_val=64),
+        }
+        if mode is not None:
+            if not isinstance(mode, str) or mode not in _VALID_TOUCH_MODES:
+                raise ValueError("mode must be one of: tap, swipe, pinch, sequence")
+            payload["mode"] = mode
+        for key, val in (("x", x), ("y", y), ("start_distance", start_distance), ("end_distance", end_distance), ("angle_deg", angle_deg), ("rotate_deg", rotate_deg)):
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError(f"{key} must be a number")
+                payload[key] = float(val)
+        if hold_ms is not None:
+            payload["hold_ms"] = _require_int(hold_ms, "hold_ms", min_val=0, max_val=5000)
+        if count is not None:
+            payload["count"] = _require_int(count, "count", min_val=1, max_val=5)
+        if slot is not None:
+            payload["slot"] = _require_int(slot, "slot", min_val=0, max_val=9)
+        if src is not None:
+            if isinstance(src, (str, bytes)) or len(src) != 2:
+                raise ValueError("from must be a 2-number sequence")
+            payload["from"] = [float(src[0]), float(src[1])]
+        if dst is not None:
+            if isinstance(dst, (str, bytes)) or len(dst) != 2:
+                raise ValueError("to must be a 2-number sequence")
+            payload["to"] = [float(dst[0]), float(dst[1])]
+        if center is not None:
+            if isinstance(center, (str, bytes)) or len(center) != 2:
+                raise ValueError("center must be a 2-number sequence")
+            payload["center"] = [float(center[0]), float(center[1])]
+        if slots is not None:
+            if isinstance(slots, (str, bytes)) or len(slots) != 2:
+                raise ValueError("slots must be a 2-integer sequence")
+            payload["slots"] = [
+                _require_int(slots[0], "slots[0]", min_val=0, max_val=9),
+                _require_int(slots[1], "slots[1]", min_val=0, max_val=9),
+            ]
+        if duration_ms is not None:
+            payload["duration_ms"] = _require_int(duration_ms, "duration_ms", min_val=0, max_val=5000)
+        if steps is not None:
+            payload["steps"] = _require_int(steps, "steps", min_val=1, max_val=256)
+        if events is not None:
+            if isinstance(events, (str, bytes)) or not isinstance(events, Sequence):
+                raise ValueError("events must be a sequence of event objects")
+            payload["events"] = [dict(ev) for ev in events]
+        hum = _opt_humanize(humanize)
+        if hum is not None:
+            payload["humanize"] = hum
+        _apply_frame_guard(
+            payload,
+            expected_frame=expected_frame,
+            region_tol=region_tol,
+            settle=settle,
+        )
+        return self.request_json("POST", "/api/v1/touch", payload=payload)
+
     def keyboard_key(
         self,
         key: str,
@@ -847,6 +994,9 @@ class AutomationClient:
         hold_ms: int = 20,
         console_idx: int = 0,
         humanize: bool | None = None,
+        expected_frame: int | None = None,
+        region_tol: float | None = None,
+        settle: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(key, str) or not key:
             raise ValueError("key must be a non-empty string")
@@ -868,6 +1018,12 @@ class AutomationClient:
         hum = _opt_humanize(humanize)
         if hum is not None:
             payload["humanize"] = hum
+        _apply_frame_guard(
+            payload,
+            expected_frame=expected_frame,
+            region_tol=region_tol,
+            settle=settle,
+        )
         return self.request_json("POST", "/api/v1/keyboard/key", payload=payload)
 
     def keyboard_type(
@@ -877,8 +1033,12 @@ class AutomationClient:
         key_delay_ms: int = 8,
         paste: bool = False,
         paste_shortcut: str | None = None,
+        paste_fallback: str | None = None,
         console_idx: int = 0,
         humanize: bool | None = None,
+        expected_frame: int | None = None,
+        region_tol: float | None = None,
+        settle: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(text, str):
             raise ValueError("text must be a string")
@@ -886,6 +1046,9 @@ class AutomationClient:
             raise ValueError(f"text length must be <= 4096 (got {len(text)})")
         if paste_shortcut is not None and (not isinstance(paste_shortcut, str) or not paste_shortcut):
             raise ValueError("paste_shortcut must be a non-empty string")
+        if paste_fallback is not None:
+            if not isinstance(paste_fallback, str) or paste_fallback not in _VALID_PASTE_FALLBACKS:
+                raise ValueError("paste_fallback must be one of: auto, never, always")
         payload: dict[str, Any] = {
             "text": text,
             "key_delay_ms": _require_int(key_delay_ms, "key_delay_ms", min_val=0, max_val=500),
@@ -894,9 +1057,17 @@ class AutomationClient:
         }
         if paste_shortcut is not None:
             payload["paste_shortcut"] = paste_shortcut
+        if paste_fallback is not None:
+            payload["paste_fallback"] = paste_fallback
         hum = _opt_humanize(humanize)
         if hum is not None:
             payload["humanize"] = hum
+        _apply_frame_guard(
+            payload,
+            expected_frame=expected_frame,
+            region_tol=region_tol,
+            settle=settle,
+        )
         return self.request_json("POST", "/api/v1/keyboard/type", payload=payload)
 
     def keyboard_release_all(self, *, console_idx: int = 0) -> dict[str, Any]:

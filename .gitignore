@@ -33,7 +33,13 @@ dbus-keyrings/
 
 # Local test harness & VM/golden-image artifacts
 examples/test-harness/
-bench/
+/bench/*
+!/bench/rsi/
+/bench/rsi/*
+!/bench/rsi/cloud_vm_driver.py
+!/bench/rsi/tests/
+/bench/rsi/tests/*
+!/bench/rsi/tests/test_cloud_vm_driver.py
 *.img
 *.qcow2
 *.raw

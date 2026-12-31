@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en" class="sq-mobile-html">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Mobile Console</title>
+  <link rel="stylesheet" href="./mobile.css">
+  <script defer src="./mobile.js"></script>
+</head>
+<body class="sq-mobile-body" data-factor="phone" data-orientation="portrait" data-embed="0">
+  <div class="sq-mobile-app">
+    <header class="sq-mobile-topbar">
+      <div class="sq-mobile-brand">
+        <span class="sq-status-dot" id="sq-status-dot" data-state="waiting" aria-hidden="true"></span>
+        <span class="sq-mobile-title">Mobile Console</span>
+        <span class="sq-mobile-meta" id="sq-meta-readout">Connecting…</span>
+      </div>
+      <div class="sq-mobile-controls">
+        <select id="sq-factor-select" class="sq-select" aria-label="Device form factor" title="Form factor">
+          <option value="phone">Phone</option>
+          <option value="tablet">Tablet</option>
+          <option value="watch">Watch</option>
+        </select>
+        <button type="button" class="sq-icon-btn" id="sq-btn-rotate-top" title="Rotate orientation" aria-label="Rotate orientation">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="sq-mobile-workspace">
+      <div class="sq-device-wrap" id="sq-device-wrap">
+        <div class="sq-device-frame" id="sq-device-frame">
+          <div class="sq-device-speaker" aria-hidden="true"></div>
+          <div class="sq-screen-stage" id="sq-screen-stage" tabindex="0" role="application" aria-label="Remote device screen">
+            <img id="sq-stream-img" class="sq-stream-img" alt="Live device screen" draggable="false">
+            <div id="sq-screen-placeholder" class="sq-screen-placeholder">
+              <div class="sq-spinner" aria-hidden="true"></div>
+              <span id="sq-placeholder-text">Waiting for display frame…</span>
+            </div>
+            <div id="sq-ripple-layer" class="sq-ripple-layer" aria-hidden="true"></div>
+          </div>
+          <div class="sq-device-chin" aria-hidden="true">
+            <span class="sq-home-pill"></span>
+          </div>
+        </div>
+      </div>
+
+      <nav class="sq-action-rail" aria-label="Device quick actions">
+        <button type="button" class="sq-action-btn" data-key="home" title="Home" aria-label="Home">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="8"/>
+          </svg>
+          <span>Home</span>
+        </button>
+        <button type="button" class="sq-action-btn" data-key="back" title="Back" aria-label="Back">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"/>
+          </svg>
+          <span>Back</span>
+        </button>
+        <button type="button" class="sq-action-btn" data-key="recents" title="App switcher / Recents" aria-label="Recents">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="6" width="12" height="12" rx="2"/>
+          </svg>
+          <span>Recents</span>
+        </button>
+        <div class="sq-action-sep" aria-hidden="true"></div>
+        <button type="button" class="sq-action-btn" data-key="power" title="Power / Lock" aria-label="Power or Lock">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2v10"/>
+            <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+          </svg>
+          <span>Power</span>
+        </button>
+        <button type="button" class="sq-action-btn" data-key="volup" title="Volume Up" aria-label="Volume Up">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+          </svg>
+          <span>Vol +</span>
+        </button>
+        <button type="button" class="sq-action-btn" data-key="voldown" title="Volume Down" aria-label="Volume Down">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+          </svg>
+          <span>Vol &minus;</span>
+        </button>
+        <button type="button" class="sq-action-btn" data-key="mute" title="Mute" aria-label="Mute">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+            <line x1="23" y1="9" x2="17" y2="15"/>
+            <line x1="17" y1="9" x2="23" y2="15"/>
+          </svg>
+          <span>Mute</span>
+        </button>
+        <div class="sq-action-sep" aria-hidden="true"></div>
+        <button type="button" class="sq-action-btn" id="sq-btn-rotate" title="Rotate screen bezel" aria-label="Rotate">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="3" width="12" height="18" rx="2"/>
+            <path d="M2 12a10 10 0 0 1 3-7"/>
+          </svg>
+          <span>Rotate</span>
+        </button>
+        <button type="button" class="sq-action-btn" id="sq-btn-screenshot" title="Download PNG screenshot" aria-label="Screenshot">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+            <circle cx="12" cy="13" r="4"/>
+          </svg>
+          <span>Capture</span>
+        </button>
+        <button type="button" class="sq-action-btn" id="sq-btn-paste" title="Send or paste text" aria-label="Paste Text">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+            <rect x="8" y="2" width="8" height="4" rx="1"/>
+          </svg>
+          <span>Paste</span>
+        </button>
+      </nav>
+    </main>
+
+    <div id="sq-paste-modal" class="sq-modal" hidden role="dialog" aria-modal="true" aria-labelledby="sq-paste-title">
+      <div class="sq-modal-card">
+        <div class="sq-modal-head">
+          <h2 id="sq-paste-title">Send Text</h2>
+          <button type="button" class="sq-icon-btn" id="sq-paste-close" aria-label="Close">&times;</button>
+        </div>
+        <textarea id="sq-paste-input" class="sq-textarea" rows="4" placeholder="Enter text to type or send to clipboard…"></textarea>
+        <div class="sq-modal-row">
+          <label class="sq-checkbox">
+            <input type="checkbox" id="sq-paste-clipboard">
+            <span>Prefer clipboard paste</span>
+          </label>
+          <div class="sq-modal-actions">
+            <button type="button" class="sq-btn" id="sq-paste-cancel">Cancel</button>
+            <button type="button" class="sq-btn sq-btn-primary" id="sq-paste-send">Send</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="sq-toast" class="sq-toast" role="status" aria-live="polite" hidden></div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,1576 @@
+// SPDX-License-Identifier: MPL-2.0
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#![forbid(unsafe_code)]
+
+//! Cross-platform built-in HTTP console & mobile bezel UI (`UI_MODE=builtin`
+//! or `/sq/mobile*` under `ui_proxy`).
+//!
+//! Streams frames as change-driven `multipart/x-mixed-replace` MJPEG directly
+//! from [`FrameSnapshotHub::subscribe_changes`] (`watch::Receiver<u64>`, zero
+//! polling when idle!), exposes PNG/JPEG snapshots, touch/key/type/clipboard
+//! endpoints, and tracks an atomic subscriber count so macOS and `BACKEND=panel`
+//! never rely on Linux-only `/proc/net/tcp{,6}`.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tracing::{debug, info, warn};
+
+use crate::automation::{FrameSnapshotHub, encode_jpeg, encode_png};
+use crate::config::Config;
+use crate::types::{CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, InputEvent, TouchKind};
+use crate::ui_proxy::paste_ascii_to_evdev;
+
+pub const MOBILE_HTML: &str = include_str!("../ui/mobile.html");
+pub const MOBILE_CSS: &str = include_str!("../ui/mobile.css");
+pub const MOBILE_JS: &str = include_str!("../ui/mobile.js");
+
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_CONNECTIONS: usize = 128;
+const MJPEG_BOUNDARY: &str = "sqframe";
+const DEFAULT_JPEG_QUALITY: u8 = 80;
+const KEY_LEFTSHIFT: u32 = 42;
+const KEY_LEFTCTRL: u32 = 29;
+const KEY_V: u32 = 47;
+
+/// UI runtime mode (`UI_MODE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiMode {
+    /// Use external `selkies` bundle when present; otherwise fall back cleanly
+    /// to the built-in pure-Rust console without respawning missing binaries.
+    #[default]
+    Auto,
+    /// Always run the external `selkies` / PulseAudio / Xvfb supervisor stack.
+    Selkies,
+    /// Always run the built-in pure-Rust HTTP/MJPEG console (zero external binaries).
+    Builtin,
+}
+
+impl UiMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "selkies" => Ok(Self::Selkies),
+            "builtin" => Ok(Self::Builtin),
+            other => Err(format!(
+                "UI_MODE {other:?} must be \"auto\", \"selkies\", or \"builtin\""
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Selkies => "selkies",
+            Self::Builtin => "builtin",
+        }
+    }
+}
+
+impl fmt::Display for UiMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Console layout preset (`UI_LAYOUT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiLayout {
+    #[default]
+    Desktop,
+    Mobile,
+}
+
+impl UiLayout {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "desktop" => Ok(Self::Desktop),
+            "mobile" => Ok(Self::Mobile),
+            other => Err(format!(
+                "UI_LAYOUT {other:?} must be \"desktop\" or \"mobile\""
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Mobile => "mobile",
+        }
+    }
+}
+
+impl fmt::Display for UiLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Generic mobile device bezel form factor (`DEVICE_FORM_FACTOR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceFormFactor {
+    #[default]
+    Phone,
+    Tablet,
+    Watch,
+}
+
+impl DeviceFormFactor {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "phone" => Ok(Self::Phone),
+            "tablet" => Ok(Self::Tablet),
+            "watch" => Ok(Self::Watch),
+            other => Err(format!(
+                "DEVICE_FORM_FACTOR {other:?} must be \"phone\", \"tablet\", or \"watch\""
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Phone => "phone",
+            Self::Tablet => "tablet",
+            Self::Watch => "watch",
+        }
+    }
+}
+
+impl fmt::Display for DeviceFormFactor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Resolves the effective [`UiMode`] given whether external `selkies` and
+/// `pulseaudio` binaries are available.
+pub const fn resolve_ui_mode(mode: UiMode, has_selkies: bool, has_pulse: bool) -> UiMode {
+    match mode {
+        UiMode::Selkies => UiMode::Selkies,
+        UiMode::Builtin => UiMode::Builtin,
+        UiMode::Auto => {
+            if has_selkies && has_pulse {
+                UiMode::Selkies
+            } else {
+                UiMode::Builtin
+            }
+        }
+    }
+}
+
+/// Checks whether an executable binary exists on `PATH` (or at an absolute path).
+pub fn binary_exists(name: &str) -> bool {
+    let candidate = Path::new(name);
+    if candidate.is_absolute() {
+        return is_executable_file(candidate);
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(name);
+        if is_executable_file(&full) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+/// Resolves [`UiMode`] against the live host environment.
+pub fn effective_ui_mode(mode: UiMode) -> UiMode {
+    if mode != UiMode::Auto {
+        return mode;
+    }
+    let has_selkies = binary_exists(crate::selkies::DEFAULT_SELKIES_BIN) || binary_exists("selkies");
+    let has_pulse = binary_exists("pulseaudio");
+    resolve_ui_mode(mode, has_selkies, has_pulse)
+}
+
+/// True when the built-in pure-Rust console should bind `SELKIES_PORT` instead
+/// of spawning the external `selkies` binary stack.
+pub fn should_use_builtin_console(cfg: &Config) -> bool {
+    cfg.backend == crate::config::Backend::Panel
+        || effective_ui_mode(cfg.ui_mode) == UiMode::Builtin
+}
+
+/// Configuration for the built-in mobile console HTTP server.
+#[derive(Clone)]
+pub struct MobileConsoleConfig {
+    pub listen_addr: String,
+    pub layout: UiLayout,
+    pub form_factor: DeviceFormFactor,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub fps: u32,
+    pub jpeg_quality: u8,
+    pub basic_auth: Option<(String, String)>,
+    pub viewonly_password: Option<String>,
+    pub token: Option<String>,
+}
+
+impl MobileConsoleConfig {
+    pub fn from_config(cfg: &Config) -> Self {
+        let host = if cfg.selkies_bind_host.trim().is_empty() {
+            "0.0.0.0"
+        } else {
+            cfg.selkies_bind_host.trim()
+        };
+        let listen_addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{}", cfg.selkies_port)
+        } else {
+            format!("{host}:{}", cfg.selkies_port)
+        };
+        let basic_auth = cfg
+            .auth_enabled()
+            .then(|| (cfg.selkies_auth_user.clone(), cfg.selkies_auth_password.clone()));
+        let viewonly_password =
+            (!cfg.viewonly_password.is_empty()).then(|| cfg.viewonly_password.clone());
+        Self {
+            listen_addr,
+            layout: cfg.ui_layout,
+            form_factor: cfg.device_form_factor,
+            display_width: cfg.display_width,
+            display_height: cfg.display_height,
+            fps: cfg.fps,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            basic_auth,
+            viewonly_password,
+            token: cfg.automation_token.clone(),
+        }
+    }
+
+    pub fn min_frame_interval(&self) -> Duration {
+        let fps = self.fps.clamp(5, 60);
+        Duration::from_millis(1000 / u64::from(fps))
+    }
+}
+
+/// Shared runtime state passed into mobile route handlers.
+#[derive(Clone)]
+pub struct MobileConsoleState {
+    pub layout: UiLayout,
+    pub form_factor: DeviceFormFactor,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub fps: u32,
+    pub jpeg_quality: u8,
+    pub min_frame_interval: Duration,
+    pub hub: Option<Arc<FrameSnapshotHub>>,
+    pub input_tx: Option<mpsc::Sender<InputEvent>>,
+    pub subscriber_count: Arc<AtomicUsize>,
+    pub mode_label: &'static str,
+}
+
+/// RAII guard incrementing `subscriber_count` while an MJPEG client is connected.
+struct SubscriberGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl SubscriberGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Maps generic mobile & navigation key names to Linux `evdev` keycodes.
+pub fn parse_mobile_key_name(raw: &str) -> Option<u32> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "home" | "homepage" => Some(172),
+        "back" => Some(158),
+        "recents" | "app_switcher" | "switcher" => Some(580),
+        "menu" => Some(139),
+        "power" | "lock" | "sleep" => Some(116),
+        "wake" | "wakeup" => Some(143),
+        "volup" | "volumeup" | "volume_up" => Some(115),
+        "voldown" | "volumedown" | "volume_down" => Some(114),
+        "mute" => Some(113),
+        "play_pause" | "playpause" => Some(164),
+        "enter" | "return" => Some(28),
+        "backspace" | "del" => Some(14),
+        "delete" => Some(111),
+        "tab" => Some(15),
+        "escape" | "esc" => Some(1),
+        "space" => Some(57),
+        "up" | "arrowup" => Some(103),
+        "down" | "arrowdown" => Some(108),
+        "left" | "arrowleft" => Some(105),
+        "right" | "arrowright" => Some(106),
+        _ => None,
+    }
+}
+
+/// Runs the standalone built-in HTTP console on `config.listen_addr`.
+pub async fn run_mobile_console(
+    config: MobileConsoleConfig,
+    hub: Arc<FrameSnapshotHub>,
+    input_tx: mpsc::Sender<InputEvent>,
+    subscriber_count: Arc<AtomicUsize>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(&config.listen_addr)
+        .await
+        .map_err(|e| format!("bind builtin mobile console {}: {e}", config.listen_addr))?;
+    info!(
+        target: "mobile_console",
+        listen = %config.listen_addr,
+        layout = config.layout.as_str(),
+        form_factor = config.form_factor.as_str(),
+        fps = config.fps,
+        "built-in console listening"
+    );
+
+    let state = MobileConsoleState {
+        layout: config.layout,
+        form_factor: config.form_factor,
+        display_width: config.display_width,
+        display_height: config.display_height,
+        fps: config.fps,
+        jpeg_quality: config.jpeg_quality,
+        min_frame_interval: config.min_frame_interval(),
+        hub: Some(hub),
+        input_tx: Some(input_tx),
+        subscriber_count,
+        mode_label: "builtin",
+    };
+
+    let sem = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        tokio::select! {
+            res = listener.accept() => {
+                match res {
+                    Ok((mut stream, _)) => {
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            let _ = write_json(&mut stream, 503, json!({"error": "too many connections"})).await;
+                            continue;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let st = state.clone();
+                        let cfg = config.clone();
+                        let sd = shutdown.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Err(err) = handle_standalone_conn(stream, cfg, st, sd).await {
+                                debug!(target: "mobile_console", err = %err, "console conn closed");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        warn!(target: "mobile_console", err = %err, "accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn handle_standalone_conn(
+    mut stream: TcpStream,
+    cfg: MobileConsoleConfig,
+    state: MobileConsoleState,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let Some(req) = tokio::time::timeout(Duration::from_secs(15), read_head(&mut stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "header timeout"))??
+    else {
+        return Ok(());
+    };
+
+    // Enforce Basic auth (or Bearer token) whenever configured.
+    if let Some((ref user, ref pass)) = cfg.basic_auth {
+        let auth_hdr = req.headers.get("authorization").map(String::as_str);
+        let role = check_basic_role(auth_hdr, user, pass, cfg.viewonly_password.as_deref());
+        let bearer_ok = cfg
+            .token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .is_some_and(|tok| check_bearer_header(auth_hdr, tok));
+        if role == AuthRole::ViewOnly && req.method != "GET" && req.method != "HEAD" {
+            return write_json(&mut stream, 403, json!({"error": "view-only session"})).await;
+        }
+        if role == AuthRole::None && !bearer_ok {
+            let extra = [("WWW-Authenticate", "Basic realm=\"selkies-mobile\"")];
+            return write_response(
+                &mut stream,
+                401,
+                "application/json",
+                &extra,
+                br#"{"error":"authentication required"}"#,
+                false,
+            )
+            .await;
+        }
+    }
+
+    // Mutating requests require CSRF header or Authorization and same-origin.
+    if matches!(req.method.as_str(), "POST" | "PUT" | "DELETE") {
+        if !same_origin_ok(&req.headers) {
+            return write_json(&mut stream, 403, json!({"error": "cross-origin rejected"})).await;
+        }
+        let has_csrf = req
+            .headers
+            .get("x-selkies-csrf")
+            .is_some_and(|v| v.trim() == "1");
+        let has_auth = req.headers.contains_key("authorization");
+        if !has_csrf && !has_auth {
+            return write_json(
+                &mut stream,
+                403,
+                json!({"error": "missing X-Selkies-CSRF: 1 or Authorization header"}),
+            )
+            .await;
+        }
+    }
+
+    // Serve mobile HTML at root `/` when built-in mode is active.
+    if matches!(req.method.as_str(), "GET" | "HEAD") && req.path == "/" {
+        let html = rewrite_root_html_paths(MOBILE_HTML);
+        return write_html(&mut stream, html.as_bytes(), req.method == "HEAD").await;
+    }
+
+    let body = if matches!(req.method.as_str(), "POST" | "PUT") {
+        match read_body(&mut stream, &req.headers, &req.leftover, MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(msg) => return write_json(&mut stream, 400, json!({"error": msg})).await,
+        }
+    } else {
+        Vec::new()
+    };
+
+    handle_mobile_route(
+        stream,
+        &req.method,
+        &req.path,
+        &req.query,
+        &body,
+        state,
+        shutdown,
+    )
+    .await
+}
+
+/// Rewrites `./mobile.{css,js}` asset references for root `/` responses so
+/// relative paths keep working behind subpath reverse proxies.
+pub fn rewrite_root_html_paths(html: &str) -> String {
+    html.replace("./mobile.css", "./sq/mobile.css")
+        .replace("./mobile.js", "./sq/mobile.js")
+}
+
+/// Shared router serving `/sq/mobile*` both from `run_mobile_console` and from
+/// `src/ui_proxy.rs`.
+pub async fn handle_mobile_route(
+    mut stream: TcpStream,
+    method: &str,
+    path: &str,
+    query: &HashMap<String, String>,
+    body: &[u8],
+    state: MobileConsoleState,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    match (method, path) {
+        ("GET" | "HEAD", "/sq/mobile" | "/sq/mobile/") => {
+            // `/sq/mobile` resolves relative `./mobile.{css,js}` against `/sq/`;
+            // `/sq/mobile/` resolves relative `../mobile.{css,js}` against `/sq/`.
+            let html = if path == "/sq/mobile/" {
+                MOBILE_HTML
+                    .replace("./mobile.css", "../mobile.css")
+                    .replace("./mobile.js", "../mobile.js")
+            } else {
+                MOBILE_HTML.to_string()
+            };
+            write_html(&mut stream, html.as_bytes(), method == "HEAD").await
+        }
+        ("GET" | "HEAD", "/sq/mobile.css") => {
+            write_response(
+                &mut stream,
+                200,
+                "text/css; charset=utf-8",
+                &[("Cache-Control", "no-cache")],
+                MOBILE_CSS.as_bytes(),
+                method == "HEAD",
+            )
+            .await
+        }
+        ("GET" | "HEAD", "/sq/mobile.js") => {
+            write_response(
+                &mut stream,
+                200,
+                "application/javascript; charset=utf-8",
+                &[("Cache-Control", "no-cache")],
+                MOBILE_JS.as_bytes(),
+                method == "HEAD",
+            )
+            .await
+        }
+        ("GET" | "HEAD", "/sq/mobile/meta") => {
+            let (width, height, frame_seq) = state
+                .hub
+                .as_ref()
+                .and_then(|h| h.dimensions_and_seq())
+                .unwrap_or((state.display_width, state.display_height, 0));
+            let clip_avail = state.hub.as_ref().is_some_and(|h| h.has_clipboard());
+            let payload = json!({
+                "mode": state.mode_label,
+                "layout": state.layout.as_str(),
+                "form_factor": state.form_factor.as_str(),
+                "width": width,
+                "height": height,
+                "fps": state.fps,
+                "frame_seq": frame_seq,
+                "subscribers": state.subscriber_count.load(Ordering::Acquire),
+                "input_available": state.input_tx.is_some(),
+                "clipboard_available": clip_avail,
+                "power_controls_available": state.input_tx.is_some(),
+            });
+            let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+            write_response(
+                &mut stream,
+                200,
+                "application/json",
+                &[("Cache-Control", "no-store")],
+                &bytes,
+                method == "HEAD",
+            )
+            .await
+        }
+        ("GET", "/sq/mobile/frame") => handle_frame(&mut stream, query, &state).await,
+        ("GET", "/sq/mobile/stream") => handle_mjpeg_stream(&mut stream, &state, shutdown).await,
+        ("POST", "/sq/mobile/touch") => handle_touch(&mut stream, body, &state).await,
+        ("POST", "/sq/mobile/key") => handle_key(&mut stream, body, &state).await,
+        ("POST", "/sq/mobile/type") => handle_type(&mut stream, body, &state).await,
+        ("GET", "/sq/mobile/clipboard") => handle_get_clipboard(&mut stream, &state).await,
+        ("POST", "/sq/mobile/clipboard") => handle_set_clipboard(&mut stream, body, &state).await,
+        _ => write_json(&mut stream, 404, json!({"error": "mobile endpoint not found"})).await,
+    }
+}
+
+async fn handle_frame(
+    stream: &mut TcpStream,
+    query: &HashMap<String, String>,
+    state: &MobileConsoleState,
+) -> io::Result<()> {
+    let Some(hub) = state.hub.as_ref() else {
+        return write_json(stream, 503, json!({"error": "frame hub unavailable"})).await;
+    };
+    hub.request_refresh(Duration::from_millis(250)).await;
+    let Some(snap) = hub.snapshot() else {
+        return write_json(stream, 503, json!({"error": "no frame available yet"})).await;
+    };
+    let format = query
+        .get("format")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "jpeg".to_string());
+    let scale = query
+        .get("scale")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|s| matches!(s, 1 | 2 | 4))
+        .unwrap_or(1);
+    let quality = query
+        .get("quality")
+        .and_then(|v| v.parse::<u8>().ok())
+        .map(|q| q.clamp(20, 98))
+        .unwrap_or(state.jpeg_quality);
+
+    let seq_str = snap.frame_seq.to_string();
+    let encoded = tokio::task::spawn_blocking(move || match format.as_str() {
+        "png" => encode_png(snap.width, snap.height, &snap.pixels, None, scale)
+            .map(|b| ("image/png", b)),
+        _ => encode_jpeg(snap.width, snap.height, &snap.pixels, None, scale, quality)
+            .map(|b| ("image/jpeg", b)),
+    })
+    .await
+    .map_err(io::Error::other)?;
+
+    match encoded {
+        Ok((ct, bytes)) => {
+            write_response(
+                stream,
+                200,
+                ct,
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Frame-Seq", seq_str.as_str()),
+                ],
+                &bytes,
+                false,
+            )
+            .await
+        }
+        Err(err) => write_json(stream, 500, json!({"error": err})).await,
+    }
+}
+
+/// Change-driven `multipart/x-mixed-replace` MJPEG stream backed by
+/// [`FrameSnapshotHub::subscribe_changes`] (`watch::Receiver<u64>`).
+/// Sends zero bytes and burns zero CPU when the framebuffer is idle.
+async fn handle_mjpeg_stream(
+    stream: &mut TcpStream,
+    state: &MobileConsoleState,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let Some(hub) = state.hub.as_ref() else {
+        return write_json(stream, 503, json!({"error": "frame hub unavailable"})).await;
+    };
+
+    let _sub_guard = SubscriberGuard::new(Arc::clone(&state.subscriber_count));
+    let mut changes = hub.subscribe_changes();
+
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await?;
+
+    // Trigger a single initial refresh for on-demand backends.
+    hub.request_refresh(Duration::from_millis(250)).await;
+    let mut last_seq = 0u64;
+    let mut last_sent = Instant::now() - state.min_frame_interval;
+
+    loop {
+        if let Some(snap) = hub.snapshot()
+            && snap.frame_seq != last_seq
+        {
+            let elapsed = last_sent.elapsed();
+            if elapsed < state.min_frame_interval {
+                let wait = state.min_frame_interval - elapsed;
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = shutdown.changed() => break,
+                }
+                continue;
+            }
+            let seq = snap.frame_seq;
+            let quality = state.jpeg_quality;
+            let jpeg = tokio::task::spawn_blocking(move || {
+                encode_jpeg(snap.width, snap.height, &snap.pixels, None, 1, quality)
+            })
+            .await
+            .map_err(io::Error::other)?;
+            let Ok(bytes) = jpeg else {
+                break;
+            };
+            let part_hdr = format!(
+                "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Frame-Seq: {seq}\r\n\r\n",
+                bytes.len()
+            );
+            if stream.write_all(part_hdr.as_bytes()).await.is_err()
+                || stream.write_all(&bytes).await.is_err()
+                || stream.write_all(b"\r\n").await.is_err()
+                || stream.flush().await.is_err()
+            {
+                break;
+            }
+            last_seq = seq;
+            last_sent = Instant::now();
+        }
+
+        // Block purely on watch::Receiver change notifications or client EOF — zero polling!
+        let mut eof_buf = [0u8; 1];
+        tokio::select! {
+            res = changes.changed() => {
+                if res.is_err() {
+                    break;
+                }
+            }
+            res = stream.readable() => {
+                if res.is_err() {
+                    break;
+                }
+                match stream.try_read(&mut eof_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct TouchReq {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    slot: u64,
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    x2: Option<f64>,
+    #[serde(default)]
+    y2: Option<f64>,
+    #[serde(default)]
+    normalized: bool,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    surface_w: Option<u32>,
+    #[serde(default)]
+    surface_h: Option<u32>,
+}
+
+async fn handle_touch(
+    stream: &mut TcpStream,
+    body: &[u8],
+    state: &MobileConsoleState,
+) -> io::Result<()> {
+    let Some(tx) = state.input_tx.as_ref() else {
+        return write_json(stream, 503, json!({"error": "input unavailable"})).await;
+    };
+    let req: TouchReq = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await,
+    };
+    let (hub_w, hub_h) = state
+        .hub
+        .as_ref()
+        .and_then(|h| h.dimensions())
+        .unwrap_or((state.display_width, state.display_height));
+    let sw = req.surface_w.filter(|&w| w > 0).unwrap_or(hub_w).max(1);
+    let sh = req.surface_h.filter(|&h| h > 0).unwrap_or(hub_h).max(1);
+
+    let to_px = |x: f64, y: f64| -> (f64, f64) {
+        if req.normalized {
+            (
+                x.clamp(0.0, 1.0) * (sw as f64),
+                y.clamp(0.0, 1.0) * (sh as f64),
+            )
+        } else {
+            (x.clamp(0.0, sw as f64), y.clamp(0.0, sh as f64))
+        }
+    };
+
+    let (px, py) = to_px(req.x, req.y);
+    let send_one = |kind: TouchKind, x: f64, y: f64| {
+        tx.send(InputEvent::Touch {
+            console_idx: 0,
+            kind,
+            slot: req.slot,
+            x,
+            y,
+            surface_w: sw,
+            surface_h: sh,
+        })
+    };
+
+    match req.kind.trim().to_ascii_lowercase().as_str() {
+        "down" | "begin" => {
+            let _ = send_one(TouchKind::Begin, px, py).await;
+        }
+        "move" | "update" => {
+            let _ = send_one(TouchKind::Update, px, py).await;
+        }
+        "up" | "end" => {
+            let _ = send_one(TouchKind::End, px, py).await;
+        }
+        "cancel" => {
+            let _ = send_one(TouchKind::Cancel, px, py).await;
+        }
+        "tap" => {
+            let hold = Duration::from_millis(req.duration_ms.unwrap_or(40).clamp(10, 2000));
+            let _ = send_one(TouchKind::Begin, px, py).await;
+            tokio::time::sleep(hold).await;
+            let _ = send_one(TouchKind::End, px, py).await;
+        }
+        "swipe" => {
+            let (Some(x2), Some(y2)) = (req.x2, req.y2) else {
+                return write_json(stream, 400, json!({"error": "swipe requires x2 and y2"})).await;
+            };
+            let (px2, py2) = to_px(x2, y2);
+            let total_ms = req.duration_ms.unwrap_or(240).clamp(40, 2000);
+            let steps = 12u32;
+            let step_dur = Duration::from_millis((total_ms / u64::from(steps)).max(8));
+            let _ = send_one(TouchKind::Begin, px, py).await;
+            for i in 1..=steps {
+                let t = (i as f64) / (steps as f64);
+                let _ = send_one(TouchKind::Update, px + (px2 - px) * t, py + (py2 - py) * t).await;
+                tokio::time::sleep(step_dur).await;
+            }
+            let _ = send_one(TouchKind::End, px2, py2).await;
+        }
+        other => {
+            return write_json(
+                stream,
+                400,
+                json!({"error": format!("unsupported touch kind {other:?}")}),
+            )
+            .await;
+        }
+    }
+
+    write_json(stream, 200, json!({"ok": true})).await
+}
+
+#[derive(Deserialize)]
+struct KeyReq {
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    evdev_code: Option<u32>,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+async fn handle_key(
+    stream: &mut TcpStream,
+    body: &[u8],
+    state: &MobileConsoleState,
+) -> io::Result<()> {
+    let Some(tx) = state.input_tx.as_ref() else {
+        return write_json(stream, 503, json!({"error": "input unavailable"})).await;
+    };
+    let req: KeyReq = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await,
+    };
+    let code = match (req.evdev_code, req.key.as_deref()) {
+        (Some(c), _) => c,
+        (None, Some(name)) => match parse_mobile_key_name(name) {
+            Some(c) => c,
+            None => {
+                return write_json(
+                    stream,
+                    400,
+                    json!({"error": format!("unknown key {name:?}")}),
+                )
+                .await;
+            }
+        },
+        (None, None) => {
+            return write_json(stream, 400, json!({"error": "key or evdev_code required"})).await;
+        }
+    };
+    let action = req.action.as_deref().unwrap_or("tap");
+    match action.trim().to_ascii_lowercase().as_str() {
+        "down" => {
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: code,
+                    pressed: true,
+                })
+                .await;
+        }
+        "up" => {
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: code,
+                    pressed: false,
+                })
+                .await;
+        }
+        "tap" | "" => {
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: code,
+                    pressed: true,
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: code,
+                    pressed: false,
+                })
+                .await;
+        }
+        other => {
+            return write_json(
+                stream,
+                400,
+                json!({"error": format!("unsupported key action {other:?}")}),
+            )
+            .await;
+        }
+    }
+    write_json(stream, 200, json!({"ok": true, "evdev_code": code})).await
+}
+
+#[derive(Deserialize)]
+struct TypeReq {
+    text: String,
+    #[serde(default)]
+    paste: bool,
+}
+
+async fn handle_type(
+    stream: &mut TcpStream,
+    body: &[u8],
+    state: &MobileConsoleState,
+) -> io::Result<()> {
+    let req: TypeReq = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await,
+    };
+    let normalized = req.text.replace("\r\n", "\n");
+    if normalized.is_empty() || normalized.len() > 4096 {
+        return write_json(
+            stream,
+            400,
+            json!({"error": "text must be 1..=4096 bytes"}),
+        )
+        .await;
+    }
+
+    let all_ascii = normalized.chars().all(|c| paste_ascii_to_evdev(c).is_some());
+    if req.paste || !all_ascii {
+        let Some(hub) = state.hub.as_ref() else {
+            return write_json(stream, 503, json!({"error": "clipboard hub unavailable"})).await;
+        };
+        if let Err(err) = hub
+            .send_clipboard(ClipboardEvent::Grab {
+                selection: CLIPBOARD_SELECTION_CLIPBOARD,
+                text: normalized.clone(),
+            })
+            .await
+        {
+            return write_json(stream, 503, json!({"error": err})).await;
+        }
+        if let Some(tx) = state.input_tx.as_ref() {
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: KEY_LEFTCTRL,
+                    pressed: true,
+                })
+                .await;
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: KEY_V,
+                    pressed: true,
+                })
+                .await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: KEY_V,
+                    pressed: false,
+                })
+                .await;
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: KEY_LEFTCTRL,
+                    pressed: false,
+                })
+                .await;
+        }
+        return write_json(
+            stream,
+            200,
+            json!({"ok": true, "method": "clipboard", "length": normalized.len()}),
+        )
+        .await;
+    }
+
+    let Some(tx) = state.input_tx.as_ref() else {
+        return write_json(stream, 503, json!({"error": "input unavailable"})).await;
+    };
+    for ch in normalized.chars() {
+        let Some((code, shift)) = paste_ascii_to_evdev(ch) else {
+            continue;
+        };
+        if shift {
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: KEY_LEFTSHIFT,
+                    pressed: true,
+                })
+                .await;
+        }
+        let _ = tx
+            .send(InputEvent::Key {
+                evdev_code: code,
+                pressed: true,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        let _ = tx
+            .send(InputEvent::Key {
+                evdev_code: code,
+                pressed: false,
+            })
+            .await;
+        if shift {
+            let _ = tx
+                .send(InputEvent::Key {
+                    evdev_code: KEY_LEFTSHIFT,
+                    pressed: false,
+                })
+                .await;
+        }
+    }
+    write_json(
+        stream,
+        200,
+        json!({"ok": true, "method": "keys", "length": normalized.len()}),
+    )
+    .await
+}
+
+async fn handle_get_clipboard(
+    stream: &mut TcpStream,
+    state: &MobileConsoleState,
+) -> io::Result<()> {
+    let Some(hub) = state.hub.as_ref() else {
+        return write_json(stream, 503, json!({"error": "clipboard hub unavailable"})).await;
+    };
+    let snap = hub.clipboard_snapshot();
+    write_json(
+        stream,
+        200,
+        json!({
+            "available": hub.has_clipboard(),
+            "text": snap.text,
+            "has_png": snap.png.is_some(),
+            "seq": snap.seq,
+        }),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ClipReq {
+    text: String,
+}
+
+async fn handle_set_clipboard(
+    stream: &mut TcpStream,
+    body: &[u8],
+    state: &MobileConsoleState,
+) -> io::Result<()> {
+    let Some(hub) = state.hub.as_ref() else {
+        return write_json(stream, 503, json!({"error": "clipboard hub unavailable"})).await;
+    };
+    let req: ClipReq = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await,
+    };
+    match hub
+        .send_clipboard(ClipboardEvent::Grab {
+            selection: CLIPBOARD_SELECTION_CLIPBOARD,
+            text: req.text,
+        })
+        .await
+    {
+        Ok(seq) => write_json(stream, 200, json!({"ok": true, "seq": seq})).await,
+        Err(err) => write_json(stream, 503, json!({"error": err})).await,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal standalone HTTP helpers (no external HTTP framework dependency)
+// ---------------------------------------------------------------------------
+
+struct ParsedReq {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    leftover: Vec<u8>,
+}
+
+async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Option<ParsedReq>> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "headers exceed limit",
+            ));
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"))
+            };
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = std::str::from_utf8(&buf[..end - 4])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-utf8 headers"))?;
+    let mut lines = head.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let (Some(method), Some(target), Some(_ver)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed request line",
+        ));
+    };
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let (path, qs) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), parse_qs(q)),
+        None => (target.to_string(), HashMap::new()),
+    };
+    Ok(Some(ParsedReq {
+        method: method.to_string(),
+        path,
+        query: qs,
+        headers,
+        leftover: buf[end..].to_vec(),
+    }))
+}
+
+fn parse_qs(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(k.to_string(), v.to_string());
+    }
+    map
+}
+
+async fn read_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    headers: &HashMap<String, String>,
+    leftover: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if len > max_bytes {
+        return Err(format!("request body exceeds {max_bytes} bytes"));
+    }
+    let mut out = Vec::with_capacity(len);
+    let take = len.min(leftover.len());
+    out.extend_from_slice(&leftover[..take]);
+    let mut tmp = [0u8; 4096];
+    while out.len() < len {
+        let want = (len - out.len()).min(tmp.len());
+        let n = stream
+            .read(&mut tmp[..want])
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&tmp[..n]);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthRole {
+    None,
+    ViewOnly,
+    ReadWrite,
+}
+
+fn check_basic_role(
+    header: Option<&str>,
+    user: &str,
+    pass: &str,
+    viewonly_pass: Option<&str>,
+) -> AuthRole {
+    let Some(raw) = header else {
+        return AuthRole::None;
+    };
+    let Some(b64) = raw.strip_prefix("Basic ").or_else(|| raw.strip_prefix("basic ")) else {
+        return AuthRole::None;
+    };
+    let Some(decoded) = decode_base64(b64.trim()) else {
+        return AuthRole::None;
+    };
+    let Ok(creds) = String::from_utf8(decoded) else {
+        return AuthRole::None;
+    };
+    let Some((u, p)) = creds.split_once(':') else {
+        return AuthRole::None;
+    };
+    if constant_time_eq(u.as_bytes(), user.as_bytes())
+        && constant_time_eq(p.as_bytes(), pass.as_bytes())
+    {
+        return AuthRole::ReadWrite;
+    }
+    if let Some(vp) = viewonly_pass
+        && !vp.is_empty()
+        && constant_time_eq(u.as_bytes(), user.as_bytes())
+        && constant_time_eq(p.as_bytes(), vp.as_bytes())
+    {
+        return AuthRole::ViewOnly;
+    }
+    AuthRole::None
+}
+
+fn check_bearer_header(header: Option<&str>, token: &str) -> bool {
+    let Some(raw) = header else {
+        return false;
+    };
+    let Some(got) = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    constant_time_eq(got.trim().as_bytes(), token.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn same_origin_ok(headers: &HashMap<String, String>) -> bool {
+    let Some(origin) = headers.get("origin") else {
+        return true;
+    };
+    let Some(host) = headers.get("host") else {
+        return false;
+    };
+    let origin_host = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        .unwrap_or(origin);
+    origin_host.eq_ignore_ascii_case(host)
+}
+
+async fn write_html(stream: &mut TcpStream, body: &[u8], head_only: bool) -> io::Result<()> {
+    let extra = [
+        (
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'self'",
+        ),
+        ("Cache-Control", "no-cache"),
+    ];
+    write_response(
+        stream,
+        200,
+        "text/html; charset=utf-8",
+        &extra,
+        body,
+        head_only,
+    )
+    .await
+}
+
+async fn write_json(stream: &mut TcpStream, status: u16, value: Value) -> io::Result<()> {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    write_response(stream, status, "application/json", &[], &body, false).await
+}
+
+async fn write_response<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    content_type: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+    head_only: bool,
+) -> io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Response",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in extra {
+        head.push_str(k);
+        head.push_str(": ");
+        head.push_str(v);
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_ui_mode_cleanly() {
+        assert_eq!(resolve_ui_mode(UiMode::Builtin, true, true), UiMode::Builtin);
+        assert_eq!(resolve_ui_mode(UiMode::Selkies, false, false), UiMode::Selkies);
+        assert_eq!(resolve_ui_mode(UiMode::Auto, true, true), UiMode::Selkies);
+        assert_eq!(resolve_ui_mode(UiMode::Auto, true, false), UiMode::Builtin);
+        assert_eq!(resolve_ui_mode(UiMode::Auto, false, true), UiMode::Builtin);
+        assert_eq!(resolve_ui_mode(UiMode::Auto, false, false), UiMode::Builtin);
+    }
+
+    #[test]
+    fn parses_mode_layout_and_form_factor() {
+        assert_eq!(UiMode::parse("").unwrap(), UiMode::Auto);
+        assert_eq!(UiMode::parse("builtin").unwrap(), UiMode::Builtin);
+        assert_eq!(UiMode::parse("SELKIES").unwrap(), UiMode::Selkies);
+        assert!(UiMode::parse("vnc").is_err());
+
+        assert_eq!(UiLayout::parse("").unwrap(), UiLayout::Desktop);
+        assert_eq!(UiLayout::parse("mobile").unwrap(), UiLayout::Mobile);
+        assert!(UiLayout::parse("tv").is_err());
+
+        assert_eq!(DeviceFormFactor::parse("").unwrap(), DeviceFormFactor::Phone);
+        assert_eq!(
+            DeviceFormFactor::parse("tablet").unwrap(),
+            DeviceFormFactor::Tablet
+        );
+        assert_eq!(
+            DeviceFormFactor::parse("watch").unwrap(),
+            DeviceFormFactor::Watch
+        );
+        assert!(DeviceFormFactor::parse("fridge").is_err());
+    }
+
+    #[test]
+    fn embedded_mobile_assets_are_zero_cdn_and_generic() {
+        for asset in [MOBILE_HTML, MOBILE_CSS, MOBILE_JS] {
+            let lower = asset.to_ascii_lowercase();
+            assert!(!lower.contains("http://"), "unexpected http:// URL");
+            assert!(!lower.contains("https://"), "unexpected https:// URL");
+            assert!(!lower.contains("jsdelivr"), "unexpected CDN reference");
+            assert!(!lower.contains("unpkg"), "unexpected CDN reference");
+            assert!(!lower.contains("googleapis"), "unexpected CDN reference");
+            assert!(!lower.contains("android"), "must stay vendor-neutral");
+            assert!(!lower.contains("ios"), "must stay vendor-neutral");
+        }
+        assert!(rewrite_root_html_paths(MOBILE_HTML).contains("./sq/mobile.css"));
+        assert!(rewrite_root_html_paths(MOBILE_HTML).contains("./sq/mobile.js"));
+    }
+
+    #[test]
+    fn mobile_key_name_mapping_covers_quick_actions() {
+        assert_eq!(parse_mobile_key_name("home"), Some(172));
+        assert_eq!(parse_mobile_key_name("back"), Some(158));
+        assert_eq!(parse_mobile_key_name("recents"), Some(580));
+        assert_eq!(parse_mobile_key_name("app-switcher"), Some(580));
+        assert_eq!(parse_mobile_key_name("power"), Some(116));
+        assert_eq!(parse_mobile_key_name("lock"), Some(116));
+        assert_eq!(parse_mobile_key_name("volup"), Some(115));
+        assert_eq!(parse_mobile_key_name("voldown"), Some(114));
+        assert_eq!(parse_mobile_key_name("mute"), Some(113));
+        assert_eq!(parse_mobile_key_name("unknown_xyz"), None);
+    }
+
+    #[tokio::test]
+    async fn mobile_console_serves_meta_frame_mjpeg_and_dispatches_input() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        hub.update_full_bgra_owned(4, 4, vec![0x40u8; 4 * 4 * 4])
+            .unwrap();
+        let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(16);
+        let subs = Arc::new(AtomicUsize::new(0));
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let cfg = MobileConsoleConfig {
+            listen_addr: format!("127.0.0.1:{port}"),
+            layout: UiLayout::Mobile,
+            form_factor: DeviceFormFactor::Phone,
+            display_width: 1080,
+            display_height: 2400,
+            fps: 30,
+            jpeg_quality: 80,
+            basic_auth: None,
+            viewonly_password: None,
+            token: None,
+        };
+        let task = tokio::spawn(run_mobile_console(
+            cfg,
+            Arc::clone(&hub),
+            input_tx,
+            Arc::clone(&subs),
+            sd_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // GET / serves mobile HTML with rewritten ./sq/mobile.{css,js} paths.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.starts_with("HTTP/1.1 200"));
+        assert!(text.contains("./sq/mobile.css"));
+
+        // GET /sq/mobile/meta returns JSON metadata.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /sq/mobile/meta HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        buf.clear();
+        s.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("\"mode\":\"builtin\""));
+        assert!(text.contains("\"form_factor\":\"phone\""));
+        assert!(text.contains("\"width\":4"));
+
+        // GET /sq/mobile/frame?format=png returns a PNG snapshot.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /sq/mobile/frame?format=png HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        buf.clear();
+        s.read_to_end(&mut buf).await.unwrap();
+        assert!(buf.windows(8).any(|w| w == b"\x89PNG\r\n\x1a\n"));
+
+        // GET /sq/mobile/stream increments atomic subscriber_count and pushes MJPEG.
+        let mut stream_conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream_conn
+            .write_all(b"GET /sq/mobile/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut chunk = vec![0u8; 2048];
+        let n = stream_conn.read(&mut chunk).await.unwrap();
+        let head = String::from_utf8_lossy(&chunk[..n]);
+        assert!(head.contains("multipart/x-mixed-replace; boundary=sqframe"));
+        assert_eq!(subs.load(Ordering::Acquire), 1);
+
+        // Closing the stream decrements subscriber_count back to 0 even with NO new frame!
+        drop(stream_conn);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(subs.load(Ordering::Acquire), 0);
+
+        // POST /sq/mobile/touch requires CSRF header.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let body = br#"{"kind":"down","normalized":true,"x":0.5,"y":0.5}"#;
+        let req = format!(
+            "POST /sq/mobile/touch HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
+        buf.clear();
+        s.read_to_end(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 403"));
+
+        // POST /sq/mobile/touch with CSRF dispatches InputEvent::Touch.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /sq/mobile/touch HTTP/1.1\r\nHost: localhost\r\nX-Selkies-CSRF: 1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
+        buf.clear();
+        s.read_to_end(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"));
+        assert!(matches!(
+            input_rx.try_recv().unwrap(),
+            InputEvent::Touch {
+                kind: TouchKind::Begin,
+                ..
+            }
+        ));
+
+        // POST /sq/mobile/key dispatches InputEvent::Key (down + up).
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let kbody = br#"{"key":"home","action":"down"}"#;
+        let req = format!(
+            "POST /sq/mobile/key HTTP/1.1\r\nHost: localhost\r\nX-Selkies-CSRF: 1\r\nContent-Length: {}\r\n\r\n",
+            kbody.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(kbody).await.unwrap();
+        buf.clear();
+        s.read_to_end(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"));
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            InputEvent::Key {
+                evdev_code: 172,
+                pressed: true
+            }
+        );
+
+        let _ = sd_tx.send(true);
+        let _ = task.await;
+    }
+}

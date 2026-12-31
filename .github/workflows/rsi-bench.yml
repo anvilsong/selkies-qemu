@@ -1,0 +1,244 @@
+name: RSI Benchmark (Cloud VMs)
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "Guest OS for ephemeral cloud VM"
+        required: false
+        default: "windows"
+        type: choice
+        options:
+          - windows
+          - macos
+          - android
+          - ios
+          - linux
+      profile:
+        description: "RSI benchmark profile (quick|standard|endurance)"
+        required: false
+        default: "quick"
+        type: choice
+        options:
+          - quick
+          - standard
+          - endurance
+      suite:
+        description: "Suite to run (smoke, rsi, s1..s6, or comma-separated list)"
+        required: false
+        default: "smoke"
+        type: string
+      rounds:
+        description: "Number of benchmark rounds"
+        required: false
+        default: "1"
+        type: string
+      dry_run:
+        description: "Validate lifecycle payload with zero API calls / zero cost"
+        required: false
+        default: true
+        type: boolean
+      ref:
+        description: "Git ref (branch, tag, or SHA) to check out (defaults to triggering ref)"
+        required: false
+        default: ""
+        type: string
+      size:
+        description: "VM size preset (small|medium|large|xlarge)"
+        required: false
+        default: "medium"
+        type: choice
+        options:
+          - small
+          - medium
+          - large
+          - xlarge
+      hardware_profile:
+        description: "Optional hardware_profile_id slug or 'auto'"
+        required: false
+        default: ""
+        type: string
+      target:
+        description: "Optional RSI target name from bench/rsi/config.py (for s1..s6)"
+        required: false
+        default: ""
+        type: string
+      egress_mode:
+        description: "Optional egress mode (direct|pool)"
+        required: false
+        default: ""
+        type: string
+      egress_country:
+        description: "Optional egress country (when egress_mode=pool)"
+        required: false
+        default: ""
+        type: string
+  repository_dispatch:
+    types: [rsi-bench]
+
+permissions:
+  contents: read
+
+jobs:
+  rsi-bench:
+    name: cloud VM RSI Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Resolve dispatch inputs
+        id: cfg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_OS: ${{ inputs.os }}
+          IN_PROFILE: ${{ inputs.profile }}
+          IN_SUITE: ${{ inputs.suite }}
+          IN_ROUNDS: ${{ inputs.rounds }}
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+          IN_REF: ${{ inputs.ref }}
+          IN_SIZE: ${{ inputs.size }}
+          IN_HW_PROFILE: ${{ inputs.hardware_profile }}
+          IN_TARGET: ${{ inputs.target }}
+          IN_EGRESS_MODE: ${{ inputs.egress_mode }}
+          IN_EGRESS_COUNTRY: ${{ inputs.egress_country }}
+          PL_OS: ${{ github.event.client_payload.os }}
+          PL_PROFILE: ${{ github.event.client_payload.profile }}
+          PL_SUITE: ${{ github.event.client_payload.suite }}
+          PL_ROUNDS: ${{ github.event.client_payload.rounds }}
+          PL_DRY_RUN: ${{ github.event.client_payload.dry_run }}
+          PL_REF: ${{ github.event.client_payload.ref }}
+          PL_SIZE: ${{ github.event.client_payload.size }}
+          PL_HW_PROFILE: ${{ github.event.client_payload.hardware_profile }}
+          PL_TARGET: ${{ github.event.client_payload.target }}
+          PL_EGRESS_MODE: ${{ github.event.client_payload.egress_mode }}
+          PL_EGRESS_COUNTRY: ${{ github.event.client_payload.egress_country }}
+        run: |
+          set -euo pipefail
+          strip_nl() {
+            printf '%s' "$1" | tr -d '\r\n'
+          }
+          pick() {
+            local primary fallback default
+            primary="$(strip_nl "$1")"
+            fallback="$(strip_nl "$2")"
+            default="$(strip_nl "$3")"
+            if [[ -n "$primary" ]]; then
+              printf '%s' "$primary"
+            elif [[ -n "$fallback" ]]; then
+              printf '%s' "$fallback"
+            else
+              printf '%s' "$default"
+            fi
+          }
+          if [[ "$EVENT_NAME" == "repository_dispatch" ]]; then
+            OS="$(pick "$PL_OS" "" "windows")"
+            PROFILE="$(pick "$PL_PROFILE" "" "quick")"
+            SUITE="$(pick "$PL_SUITE" "" "smoke")"
+            ROUNDS="$(pick "$PL_ROUNDS" "" "1")"
+            DRY_RUN="$(pick "$PL_DRY_RUN" "" "true")"
+            REF="$(pick "$PL_REF" "" "")"
+            SIZE="$(pick "$PL_SIZE" "" "medium")"
+            HW_PROFILE="$(pick "$PL_HW_PROFILE" "" "")"
+            TARGET="$(pick "$PL_TARGET" "" "")"
+            EGRESS_MODE="$(pick "$PL_EGRESS_MODE" "" "")"
+            EGRESS_COUNTRY="$(pick "$PL_EGRESS_COUNTRY" "" "")"
+          else
+            OS="$(pick "$IN_OS" "" "windows")"
+            PROFILE="$(pick "$IN_PROFILE" "" "quick")"
+            SUITE="$(pick "$IN_SUITE" "" "smoke")"
+            ROUNDS="$(pick "$IN_ROUNDS" "" "1")"
+            DRY_RUN="$(pick "$IN_DRY_RUN" "" "true")"
+            REF="$(pick "$IN_REF" "" "")"
+            SIZE="$(pick "$IN_SIZE" "" "medium")"
+            HW_PROFILE="$(pick "$IN_HW_PROFILE" "" "")"
+            TARGET="$(pick "$IN_TARGET" "" "")"
+            EGRESS_MODE="$(pick "$IN_EGRESS_MODE" "" "")"
+            EGRESS_COUNTRY="$(pick "$IN_EGRESS_COUNTRY" "" "")"
+          fi
+          # Fail-safe: anything other than explicit "false" stays dry-run.
+          if [[ "$DRY_RUN" != "false" ]]; then
+            DRY_RUN="true"
+          fi
+          write_out() {
+            local key="$1" val="$2"
+            local delim
+            delim="EOF_$(date +%s%N)_${RANDOM}"
+            {
+              printf '%s<<%s\n' "$key" "$delim"
+              printf '%s\n' "$(strip_nl "$val")"
+              printf '%s\n' "$delim"
+            } >> "$GITHUB_OUTPUT"
+          }
+          write_out "os" "$OS"
+          write_out "profile" "$PROFILE"
+          write_out "suite" "$SUITE"
+          write_out "rounds" "$ROUNDS"
+          write_out "dry_run" "$DRY_RUN"
+          write_out "ref" "$REF"
+          write_out "size" "$SIZE"
+          write_out "hardware_profile" "$HW_PROFILE"
+          write_out "target" "$TARGET"
+          write_out "egress_mode" "$EGRESS_MODE"
+          write_out "egress_country" "$EGRESS_COUNTRY"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.cfg.outputs.ref || github.ref }}
+
+      - name: Syntax-check helper and run driver unit tests
+        run: |
+          set -euo pipefail
+          bash -n scripts/run-rsi-cloud-vm.sh
+          python3 -m unittest bench/rsi/tests/test_cloud_vm_driver.py -v
+
+      - name: Run Cloud VM RSI benchmark
+        env:
+          VM_API_URL: ${{ vars.VM_API_URL }}
+          VM_API_KEY: ${{ secrets.VM_API_KEY }}
+          CFG_OS: ${{ steps.cfg.outputs.os }}
+          CFG_PROFILE: ${{ steps.cfg.outputs.profile }}
+          CFG_SUITE: ${{ steps.cfg.outputs.suite }}
+          CFG_ROUNDS: ${{ steps.cfg.outputs.rounds }}
+          CFG_DRY_RUN: ${{ steps.cfg.outputs.dry_run }}
+          CFG_SIZE: ${{ steps.cfg.outputs.size }}
+          CFG_HW_PROFILE: ${{ steps.cfg.outputs.hardware_profile }}
+          CFG_TARGET: ${{ steps.cfg.outputs.target }}
+          CFG_EGRESS_MODE: ${{ steps.cfg.outputs.egress_mode }}
+          CFG_EGRESS_COUNTRY: ${{ steps.cfg.outputs.egress_country }}
+        run: |
+          set -euo pipefail
+          set +x
+          CMD=(
+            bash scripts/run-rsi-cloud-vm.sh
+            --os "$CFG_OS"
+            --profile "$CFG_PROFILE"
+            --suite "$CFG_SUITE"
+            --rounds "$CFG_ROUNDS"
+            --size "$CFG_SIZE"
+            --out "${GITHUB_WORKSPACE}/rsi-scorecard.json"
+          )
+          if [[ "$CFG_DRY_RUN" == "true" ]]; then
+            CMD+=(--dry-run)
+          fi
+          if [[ -n "$CFG_HW_PROFILE" ]]; then
+            CMD+=(--hardware-profile "$CFG_HW_PROFILE")
+          fi
+          if [[ -n "$CFG_TARGET" ]]; then
+            CMD+=(--target "$CFG_TARGET")
+          fi
+          if [[ -n "$CFG_EGRESS_MODE" ]]; then
+            CMD+=(--egress-mode "$CFG_EGRESS_MODE")
+          fi
+          if [[ -n "$CFG_EGRESS_COUNTRY" ]]; then
+            CMD+=(--egress-country "$CFG_EGRESS_COUNTRY")
+          fi
+          "${CMD[@]}"
+
+      - name: Upload RSI scorecard artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rsi-scorecard-${{ steps.cfg.outputs.os }}-${{ steps.cfg.outputs.suite }}
+          path: rsi-scorecard.json
+          if-no-files-found: warn
+          retention-days: 14

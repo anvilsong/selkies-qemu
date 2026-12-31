@@ -30,7 +30,7 @@ use selkies_qemu::fastframe::{
 };
 use selkies_qemu::files_api::{JailedFiles, TransferConfig, TransferManager};
 use selkies_qemu::rdp::run_rdp_loop;
-use selkies_qemu::selkies::{active_viewers_fn, run_selkies_stack};
+use selkies_qemu::selkies::{active_viewers_fn, atomic_viewers_fn, run_selkies_stack};
 use selkies_qemu::types::{
     ClipboardEndpoints, ClipboardEvent, ClipboardSyncGate, DisplayEvent, DisplayMailbox,
     DisplaySender, InputEvent, ViewerCountFn,
@@ -188,7 +188,7 @@ where
             }
             "help" | "h" => {
                 return Err(
-                    "usage: selkies-qemu [--healthcheck] [--version] [--backend dbus|rdp] [--qmp-socket PATH] [--port N] ..."
+                    "usage: selkies-qemu [--healthcheck] [--version] [--backend dbus|rdp|panel] [--qmp-socket PATH] [--port N] ..."
                         .to_string(),
                 );
             }
@@ -372,6 +372,9 @@ async fn async_main(cli: CliArgs) -> ExitCode {
             .await
         }
         Backend::Rdp => run_rdp_backend(cfg, shutdown_tx.clone(), shutdown_rx, usb_input).await,
+        Backend::Panel => {
+            selkies_qemu::panel_idfb::run_panel_backend(cfg, shutdown_tx.clone(), shutdown_rx).await
+        }
     };
 
     let _ = shutdown_tx.send(true);
@@ -410,7 +413,9 @@ async fn run_dbus_backend(
     let display_tx = DisplaySender::new(ctrl_display_tx, Arc::clone(&display_mailbox));
     let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
     let dmabuf_available = Arc::new(AtomicBool::new(false));
-    let (automation_hub, automation_refresh) = if cfg.automation_enabled() {
+    let use_builtin = selkies_qemu::mobile_console::should_use_builtin_console(&cfg);
+    let builtin_subscribers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (automation_hub, automation_refresh) = if cfg.automation_enabled() || use_builtin {
         let refresh = Arc::new(tokio::sync::Notify::new());
         let hub = Arc::new(FrameSnapshotHub::with_on_demand_refresh(Arc::clone(
             &refresh,
@@ -420,7 +425,11 @@ async fn run_dbus_backend(
         (None, None)
     };
 
-    let base_viewers = active_viewers_fn(cfg.selkies_port);
+    let base_viewers = if use_builtin {
+        atomic_viewers_fn(Arc::clone(&builtin_subscribers))
+    } else {
+        active_viewers_fn(cfg.selkies_port)
+    };
     let viewers: ViewerCountFn = if automation_hub.is_some() {
         Arc::new(move || base_viewers().max(1))
     } else {
@@ -466,7 +475,28 @@ async fn run_dbus_backend(
         None
     };
 
-    if cfg.enable_ui_tools {
+    if use_builtin {
+        if let Some(hub) = automation_hub.as_ref() {
+            let console_cfg = selkies_qemu::mobile_console::MobileConsoleConfig::from_config(&cfg);
+            let console_hub = Arc::clone(hub);
+            let console_input = input_tx.clone();
+            let console_subs = Arc::clone(&builtin_subscribers);
+            let console_sd = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                if let Err(err) = selkies_qemu::mobile_console::run_mobile_console(
+                    console_cfg,
+                    console_hub,
+                    console_input,
+                    console_subs,
+                    console_sd,
+                )
+                .await
+                {
+                    error!(err = %err, "built-in console stopped");
+                }
+            }));
+        }
+    } else if cfg.enable_ui_tools {
         let proxy_cfg = selkies_qemu::ui_proxy::UiProxyConfig::from_config(&cfg);
         let proxy_serial = serial_manager.clone();
         let proxy_transfers = Arc::clone(&transfer_manager);

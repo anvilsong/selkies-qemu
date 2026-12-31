@@ -135,6 +135,7 @@ pub struct UiProxyState {
     pub shared_qmp: Option<Arc<SharedQmp>>,
     pub detected_os_cache: RwLock<Option<&'static str>>,
     pub paste_type_busy: std::sync::atomic::AtomicBool,
+    pub mobile_subscribers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Runs the `:8080` transparent UI proxy until `shutdown` triggers.
@@ -215,6 +216,7 @@ pub async fn run_ui_proxy_with_qmp(
         shared_qmp,
         detected_os_cache: RwLock::new(None),
         paste_type_busy: std::sync::atomic::AtomicBool::new(false),
+        mobile_subscribers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     });
 
     let conn_sem = Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS));
@@ -995,6 +997,72 @@ async fn handle_sq_route(
             )
             .await
         }
+        ("GET" | "HEAD", p)
+            if matches!(
+                p,
+                "/sq/mobile" | "/sq/mobile/" | "/sq/mobile.css" | "/sq/mobile.js" | "/sq/mobile/meta"
+            ) || (p == "/sq/mobile/frame" || p == "/sq/mobile/stream" || p == "/sq/mobile/clipboard") =>
+        {
+            let mstate = crate::mobile_console::MobileConsoleState {
+                layout: crate::mobile_console::UiLayout::Mobile,
+                form_factor: crate::mobile_console::DeviceFormFactor::Phone,
+                display_width: 0,
+                display_height: 0,
+                fps: 30,
+                jpeg_quality: 80,
+                min_frame_interval: Duration::from_millis(33),
+                hub: state.hub.clone(),
+                input_tx: state.input_tx.clone(),
+                subscriber_count: Arc::clone(&state.mobile_subscribers),
+                mode_label: "selkies",
+            };
+            crate::mobile_console::handle_mobile_route(
+                stream,
+                &req.method,
+                &req.path,
+                &req.query,
+                &[],
+                mstate,
+                shutdown,
+            )
+            .await
+        }
+        ("POST", p)
+            if matches!(
+                p,
+                "/sq/mobile/touch" | "/sq/mobile/key" | "/sq/mobile/type" | "/sq/mobile/clipboard"
+            ) =>
+        {
+            let body = match read_bounded_body(&mut stream, &req, 64 * 1024).await {
+                Ok(b) => b,
+                Err(msg) => {
+                    return write_json(&mut stream, 400, json!({"error": msg.to_string()})).await;
+                }
+            };
+            let mstate = crate::mobile_console::MobileConsoleState {
+                layout: crate::mobile_console::UiLayout::Mobile,
+                form_factor: crate::mobile_console::DeviceFormFactor::Phone,
+                display_width: 0,
+                display_height: 0,
+                fps: 30,
+                jpeg_quality: 80,
+                min_frame_interval: Duration::from_millis(33),
+                hub: state.hub.clone(),
+                input_tx: state.input_tx.clone(),
+                subscriber_count: Arc::clone(&state.mobile_subscribers),
+                mode_label: "selkies",
+            };
+            crate::mobile_console::handle_mobile_route(
+                stream,
+                &req.method,
+                &req.path,
+                &req.query,
+                &body,
+                mstate,
+                shutdown,
+            )
+            .await
+        }
         ("POST", "/sq/vm/cad") => handle_vm_cad(stream, req, state, basic_role).await,
         ("POST", "/sq/vm/paste-type") => handle_vm_paste_type(stream, req, state, basic_role).await,
         ("POST", "/sq/vm/powerdown") => {
@@ -1722,7 +1790,7 @@ struct PasteTypeRequest {
 
 /// Maps printable ASCII (`0x20..=0x7E`), `\n`, and `\t` to `(evdev_code, needs_shift)`.
 /// Returns `None` for any non-ASCII or unsupported control character (fail-closed `400`).
-fn paste_ascii_to_evdev(ch: char) -> Option<(u32, bool)> {
+pub(crate) fn paste_ascii_to_evdev(ch: char) -> Option<(u32, bool)> {
     let pair = match ch {
         'a'..='z' => (
             match ch {
@@ -5056,6 +5124,7 @@ mod tests {
                 shared_qmp,
                 detected_os_cache: RwLock::new(None),
                 paste_type_busy: std::sync::atomic::AtomicBool::new(false),
+                mobile_subscribers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
 

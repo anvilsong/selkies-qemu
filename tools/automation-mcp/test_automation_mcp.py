@@ -453,6 +453,7 @@ def _make_handler(state: _MockAutomationState) -> type[http.server.BaseHTTPReque
                 "/api/v1/mouse/click",
                 "/api/v1/mouse/drag",
                 "/api/v1/mouse/scroll",
+                "/api/v1/touch",
                 "/api/v1/keyboard/key",
                 "/api/v1/keyboard/type",
                 "/api/v1/batch",
@@ -815,6 +816,7 @@ class McpServerTests(unittest.TestCase):
                 "desktop_mouse_click",
                 "desktop_mouse_drag",
                 "desktop_mouse_scroll",
+                "desktop_touch",
                 "desktop_key",
                 "desktop_type",
                 "desktop_batch",
@@ -1775,6 +1777,12 @@ class FilesCapabilitiesAndAuthTests(unittest.TestCase):
             ("desktop_key", {"key": "a", "hold_ms": 5001}, "hold_ms"),
             ("desktop_type", {"text": "hi", "key_delay_ms": 501}, "key_delay_ms"),
             ("desktop_type", {"text": "x" * 4097}, "4096"),
+            ("desktop_type", {"text": "hi", "paste_fallback": "maybe"}, "paste_fallback"),
+            ("desktop_touch", {"mode": "wave", "x": 10, "y": 20}, "mode"),
+            ("desktop_touch", {"x": 10, "y": 20, "expected_frame": -1}, "expected_frame"),
+            ("desktop_touch", {"x": 10, "y": 20, "region_tol": 1.5}, "region_tol"),
+            ("desktop_touch", {"x": 10, "y": 20, "settle": {"bad_key": 1}}, "settle"),
+            ("desktop_key", {"key": "volumeup", "settle": {"timeout_ms": 30001}}, "timeout_ms"),
             ("desktop_batch", {"actions": [{"op": "sleep", "ms": 1}] * 65}, "64"),
             ("desktop_batch", {"actions": ["not-a-dict"]}, "actions[0]"),
             # Unknown top-level argument rejection (T2-07 additionalProperties: False)
@@ -1800,6 +1808,74 @@ class FilesCapabilitiesAndAuthTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.client.batch(["not-a-mapping"])  # type: ignore[list-item]
         self.assertEqual(self.state.input_calls, [])
+
+    def test_mcp_touch_and_frame_guard_paste_fallback_forwarding(self) -> None:
+        server = McpServer(self.client, stderr=io.StringIO())
+        self.state.input_calls.clear()
+
+        def call(req_id: int, name: str, arguments: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }
+            )
+            assert resp is not None and "result" in resp
+            res = resp["result"]
+            return json.loads(res["content"][0]["text"]), bool(res.get("isError", False))
+
+        _, is_err = call(
+            1,
+            "desktop_touch",
+            {
+                "mode": "tap",
+                "x": 120,
+                "y": 340,
+                "expected_frame": 7,
+                "region_tol": 0.05,
+                "settle": {"first_ms": 500, "quiet_ms": 200, "timeout_ms": 2000},
+            },
+        )
+        self.assertFalse(is_err)
+        _, is_err = call(
+            2,
+            "desktop_type",
+            {
+                "text": "你好\n",
+                "paste_fallback": "auto",
+                "expected_frame": 8,
+                "settle": {"first_ms": 300, "quiet_ms": 100, "timeout_ms": 1000},
+            },
+        )
+        self.assertFalse(is_err)
+        _, is_err = call(
+            3,
+            "desktop_key",
+            {
+                "key": "volup",
+                "expected_frame": 9,
+                "region_tol": 0.1,
+            },
+        )
+        self.assertFalse(is_err)
+
+        self.assertEqual(len(self.state.input_calls), 3)
+        self.assertEqual(self.state.input_calls[0][0], "/api/v1/touch")
+        self.assertEqual(self.state.input_calls[0][1]["expected_frame"], 7)
+        self.assertEqual(self.state.input_calls[0][1]["region_tol"], 0.05)
+        self.assertEqual(
+            self.state.input_calls[0][1]["settle"],
+            {"first_ms": 500, "quiet_ms": 200, "timeout_ms": 2000},
+        )
+        self.assertEqual(self.state.input_calls[1][0], "/api/v1/keyboard/type")
+        self.assertEqual(self.state.input_calls[1][1]["paste_fallback"], "auto")
+        self.assertEqual(self.state.input_calls[1][1]["expected_frame"], 8)
+        self.assertEqual(self.state.input_calls[2][0], "/api/v1/keyboard/key")
+        self.assertEqual(self.state.input_calls[2][1]["key"], "volup")
+        self.assertEqual(self.state.input_calls[2][1]["expected_frame"], 9)
+        self.assertEqual(self.state.input_calls[2][1]["region_tol"], 0.1)
 
 
 if __name__ == "__main__":
