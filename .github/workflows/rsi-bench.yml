@@ -74,9 +74,9 @@ on:
         default: ""
         type: string
       boot_timeout_s:
-        description: "Seconds to wait for the VM to reach running status (default 600)"
+        description: "Seconds to wait for the VM to reach running status (default 1500)"
         required: false
-        default: "600"
+        default: "1500"
         type: string
   repository_dispatch:
     types: [rsi-bench]
@@ -148,7 +148,7 @@ jobs:
             TARGET="$(pick "$PL_TARGET" "" "")"
             EGRESS_MODE="$(pick "$PL_EGRESS_MODE" "" "")"
             EGRESS_COUNTRY="$(pick "$PL_EGRESS_COUNTRY" "" "")"
-            BOOT_TIMEOUT_S="$(pick "$PL_BOOT_TIMEOUT_S" "" "600")"
+            BOOT_TIMEOUT_S="$(pick "$PL_BOOT_TIMEOUT_S" "" "1500")"
           else
             OS="$(pick "$IN_OS" "" "windows")"
             PROFILE="$(pick "$IN_PROFILE" "" "quick")"
@@ -161,7 +161,7 @@ jobs:
             TARGET="$(pick "$IN_TARGET" "" "")"
             EGRESS_MODE="$(pick "$IN_EGRESS_MODE" "" "")"
             EGRESS_COUNTRY="$(pick "$IN_EGRESS_COUNTRY" "" "")"
-            BOOT_TIMEOUT_S="$(pick "$IN_BOOT_TIMEOUT_S" "" "600")"
+            BOOT_TIMEOUT_S="$(pick "$IN_BOOT_TIMEOUT_S" "" "1500")"
           fi
           # Fail-safe: anything other than explicit "false" stays dry-run.
           if [[ "$DRY_RUN" != "false" ]]; then
