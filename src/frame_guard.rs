@@ -95,7 +95,7 @@ impl Thumbnail {
                     }
                     sy += sy_step;
                 }
-                let avg = if count > 0 { (sum / count) as u8 } else { 0 };
+                let avg = sum.checked_div(count).unwrap_or(0) as u8;
                 luma.push(avg);
             }
         }
@@ -263,7 +263,7 @@ mod tests {
 
     fn solid_bgra(width: u32, height: u32, b: u8, g: u8, r: u8) -> Vec<u8> {
         let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px[0] = b;
             px[1] = g;
             px[2] = r;
@@ -272,17 +272,9 @@ mod tests {
         out
     }
 
-    fn paint_rect(
-        buf: &mut [u8],
-        frame_w: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        b: u8,
-        g: u8,
-        r: u8,
-    ) {
+    fn paint_rect(buf: &mut [u8], frame_w: u32, rect: (u32, u32, u32, u32), bgr: [u8; 3]) {
+        let (x, y, w, h) = rect;
+        let [b, g, r] = bgr;
         for py in y..y + h {
             for px in x..x + w {
                 let off = (py as usize * frame_w as usize + px as usize) * 4;
@@ -353,7 +345,7 @@ mod tests {
         let base = solid_bgra(400, 400, 20, 20, 20);
         let mut changed = base.clone();
         // Bright square in top-left corner only.
-        paint_rect(&mut changed, 400, 0, 0, 80, 80, 250, 250, 250);
+        paint_rect(&mut changed, 400, (0, 0, 80, 80), [250, 250, 250]);
         let t0 = Thumbnail::from_bgra(1, 400, 400, &base).unwrap();
         let t1 = Thumbnail::from_bgra(2, 400, 400, &changed).unwrap();
 

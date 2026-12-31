@@ -1033,12 +1033,10 @@ async fn handle_sq_route(
             )
             .await
         }
-        ("POST", p)
-            if matches!(
-                p,
-                "/sq/mobile/touch" | "/sq/mobile/key" | "/sq/mobile/type" | "/sq/mobile/clipboard"
-            ) =>
-        {
+        (
+            "POST",
+            "/sq/mobile/touch" | "/sq/mobile/key" | "/sq/mobile/type" | "/sq/mobile/clipboard",
+        ) => {
             let body = match read_bounded_body(&mut stream, &req, 64 * 1024).await {
                 Ok(b) => b,
                 Err(msg) => {

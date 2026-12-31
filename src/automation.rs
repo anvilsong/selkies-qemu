@@ -9783,7 +9783,7 @@ mod tests {
     async fn expected_frame_region_tol_and_inline_settle() {
         let hub = Arc::new(FrameSnapshotHub::new());
         let mut frame1 = vec![20u8; 200 * 200 * 4];
-        for px in frame1.chunks_exact_mut(4) {
+        for px in frame1.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         hub.update_full_bgra(200, 200, 200 * 4, &frame1).unwrap();
@@ -9929,7 +9929,7 @@ mod tests {
         // Inline settle observes frame change and settles once quiet.
         let hub_bg = Arc::clone(&hub);
         let mut frame3 = vec![240u8; 200 * 200 * 4];
-        for px in frame3.chunks_exact_mut(4) {
+        for px in frame3.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         tokio::spawn(async move {

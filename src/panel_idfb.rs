@@ -619,7 +619,7 @@ pub async fn run_panel_client(
                                         break;
                                     }
                                     // `IDFB` wire pixels are RGBA; `FrameSnapshotHub` stores BGRA.
-                                    for px in payload.chunks_exact_mut(4) {
+                                    for px in payload.as_chunks_mut::<4>().0 {
                                         px.swap(0, 2);
                                     }
                                     if let Err(e) = hub.update_full_bgra_owned(width, height, payload) {
