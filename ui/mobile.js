@@ -358,6 +358,373 @@
     }
   });
 
+  // Built-in media parity (audio playback, microphone, webcam, gamepad)
+  const mediaSep = document.getElementById("sq-media-sep");
+  const btnAudio = document.getElementById("sq-btn-audio");
+  const btnMic = document.getElementById("sq-btn-mic");
+  const btnWebcam = document.getElementById("sq-btn-webcam");
+  const btnGamepad = document.getElementById("sq-btn-gamepad");
+
+  const media = {
+    audioAbort: null,
+    audioCtx: null,
+    audioNextAt: 0,
+    micActive: false,
+    micStream: null,
+    micCtx: null,
+    micNode: null,
+    camActive: false,
+    camStream: null,
+    camVideo: null,
+    camCanvas: null,
+    camTimer: null,
+    camWidth: 640,
+    camHeight: 480,
+    camInFlight: false,
+    padActive: false,
+    padRaf: 0,
+    padLastKey: "",
+    padLastSentAt: 0,
+  };
+
+  function stopAudioPlayback() {
+    if (media.audioAbort) {
+      media.audioAbort.abort();
+      media.audioAbort = null;
+    }
+    if (media.audioCtx) {
+      media.audioCtx.close().catch(() => {});
+      media.audioCtx = null;
+    }
+    media.audioNextAt = 0;
+    if (btnAudio) btnAudio.dataset.active = "0";
+  }
+
+  async function startAudioPlayback() {
+    stopAudioPlayback();
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      showToast("WebAudio unavailable");
+      return;
+    }
+    const ctrl = new AbortController();
+    media.audioAbort = ctrl;
+    if (btnAudio) btnAudio.dataset.active = "1";
+    try {
+      const res = await fetch(`${apiBase}/audio?t=${Date.now()}`, { signal: ctrl.signal });
+      if (!res.ok || !res.body) {
+        stopAudioPlayback();
+        showToast(`Audio unavailable (${res.status})`);
+        return;
+      }
+      const rate = Math.max(8000, parseInt(res.headers.get("X-Audio-Rate") || "48000", 10) || 48000);
+      const channels = Math.min(2, Math.max(1, parseInt(res.headers.get("X-Audio-Channels") || "2", 10) || 2));
+      const frameBytes = channels * 2;
+      const ctx = new AudioCtx({ sampleRate: rate });
+      media.audioCtx = ctx;
+      if (ctx.state === "suspended") await ctx.resume();
+      const reader = res.body.getReader();
+      let carry = new Uint8Array(0);
+      showToast(`Audio on (${rate} Hz)`);
+      while (!ctrl.signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+        let combined = value;
+        if (carry.length > 0) {
+          combined = new Uint8Array(carry.length + value.length);
+          combined.set(carry, 0);
+          combined.set(value, carry.length);
+        }
+        const whole = Math.floor(combined.length / frameBytes) * frameBytes;
+        carry = combined.slice(whole);
+        if (whole === 0) continue;
+        const frames = whole / frameBytes;
+        const buf = ctx.createBuffer(channels, frames, rate);
+        const view = new DataView(combined.buffer, combined.byteOffset, whole);
+        for (let ch = 0; ch < channels; ch++) {
+          const out = buf.getChannelData(ch);
+          for (let i = 0; i < frames; i++) {
+            out[i] = view.getInt16(i * frameBytes + ch * 2, true) / 32768;
+          }
+        }
+        const now = ctx.currentTime;
+        if (media.audioNextAt < now + 0.015 || media.audioNextAt > now + 0.25) {
+          media.audioNextAt = now + 0.04;
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.start(media.audioNextAt);
+        media.audioNextAt += buf.duration;
+      }
+    } catch (err) {
+      if (!ctrl.signal.aborted) {
+        showToast("Audio stream ended");
+      }
+    } finally {
+      if (media.audioAbort === ctrl) stopAudioPlayback();
+    }
+  }
+
+  function stopMicCapture() {
+    media.micActive = false;
+    if (media.micNode) {
+      media.micNode.disconnect();
+      media.micNode = null;
+    }
+    if (media.micCtx) {
+      media.micCtx.close().catch(() => {});
+      media.micCtx = null;
+    }
+    if (media.micStream) {
+      media.micStream.getTracks().forEach((t) => t.stop());
+      media.micStream = null;
+    }
+    if (btnMic) btnMic.dataset.active = "0";
+  }
+
+  async function startMicCapture() {
+    stopMicCapture();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showToast("Microphone API unavailable");
+      return;
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      showToast("WebAudio unavailable");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      const ctx = new AudioCtx();
+      if (ctx.state === "suspended") await ctx.resume();
+      const src = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(4096, 1, 1);
+      media.micActive = true;
+      media.micStream = stream;
+      media.micCtx = ctx;
+      media.micNode = proc;
+      if (btnMic) btnMic.dataset.active = "1";
+      const rate = Math.round(ctx.sampleRate || 48000);
+      proc.onaudioprocess = (ev) => {
+        if (!media.micActive) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const pcm = new Int16Array(input.length);
+        for (let i = 0; i < input.length; i++) {
+          const s = Math.max(-1, Math.min(1, input[i]));
+          pcm[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+        }
+        fetch(`${apiBase}/audio/in?rate=${rate}&channels=1`, {
+          method: "POST",
+          headers: {
+            "X-Selkies-CSRF": "1",
+            "Content-Type": "application/octet-stream",
+          },
+          body: pcm.buffer,
+        }).catch(() => {});
+      };
+      src.connect(proc);
+      proc.connect(ctx.destination);
+      showToast("Microphone active");
+    } catch {
+      stopMicCapture();
+      showToast("Microphone permission denied");
+    }
+  }
+
+  function stopWebcamStream() {
+    media.camActive = false;
+    clearInterval(media.camTimer);
+    media.camTimer = null;
+    if (media.camStream) {
+      media.camStream.getTracks().forEach((t) => t.stop());
+      media.camStream = null;
+    }
+    media.camVideo = null;
+    media.camCanvas = null;
+    media.camInFlight = false;
+    if (btnWebcam) btnWebcam.dataset.active = "0";
+  }
+
+  async function startWebcamStream() {
+    stopWebcamStream();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showToast("Webcam API unavailable");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: media.camWidth }, height: { ideal: media.camHeight } },
+        audio: false,
+      });
+      const video = document.createElement("video");
+      video.srcObject = stream;
+      video.muted = true;
+      video.playsInline = true;
+      await video.play();
+      const canvas = document.createElement("canvas");
+      media.camActive = true;
+      media.camStream = stream;
+      media.camVideo = video;
+      media.camCanvas = canvas;
+      if (btnWebcam) btnWebcam.dataset.active = "1";
+      showToast("Webcam streaming");
+      media.camTimer = setInterval(() => {
+        if (!media.camActive || media.camInFlight || video.readyState < 2) return;
+        const w = media.camWidth || 640;
+        const h = media.camHeight || 480;
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        const ctx2d = canvas.getContext("2d");
+        if (!ctx2d) return;
+        ctx2d.drawImage(video, 0, 0, w, h);
+        media.camInFlight = true;
+        canvas.toBlob(
+          async (blob) => {
+            try {
+              if (!blob || !media.camActive) return;
+              const res = await fetch(`${apiBase}/webcam`, {
+                method: "POST",
+                headers: {
+                  "X-Selkies-CSRF": "1",
+                  "Content-Type": "image/jpeg",
+                },
+                body: blob,
+              });
+              if (res.ok) {
+                const info = await res.json().catch(() => null);
+                if (info && Array.isArray(info.resolution) && info.resolution.length === 2) {
+                  media.camWidth = info.resolution[0] || media.camWidth;
+                  media.camHeight = info.resolution[1] || media.camHeight;
+                }
+              }
+            } catch {
+              // Transient upload error; next tick retries.
+            } finally {
+              media.camInFlight = false;
+            }
+          },
+          "image/jpeg",
+          0.78
+        );
+      }, 66);
+    } catch {
+      stopWebcamStream();
+      showToast("Camera permission denied");
+    }
+  }
+
+  function stopGamepadLoop(sendReset = true) {
+    media.padActive = false;
+    if (media.padRaf) {
+      cancelAnimationFrame(media.padRaf);
+      media.padRaf = 0;
+    }
+    media.padLastKey = "";
+    if (btnGamepad) btnGamepad.dataset.active = "0";
+    if (sendReset) {
+      apiFetch("/gamepad", {
+        method: "POST",
+        body: JSON.stringify({ reset: true }),
+      }).catch(() => {});
+    }
+  }
+
+  function startGamepadLoop() {
+    if (!navigator.getGamepads) {
+      showToast("Gamepad API unavailable");
+      return;
+    }
+    media.padActive = true;
+    media.padLastKey = "";
+    if (btnGamepad) btnGamepad.dataset.active = "1";
+    showToast("Gamepad forwarding active");
+    const step = () => {
+      if (!media.padActive) return;
+      media.padRaf = requestAnimationFrame(step);
+      const now = performance.now();
+      if (now - media.padLastSentAt < 16) return;
+      const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+      const pad = Array.from(pads || []).find((p) => p && p.connected);
+      if (!pad) return;
+      const b = (i) => Boolean(pad.buttons[i] && pad.buttons[i].pressed);
+      const v = (i) => (pad.buttons[i] ? Number(pad.buttons[i].value) || 0 : 0);
+      const a = (i) => Math.round((Number(pad.axes[i]) || 0) * 100) / 100;
+      const payload = {
+        lx: a(0),
+        ly: a(1),
+        rx: a(2),
+        ry: a(3),
+        l2: Math.round(v(6) * 100) / 100,
+        r2: Math.round(v(7) * 100) / 100,
+        cross: b(0),
+        circle: b(1),
+        square: b(2),
+        triangle: b(3),
+        l1: b(4),
+        r1: b(5),
+        share: b(8),
+        options: b(9),
+        l3: b(10),
+        r3: b(11),
+        dpad_up: b(12),
+        dpad_down: b(13),
+        dpad_left: b(14),
+        dpad_right: b(15),
+        ps: b(16),
+        touchpad: b(17),
+      };
+      const key = JSON.stringify(payload);
+      if (key === media.padLastKey) return;
+      media.padLastKey = key;
+      media.padLastSentAt = now;
+      apiFetch("/gamepad", { method: "POST", body: key }).catch(() => {});
+    };
+    media.padRaf = requestAnimationFrame(step);
+  }
+
+  btnAudio?.addEventListener("click", () => {
+    if (media.audioAbort) {
+      stopAudioPlayback();
+      showToast("Audio muted");
+    } else {
+      startAudioPlayback();
+    }
+  });
+  btnMic?.addEventListener("click", () => {
+    if (media.micActive) {
+      stopMicCapture();
+      showToast("Microphone off");
+    } else {
+      startMicCapture();
+    }
+  });
+  btnWebcam?.addEventListener("click", () => {
+    if (media.camActive) {
+      stopWebcamStream();
+      showToast("Webcam stopped");
+    } else {
+      startWebcamStream();
+    }
+  });
+  btnGamepad?.addEventListener("click", () => {
+    if (media.padActive) {
+      stopGamepadLoop(true);
+      showToast("Gamepad off");
+    } else {
+      startGamepadLoop();
+    }
+  });
+  window.addEventListener("beforeunload", () => {
+    stopAudioPlayback();
+    stopMicCapture();
+    stopWebcamStream();
+    if (media.padActive) stopGamepadLoop(true);
+  });
+
   // Sync metadata from server
   async function loadMeta() {
     try {
@@ -374,6 +741,18 @@
         state.surfaceW = meta.width;
         state.surfaceH = meta.height;
       }
+      if (Array.isArray(meta.webcam_resolution) && meta.webcam_resolution.length === 2) {
+        media.camWidth = meta.webcam_resolution[0] || 640;
+        media.camHeight = meta.webcam_resolution[1] || 480;
+      }
+      const anyMedia = Boolean(
+        meta.audio_available || meta.mic_available || meta.webcam_available || meta.gamepad_available
+      );
+      if (mediaSep) mediaSep.hidden = !anyMedia;
+      if (btnAudio) btnAudio.hidden = !meta.audio_available;
+      if (btnMic) btnMic.hidden = !meta.mic_available;
+      if (btnWebcam) btnWebcam.hidden = !meta.webcam_available;
+      if (btnGamepad) btnGamepad.hidden = !meta.gamepad_available;
       applyChrome();
     } catch {
       // Non-fatal; stream will continue attempting to connect.

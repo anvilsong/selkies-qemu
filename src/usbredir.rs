@@ -2206,6 +2206,17 @@ impl UsbRedirGamepadHandle {
     pub fn is_ready(&self) -> bool {
         self.shared.ready.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        let (tx, _) = watch::channel(Ds4State::default());
+        Self {
+            shared: Arc::new(GamepadShared {
+                tx,
+                ready: AtomicBool::new(true),
+            }),
+        }
+    }
 }
 
 type FrameSlot = Option<Arc<Vec<u8>>>;
@@ -2271,6 +2282,34 @@ impl UsbRedirWebcamHandle {
     pub fn negotiated_resolution(&self) -> Option<(u16, u16)> {
         let v = self.shared.resolution.load(Ordering::Acquire);
         (self.is_streaming() && v != 0).then_some(((v >> 16) as u16, v as u16))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        let (tx, _) = watch::channel(None);
+        let (streaming_tx, _) = watch::channel(false);
+        Self {
+            shared: Arc::new(WebcamShared {
+                tx,
+                streaming: AtomicBool::new(false),
+                streaming_tx,
+                resolution: AtomicU32::new(0),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn latest_mjpeg_frame(&self) -> Option<Arc<Vec<u8>>> {
+        self.shared.tx.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_streaming(&self, width: u16, height: u16) {
+        self.shared
+            .resolution
+            .store((u32::from(width) << 16) | u32::from(height), Ordering::Release);
+        self.shared.streaming.store(true, Ordering::Release);
+        let _ = self.shared.streaming_tx.send(true);
     }
 }
 

@@ -1068,6 +1068,7 @@ async fn handle_sq_route(
                 checkpoints: state.checkpoints.clone(),
                 subscriber_count: Arc::clone(&state.mobile_subscribers),
                 mode_label: "selkies",
+                media: crate::mobile_console::MobileMediaHandles::default(),
             };
             crate::mobile_console::handle_mobile_route(
                 stream,
@@ -1104,6 +1105,7 @@ async fn handle_sq_route(
                 checkpoints: state.checkpoints.clone(),
                 subscriber_count: Arc::clone(&state.mobile_subscribers),
                 mode_label: "selkies",
+                media: crate::mobile_console::MobileMediaHandles::default(),
             };
             crate::mobile_console::handle_mobile_route(
                 stream,

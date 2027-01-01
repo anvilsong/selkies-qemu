@@ -27,18 +27,20 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::automation::{FrameSnapshotHub, encode_jpeg, encode_png};
 use crate::checkpoints::CheckpointManager;
 use crate::config::{Config, UiToolsAuthMode};
+use crate::dbus::audio::{MicRingBuffer, PcmDropOldestQueue, PcmFormat};
 use crate::files_api::TransferManager;
 use crate::types::{CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, InputEvent, TouchKind};
 use crate::ui_proxy::{
     BasicAuthRole, ParsedHead, SqToolAuth, classify_basic_auth, handle_checkpoints_route,
     handle_files_route, paste_ascii_to_evdev,
 };
+use crate::usbredir::{Ds4State, UsbRedirGamepadHandle, UsbRedirWebcamHandle};
 
 pub const MOBILE_HTML: &str = include_str!("../ui/mobile.html");
 pub const MOBILE_CSS: &str = include_str!("../ui/mobile.css");
@@ -46,6 +48,9 @@ pub const MOBILE_JS: &str = include_str!("../ui/mobile.js");
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_AUDIO_IN_BYTES: usize = 128 * 1024;
+const MAX_WEBCAM_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const AUDIO_BROADCAST_CAPACITY: usize = 32;
 const MAX_CONNECTIONS: usize = 128;
 const MJPEG_BOUNDARY: &str = "sqframe";
 const DEFAULT_JPEG_QUALITY: u8 = 80;
@@ -275,6 +280,75 @@ impl MobileConsoleConfig {
     }
 }
 
+/// Broadcast hub fanning out guest PCM playback chunks from
+/// [`PcmDropOldestQueue`] to zero or more HTTP audio listeners in
+/// `UI_MODE=builtin` (zero PulseAudio dependency on macOS and Linux).
+pub struct BuiltinAudioHub {
+    tx: broadcast::Sender<Arc<Vec<u8>>>,
+    format_rx: watch::Receiver<PcmFormat>,
+}
+
+impl BuiltinAudioHub {
+    pub fn new(format_rx: watch::Receiver<PcmFormat>) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(AUDIO_BROADCAST_CAPACITY);
+        Arc::new(Self { tx, format_rx })
+    }
+
+    pub fn format(&self) -> PcmFormat {
+        *self.format_rx.borrow()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Vec<u8>>> {
+        self.tx.subscribe()
+    }
+
+    pub fn publish(&self, chunk: Vec<u8>) {
+        if !chunk.is_empty() && self.tx.receiver_count() > 0 {
+            let _ = self.tx.send(Arc::new(chunk));
+        }
+    }
+}
+
+/// Drains `queue` and fans out guest PCM chunks into a [`BuiltinAudioHub`].
+/// Continues draining when zero listeners are connected so QEMU audio never
+/// accumulates standing drops or backpressure.
+pub fn spawn_builtin_audio_fanout(
+    queue: Arc<PcmDropOldestQueue>,
+    mut shutdown: watch::Receiver<bool>,
+) -> (Arc<BuiltinAudioHub>, tokio::task::JoinHandle<()>) {
+    let hub = BuiltinAudioHub::new(queue.subscribe_format());
+    let hub_task = Arc::clone(&hub);
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                chunk = queue.pop() => {
+                    let Some(pcm) = chunk else {
+                        break;
+                    };
+                    hub_task.publish(pcm);
+                }
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    (hub, task)
+}
+
+/// Optional live media & peripheral handles wired into the built-in console
+/// (`audio` playback/mic over D-Bus audio, `webcam` UVC MJPEG and `gamepad`
+/// DS4 HID over `usbredir`).
+#[derive(Clone, Default)]
+pub struct MobileMediaHandles {
+    pub audio_out: Option<Arc<BuiltinAudioHub>>,
+    pub mic_ring: Option<Arc<MicRingBuffer>>,
+    pub webcam: Option<UsbRedirWebcamHandle>,
+    pub gamepad: Option<UsbRedirGamepadHandle>,
+}
+
 /// Shared runtime state passed into mobile route handlers.
 #[derive(Clone)]
 pub struct MobileConsoleState {
@@ -291,6 +365,7 @@ pub struct MobileConsoleState {
     pub checkpoints: Option<Arc<CheckpointManager>>,
     pub subscriber_count: Arc<AtomicUsize>,
     pub mode_label: &'static str,
+    pub media: MobileMediaHandles,
 }
 
 /// RAII guard incrementing `subscriber_count` while an MJPEG client is connected.
@@ -369,6 +444,32 @@ pub async fn run_mobile_console_with_tools(
     transfers: Option<Arc<TransferManager>>,
     checkpoints: Option<Arc<CheckpointManager>>,
     subscriber_count: Arc<AtomicUsize>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    run_mobile_console_full(
+        config,
+        hub,
+        input_tx,
+        transfers,
+        checkpoints,
+        MobileMediaHandles::default(),
+        subscriber_count,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs the standalone built-in HTTP console with full tools + media parity
+/// (files, checkpoints, audio out/in, virtual UVC webcam, virtual DS4 gamepad).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_mobile_console_full(
+    config: MobileConsoleConfig,
+    hub: Arc<FrameSnapshotHub>,
+    input_tx: mpsc::Sender<InputEvent>,
+    transfers: Option<Arc<TransferManager>>,
+    checkpoints: Option<Arc<CheckpointManager>>,
+    media: MobileMediaHandles,
+    subscriber_count: Arc<AtomicUsize>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(&config.listen_addr)
@@ -382,6 +483,10 @@ pub async fn run_mobile_console_with_tools(
         fps = config.fps,
         files_enabled = transfers.as_ref().is_some_and(|t| t.jail().is_enabled()),
         checkpoints_enabled = checkpoints.as_ref().is_some_and(|c| c.is_enabled()),
+        audio_enabled = media.audio_out.is_some(),
+        mic_enabled = media.mic_ring.is_some(),
+        webcam_enabled = media.webcam.is_some(),
+        gamepad_enabled = media.gamepad.is_some(),
         "built-in console listening"
     );
 
@@ -399,6 +504,7 @@ pub async fn run_mobile_console_with_tools(
         checkpoints,
         subscriber_count,
         mode_label: "builtin",
+        media,
     };
 
     let sem = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -555,8 +661,14 @@ async fn handle_standalone_conn(
         return write_html(&mut stream, html.as_bytes(), req.method == "HEAD").await;
     }
 
+    let body_limit = match req.path.as_str() {
+        "/sq/mobile/webcam" => MAX_WEBCAM_FRAME_BYTES,
+        "/sq/mobile/audio/in" => MAX_AUDIO_IN_BYTES,
+        _ => MAX_BODY_BYTES,
+    };
+
     let body = if matches!(req.method.as_str(), "POST" | "PUT") {
-        match read_body(&mut stream, &req.headers, &req.leftover, MAX_BODY_BYTES).await {
+        match read_body(&mut stream, &req.headers, &req.leftover, body_limit).await {
             Ok(b) => b,
             Err(msg) => return write_json(&mut stream, 400, json!({"error": msg})).await,
         }
@@ -636,6 +748,24 @@ pub async fn handle_mobile_route(
                 .and_then(|h| h.dimensions_and_seq())
                 .unwrap_or((state.display_width, state.display_height, 0));
             let clip_avail = state.hub.as_ref().is_some_and(|h| h.has_clipboard());
+            let audio_fmt = state
+                .media
+                .audio_out
+                .as_ref()
+                .map(|a| a.format())
+                .unwrap_or_default();
+            let mic_fmt = state
+                .media
+                .mic_ring
+                .as_ref()
+                .map(|m| m.format())
+                .unwrap_or_default();
+            let webcam_res = state
+                .media
+                .webcam
+                .as_ref()
+                .and_then(|w| w.negotiated_resolution())
+                .map(|(w, h)| json!([w, h]));
             let payload = json!({
                 "mode": state.mode_label,
                 "layout": state.layout.as_str(),
@@ -650,6 +780,17 @@ pub async fn handle_mobile_route(
                 "power_controls_available": state.input_tx.is_some(),
                 "files_enabled": state.transfers.as_ref().is_some_and(|t| t.jail().is_enabled()),
                 "checkpoints_enabled": state.checkpoints.as_ref().is_some_and(|c| c.is_enabled()),
+                "audio_available": state.media.audio_out.is_some(),
+                "audio_rate": audio_fmt.rate,
+                "audio_channels": audio_fmt.channels,
+                "mic_available": state.media.mic_ring.is_some(),
+                "mic_rate": mic_fmt.rate,
+                "mic_channels": mic_fmt.channels,
+                "webcam_available": state.media.webcam.is_some(),
+                "webcam_streaming": state.media.webcam.as_ref().is_some_and(|w| w.is_streaming()),
+                "webcam_resolution": webcam_res,
+                "gamepad_available": state.media.gamepad.is_some(),
+                "gamepad_ready": state.media.gamepad.as_ref().is_some_and(|g| g.is_ready()),
             });
             let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
             write_response(
@@ -664,6 +805,12 @@ pub async fn handle_mobile_route(
         }
         ("GET", "/sq/mobile/frame") => handle_frame(&mut stream, query, &state).await,
         ("GET", "/sq/mobile/stream") => handle_mjpeg_stream(&mut stream, &state, shutdown).await,
+        ("GET", "/sq/mobile/audio") => {
+            handle_audio_stream(&mut stream, query, &state, shutdown).await
+        }
+        ("POST", "/sq/mobile/audio/in") => handle_audio_in(&mut stream, query, body, &state).await,
+        ("POST", "/sq/mobile/webcam") => handle_webcam_frame(&mut stream, body, &state).await,
+        ("POST", "/sq/mobile/gamepad") => handle_gamepad_state(&mut stream, body, &state).await,
         ("POST", "/sq/mobile/touch") => handle_touch(&mut stream, body, &state).await,
         ("POST", "/sq/mobile/key") => handle_key(&mut stream, body, &state).await,
         ("POST", "/sq/mobile/type") => handle_type(&mut stream, body, &state).await,
@@ -1201,6 +1348,433 @@ async fn handle_set_clipboard(
         Ok(seq) => write_json(stream, 200, json!({"ok": true, "seq": seq})).await,
         Err(err) => write_json(stream, 503, json!({"error": err})).await,
     }
+}
+
+fn build_streaming_wav_header(rate: u32, channels: u16) -> [u8; 44] {
+    let ch = channels.max(1);
+    let bits: u16 = 16;
+    let block_align = ch.saturating_mul(bits / 8);
+    let byte_rate = rate.saturating_mul(u32::from(block_align));
+    let mut hdr = [0u8; 44];
+    hdr[0..4].copy_from_slice(b"RIFF");
+    hdr[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    hdr[8..12].copy_from_slice(b"WAVE");
+    hdr[12..16].copy_from_slice(b"fmt ");
+    hdr[16..20].copy_from_slice(&16u32.to_le_bytes());
+    hdr[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    hdr[22..24].copy_from_slice(&ch.to_le_bytes());
+    hdr[24..28].copy_from_slice(&rate.to_le_bytes());
+    hdr[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    hdr[32..34].copy_from_slice(&block_align.to_le_bytes());
+    hdr[34..36].copy_from_slice(&bits.to_le_bytes());
+    hdr[36..40].copy_from_slice(b"data");
+    hdr[40..44].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    hdr
+}
+
+async fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("{:x}\r\n", data.len());
+    stream.write_all(prefix.as_bytes()).await?;
+    stream.write_all(data).await?;
+    stream.write_all(b"\r\n").await?;
+    stream.flush().await
+}
+
+/// Streams live guest PCM audio over chunked HTTP for WebAudio playback
+/// (`Content-Type: application/octet-stream` by default, or `audio/wav` with
+/// `?format=wav`). Automatically skips lagged chunks so slow browsers never
+/// accumulate standing audio latency.
+async fn handle_audio_stream(
+    stream: &mut TcpStream,
+    query: &HashMap<String, String>,
+    state: &MobileConsoleState,
+    mut shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let Some(audio_hub) = state.media.audio_out.as_ref() else {
+        return write_json(stream, 503, json!({"error": "audio output unavailable"})).await;
+    };
+    let fmt = audio_hub.format();
+    let wav = query
+        .get("format")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("wav"));
+    let content_type = if wav {
+        "audio/wav"
+    } else {
+        "application/octet-stream"
+    };
+    let mut rx = audio_hub.subscribe();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store, no-cache, must-revalidate\r\nX-Content-Type-Options: nosniff\r\nX-Audio-Rate: {}\r\nX-Audio-Channels: {}\r\nX-Audio-Format: {}\r\nConnection: close\r\n\r\n",
+        fmt.rate, fmt.channels, fmt.pacat_format
+    );
+    stream.write_all(head.as_bytes()).await?;
+    if wav {
+        let wav_hdr = build_streaming_wav_header(fmt.rate, fmt.channels.clamp(1, 8) as u16);
+        write_http_chunk(stream, &wav_hdr).await?;
+    } else {
+        stream.flush().await?;
+    }
+
+    let mut eof_buf = [0u8; 1];
+    loop {
+        tokio::select! {
+            res = rx.recv() => {
+                match res {
+                    Ok(chunk) => {
+                        if write_http_chunk(stream, &chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            res = stream.readable() => {
+                if res.is_err() {
+                    break;
+                }
+                match stream.try_read(&mut eof_buf) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+            }
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n").await;
+    let _ = stream.flush().await;
+    Ok(())
+}
+
+/// Converts `s16le` PCM between mono/stereo and sample rates using linear
+/// interpolation so browser `AudioContext` capture rates (44.1 / 48 kHz mono)
+/// match QEMU's negotiated `AudioInListener` format cleanly.
+fn convert_s16le_pcm(
+    input: &[u8],
+    in_rate: u32,
+    in_channels: u32,
+    out_rate: u32,
+    out_channels: u32,
+) -> Vec<u8> {
+    let in_ch = in_channels.clamp(1, 2) as usize;
+    let out_ch = out_channels.clamp(1, 2) as usize;
+    let in_frame = in_ch * 2;
+    let whole_bytes = (input.len() / in_frame) * in_frame;
+    let trimmed = &input[..whole_bytes];
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let ir = in_rate.clamp(8_000, 192_000);
+    let or = out_rate.clamp(8_000, 192_000);
+    if ir == or && in_ch == out_ch {
+        return trimmed.to_vec();
+    }
+    let in_frames = trimmed.len() / in_frame;
+    let read_sample = |frame_idx: usize, ch: usize| -> i16 {
+        let idx = frame_idx.min(in_frames - 1) * in_frame + ch.min(in_ch - 1) * 2;
+        i16::from_le_bytes([trimmed[idx], trimmed[idx + 1]])
+    };
+    let out_frames = ((in_frames as u64).saturating_mul(u64::from(or)) / u64::from(ir)).max(1) as usize;
+    let mut out = Vec::with_capacity(out_frames * out_ch * 2);
+    let ratio = f64::from(ir) / f64::from(or);
+    for i in 0..out_frames {
+        let pos = (i as f64) * ratio;
+        let idx0 = (pos.floor() as usize).min(in_frames - 1);
+        let idx1 = (idx0 + 1).min(in_frames - 1);
+        let frac = pos - (idx0 as f64);
+        let sample_ch = |ch: usize| -> i16 {
+            let s0 = f64::from(read_sample(idx0, ch));
+            let s1 = f64::from(read_sample(idx1, ch));
+            (s0 + (s1 - s0) * frac)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+        };
+        if out_ch == 1 {
+            let v = if in_ch == 1 {
+                sample_ch(0)
+            } else {
+                ((i32::from(sample_ch(0)) + i32::from(sample_ch(1))) / 2) as i16
+            };
+            out.extend_from_slice(&v.to_le_bytes());
+        } else {
+            let left = sample_ch(0);
+            let right = if in_ch == 1 { left } else { sample_ch(1) };
+            out.extend_from_slice(&left.to_le_bytes());
+            out.extend_from_slice(&right.to_le_bytes());
+        }
+    }
+    out
+}
+
+async fn handle_audio_in(
+    stream: &mut TcpStream,
+    query: &HashMap<String, String>,
+    body: &[u8],
+    state: &MobileConsoleState,
+) -> io::Result<()> {
+    let Some(mic_ring) = state.media.mic_ring.as_ref() else {
+        return write_json(stream, 503, json!({"error": "microphone unavailable"})).await;
+    };
+    if body.is_empty() {
+        return write_json(stream, 400, json!({"error": "empty audio payload"})).await;
+    }
+    let fmt = mic_ring.format();
+    let in_rate = query
+        .get("rate")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&r| (8_000..=192_000).contains(&r))
+        .unwrap_or(fmt.rate);
+    let in_channels = query
+        .get("channels")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&c| matches!(c, 1 | 2))
+        .unwrap_or(fmt.channels);
+    let pcm = if fmt.pacat_format == "s16le" && matches!(fmt.channels, 1 | 2) {
+        convert_s16le_pcm(body, in_rate, in_channels, fmt.rate, fmt.channels)
+    } else {
+        let fb = fmt.frame_bytes.max(1);
+        let aligned = (body.len() / fb) * fb;
+        body[..aligned].to_vec()
+    };
+    let pushed = pcm.len();
+    if pushed == 0 {
+        return write_json(stream, 400, json!({"error": "audio chunk shorter than one frame"})).await;
+    }
+    mic_ring.push(&pcm);
+    write_json(
+        stream,
+        200,
+        json!({
+            "ok": true,
+            "bytes": pushed,
+            "rate": fmt.rate,
+            "channels": fmt.channels,
+        }),
+    )
+    .await
+}
+
+async fn handle_webcam_frame(
+    stream: &mut TcpStream,
+    body: &[u8],
+    state: &MobileConsoleState,
+) -> io::Result<()> {
+    let Some(webcam) = state.media.webcam.as_ref() else {
+        return write_json(stream, 503, json!({"error": "virtual webcam unavailable"})).await;
+    };
+    if body.len() < 4 || body[0] != 0xFF || body[1] != 0xD8 {
+        return write_json(
+            stream,
+            400,
+            json!({"error": "expected JPEG image body (missing SOI 0xFFD8)"}),
+        )
+        .await;
+    }
+    let bytes = body.len();
+    webcam.push_mjpeg_frame(body.to_vec());
+    let resolution = webcam
+        .negotiated_resolution()
+        .map(|(w, h)| json!([w, h]));
+    write_json(
+        stream,
+        200,
+        json!({
+            "ok": true,
+            "bytes": bytes,
+            "streaming": webcam.is_streaming(),
+            "resolution": resolution,
+        }),
+    )
+    .await
+}
+
+#[derive(Deserialize, Default)]
+struct GamepadReq {
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    lx: Option<f32>,
+    #[serde(default)]
+    ly: Option<f32>,
+    #[serde(default)]
+    rx: Option<f32>,
+    #[serde(default)]
+    ry: Option<f32>,
+    #[serde(default)]
+    l2: Option<f32>,
+    #[serde(default)]
+    r2: Option<f32>,
+    #[serde(default)]
+    hat: Option<u8>,
+    #[serde(default)]
+    dpad_up: bool,
+    #[serde(default)]
+    dpad_down: bool,
+    #[serde(default)]
+    dpad_left: bool,
+    #[serde(default)]
+    dpad_right: bool,
+    #[serde(default)]
+    buttons: Option<u32>,
+    #[serde(default)]
+    square: bool,
+    #[serde(default)]
+    cross: bool,
+    #[serde(default)]
+    circle: bool,
+    #[serde(default)]
+    triangle: bool,
+    #[serde(default)]
+    l1: bool,
+    #[serde(default)]
+    r1: bool,
+    #[serde(default)]
+    l2_btn: bool,
+    #[serde(default)]
+    r2_btn: bool,
+    #[serde(default)]
+    share: bool,
+    #[serde(default)]
+    options: bool,
+    #[serde(default)]
+    l3: bool,
+    #[serde(default)]
+    r3: bool,
+    #[serde(default)]
+    ps: bool,
+    #[serde(default)]
+    touchpad: bool,
+}
+
+fn axis_f32_to_u8(v: f32) -> u8 {
+    let clamped = v.clamp(-1.0, 1.0);
+    let scaled = if clamped < 0.0 {
+        128.0 + clamped * 128.0
+    } else {
+        128.0 + clamped * 127.0
+    };
+    scaled.round().clamp(0.0, 255.0) as u8
+}
+
+fn trigger_f32_to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn dpad_to_ds4_hat(up: bool, down: bool, left: bool, right: bool) -> u8 {
+    let u = up && !down;
+    let d = down && !up;
+    let l = left && !right;
+    let r = right && !left;
+    match (u, r, d, l) {
+        (true, false, false, false) => 0,
+        (true, true, false, false) => 1,
+        (false, true, false, false) => 2,
+        (false, true, true, false) => 3,
+        (false, false, true, false) => 4,
+        (false, false, true, true) => 5,
+        (false, false, false, true) => 6,
+        (true, false, false, true) => 7,
+        _ => 8,
+    }
+}
+
+async fn handle_gamepad_state(
+    stream: &mut TcpStream,
+    body: &[u8],
+    state: &MobileConsoleState,
+) -> io::Result<()> {
+    let Some(gamepad) = state.media.gamepad.as_ref() else {
+        return write_json(stream, 503, json!({"error": "virtual gamepad unavailable"})).await;
+    };
+    let req: GamepadReq = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await;
+        }
+    };
+    let ds4 = if req.reset {
+        Ds4State::default()
+    } else {
+        let mut buttons = req.buttons.unwrap_or(0) & 0x0003_FFF0;
+        let l2 = req.l2.map(trigger_f32_to_u8).unwrap_or(0);
+        let r2 = req.r2.map(trigger_f32_to_u8).unwrap_or(0);
+        if req.square {
+            buttons |= Ds4State::SQUARE;
+        }
+        if req.cross {
+            buttons |= Ds4State::CROSS;
+        }
+        if req.circle {
+            buttons |= Ds4State::CIRCLE;
+        }
+        if req.triangle {
+            buttons |= Ds4State::TRIANGLE;
+        }
+        if req.l1 {
+            buttons |= Ds4State::L1;
+        }
+        if req.r1 {
+            buttons |= Ds4State::R1;
+        }
+        if req.l2_btn || l2 > 20 {
+            buttons |= Ds4State::L2;
+        }
+        if req.r2_btn || r2 > 20 {
+            buttons |= Ds4State::R2;
+        }
+        if req.share {
+            buttons |= Ds4State::SHARE;
+        }
+        if req.options {
+            buttons |= Ds4State::OPTIONS;
+        }
+        if req.l3 {
+            buttons |= Ds4State::L3;
+        }
+        if req.r3 {
+            buttons |= Ds4State::R3;
+        }
+        if req.ps {
+            buttons |= Ds4State::PS;
+        }
+        if req.touchpad {
+            buttons |= Ds4State::TOUCHPAD;
+        }
+        let hat = req
+            .hat
+            .map(|h| h.min(8))
+            .unwrap_or_else(|| dpad_to_ds4_hat(req.dpad_up, req.dpad_down, req.dpad_left, req.dpad_right));
+        Ds4State {
+            lx: req.lx.map(axis_f32_to_u8).unwrap_or(128),
+            ly: req.ly.map(axis_f32_to_u8).unwrap_or(128),
+            rx: req.rx.map(axis_f32_to_u8).unwrap_or(128),
+            ry: req.ry.map(axis_f32_to_u8).unwrap_or(128),
+            l2,
+            r2,
+            hat,
+            buttons,
+            ..Ds4State::default()
+        }
+    };
+    gamepad.set_state(ds4);
+    write_json(
+        stream,
+        200,
+        json!({
+            "ok": true,
+            "ready": gamepad.is_ready(),
+        }),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1862,5 +2436,251 @@ mod tests {
         let _ = sd_tx.send(true);
         let _ = task.await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn builtin_media_parity_audio_mic_webcam_gamepad() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (input_tx, _input_rx) = mpsc::channel(16);
+        let subs = Arc::new(AtomicUsize::new(0));
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let audio_q = PcmDropOldestQueue::new(16);
+        let (audio_out, audio_task) =
+            spawn_builtin_audio_fanout(Arc::clone(&audio_q), sd_rx.clone());
+        let mic_ring = MicRingBuffer::new(48_000 * 4 / 2);
+        let webcam = UsbRedirWebcamHandle::new_for_test();
+        webcam.set_test_streaming(640, 480);
+        let gamepad = UsbRedirGamepadHandle::new_for_test();
+
+        let media = MobileMediaHandles {
+            audio_out: Some(Arc::clone(&audio_out)),
+            mic_ring: Some(Arc::clone(&mic_ring)),
+            webcam: Some(webcam.clone()),
+            gamepad: Some(gamepad.clone()),
+        };
+
+        let cfg = MobileConsoleConfig {
+            listen_addr: format!("127.0.0.1:{port}"),
+            layout: UiLayout::Mobile,
+            form_factor: DeviceFormFactor::Phone,
+            display_width: 390,
+            display_height: 844,
+            fps: 30,
+            jpeg_quality: 80,
+            basic_auth: Some(("admin".to_string(), "pw".to_string())),
+            viewonly_password: Some("ro".to_string()),
+            token: Some("tok".to_string()),
+            auth_mode: UiToolsAuthMode::Basic,
+        };
+        let task = tokio::spawn(run_mobile_console_full(
+            cfg,
+            Arc::clone(&hub),
+            input_tx,
+            None,
+            None,
+            media,
+            subs,
+            sd_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        async fn send_req(port: u16, req: &[u8]) -> Vec<u8> {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(req).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            buf
+        }
+
+        let rw_auth = "Authorization: Bearer tok";
+        let vo_b64 = base64_encode("admin:ro");
+
+        // 1. /sq/mobile/meta advertises all 4 media capabilities.
+        let r = send_req(
+            port,
+            format!("GET /sq/mobile/meta HTTP/1.1\r\nHost: localhost\r\n{rw_auth}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&r);
+        assert!(text.starts_with("HTTP/1.1 200"), "meta: {text}");
+        let meta: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(meta["audio_available"], true);
+        assert_eq!(meta["mic_available"], true);
+        assert_eq!(meta["webcam_available"], true);
+        assert_eq!(meta["webcam_streaming"], true);
+        assert_eq!(meta["webcam_resolution"], json!([640, 480]));
+        assert_eq!(meta["gamepad_available"], true);
+        assert_eq!(meta["gamepad_ready"], true);
+
+        // 2. ViewOnly session is blocked from mutating media endpoints.
+        for path in ["/sq/mobile/audio/in", "/sq/mobile/webcam", "/sq/mobile/gamepad"] {
+            let r = send_req(
+                port,
+                format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {vo_b64}\r\nX-Selkies-CSRF: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+                )
+                .as_bytes(),
+            )
+            .await;
+            assert!(
+                String::from_utf8_lossy(&r).starts_with("HTTP/1.1 403"),
+                "viewonly must be denied on {path}"
+            );
+        }
+
+        // 3. Audio output stream delivers WAV header + live guest PCM chunk.
+        let mut audio_conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        audio_conn
+            .write_all(
+                format!(
+                    "GET /sq/mobile/audio?format=wav HTTP/1.1\r\nHost: localhost\r\n{rw_auth}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        audio_q.push(vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        let mut buf = vec![0u8; 4096];
+        let mut total = Vec::new();
+        for _ in 0..8 {
+            let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(250), audio_conn.read(&mut buf)).await
+            else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            total.extend_from_slice(&buf[..n]);
+            if total.windows(4).any(|w| w == [0x11, 0x22, 0x33, 0x44]) {
+                break;
+            }
+        }
+        drop(audio_conn);
+        assert!(
+            total.windows(4).any(|w| w == b"RIFF"),
+            "missing WAV header in audio stream"
+        );
+        assert!(
+            total.windows(4).any(|w| w == [0x11, 0x22, 0x33, 0x44]),
+            "missing pushed PCM bytes in audio stream"
+        );
+
+        // 4. Mic input converts 48kHz mono s16le -> stereo into MicRingBuffer.
+        let mono_pcm: Vec<u8> = [1000i16, -1000i16, 2000i16, -2000i16]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let mut mic_req = format!(
+            "POST /sq/mobile/audio/in?rate=48000&channels=1 HTTP/1.1\r\nHost: localhost\r\n{rw_auth}\r\nX-Selkies-CSRF: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            mono_pcm.len()
+        )
+        .into_bytes();
+        mic_req.extend_from_slice(&mono_pcm);
+        let r = send_req(port, &mic_req).await;
+        let text = String::from_utf8_lossy(&r);
+        assert!(
+            text.starts_with("HTTP/1.1 200") && text.contains("\"bytes\":16"),
+            "mic: {text}"
+        );
+        let drained = mic_ring.drain_up_to(64);
+        assert_eq!(drained.len(), 16);
+        assert_eq!(&drained[0..4], &[0xe8, 0x03, 0xe8, 0x03]); // mono 1000 duplicated L+R
+
+        // 5. Webcam accepts valid JPEG SOI and rejects non-JPEG payload.
+        let bad_cam = b"not-a-jpeg";
+        let mut req = format!(
+            "POST /sq/mobile/webcam HTTP/1.1\r\nHost: localhost\r\n{rw_auth}\r\nX-Selkies-CSRF: 1\r\nContent-Length: {}\r\n\r\n",
+            bad_cam.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(bad_cam);
+        let r = send_req(port, &req).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 400"));
+
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9];
+        let mut req = format!(
+            "POST /sq/mobile/webcam HTTP/1.1\r\nHost: localhost\r\n{rw_auth}\r\nX-Selkies-CSRF: 1\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+            fake_jpeg.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&fake_jpeg);
+        let r = send_req(port, &req).await;
+        let text = String::from_utf8_lossy(&r);
+        assert!(
+            text.starts_with("HTTP/1.1 200") && text.contains("\"streaming\":true"),
+            "cam: {text}"
+        );
+        assert_eq!(
+            webcam.latest_mjpeg_frame().as_deref().map(Vec::as_slice),
+            Some(fake_jpeg.as_slice())
+        );
+
+        // 6. Gamepad maps axes, triggers, dpad, buttons, and reset into Ds4State.
+        let pad_body = br#"{"lx":-1.0,"ly":1.0,"rx":0.0,"r2":1.0,"dpad_up":true,"dpad_right":true,"cross":true,"l1":true}"#;
+        let mut req = format!(
+            "POST /sq/mobile/gamepad HTTP/1.1\r\nHost: localhost\r\n{rw_auth}\r\nX-Selkies-CSRF: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            pad_body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(pad_body);
+        let r = send_req(port, &req).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        let st = gamepad.state();
+        assert_eq!(st.lx, 0);
+        assert_eq!(st.ly, 255);
+        assert_eq!(st.rx, 128);
+        assert_eq!(st.r2, 255);
+        assert_eq!(st.hat, 1); // NE
+        assert_ne!(st.buttons & Ds4State::CROSS, 0);
+        assert_ne!(st.buttons & Ds4State::L1, 0);
+        assert_ne!(st.buttons & Ds4State::R2, 0);
+
+        let reset_body = br#"{"reset":true}"#;
+        let mut req = format!(
+            "POST /sq/mobile/gamepad HTTP/1.1\r\nHost: localhost\r\n{rw_auth}\r\nX-Selkies-CSRF: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            reset_body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(reset_body);
+        let r = send_req(port, &req).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+        assert_eq!(gamepad.state(), Ds4State::default());
+
+        let _ = sd_tx.send(true);
+        let _ = task.await;
+        let _ = audio_task.await;
+    }
+
+    fn base64_encode(input: &str) -> String {
+        const LUT: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bytes = input.as_bytes();
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(LUT[(b0 >> 2) as usize] as char);
+            out.push(LUT[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                LUT[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                LUT[(b2 & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
     }
 }

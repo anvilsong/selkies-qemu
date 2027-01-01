@@ -36,8 +36,8 @@ use selkies_qemu::types::{
     DisplaySender, InputEvent, ViewerCountFn,
 };
 use selkies_qemu::usbredir::{
-    UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime, spawn_from_config,
-    spawn_webcam_feeder_from_config,
+    UsbRedirGamepadHandle, UsbRedirInput, UsbRedirMouseHandle, UsbRedirRuntime,
+    UsbRedirWebcamHandle, spawn_from_config, spawn_webcam_feeder_from_config,
 };
 use selkies_qemu::wayland::run_wayland_client;
 use selkies_qemu::x11_resize::run_x11_automation_bridge;
@@ -357,7 +357,8 @@ async fn async_main(cli: CliArgs) -> ExitCode {
     }
     let usb_mouse = usbredir.as_ref().and_then(|rt| rt.mouse.clone());
     let usb_input = usbredir.as_ref().and_then(|rt| rt.input.clone());
-    let usb_gamepad = usbredir.as_ref().is_some_and(|rt| rt.gamepad.is_some());
+    let usb_gamepad_handle = usbredir.as_ref().and_then(|rt| rt.gamepad.clone());
+    let usb_webcam = usbredir.as_ref().and_then(|rt| rt.webcam.clone());
 
     let result = match cfg.backend {
         Backend::DBus => {
@@ -367,7 +368,8 @@ async fn async_main(cli: CliArgs) -> ExitCode {
                 shutdown_rx,
                 usb_mouse,
                 usb_input,
-                usb_gamepad,
+                usb_gamepad_handle,
+                usb_webcam,
             )
             .await
         }
@@ -397,8 +399,10 @@ async fn run_dbus_backend(
     shutdown_rx: watch::Receiver<bool>,
     usb_mouse: Option<UsbRedirMouseHandle>,
     usb_input: Option<Arc<UsbRedirInput>>,
-    usb_gamepad: bool,
+    usb_gamepad_handle: Option<UsbRedirGamepadHandle>,
+    usb_webcam: Option<UsbRedirWebcamHandle>,
 ) -> Result<(), String> {
+    let usb_gamepad = usb_gamepad_handle.is_some();
     if cfg.dbus_display_server == DbusDisplayServer::X11 {
         warn!(
             "DBUS_DISPLAY_SERVER=x11 requested; pure-Rust Wayland Smithay frontend is the default"
@@ -445,6 +449,33 @@ async fn run_dbus_backend(
 
     let mut handles = Vec::new();
 
+    let builtin_audio_out = if use_builtin {
+        audio_queue.as_ref().map(|q| {
+            let (hub, task) = selkies_qemu::mobile_console::spawn_builtin_audio_fanout(
+                Arc::clone(q),
+                shutdown_rx.clone(),
+            );
+            handles.push(task);
+            hub
+        })
+    } else {
+        None
+    };
+
+    let mic_ring = if cfg.enable_microphone && cfg.qemu_audio_mode != QemuAudioMode::Socket {
+        let ring = MicRingBuffer::new(MIC_RING_CAPACITY);
+        if !use_builtin {
+            let mic_r = Arc::clone(&ring);
+            let mic_sd = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                run_parec_mic_source_with_tuning(mic_r, audio_tuning, mic_sd).await;
+            }));
+        }
+        Some(ring)
+    } else {
+        None
+    };
+
     let serial_manager =
         if (cfg.automation_enabled() || cfg.enable_ui_tools) && cfg.automation_enable_serial {
             Some(Arc::new(SerialConsoleManager::new(true)))
@@ -479,15 +510,22 @@ async fn run_dbus_backend(
             let console_input = input_tx.clone();
             let console_transfers = Some(Arc::clone(&transfer_manager));
             let console_checkpoints = checkpoint_manager.clone();
+            let console_media = selkies_qemu::mobile_console::MobileMediaHandles {
+                audio_out: builtin_audio_out.clone(),
+                mic_ring: mic_ring.clone(),
+                webcam: usb_webcam,
+                gamepad: usb_gamepad_handle,
+            };
             let console_subs = Arc::clone(&builtin_subscribers);
             let console_sd = shutdown_rx.clone();
             handles.push(tokio::spawn(async move {
-                if let Err(err) = selkies_qemu::mobile_console::run_mobile_console_with_tools(
+                if let Err(err) = selkies_qemu::mobile_console::run_mobile_console_full(
                     console_cfg,
                     console_hub,
                     console_input,
                     console_transfers,
                     console_checkpoints,
+                    console_media,
                     console_subs,
                     console_sd,
                 )
@@ -552,11 +590,13 @@ async fn run_dbus_backend(
     }
 
     if let Some(q) = audio_queue.as_ref() {
-        let pacat_q = Arc::clone(q);
-        let pacat_sd = shutdown_rx.clone();
-        handles.push(tokio::spawn(async move {
-            run_pacat_sink_with_tuning(pacat_q, audio_tuning, pacat_sd).await;
-        }));
+        if !use_builtin {
+            let pacat_q = Arc::clone(q);
+            let pacat_sd = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                run_pacat_sink_with_tuning(pacat_q, audio_tuning, pacat_sd).await;
+            }));
+        }
 
         if !cfg.audio_socket.is_empty()
             && matches!(
@@ -574,17 +614,6 @@ async fn run_dbus_backend(
         }
     }
 
-    let mic_ring = if cfg.enable_microphone && cfg.qemu_audio_mode != QemuAudioMode::Socket {
-        let ring = MicRingBuffer::new(MIC_RING_CAPACITY);
-        let mic_r = Arc::clone(&ring);
-        let mic_sd = shutdown_rx.clone();
-        handles.push(tokio::spawn(async move {
-            run_parec_mic_source_with_tuning(mic_r, audio_tuning, mic_sd).await;
-        }));
-        Some(ring)
-    } else {
-        None
-    };
     if audio_queue.is_some() || mic_ring.is_some() {
         handles.push(tokio::spawn(run_audio_telemetry(
             audio_queue.clone(),

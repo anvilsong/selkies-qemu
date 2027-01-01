@@ -417,6 +417,17 @@ body[data-factor="watch"] .sq-screen-stage {
   background: #2b354d;
 }
 
+.sq-action-btn[data-active="1"] {
+  border-color: var(--sq-ok);
+  background: rgba(34, 197, 94, 0.16);
+  color: #bbf7d0;
+}
+
+.sq-action-btn[hidden],
+.sq-action-sep[hidden] {
+  display: none;
+}
+
 .sq-action-btn:active {
   background: var(--sq-accent);
   border-color: var(--sq-accent);
