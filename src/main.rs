@@ -480,13 +480,17 @@ async fn run_dbus_backend(
             let console_cfg = selkies_qemu::mobile_console::MobileConsoleConfig::from_config(&cfg);
             let console_hub = Arc::clone(hub);
             let console_input = input_tx.clone();
+            let console_transfers = Some(Arc::clone(&transfer_manager));
+            let console_checkpoints = checkpoint_manager.clone();
             let console_subs = Arc::clone(&builtin_subscribers);
             let console_sd = shutdown_rx.clone();
             handles.push(tokio::spawn(async move {
-                if let Err(err) = selkies_qemu::mobile_console::run_mobile_console(
+                if let Err(err) = selkies_qemu::mobile_console::run_mobile_console_with_tools(
                     console_cfg,
                     console_hub,
                     console_input,
+                    console_transfers,
+                    console_checkpoints,
                     console_subs,
                     console_sd,
                 )

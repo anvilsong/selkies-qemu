@@ -31,9 +31,14 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::automation::{FrameSnapshotHub, encode_jpeg, encode_png};
-use crate::config::Config;
+use crate::checkpoints::CheckpointManager;
+use crate::config::{Config, UiToolsAuthMode};
+use crate::files_api::TransferManager;
 use crate::types::{CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, InputEvent, TouchKind};
-use crate::ui_proxy::paste_ascii_to_evdev;
+use crate::ui_proxy::{
+    BasicAuthRole, ParsedHead, SqToolAuth, classify_basic_auth, handle_checkpoints_route,
+    handle_files_route, paste_ascii_to_evdev,
+};
 
 pub const MOBILE_HTML: &str = include_str!("../ui/mobile.html");
 pub const MOBILE_CSS: &str = include_str!("../ui/mobile.css");
@@ -227,6 +232,7 @@ pub struct MobileConsoleConfig {
     pub basic_auth: Option<(String, String)>,
     pub viewonly_password: Option<String>,
     pub token: Option<String>,
+    pub auth_mode: UiToolsAuthMode,
 }
 
 impl MobileConsoleConfig {
@@ -260,6 +266,7 @@ impl MobileConsoleConfig {
             basic_auth,
             viewonly_password,
             token: cfg.automation_token.clone(),
+            auth_mode: cfg.ui_tools_auth,
         }
     }
 
@@ -281,6 +288,8 @@ pub struct MobileConsoleState {
     pub min_frame_interval: Duration,
     pub hub: Option<Arc<FrameSnapshotHub>>,
     pub input_tx: Option<mpsc::Sender<InputEvent>>,
+    pub transfers: Option<Arc<TransferManager>>,
+    pub checkpoints: Option<Arc<CheckpointManager>>,
     pub subscriber_count: Arc<AtomicUsize>,
     pub mode_label: &'static str,
 }
@@ -336,6 +345,31 @@ pub async fn run_mobile_console(
     hub: Arc<FrameSnapshotHub>,
     input_tx: mpsc::Sender<InputEvent>,
     subscriber_count: Arc<AtomicUsize>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    run_mobile_console_with_tools(
+        config,
+        hub,
+        input_tx,
+        None,
+        None,
+        subscriber_count,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs the standalone built-in HTTP console with optional shared
+/// [`TransferManager`] (`/sq/mobile/files/*`) and [`CheckpointManager`]
+/// (`/sq/mobile/checkpoints*`). Fails closed whenever either capability is
+/// omitted or disabled.
+pub async fn run_mobile_console_with_tools(
+    config: MobileConsoleConfig,
+    hub: Arc<FrameSnapshotHub>,
+    input_tx: mpsc::Sender<InputEvent>,
+    transfers: Option<Arc<TransferManager>>,
+    checkpoints: Option<Arc<CheckpointManager>>,
+    subscriber_count: Arc<AtomicUsize>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(&config.listen_addr)
@@ -347,6 +381,8 @@ pub async fn run_mobile_console(
         layout = config.layout.as_str(),
         form_factor = config.form_factor.as_str(),
         fps = config.fps,
+        files_enabled = transfers.as_ref().is_some_and(|t| t.jail().is_enabled()),
+        checkpoints_enabled = checkpoints.as_ref().is_some_and(|c| c.is_enabled()),
         "built-in console listening"
     );
 
@@ -360,6 +396,8 @@ pub async fn run_mobile_console(
         min_frame_interval: config.min_frame_interval(),
         hub: Some(hub),
         input_tx: Some(input_tx),
+        transfers,
+        checkpoints,
         subscriber_count,
         mode_label: "builtin",
     };
@@ -413,19 +451,38 @@ async fn handle_standalone_conn(
         return Ok(());
     };
 
-    // Enforce Basic auth (or Bearer token) whenever configured.
-    if let Some((ref user, ref pass)) = cfg.basic_auth {
+    let is_files_route = req.path.starts_with("/sq/mobile/files/");
+    let is_ckpt_route =
+        req.path == "/sq/mobile/checkpoints" || req.path.starts_with("/sq/mobile/checkpoints/");
+    let is_tool_route = is_files_route || is_ckpt_route;
+    let is_ticket_download = matches!(req.method.as_str(), "GET" | "HEAD")
+        && req.path == "/sq/mobile/files/download"
+        && req.query.contains_key("ticket");
+
+    let basic_role = classify_basic_auth(
+        &req.headers,
+        cfg.basic_auth.as_ref(),
+        cfg.viewonly_password.as_deref(),
+    );
+
+    // View-only sessions are strictly denied from tool routes (even GET/HEAD)
+    // and from all mutating requests.
+    if basic_role == BasicAuthRole::ViewOnly
+        && (is_tool_route || (req.method != "GET" && req.method != "HEAD"))
+    {
+        return write_json(&mut stream, 403, json!({"error": "view-only session"})).await;
+    }
+
+    // Enforce Basic auth (or Bearer token) whenever configured (except opaque
+    // single-use `?ticket=` downloads which carry their own capability token).
+    if !is_ticket_download && cfg.basic_auth.is_some() {
         let auth_hdr = req.headers.get("authorization").map(String::as_str);
-        let role = check_basic_role(auth_hdr, user, pass, cfg.viewonly_password.as_deref());
         let bearer_ok = cfg
             .token
             .as_deref()
             .filter(|t| !t.is_empty())
             .is_some_and(|tok| check_bearer_header(auth_hdr, tok));
-        if role == AuthRole::ViewOnly && req.method != "GET" && req.method != "HEAD" {
-            return write_json(&mut stream, 403, json!({"error": "view-only session"})).await;
-        }
-        if role == AuthRole::None && !bearer_ok {
+        if basic_role != BasicAuthRole::ReadWrite && !bearer_ok {
             let extra = [("WWW-Authenticate", "Basic realm=\"selkies-mobile\"")];
             return write_response(
                 &mut stream,
@@ -440,7 +497,7 @@ async fn handle_standalone_conn(
     }
 
     // Mutating requests require CSRF header or Authorization and same-origin.
-    if matches!(req.method.as_str(), "POST" | "PUT" | "DELETE") {
+    if matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
         if !same_origin_ok(&req.headers) {
             return write_json(&mut stream, 403, json!({"error": "cross-origin rejected"})).await;
         }
@@ -457,6 +514,40 @@ async fn handle_standalone_conn(
             )
             .await;
         }
+    }
+
+    // Delegate `/sq/mobile/files/*` and `/sq/mobile/checkpoints*` directly to
+    // `ui_proxy`'s shared handlers without buffering bodies (preserves zero-OOM
+    // streaming, Range downloads, resumable uploads, and identical auth/caps).
+    if is_tool_route {
+        let auth = SqToolAuth {
+            basic_auth: cfg.basic_auth,
+            token: cfg.token,
+            auth_mode: cfg.auth_mode,
+        };
+        if let Some(rest) = req.path.strip_prefix("/sq/mobile/files/") {
+            let mapped = ParsedHead::from_parts(
+                req.method,
+                format!("/sq/files/{rest}"),
+                req.query,
+                req.headers,
+                req.leftover,
+            );
+            return handle_files_route(stream, mapped, state.transfers, &auth, basic_role).await;
+        }
+        let rest = req
+            .path
+            .strip_prefix("/sq/mobile/checkpoints")
+            .unwrap_or("");
+        let mapped = ParsedHead::from_parts(
+            req.method,
+            format!("/sq/checkpoints{rest}"),
+            req.query,
+            req.headers,
+            req.leftover,
+        );
+        return handle_checkpoints_route(stream, mapped, state.checkpoints, &auth, basic_role)
+            .await;
     }
 
     // Serve mobile HTML at root `/` when built-in mode is active.
@@ -558,6 +649,8 @@ pub async fn handle_mobile_route(
                 "input_available": state.input_tx.is_some(),
                 "clipboard_available": clip_avail,
                 "power_controls_available": state.input_tx.is_some(),
+                "files_enabled": state.transfers.as_ref().is_some_and(|t| t.jail().is_enabled()),
+                "checkpoints_enabled": state.checkpoints.as_ref().is_some_and(|c| c.is_enabled()),
             });
             let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
             write_response(
@@ -1220,52 +1313,6 @@ async fn read_body<S: AsyncRead + Unpin>(
     Ok(out)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthRole {
-    None,
-    ViewOnly,
-    ReadWrite,
-}
-
-fn check_basic_role(
-    header: Option<&str>,
-    user: &str,
-    pass: &str,
-    viewonly_pass: Option<&str>,
-) -> AuthRole {
-    let Some(raw) = header else {
-        return AuthRole::None;
-    };
-    let Some(b64) = raw
-        .strip_prefix("Basic ")
-        .or_else(|| raw.strip_prefix("basic "))
-    else {
-        return AuthRole::None;
-    };
-    let Some(decoded) = decode_base64(b64.trim()) else {
-        return AuthRole::None;
-    };
-    let Ok(creds) = String::from_utf8(decoded) else {
-        return AuthRole::None;
-    };
-    let Some((u, p)) = creds.split_once(':') else {
-        return AuthRole::None;
-    };
-    if constant_time_eq(u.as_bytes(), user.as_bytes())
-        && constant_time_eq(p.as_bytes(), pass.as_bytes())
-    {
-        return AuthRole::ReadWrite;
-    }
-    if let Some(vp) = viewonly_pass
-        && !vp.is_empty()
-        && constant_time_eq(u.as_bytes(), user.as_bytes())
-        && constant_time_eq(p.as_bytes(), vp.as_bytes())
-    {
-        return AuthRole::ViewOnly;
-    }
-    AuthRole::None
-}
-
 fn check_bearer_header(header: Option<&str>, token: &str) -> bool {
     let Some(raw) = header else {
         return false;
@@ -1287,33 +1334,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         .zip(b.iter())
         .fold(0u8, |acc, (x, y)| acc | (x ^ y))
         == 0
-}
-
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for b in input.bytes() {
-        if b == b'=' {
-            break;
-        }
-        let val = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            b' ' | b'\t' | b'\r' | b'\n' => continue,
-            _ => return None,
-        };
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Some(out)
 }
 
 fn same_origin_ok(headers: &HashMap<String, String>) -> bool {
@@ -1490,6 +1510,7 @@ mod tests {
             basic_auth: None,
             viewonly_password: None,
             token: None,
+            auth_mode: UiToolsAuthMode::Bearer,
         };
         let task = tokio::spawn(run_mobile_console(
             cfg,
@@ -1601,7 +1622,246 @@ mod tests {
             }
         );
 
+        // Fail-closed: standalone without tools rejects /sq/mobile/files/* (403) and /sq/mobile/checkpoints* (404).
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /sq/mobile/files/list HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        buf.clear();
+        s.read_to_end(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 403"));
+
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /sq/mobile/checkpoints HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        buf.clear();
+        s.read_to_end(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 404"));
+
         let _ = sd_tx.send(true);
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn mobile_console_exposes_files_and_checkpoints_with_shared_auth_and_fail_closed_gates() {
+        use crate::checkpoints::{CheckpointConfig, CheckpointManager};
+        use crate::config::FileTransferMode;
+        use crate::files_api::{JailedFiles, TransferConfig, TransferManager};
+
+        let tmp = std::env::temp_dir().join(format!("sq-mobile-tools-test-{}", std::process::id()));
+        let files_dir = tmp.join("files");
+        let ckpt_dir = tmp.join("ckpt");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&files_dir).unwrap();
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (input_tx, _input_rx) = mpsc::channel::<InputEvent>(8);
+        let transfers = Arc::new(TransferManager::new(
+            JailedFiles::new(files_dir.clone(), FileTransferMode::Both),
+            TransferConfig::default(),
+        ));
+        let checkpoints = Arc::new(CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: ckpt_dir,
+                max_unpinned: 4,
+                max_pinned: 2,
+                min_free_bytes: 1024,
+                auto_prune: true,
+            },
+            None,
+            None,
+        ));
+        let subs = Arc::new(AtomicUsize::new(0));
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let token = "test-mobile-token-0123456789";
+        let cfg = MobileConsoleConfig {
+            listen_addr: format!("127.0.0.1:{port}"),
+            layout: UiLayout::Mobile,
+            form_factor: DeviceFormFactor::Phone,
+            display_width: 1080,
+            display_height: 2400,
+            fps: 30,
+            jpeg_quality: 80,
+            basic_auth: Some(("admin".to_string(), "rw-pass".to_string())),
+            viewonly_password: Some("ro-pass".to_string()),
+            token: Some(token.to_string()),
+            auth_mode: UiToolsAuthMode::Bearer,
+        };
+        let task = tokio::spawn(run_mobile_console_with_tools(
+            cfg,
+            hub,
+            input_tx,
+            Some(transfers),
+            Some(checkpoints),
+            subs,
+            sd_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        async fn send_req(port: u16, req: &[u8]) -> Vec<u8> {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(req).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            buf
+        }
+
+        // Basic auth headers (admin:rw-pass and viewer:ro-pass).
+        let rw_hdr = "Basic YWRtaW46cnctcGFzcw==";
+        let ro_hdr = "Basic dmlld2VyOnJvLXBhc3M=";
+        let bearer_hdr = format!("Bearer {token}");
+
+        // 1. Unauthenticated /sq/mobile/files/list and /sq/mobile/checkpoints -> 401.
+        let r = send_req(
+            port,
+            b"GET /sq/mobile/files/list HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 401"));
+        let r = send_req(
+            port,
+            b"GET /sq/mobile/checkpoints HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 401"));
+
+        // 2. View-only Basic auth denied even on GET for tool routes -> 403.
+        let r = send_req(
+            port,
+            format!("GET /sq/mobile/files/list HTTP/1.1\r\nHost: localhost\r\nAuthorization: {ro_hdr}\r\n\r\n").as_bytes(),
+        ).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 403"));
+        let r = send_req(
+            port,
+            format!("GET /sq/mobile/checkpoints HTTP/1.1\r\nHost: localhost\r\nAuthorization: {ro_hdr}\r\n\r\n").as_bytes(),
+        ).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 403"));
+
+        // 3. Bearer mode rejects read-write Basic-only request on privileged routes -> 401.
+        let r = send_req(
+            port,
+            format!("GET /sq/mobile/files/list HTTP/1.1\r\nHost: localhost\r\nAuthorization: {rw_hdr}\r\n\r\n").as_bytes(),
+        ).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 401"));
+
+        // 4. /sq/mobile/meta reports both tools enabled.
+        let r = send_req(
+            port,
+            format!("GET /sq/mobile/meta HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n").as_bytes(),
+        ).await;
+        let text = String::from_utf8_lossy(&r);
+        assert!(text.contains("\"files_enabled\":true"), "meta: {text}");
+        assert!(
+            text.contains("\"checkpoints_enabled\":true"),
+            "meta: {text}"
+        );
+
+        // 5. Checkpoints list + capabilities succeed with Bearer token.
+        let r = send_req(
+            port,
+            format!("GET /sq/mobile/checkpoints HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n").as_bytes(),
+        ).await;
+        let text = String::from_utf8_lossy(&r);
+        assert!(
+            text.starts_with("HTTP/1.1 200") && text.contains("\"checkpoints\":[]"),
+            "ckpt: {text}"
+        );
+
+        let r = send_req(
+            port,
+            format!("GET /sq/mobile/checkpoints/capabilities HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n").as_bytes(),
+        ).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+
+        // 6. Files mkdir, streaming PUT upload, list, download-ticket, and unauthenticated ticket download.
+        let mk_body = br#"{"path":"sub"}"#;
+        let r = send_req(
+            port,
+            format!(
+                "POST /sq/mobile/files/mkdir HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\nX-Selkies-CSRF: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                mk_body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(mk_body.iter().copied())
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ).await;
+        assert!(String::from_utf8_lossy(&r).starts_with("HTTP/1.1 200"));
+
+        let payload = b"hello-mobile-stream";
+        let r = send_req(
+            port,
+            format!(
+                "PUT /sq/mobile/files/upload?path=sub HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\nX-Selkies-CSRF: 1\r\nX-Filename: greet.txt\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(payload.iter().copied())
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ).await;
+        let text = String::from_utf8_lossy(&r);
+        assert!(
+            text.starts_with("HTTP/1.1 200") && text.contains("greet.txt"),
+            "upload: {text}"
+        );
+
+        let r = send_req(
+            port,
+            format!("GET /sq/mobile/files/list?path=sub HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n").as_bytes(),
+        ).await;
+        let text = String::from_utf8_lossy(&r);
+        assert!(
+            text.starts_with("HTTP/1.1 200") && text.contains("greet.txt"),
+            "list: {text}"
+        );
+
+        let tkt_body = br#"{"path":"sub/greet.txt"}"#;
+        let r = send_req(
+            port,
+            format!(
+                "POST /sq/mobile/files/download-ticket HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\nX-Selkies-CSRF: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                tkt_body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(tkt_body.iter().copied())
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ).await;
+        let text = String::from_utf8_lossy(&r);
+        assert!(text.starts_with("HTTP/1.1 200"), "ticket: {text}");
+        let body_json: Value =
+            serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let ticket = body_json["ticket"].as_str().unwrap();
+
+        // Ticket download works WITHOUT Basic/Bearer auth.
+        let r = send_req(
+            port,
+            format!(
+                "GET /sq/mobile/files/download?ticket={ticket} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        let dl_text = String::from_utf8_lossy(&r);
+        assert!(
+            dl_text.starts_with("HTTP/1.1 200") && dl_text.ends_with("hello-mobile-stream"),
+            "ticket dl: {dl_text}"
+        );
+
+        let _ = sd_tx.send(true);
+        let _ = task.await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

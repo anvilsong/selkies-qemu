@@ -258,15 +258,57 @@ pub async fn run_ui_proxy_with_qmp(
     }
 }
 
-struct ParsedHead {
-    method: String,
+pub(crate) struct ParsedHead {
+    pub(crate) method: String,
     target: String,
-    path: String,
-    query: HashMap<String, String>,
+    pub(crate) path: String,
+    pub(crate) query: HashMap<String, String>,
     version: String,
-    headers: HashMap<String, String>,
+    pub(crate) headers: HashMap<String, String>,
     raw_head: Vec<u8>,
-    leftover: Vec<u8>,
+    pub(crate) leftover: Vec<u8>,
+}
+
+impl ParsedHead {
+    pub(crate) fn from_parts(
+        method: String,
+        path: String,
+        query: HashMap<String, String>,
+        headers: HashMap<String, String>,
+        leftover: Vec<u8>,
+    ) -> Self {
+        Self {
+            method,
+            target: path.clone(),
+            path,
+            query,
+            version: "HTTP/1.1".to_string(),
+            headers,
+            raw_head: Vec::new(),
+            leftover,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SqToolAuth {
+    pub(crate) basic_auth: Option<(String, String)>,
+    pub(crate) token: Option<String>,
+    pub(crate) auth_mode: UiToolsAuthMode,
+}
+
+impl SqToolAuth {
+    pub(crate) fn from_ui_proxy(cfg: &UiProxyConfig) -> Self {
+        Self {
+            basic_auth: cfg.basic_auth.clone(),
+            token: cfg.token.clone(),
+            auth_mode: cfg.auth_mode,
+        }
+    }
+
+    pub(crate) fn effective_basic_ui_auth(&self) -> bool {
+        self.auth_mode == UiToolsAuthMode::Basic && self.basic_auth.is_some()
+    }
 }
 
 async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<Option<ParsedHead>> {
@@ -848,12 +890,15 @@ async fn handle_sq_route(
     }
 
     // 1. F-01: Enforce Basic Auth on ALL `/sq/*` routes whenever configured
-    //    (except `GET|HEAD /sq/files/download?ticket=...`, which uses its 256-bit
-    //    opaque capability ticket). When `AUTOMATION_TOKEN` is also configured,
-    //    valid `Authorization: Bearer <token>` is accepted so API/drawer fetches
-    //    carrying Bearer auth succeed cleanly.
+    //    (except `GET|HEAD /sq/{files,mobile/files}/download?ticket=...`, which uses
+    //    its 256-bit opaque capability ticket). When `AUTOMATION_TOKEN` is also
+    //    configured, valid `Authorization: Bearer <token>` is accepted so API/drawer
+    //    fetches carrying Bearer auth succeed cleanly.
     let is_ticket_download = matches!(req.method.as_str(), "GET" | "HEAD")
-        && req.path == "/sq/files/download"
+        && matches!(
+            req.path.as_str(),
+            "/sq/files/download" | "/sq/mobile/files/download"
+        )
         && req.query.contains_key("ticket");
 
     if !is_ticket_download && state.config.basic_auth.is_some() {
@@ -1019,6 +1064,8 @@ async fn handle_sq_route(
                 min_frame_interval: Duration::from_millis(33),
                 hub: state.hub.clone(),
                 input_tx: state.input_tx.clone(),
+                transfers: Some(Arc::clone(&state.transfers)),
+                checkpoints: state.checkpoints.clone(),
                 subscriber_count: Arc::clone(&state.mobile_subscribers),
                 mode_label: "selkies",
             };
@@ -1053,6 +1100,8 @@ async fn handle_sq_route(
                 min_frame_interval: Duration::from_millis(33),
                 hub: state.hub.clone(),
                 input_tx: state.input_tx.clone(),
+                transfers: Some(Arc::clone(&state.transfers)),
+                checkpoints: state.checkpoints.clone(),
                 subscriber_count: Arc::clone(&state.mobile_subscribers),
                 mode_label: "selkies",
             };
@@ -1078,10 +1127,23 @@ async fn handle_sq_route(
         ("GET", "/sq/serial/ws") => {
             handle_serial_ws(stream, req, state, basic_role, shutdown).await
         }
-        (_, p) if p.starts_with("/sq/files/") => {
+        (_, p) if p.starts_with("/sq/files/") || p.starts_with("/sq/mobile/files/") => {
+            let mut req = req;
+            if let Some(rest) = req.path.strip_prefix("/sq/mobile/files/") {
+                req.path = format!("/sq/files/{rest}");
+            }
             handle_files_http(stream, req, state, basic_role).await
         }
-        (_, p) if p == "/sq/checkpoints" || p.starts_with("/sq/checkpoints/") => {
+        (_, p)
+            if p == "/sq/checkpoints"
+                || p.starts_with("/sq/checkpoints/")
+                || p == "/sq/mobile/checkpoints"
+                || p.starts_with("/sq/mobile/checkpoints/") =>
+        {
+            let mut req = req;
+            if let Some(rest) = req.path.strip_prefix("/sq/mobile/checkpoints") {
+                req.path = format!("/sq/checkpoints{rest}");
+            }
             handle_checkpoints_http(stream, req, state, basic_role).await
         }
         _ => write_json(&mut stream, 404, json!({"error": "endpoint not found"})).await,
@@ -1203,19 +1265,37 @@ pub(crate) async fn stream_file_download_response<S: AsyncWrite + Unpin>(
 }
 
 async fn handle_files_http(
-    mut stream: TcpStream,
+    stream: TcpStream,
     req: ParsedHead,
     state: Arc<UiProxyState>,
     basic_role: BasicAuthRole,
 ) -> io::Result<()> {
-    if !state.config.files.is_enabled() {
+    let auth = SqToolAuth::from_ui_proxy(&state.config);
+    handle_files_route(
+        stream,
+        req,
+        Some(Arc::clone(&state.transfers)),
+        &auth,
+        basic_role,
+    )
+    .await
+}
+
+pub(crate) async fn handle_files_route(
+    mut stream: TcpStream,
+    req: ParsedHead,
+    transfers: Option<Arc<TransferManager>>,
+    auth: &SqToolAuth,
+    basic_role: BasicAuthRole,
+) -> io::Result<()> {
+    let Some(mgr) = transfers.as_ref().filter(|t| t.jail().is_enabled()) else {
         return write_json(
             &mut stream,
             403,
             json!({"error": "file transfers are disabled (ENABLE_FILE_TRANSFERS=none)"}),
         )
         .await;
-    }
+    };
 
     // Download supports opaque `?ticket=`, read-write Basic auth under
     // `UI_TOOLS_AUTH=basic`, or Bearer `AUTOMATION_TOKEN`.
@@ -1224,12 +1304,11 @@ async fn handle_files_http(
         && req.query.contains_key("ticket");
 
     if !is_ticket_download
-        && let Err(msg) = check_privileged_sq_auth(&req.headers, &state.config, basic_role)
+        && let Err(msg) = check_privileged_sq_auth_with(&req.headers, auth, basic_role)
     {
         return write_json(&mut stream, 401, json!({"error": msg})).await;
     }
 
-    let mgr = &state.transfers;
     let method = req.method.as_str();
     let path = req.path.as_str();
 
@@ -1509,12 +1588,23 @@ async fn write_ckpt_err(stream: &mut TcpStream, err: CheckpointError) -> io::Res
 }
 
 async fn handle_checkpoints_http(
-    mut stream: TcpStream,
+    stream: TcpStream,
     req: ParsedHead,
     state: Arc<UiProxyState>,
     basic_role: BasicAuthRole,
 ) -> io::Result<()> {
-    let Some(ckpt) = state.checkpoints.as_ref().filter(|c| c.is_enabled()) else {
+    let auth = SqToolAuth::from_ui_proxy(&state.config);
+    handle_checkpoints_route(stream, req, state.checkpoints.clone(), &auth, basic_role).await
+}
+
+pub(crate) async fn handle_checkpoints_route(
+    mut stream: TcpStream,
+    req: ParsedHead,
+    checkpoints: Option<Arc<CheckpointManager>>,
+    auth: &SqToolAuth,
+    basic_role: BasicAuthRole,
+) -> io::Result<()> {
+    let Some(ckpt) = checkpoints.as_ref().filter(|c| c.is_enabled()) else {
         return write_json(
             &mut stream,
             404,
@@ -1522,8 +1612,8 @@ async fn handle_checkpoints_http(
         )
         .await;
     };
-    if !basic_ui_authorized(&state.config, basic_role) {
-        let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty()) else {
+    if !basic_ui_authorized_with(auth, basic_role) {
+        let Some(tok) = auth.token.as_deref().filter(|t| !t.is_empty()) else {
             return write_json(
                 &mut stream,
                 401,
@@ -3110,40 +3200,52 @@ fn validate_same_origin(headers: &HashMap<String, String>) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BasicAuthRole {
+pub(crate) enum BasicAuthRole {
     None,
     ReadWrite,
     ViewOnly,
 }
 
+fn basic_ui_authorized_with(auth: &SqToolAuth, basic_role: BasicAuthRole) -> bool {
+    auth.effective_basic_ui_auth() && basic_role == BasicAuthRole::ReadWrite
+}
+
 fn basic_ui_authorized(config: &UiProxyConfig, basic_role: BasicAuthRole) -> bool {
-    config.effective_basic_ui_auth() && basic_role == BasicAuthRole::ReadWrite
+    basic_ui_authorized_with(&SqToolAuth::from_ui_proxy(config), basic_role)
 }
 
 /// Authorizes `/sq/files/*` (non-ticket) and `/sq/vm/cad`. Fails closed with an
 /// error when `UI_TOOLS_AUTH=basic` is configured without Basic auth (even when
 /// `AUTOMATION_TOKEN` is also unset).
-fn check_privileged_sq_auth(
+fn check_privileged_sq_auth_with(
     headers: &HashMap<String, String>,
-    config: &UiProxyConfig,
+    auth: &SqToolAuth,
     basic_role: BasicAuthRole,
 ) -> Result<(), &'static str> {
-    if basic_ui_authorized(config, basic_role) {
+    if basic_ui_authorized_with(auth, basic_role) {
         return Ok(());
     }
-    if let Some(tok) = config.token.as_deref().filter(|t| !t.is_empty()) {
+    if let Some(tok) = auth.token.as_deref().filter(|t| !t.is_empty()) {
         if check_bearer(headers, tok) {
             return Ok(());
         }
         return Err("missing or invalid Authorization: Bearer token");
     }
-    if config.auth_mode == UiToolsAuthMode::Basic {
+    if auth.auth_mode == UiToolsAuthMode::Basic {
         return Err("UI_TOOLS_AUTH=basic requires configured Basic auth or AUTOMATION_TOKEN");
     }
     Ok(())
 }
 
-fn classify_basic_auth(
+fn check_privileged_sq_auth(
+    headers: &HashMap<String, String>,
+    config: &UiProxyConfig,
+    basic_role: BasicAuthRole,
+) -> Result<(), &'static str> {
+    check_privileged_sq_auth_with(headers, &SqToolAuth::from_ui_proxy(config), basic_role)
+}
+
+pub(crate) fn classify_basic_auth(
     headers: &HashMap<String, String>,
     basic_auth: Option<&(String, String)>,
     viewonly_password: Option<&str>,
@@ -4154,6 +4256,51 @@ mod tests {
         )
         .await;
         assert!(files_bearer_ok.starts_with("HTTP/1.1 200"));
+
+        // `/sq/mobile/files/*` and `/sq/mobile/checkpoints*` mirror auth & reuse shared handlers.
+        let mobile_files_ok = raw_http(
+            bearer_addr,
+            &format!(
+                "GET /sq/mobile/files/list HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            mobile_files_ok.starts_with("HTTP/1.1 200") && mobile_files_ok.contains("note.txt"),
+            "mobile files list failed: {mobile_files_ok}"
+        );
+        let mobile_ckpt_ok = raw_http(
+            bearer_addr,
+            &format!(
+                "GET /sq/mobile/checkpoints HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(mobile_ckpt_ok.starts_with("HTTP/1.1 200"));
+        let mobile_tkt_body = r#"{"path":"note.txt"}"#;
+        let mobile_tkt_raw = raw_http(
+            bearer_addr,
+            &format!(
+                "POST /sq/mobile/files/download-ticket HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\nX-Selkies-CSRF: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{mobile_tkt_body}",
+                mobile_tkt_body.len()
+            ),
+        )
+        .await;
+        assert!(mobile_tkt_raw.starts_with("HTTP/1.1 200"));
+        let mobile_tkt_json: Value =
+            serde_json::from_str(mobile_tkt_raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let mobile_ticket = mobile_tkt_json["ticket"].as_str().unwrap();
+        let mobile_dl = raw_http(
+            bearer_addr,
+            &format!(
+                "GET /sq/mobile/files/download?ticket={mobile_ticket} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            mobile_dl.starts_with("HTTP/1.1 200"),
+            "mobile ticket download failed: {mobile_dl}"
+        );
 
         // 5. Fail-closed: UI_TOOLS_AUTH=basic without Basic auth configured falls back to bearer!
         let fc_meta_raw = raw_http(
