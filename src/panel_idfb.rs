@@ -18,7 +18,7 @@
 //!   - `IDTC` (`0x43544449`, 20 B): normalized touch event (`[magic, finger, phase, x_f32, y_f32]`).
 //!   - `IDTM` (`0x4D544449`, 20 B): optional touch timestamp (`[magic, time_ns_lo, time_ns_hi, 0, 0]`).
 //!   - `IDKY` (`0x594B4449`, 20 B): HID key event (`[magic, page, usage, down, 0]`).
-//!   - `IDNP` (`0x504E4449`, 20 B): idle frame pause toggle (`[magic, paused, 0, 0, 0]`).
+//!   - `IDNP` (`0x504E4449`, 20 B): skip GPU-host-shown frames toggle (`[magic, skip_gpu_frames, 0, 0, 0]`; copied software frames are still sent per `hostlink.h`).
 //!   - `IDPW` (`0x57504449`, 16 B): power state control (`[magic, on, refresh_hz, slider_plus_one]`).
 
 use std::fmt;
@@ -222,10 +222,11 @@ pub fn encode_idpw(on: bool, refresh_hz: u32, slider_plus_one: u32) -> [u8; HEAD
     b
 }
 
-/// Encodes a 20-byte LE `IDNP` idle-pause packet.
+/// Encodes a 20-byte LE `IDNP` GPU-frame-skip packet.
 ///
-/// `paused = true` writes word 1 = `1` (suppress frame pushes while idle).
-/// `paused = false` writes word 1 = `0` (resume frame pushes while observed).
+/// Per `kernel/hostlink.h`, `skip_gpu_frames = true` writes word 1 = `1`
+/// (omit frames already shown by the GPU host display link; copied software
+/// frames are still delivered) and `false` writes word 1 = `0` (all frames).
 pub fn encode_idnp(paused: bool) -> [u8; PACKET_SIZE] {
     let mut b = [0u8; PACKET_SIZE];
     b[0..4].copy_from_slice(&MAGIC_IDNP.to_le_bytes());
@@ -420,9 +421,9 @@ pub fn input_event_to_packets(ev: &InputEvent) -> Vec<PanelPacket> {
     }
 }
 
-/// Tracks `IDNP` idle pause transitions so the panel pauses frame pushes
-/// whenever `subscriber_count == 0 && active_waiters == 0`, emitting packets
-/// only when state changes.
+/// Tracks `IDNP` transitions (`hostlink.h`: skip GPU-host-shown frames when
+/// `subscriber_count == 0 && active_waiters == 0`, request all frames when
+/// observed), emitting packets only when state changes.
 #[derive(Debug, Clone, Copy)]
 pub struct IdnpController {
     paused: Option<bool>,
