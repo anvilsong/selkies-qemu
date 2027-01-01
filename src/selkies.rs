@@ -51,7 +51,7 @@ pub fn active_viewers_fn(port: u16) -> ViewerCountFn {
 }
 
 /// Returns a cross-platform viewer counter backed by an atomic subscriber count
-/// (used in `UI_MODE=builtin` / `BACKEND=panel` where Linux `/proc/net/tcp` is absent).
+/// (used in `UI_MODE=builtin` where Linux `/proc/net/tcp` is absent).
 pub fn atomic_viewers_fn(subscriber_count: Arc<std::sync::atomic::AtomicUsize>) -> ViewerCountFn {
     Arc::new(move || subscriber_count.load(std::sync::atomic::Ordering::Acquire))
 }
@@ -578,7 +578,6 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     let dynamic_resize = match cfg.backend {
         Backend::Rdp => cfg.rdp_resize,
         Backend::DBus => cfg.qemu_dbus_resize,
-        Backend::Panel => false,
     };
 
     if dynamic_resize {

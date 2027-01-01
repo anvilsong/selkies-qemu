@@ -188,7 +188,7 @@ where
             }
             "help" | "h" => {
                 return Err(
-                    "usage: selkies-qemu [--healthcheck] [--version] [--backend dbus|rdp|panel] [--qmp-socket PATH] [--port N] ..."
+                    "usage: selkies-qemu [--healthcheck] [--version] [--backend dbus|rdp] [--qmp-socket PATH] [--port N] ..."
                         .to_string(),
                 );
             }
@@ -372,9 +372,6 @@ async fn async_main(cli: CliArgs) -> ExitCode {
             .await
         }
         Backend::Rdp => run_rdp_backend(cfg, shutdown_tx.clone(), shutdown_rx, usb_input).await,
-        Backend::Panel => {
-            selkies_qemu::panel_idfb::run_panel_backend(cfg, shutdown_tx.clone(), shutdown_rx).await
-        }
     };
 
     let _ = shutdown_tx.send(true);

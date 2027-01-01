@@ -12,7 +12,7 @@
 //! Streams frames as change-driven `multipart/x-mixed-replace` MJPEG directly
 //! from [`FrameSnapshotHub::subscribe_changes`] (`watch::Receiver<u64>`, zero
 //! polling when idle!), exposes PNG/JPEG snapshots, touch/key/type/clipboard
-//! endpoints, and tracks an atomic subscriber count so macOS and `BACKEND=panel`
+//! endpoints, and tracks an atomic subscriber count so non-Linux hosts
 //! never rely on Linux-only `/proc/net/tcp{,6}`.
 
 use std::collections::HashMap;
@@ -215,8 +215,7 @@ pub fn effective_ui_mode(mode: UiMode) -> UiMode {
 /// True when the built-in pure-Rust console should bind `SELKIES_PORT` instead
 /// of spawning the external `selkies` binary stack.
 pub fn should_use_builtin_console(cfg: &Config) -> bool {
-    cfg.backend == crate::config::Backend::Panel
-        || effective_ui_mode(cfg.ui_mode) == UiMode::Builtin
+    effective_ui_mode(cfg.ui_mode) == UiMode::Builtin
 }
 
 /// Configuration for the built-in mobile console HTTP server.

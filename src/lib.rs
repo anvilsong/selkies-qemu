@@ -12,7 +12,6 @@ pub mod gamepad;
 pub mod human_input;
 pub mod keymap;
 pub mod mobile_console;
-pub mod panel_idfb;
 pub mod qga;
 pub mod qmp;
 pub mod rdp;

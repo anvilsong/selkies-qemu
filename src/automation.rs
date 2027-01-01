@@ -3774,7 +3774,6 @@ impl AutomationServerConfig {
             default_input_transport: match config.backend {
                 Backend::DBus => "qemu-dbus",
                 Backend::Rdp => "x11-xtest",
-                Backend::Panel => "panel-idfb",
             },
             display_width: config.display_width,
             display_height: config.display_height,
