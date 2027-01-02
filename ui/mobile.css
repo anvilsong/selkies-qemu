@@ -598,3 +598,33 @@ body[data-factor="watch"] .sq-screen-stage {
 .sq-toast[hidden] {
   display: none;
 }
+
+/* Full-bleed desktop layout when UI_LAYOUT=desktop */
+body[data-layout="desktop"] .sq-mobile-topbar,
+body[data-layout="desktop"] .sq-action-rail,
+body[data-layout="desktop"] .sq-device-speaker,
+body[data-layout="desktop"] .sq-device-chin {
+  display: none !important;
+}
+
+body[data-layout="desktop"] .sq-mobile-workspace,
+body[data-layout="desktop"] .sq-device-wrap,
+body[data-layout="desktop"] .sq-device-frame,
+body[data-layout="desktop"] .sq-screen-stage {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  background: #000 !important;
+}
+
+body[data-layout="desktop"] .sq-stream-img {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: contain !important;
+}

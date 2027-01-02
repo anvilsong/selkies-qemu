@@ -909,8 +909,11 @@ async fn handle_mjpeg_stream(
     hub.request_refresh(Duration::from_millis(250)).await;
     let mut last_seq = 0u64;
     let mut last_sent = Instant::now() - state.min_frame_interval;
+    let mut sent_frames = 0u64;
+    let mut last_jpeg: Option<Vec<u8>> = None;
 
     loop {
+        let mut emitted = false;
         if let Some(snap) = hub.snapshot()
             && snap.frame_seq != last_seq
         {
@@ -946,15 +949,34 @@ async fn handle_mjpeg_stream(
             }
             last_seq = seq;
             last_sent = Instant::now();
+            sent_frames = sent_frames.saturating_add(1);
+            last_jpeg = Some(bytes);
+            emitted = true;
         }
 
-        // Block purely on watch::Receiver change notifications or client EOF — zero polling!
+        // Wait on frame changes, client EOF, shutdown, or a bounded idle tick:
+        // - Before the first frame (sent_frames == 0): re-trigger refresh every 500ms while guest boots.
+        // - After the first frame (sent_frames == 1): re-emit once at 120ms so Chromium's
+        //   multipart/x-mixed-replace <img> decoder receives the boundary delimiter and paints
+        //   static desktops immediately.
+        // - Steady idle (sent_frames >= 2): lightweight 3s keepalive so proxies never time out.
+        let idle_wait = if sent_frames == 0 {
+            Duration::from_millis(500)
+        } else if sent_frames == 1 {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_secs(3)
+        };
         let mut eof_buf = [0u8; 1];
+        let mut timed_out = false;
         tokio::select! {
             res = changes.changed() => {
                 if res.is_err() {
                     break;
                 }
+            }
+            _ = tokio::time::sleep(idle_wait) => {
+                timed_out = true;
             }
             res = stream.readable() => {
                 if res.is_err() {
@@ -971,6 +993,25 @@ async fn handle_mjpeg_stream(
                 if *shutdown.borrow() {
                     break;
                 }
+            }
+        }
+        if timed_out && !emitted {
+            if sent_frames == 0 {
+                hub.request_refresh(Duration::from_millis(250)).await;
+            } else if let Some(ref bytes) = last_jpeg {
+                let part_hdr = format!(
+                    "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Frame-Seq: {last_seq}\r\n\r\n",
+                    bytes.len()
+                );
+                if stream.write_all(part_hdr.as_bytes()).await.is_err()
+                    || stream.write_all(bytes).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                    || stream.flush().await.is_err()
+                {
+                    break;
+                }
+                last_sent = Instant::now();
+                sent_frames = sent_frames.saturating_add(1);
             }
         }
     }

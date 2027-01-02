@@ -731,6 +731,12 @@
       const res = await fetch(`${apiBase}/meta`);
       if (!res.ok) return;
       const meta = await res.json();
+      if (meta.layout === "desktop") {
+        body.dataset.layout = "desktop";
+        document.title = "Desktop Console";
+        const titleEl = document.querySelector(".sq-mobile-title");
+        if (titleEl) titleEl.textContent = "Desktop Console";
+      }
       if (!params.has("factor") && meta.form_factor) {
         state.factor = normalizeFactor(meta.form_factor);
       }
