@@ -73,6 +73,7 @@ curl -fsS -H "Authorization: Bearer $AUTOMATION_TOKEN" http://127.0.0.1:9090/api
 | Status | Meaning |
 | --- | --- |
 | `200` | Success. |
+| `304` | Not Modified (`ETag` / `If-None-Match` or `since_hash` matched current SHA-256 frame hash; zero image re-encode). |
 | `400` | Invalid JSON, unknown field (`deny_unknown_fields`), bad query/geometry, or unsupported key. |
 | `401` | Missing or invalid TCP Bearer token (checked pre-body). |
 | `403` | Non-loopback `Host` or cross-origin `Origin` header on loopback TCP listener. |
@@ -113,7 +114,9 @@ curl -fsS "${AUTH[@]}" "$BASE/info"
   "usbredir_ready": true,
   "frame_seq": 481,
   "frame_age_ms": 7,
-  "version": "1.7.1"
+  "frame_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "changed_pct": 0.0,
+  "version": "1.10.1"
 }
 ```
 
@@ -121,7 +124,7 @@ curl -fsS "${AUTH[@]}" "$BASE/info"
 
 ### 2. `GET /api/v1/screenshot`
 
-Fast pure-Rust JPEG (`jpeg-encoder` with runtime AVX2 `simd` dispatch) or compressed RGB PNG (`miniz_oxide`) capture with optional crop, integer downscale, and a bounded 2-slot `frame_seq`-keyed response cache (`X-Cache: hit|miss`, `0.15 ms` repeat hits on unchanged frames).
+Fast pure-Rust JPEG (`jpeg-encoder` with runtime AVX2 `simd` dispatch) or compressed RGB PNG (`miniz_oxide`) capture with deterministic SHA-256 frame hashing, `If-None-Match` / `since_hash` `304 Not Modified` short-circuiting (zero JPEG/PNG re-encode when pixels are unchanged, even across duplicate scanout sequences), optional crop, integer `scale` or proportional `max_width` downscale, and a bounded 2-slot response cache (`X-Cache: hit|miss|not-modified`).
 
 | Query | Default | Meaning |
 | --- | --- | --- |
@@ -129,13 +132,21 @@ Fast pure-Rust JPEG (`jpeg-encoder` with runtime AVX2 `simd` dispatch) or compre
 | `quality` | `80` | JPEG quality `1..=100` (ignored for PNG). |
 | `x`, `y`, `w`, `h` | full frame | Optional crop (all four required together; clamped to frame). |
 | `scale` | `1` | Nearest-neighbor downscale: `1`, `2`, or `4`. |
+| `max_width` | _(none)_ | Optional proportional bilinear max output width (`1..=8192`). |
+| `since_hash` | _(none)_ | Prior SHA-256 `frame_hash`; returns `304 Not Modified` with empty body when unchanged. |
 | `console_idx` | `0` | Console index (`0` primary). |
 
-Response headers: `X-Frame-Seq`, `X-Frame-Width`, `X-Frame-Height`, `X-Encode-Ms`.
+Request headers: optional `If-None-Match: "<frame_hash>"` (supports quoted, weak `W/"..."`, comma-separated, and `*`).
+
+Response headers: `ETag`, `X-Frame-Hash`, `X-Frame-Seq`, `X-Frame-Width`, `X-Frame-Height`, `X-Frame-Changed-Pct`, `X-Encode-Ms`, `X-Cache`.
 
 ```bash
-# Fast JPEG Q80 (~115-160 KiB @ 1080p, ~30 ms encode)
-curl -fsS "${AUTH[@]}" "$BASE/screenshot?format=jpeg&quality=80" -o screen.jpg
+# Fast JPEG Q80 with proportional downscale (~40-90 KiB @ 1280px)
+curl -fsS -D headers.txt "${AUTH[@]}" "$BASE/screenshot?format=jpeg&quality=80&max_width=1280" -o screen.jpg
+
+# Zero-encode conditional fetch via If-None-Match or since_hash (returns 304 when unchanged)
+curl -fsS -i "${AUTH[@]}" -H 'If-None-Match: "<frame_hash>"' "$BASE/screenshot?format=jpeg"
+curl -fsS -i "${AUTH[@]}" "$BASE/screenshot?format=jpeg&since_hash=<frame_hash>"
 
 # Cropped, 2x downscaled compressed PNG
 curl -fsS "${AUTH[@]}" "$BASE/screenshot?x=100&y=80&w=640&h=480&scale=2&format=png" -o crop.png
@@ -206,7 +217,28 @@ curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
 
 ---
 
-### 6. `POST /api/v1/wait-stable` & `POST /api/v1/wait-change`
+### 6. `POST /api/v1/wait/settle`, `POST /api/v1/wait-stable` & `POST /api/v1/wait-change`
+
+#### `POST /api/v1/wait/settle`
+Waits in-process at QEMU D-Bus frame rate (zero HTTP polling) for optional initial visual activity and subsequent stabilization, optionally returning the settled frame in the same response.
+
+```bash
+curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
+  -d '{"quiet_ms":250,"timeout_ms":5000,"min_change_pct":0.5,"require_initial_change":true,"return_frame":"jpeg","max_width":1280,"quality":80}' \
+  "$BASE/wait/settle"
+# -> {"settled":true,"elapsed_ms":342,"changed_pct":18.4,"frames_seen":4,"frame_seq":492,"frame_hash":"<sha256>","width":1280,"height":720,"frame_format":"jpeg","frame_b64":"..."}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `quiet_ms` | `250` | Required quiet duration (ms, max `30000`) with step change below `min_change_pct`. |
+| `timeout_ms` | `5000` | Total wait timeout (ms, max `60000`). |
+| `min_change_pct` | `0.5` | Visual change threshold in percent (`0.0..=100.0`). |
+| `require_initial_change` | `false` | If `true`, waits for an initial change `>= min_change_pct` before starting the quiet timer. |
+| `return_frame` | `"none"` | `"none"`, `"jpeg"`, or `"png"`. When non-`"none"`, embeds `frame_b64`, `frame_format`, `width`, `height`. |
+| `max_width` | _(none)_ | Optional proportional max width (`1..=8192`) for the returned frame. |
+| `quality` | `80` | JPEG quality (`1..=100`) when `return_frame` is `"jpeg"`. |
+| `channel_tol` | `10` | Per-cell luma tolerance (`0..=255`). |
 
 #### `POST /api/v1/wait-stable`
 Waits until the framebuffer (or optional `rect`) stays within `max_changed_ratio` (per-channel tolerance `channel_tol`) for `quiet_ms`, eliminating blind `sleep()` calls after opening apps or dialogs.
@@ -369,6 +401,48 @@ All pointer/keyboard actions accept optional `"console_idx": 0` (primary) and se
 - `POST /api/v1/keyboard/type`: `{"text":"hello","key_delay_ms":12,"hold_ms":12,"paste":false,"console_idx":0,"humanize":true}` (default `12 ms` hold + `12 ms` gap keeps QEMU's 16-slot `usb-kbd` FIFO lossless on macOS `xhci` `8–10 ms` polling; non-paste humanized typing is capped at `256` chars; use `paste: true` or `humanize: false` for longer text)
 - `POST /api/v1/keyboard/release-all`: releases all held keys, mouse buttons, and active touch slots.
 - `POST /api/v1/batch`: up to 64 sequential actions (`move`, `click`, `drag`, `scroll`, `rel`, `touch`, `key`, `type`, `sleep`, `wait_change`, `release_all`); top-level `"humanize"` propagates as default to batch items unless overridden. Single-request and batch execution enforce a `30 s` wall-clock guard and automatically release held buttons/modifiers/touch slots on error, timeout, or client disconnect.
+- `POST /api/v1/actions/batch`: high-level single-RTT action batch with humanized input enabled by default (`"humanize": true`), per-step telemetry (`{index, action, ok, elapsed_ms, error?, data?}`), configurable error policy (`"stop_on_error": true|false`), and change-conditional final frame capture (`"return_frame": "none"|"if_changed"|"always"`, `"format": "jpeg"|"png"|"webp"`, `"max_width"`, `"quality"`). Supported step `action` (or `type`) values: `click`, `double_click`, `right_click`, `move`, `hover`, `drag`, `scroll`, `type`, `key`, `chord` (`keys: ["ctrl","c"]` or `chord: "ctrl+c"`), `sleep`, `wait_settle`, `clipboard_set`, `clipboard_get` (plus `touch`, `rel`, `release_all`).
+
+```bash
+curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
+  -d '{
+    "humanize": true,
+    "stop_on_error": true,
+    "return_frame": "if_changed",
+    "max_width": 1280,
+    "quality": 80,
+    "actions": [
+      {"action": "click", "x": 400, "y": 300},
+      {"action": "type", "text": "hello world"},
+      {"action": "chord", "keys": ["ctrl", "a"]},
+      {"action": "wait_settle", "quiet_ms": 200, "timeout_ms": 3000}
+    ]
+  }' \
+  "$BASE/actions/batch"
+# -> {"ok":true,"steps":[{"index":0,"action":"click","ok":true,"elapsed_ms":142},...],"total_elapsed_ms":610,"frame_seq":501,"frame_hash":"<sha256>","frame_changed":true,"changed_pct":12.4,"width":1280,"height":720,"frame_format":"jpeg","frame_b64":"..."}
+```
+
+---
+
+### 11b. `GET /api/v1/stream` (Full-Duplex WebSocket — Change-Driven Push & Inline Commands)
+
+Authenticated identically to every other `/api/v1/*` endpoint (`Authorization: Bearer <AUTOMATION_TOKEN>` + loopback `Host`/`Origin` checks on TCP; `0600` filesystem permissions on Unix sockets). Over one persistent RFC 6455 WebSocket connection:
+
+- **Query parameters:**
+  - `mode`: `frames` (default, pushes `{"type":"frame",...,"frame_b64":"..."}`) or `meta` (pushes `{"type":"frame_meta",...}` with zero image encoding).
+  - `max_fps`: push rate cap (`0..=60`, default `8`; `0` pauses unsolicited pushes).
+  - `max_width`: optional proportional max output width (`1..=8192`).
+  - `quality`: JPEG quality (`1..=100`, default `80`).
+  - `format`: `jpeg` (default), `png`, or `webp` (pure-Rust lossless VP8L).
+  - `since_hash`: optional initial SHA-256 hash to suppress the initial push if unchanged.
+- **Hash-gated server push:** Pushes `frame` / `frame_meta` ONLY when the deterministic SHA-256 `frame_hash` actually changes (duplicate frames with identical pixels emit zero traffic).
+- **Full-duplex JSON commands:** Client sends `{"id":"<corr>", "type":"<cmd>", ...}` and receives correlated `ack` / `result` messages on the same socket:
+  - `ping`: immediate `{"type":"result","cmd":"ping","id":...,"ok":true,"pong":true,"frame_seq":...,"frame_hash":...}`.
+  - `configure`: live-update `mode`, `max_fps`, `max_width`, `quality`, `format` without reconnecting.
+  - `screenshot`: on-demand frame capture supporting `since_hash` (returns `{"unchanged":true,"frame_hash":...}` with zero encode when unchanged).
+  - `action`: immediate `{"type":"ack","cmd":"action","id":...,"accepted":true}` followed by `{"type":"result",...}` (supports all `/api/v1/actions/batch` step actions).
+  - `batch`: immediate `ack` followed by full `/api/v1/actions/batch` `result`.
+  - `wait_settle`: immediate `ack` followed by full `/api/v1/wait/settle` `result`.
 
 ---
 

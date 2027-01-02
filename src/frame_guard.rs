@@ -232,6 +232,21 @@ pub fn region_diff(a: &Thumbnail, b: &Thumbnail, x: f64, y: f64, radius: u32) ->
     (sum as f64 / (count as f64 * 255.0)) as f32
 }
 
+/// Percentage (`0.0..=100.0`) of thumbnail cells whose luma delta exceeds
+/// `channel_delta`. Returns `100.0` when thumbnail geometries differ.
+pub fn changed_pct(a: &Thumbnail, b: &Thumbnail, channel_delta: u8) -> f64 {
+    if !a.has_same_geometry(b) {
+        return 100.0;
+    }
+    let mut changed: usize = 0;
+    for (&pa, &pb) in a.luma.iter().zip(b.luma.iter()) {
+        if pa.abs_diff(pb) > channel_delta {
+            changed += 1;
+        }
+    }
+    (changed as f64 / a.luma.len() as f64) * 100.0
+}
+
 /// Returns `true` when `a` and `b` have different geometry or when the fraction
 /// of cells whose luma delta exceeds `channel_delta` is strictly greater than
 /// `min_changed_ratio`.

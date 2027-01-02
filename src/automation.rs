@@ -11,6 +11,8 @@
 
 #[path = "frame_guard.rs"]
 pub mod frame_guard;
+#[path = "automation_stream.rs"]
+mod stream;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -31,7 +33,8 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::automation_perception::{
-    PerceptionEngine, Rect, TemplateRegistry, UiScope, diff_bgra_tiles, sha256_hex,
+    PerceptionEngine, Rect, TemplateRegistry, UiScope, diff_bgra_tiles, sha256_frame_hex,
+    sha256_hex,
 };
 use crate::automation_plan::{
     AutomationHost, BoxFuture, HostClipboard, HostError, HostTemplateMatch, HostUiElement,
@@ -165,6 +168,8 @@ pub struct FrameSnapshotHub {
     clipboard_tx: RwLock<Option<mpsc::Sender<ClipboardEvent>>>,
     multitouch_max_slots: AtomicU32,
     thumb_ring: RwLock<frame_guard::ThumbRing>,
+    hash_cache: RwLock<Option<(u64, String)>>,
+    last_changed_pct: AtomicU64,
 }
 
 impl Default for FrameSnapshotHub {
@@ -199,6 +204,8 @@ impl FrameSnapshotHub {
             clipboard_tx: RwLock::new(None),
             multitouch_max_slots: AtomicU32::new(0),
             thumb_ring: RwLock::new(frame_guard::ThumbRing::default()),
+            hash_cache: RwLock::new(None),
+            last_changed_pct: AtomicU64::new(0.0f64.to_bits()),
         }
     }
 
@@ -221,6 +228,8 @@ impl FrameSnapshotHub {
             clipboard_tx: RwLock::new(None),
             multitouch_max_slots: AtomicU32::new(0),
             thumb_ring: RwLock::new(frame_guard::ThumbRing::default()),
+            hash_cache: RwLock::new(None),
+            last_changed_pct: AtomicU64::new(0.0f64.to_bits()),
         }
     }
 
@@ -231,11 +240,64 @@ impl FrameSnapshotHub {
 
     fn record_thumb(&self, frame_seq: u64, width: u32, height: u32, pixels: &[u8]) {
         if let Some(thumb) = frame_guard::Thumbnail::from_bgra(frame_seq, width, height, pixels) {
-            self.thumb_ring
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(thumb);
+            let mut ring = self.thumb_ring.write().unwrap_or_else(|e| e.into_inner());
+            let pct = match ring.latest() {
+                Some(prev) => {
+                    frame_guard::changed_pct(prev, &thumb, frame_guard::DEFAULT_CELL_DELTA)
+                }
+                None => 100.0,
+            };
+            self.last_changed_pct
+                .store(pct.to_bits(), Ordering::Relaxed);
+            ring.push(thumb);
         }
+    }
+
+    /// Returns the cached deterministic SHA-256 hex digest for the current
+    /// `frame_seq` if already computed, without touching pixel data.
+    pub fn cached_frame_hash(&self) -> Option<(u64, String)> {
+        let seq = self.frame_seq();
+        if seq == 0 {
+            return None;
+        }
+        let guard = self.hash_cache.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|(cached_seq, _)| *cached_seq == seq)
+            .cloned()
+    }
+
+    /// Stores a computed SHA-256 hex digest for `frame_seq` into the cache
+    /// (monotonically ignoring stale older sequences).
+    pub fn store_frame_hash(&self, frame_seq: u64, hash: String) {
+        if frame_seq == 0 {
+            return;
+        }
+        let mut guard = self.hash_cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .as_ref()
+            .is_none_or(|(cached_seq, _)| frame_seq >= *cached_seq)
+        {
+            *guard = Some((frame_seq, hash));
+        }
+    }
+
+    /// Returns the deterministic SHA-256 hex digest `(frame_seq, hash)` of the
+    /// latest framebuffer, computing and caching it lazily on first access.
+    pub fn frame_hash(&self) -> Option<(u64, String)> {
+        if let Some(hit) = self.cached_frame_hash() {
+            return Some(hit);
+        }
+        let snap = self.snapshot()?;
+        let hash = sha256_frame_hex(snap.width, snap.height, &snap.pixels);
+        self.store_frame_hash(snap.frame_seq, hash.clone());
+        Some((snap.frame_seq, hash))
+    }
+
+    /// Percentage (`0.0..=100.0`) of thumbnail cells changed on the most recent
+    /// framebuffer update compared to the preceding frame.
+    pub fn last_changed_pct(&self) -> f64 {
+        f64::from_bits(self.last_changed_pct.load(Ordering::Relaxed))
     }
 
     /// Returns a cloned thumbnail for `frame_seq` if still retained in the ring.
@@ -3797,6 +3859,7 @@ struct ScreenshotCacheKey {
     frame_seq: u64,
     crop: (u32, u32, u32, u32),
     scale: u32,
+    max_width: Option<u32>,
     is_jpeg: bool,
     quality: u8,
 }
@@ -4164,7 +4227,7 @@ enum Transport {
 
 async fn serve_connection<S>(mut stream: S, transport: Transport, state: Arc<ServerState>)
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut read_buf = Vec::with_capacity(4096);
     let required_token =
@@ -4193,6 +4256,10 @@ where
                 let _ =
                     handle_streaming_files_request(&mut stream, &mut read_buf, sreq, &state).await;
                 let _ = stream.shutdown().await;
+                return;
+            }
+            Ok(Some(ReadOutcome::WebSocket(sreq))) => {
+                let _ = stream::handle_ws_stream(stream, &mut read_buf, sreq, state).await;
                 return;
             }
             Ok(None) => {
@@ -4235,6 +4302,7 @@ impl Request {
 enum ReadOutcome {
     Buffered(Request),
     Streaming(StreamingRequest),
+    WebSocket(StreamingRequest),
 }
 
 #[derive(Debug)]
@@ -4425,6 +4493,19 @@ where
         });
     }
     let (path, query) = parse_target(target)?;
+    // Full-duplex WebSocket upgrade for `GET /api/v1/stream` (authenticated above
+    // identically to every other `/api/v1/*` endpoint).
+    if stream::is_ws_stream_route(method, &path) {
+        let method = method.to_string();
+        buffer.drain(..header_end);
+        return Ok(ReadOutcome::WebSocket(StreamingRequest {
+            method,
+            path,
+            query,
+            headers,
+            content_length: None,
+        }));
+    }
     // Zero-OOM streaming bypass for `/api/v1/files/{upload,uploads/*,download}`:
     // never cap at `MAX_UPLOAD_BODY_BYTES` or buffer the file in `Vec<u8>`.
     if is_streaming_files_route(method, &path) {
@@ -4779,11 +4860,13 @@ where
         202 => "Accepted",
         204 => "No Content",
         206 => "Partial Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         416 => "Range Not Satisfiable",
@@ -4874,6 +4957,10 @@ async fn route_inner(
                     "multitouch_enabled": state.hub.multitouch_max_slots() > 0,
                     "multitouch_max_slots": state.hub.multitouch_max_slots(),
                     "frame_guard": true,
+                    "frame_hash": true,
+                    "wait_settle": true,
+                    "actions_batch": true,
+                    "ws_stream": true,
                     "paste_fallback": true,
                     "thumb_ring_capacity": frame_guard::THUMB_RING_CAPACITY,
                     "input_style": state.config.input_style.as_str(),
@@ -4902,6 +4989,8 @@ async fn route_inner(
                 .hub
                 .frame_age()
                 .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+            let frame_hash = stream::frame_hash_async(state).await?.map(|(_, h)| h);
+            let changed_pct = (state.hub.last_changed_pct() * 1000.0).round() / 1000.0;
             Ok(json_response(
                 200,
                 json!({
@@ -4913,6 +5002,8 @@ async fn route_inner(
                     "multitouch_max_slots": state.hub.multitouch_max_slots(),
                     "frame_seq": state.hub.frame_seq(),
                     "frame_age_ms": frame_age_ms,
+                    "frame_hash": frame_hash,
+                    "changed_pct": changed_pct,
                     "version": VERSION,
                 }),
             ))
@@ -5047,6 +5138,11 @@ async fn route_inner(
                 }),
             }
         }
+        ("POST", "/api/v1/wait/settle") => stream::handle_wait_settle(request, state).await,
+        ("POST", "/api/v1/actions/batch") => stream::handle_actions_batch(request, state).await,
+        ("GET", "/api/v1/stream") => Err(ApiError::bad_request(
+            "WebSocket upgrade required (Upgrade: websocket and Sec-WebSocket-Key)",
+        )),
         ("POST", "/api/v1/wait-change") => {
             let req: WaitChangeRequest = if request.body.is_empty() {
                 WaitChangeRequest::default()
@@ -5903,6 +5999,9 @@ fn is_api_path(path: &str) -> bool {
             | "/api/v1/upload"
             | "/api/v1/wait-change"
             | "/api/v1/wait-stable"
+            | "/api/v1/wait/settle"
+            | "/api/v1/actions/batch"
+            | "/api/v1/stream"
             | "/api/v1/ui-tree"
             | "/api/v1/ui-tree/crop"
             | "/api/v1/templates"
@@ -6191,6 +6290,16 @@ async fn screenshot(request: &Request, state: &Arc<ServerState>) -> Result<HttpR
     if !matches!(scale, 1 | 2 | 4) {
         return Err(ApiError::bad_request("scale must be one of 1, 2, or 4"));
     }
+    let max_width = query_u32(request, "max_width")?;
+    if let Some(mw) = max_width
+        && !(1..=MAX_AUTOMATION_FRAME_DIM).contains(&mw)
+    {
+        return Err(ApiError::bad_request(format!(
+            "max_width must be between 1 and {MAX_AUTOMATION_FRAME_DIM}"
+        )));
+    }
+    let since_hash = request.query.get("since_hash").map(String::as_str);
+    let if_none_match = request.headers.get("if-none-match").map(String::as_str);
     let keys = ["x", "y", "w", "h"];
     let present = keys.map(|key| request.query.contains_key(key));
     if present.iter().any(|v| *v) && !present.iter().all(|v| *v) {
@@ -6215,41 +6324,121 @@ async fn screenshot(request: &Request, state: &Arc<ServerState>) -> Result<HttpR
         ));
     };
     let crop = validate_crop(width, height, crop).map_err(ApiError::bad_request)?;
+    let is_full_frame = crop == (0, 0, width, height);
     let content_type = if is_jpeg { "image/jpeg" } else { "image/png" };
     let cache_quality = if is_jpeg { quality as u8 } else { 0 };
+    let changed_pct_str = format!("{:.2}", hub.last_changed_pct());
+
+    // Compute deterministic SHA-256 frame hash BEFORE encoding so matching
+    // `If-None-Match` or `since_hash` short-circuits with 304 Not Modified and
+    // ZERO JPEG/PNG encode cost.
+    let mut precomputed_snap: Option<FrameSnapshot> = None;
+    let (hash_seq, frame_hash) = if is_full_frame {
+        stream::frame_hash_async(state)
+            .await?
+            .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?
+    } else {
+        let snap = hub
+            .snapshot_region(Some(crop))
+            .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
+        let seq = snap.frame_seq;
+        let snap_for_hash = snap.clone();
+        let hash = state
+            .run_cpu_job(move || {
+                sha256_frame_hex(
+                    snap_for_hash.width,
+                    snap_for_hash.height,
+                    &snap_for_hash.pixels,
+                )
+            })
+            .await?;
+        precomputed_snap = Some(snap);
+        (seq, hash)
+    };
+    let etag = format!("\"{frame_hash}\"");
+    let unchanged = since_hash.is_some_and(|sh| stream::since_hash_matches(sh, &frame_hash))
+        || if_none_match.is_some_and(|inm| stream::etag_matches(inm, &frame_hash));
+    if unchanged {
+        return Ok(HttpResponse {
+            status: 304,
+            content_type,
+            body: ResponseBody::Owned(Vec::new()),
+            extra_headers: vec![
+                ("ETag".to_string(), etag),
+                ("X-Frame-Hash".to_string(), frame_hash),
+                ("X-Frame-Seq".to_string(), hash_seq.to_string()),
+                ("X-Frame-Changed-Pct".to_string(), changed_pct_str),
+                ("X-Cache".to_string(), "not-modified".to_string()),
+            ],
+        });
+    }
+
+    let eff_max_width = max_width.filter(|&mw| mw < crop.2.div_ceil(scale));
     let initial_key = ScreenshotCacheKey {
-        frame_seq: initial_seq,
+        frame_seq: if is_full_frame { hash_seq } else { initial_seq },
         crop,
         scale,
+        max_width: eff_max_width,
         is_jpeg,
         quality: cache_quality,
     };
     if let Some(cached) = state.lookup_screenshot_cache(initial_key) {
-        let image_width = crop.2.div_ceil(scale);
-        let image_height = crop.3.div_ceil(scale);
+        let scaled_w = crop.2.div_ceil(scale);
+        let scaled_h = crop.3.div_ceil(scale);
+        let (image_width, image_height) =
+            stream::scaled_dims_for_max_width(scaled_w, scaled_h, eff_max_width);
         return Ok(HttpResponse {
             status: 200,
             content_type,
             body: ResponseBody::Shared(cached),
             extra_headers: vec![
-                ("X-Frame-Seq".to_string(), initial_seq.to_string()),
+                ("ETag".to_string(), etag),
+                ("X-Frame-Hash".to_string(), frame_hash),
+                ("X-Frame-Seq".to_string(), initial_key.frame_seq.to_string()),
                 ("X-Frame-Width".to_string(), image_width.to_string()),
                 ("X-Frame-Height".to_string(), image_height.to_string()),
+                ("X-Frame-Changed-Pct".to_string(), changed_pct_str),
                 ("X-Encode-Ms".to_string(), "0".to_string()),
                 ("X-Cache".to_string(), "hit".to_string()),
             ],
         });
     }
-    let snapshot = hub
-        .snapshot_region(Some(crop))
-        .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
-    let image_width = snapshot.width.div_ceil(scale);
-    let image_height = snapshot.height.div_ceil(scale);
+    let snapshot = match precomputed_snap {
+        Some(s) => s,
+        None => hub
+            .snapshot_region(Some(crop))
+            .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?,
+    };
+    let scaled_w = snapshot.width.div_ceil(scale);
+    let scaled_h = snapshot.height.div_ceil(scale);
+    let (image_width, image_height) =
+        stream::scaled_dims_for_max_width(scaled_w, scaled_h, eff_max_width);
     let frame_seq = snapshot.frame_seq;
+    // Recompute hash if the framebuffer advanced between hash check and snapshot.
+    let (frame_hash, etag) = if frame_seq != hash_seq {
+        let snap_for_hash = snapshot.clone();
+        let h = state
+            .run_cpu_job(move || {
+                sha256_frame_hex(
+                    snap_for_hash.width,
+                    snap_for_hash.height,
+                    &snap_for_hash.pixels,
+                )
+            })
+            .await?;
+        if is_full_frame {
+            hub.store_frame_hash(frame_seq, h.clone());
+        }
+        let e = format!("\"{h}\"");
+        (h, e)
+    } else {
+        (frame_hash, etag)
+    };
     let store_key = ScreenshotCacheKey {
         frame_seq,
         crop: (crop.0, crop.1, snapshot.width, snapshot.height),
         scale,
+        max_width: eff_max_width,
         is_jpeg,
         quality: cache_quality,
     };
@@ -6261,9 +6450,12 @@ async fn screenshot(request: &Request, state: &Arc<ServerState>) -> Result<HttpR
             content_type,
             body: ResponseBody::Shared(cached),
             extra_headers: vec![
+                ("ETag".to_string(), etag),
+                ("X-Frame-Hash".to_string(), frame_hash),
                 ("X-Frame-Seq".to_string(), frame_seq.to_string()),
                 ("X-Frame-Width".to_string(), image_width.to_string()),
                 ("X-Frame-Height".to_string(), image_height.to_string()),
+                ("X-Frame-Changed-Pct".to_string(), changed_pct_str),
                 ("X-Encode-Ms".to_string(), "0".to_string()),
                 ("X-Cache".to_string(), "hit".to_string()),
             ],
@@ -6272,6 +6464,45 @@ async fn screenshot(request: &Request, state: &Arc<ServerState>) -> Result<HttpR
     let t_enc = Instant::now();
     let encoded = state
         .run_cpu_job(move || {
+            if let Some(mw) = eff_max_width
+                && scale == 1
+            {
+                let fmt = if is_jpeg {
+                    stream::FrameFormat::Jpeg
+                } else {
+                    stream::FrameFormat::Png
+                };
+                return stream::encode_snapshot_frame(&snapshot, fmt, Some(mw), quality as u8)
+                    .map(|(_, _, b)| b);
+            }
+            if let Some(mw) = eff_max_width {
+                let (sw, sh, rgb) = extract_rgb_scaled(
+                    snapshot.width,
+                    snapshot.height,
+                    &snapshot.pixels,
+                    None,
+                    scale,
+                )?;
+                // Convert scaled RGB back to BGRA for max_width bilinear resize.
+                let mut bgra = vec![255u8; (sw as usize) * (sh as usize) * 4];
+                for (src, dst) in rgb
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                }
+                let (ow, oh, out_rgb) =
+                    stream::resize_bgra_to_rgb_max_width(sw, sh, &bgra, Some(mw))?;
+                return if is_jpeg {
+                    encode_rgb_jpeg(ow, oh, &out_rgb, quality as u8)
+                } else {
+                    encode_rgb_png(ow, oh, &out_rgb)
+                };
+            }
             if is_jpeg {
                 encode_jpeg(
                     snapshot.width,
@@ -6301,9 +6532,12 @@ async fn screenshot(request: &Request, state: &Arc<ServerState>) -> Result<HttpR
         content_type,
         body: ResponseBody::Shared(shared),
         extra_headers: vec![
+            ("ETag".to_string(), etag),
+            ("X-Frame-Hash".to_string(), frame_hash),
             ("X-Frame-Seq".to_string(), frame_seq.to_string()),
             ("X-Frame-Width".to_string(), image_width.to_string()),
             ("X-Frame-Height".to_string(), image_height.to_string()),
+            ("X-Frame-Changed-Pct".to_string(), changed_pct_str),
             ("X-Encode-Ms".to_string(), encode_ms.to_string()),
             ("X-Cache".to_string(), "miss".to_string()),
         ],

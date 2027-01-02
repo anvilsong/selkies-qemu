@@ -322,9 +322,22 @@ pub fn state_hash_elements(epoch: &str, viewport: [u32; 2], elements: &[TrackedE
     h.finish_hex("st128")
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest (used for fail-closed `SHA256SUMS`
-/// model weight verification without adding an extra crate dependency).
-pub fn sha256_hex(data: &[u8]) -> String {
+/// Streaming pure-Rust FIPS 180-4 SHA-256 hasher (zero heap allocation).
+#[derive(Debug, Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,
@@ -392,55 +405,48 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0xc671_78f2,
     ];
 
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut block_off = 0usize;
-    while block_off < padded.len() {
-        let mut w = [0u32; 64];
-        let mut i = 0usize;
-        while i < 16 {
-            let b = block_off + i * 4;
-            w[i] = u32::from_be_bytes([padded[b], padded[b + 1], padded[b + 2], padded[b + 3]]);
-            i += 1;
+    pub fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
         }
-        while i < 64 {
+    }
+
+    #[inline]
+    fn compress_block(state: &mut [u32; 8], chunk: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (slot, word_bytes) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word_bytes);
+        }
+        for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
             w[i] = w[i - 16]
                 .wrapping_add(s0)
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
-            i += 1;
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        let mut r = 0usize;
-        while r < 64 {
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (&k_r, &w_r) in Self::K.iter().zip(w.iter()) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
             let t1 = h
                 .wrapping_add(s1)
                 .wrapping_add(ch)
-                .wrapping_add(K[r])
-                .wrapping_add(w[r]);
+                .wrapping_add(k_r)
+                .wrapping_add(w_r);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -453,7 +459,6 @@ pub fn sha256_hex(data: &[u8]) -> String {
             c = b;
             b = a;
             a = t1.wrapping_add(t2);
-            r += 1;
         }
 
         state[0] = state[0].wrapping_add(a);
@@ -464,14 +469,73 @@ pub fn sha256_hex(data: &[u8]) -> String {
         state[5] = state[5].wrapping_add(f);
         state[6] = state[6].wrapping_add(g);
         state[7] = state[7].wrapping_add(h);
-        block_off += 64;
     }
 
-    let mut out = String::with_capacity(64);
-    for word in state {
-        let _ = write!(&mut out, "{word:08x}");
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let need = 64 - self.block_len;
+            if data.len() < need {
+                self.block[self.block_len..self.block_len + data.len()].copy_from_slice(data);
+                self.block_len += data.len();
+                return;
+            }
+            self.block[self.block_len..64].copy_from_slice(&data[..need]);
+            let blk = self.block;
+            Self::compress_block(&mut self.state, &blk);
+            self.block_len = 0;
+            data = &data[need..];
+        }
+        let (chunks, rem) = data.as_chunks::<64>();
+        for chunk in chunks {
+            Self::compress_block(&mut self.state, chunk);
+        }
+        if !rem.is_empty() {
+            self.block[..rem.len()].copy_from_slice(rem);
+            self.block_len = rem.len();
+        }
     }
-    out
+
+    pub fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            let blk = self.block;
+            Self::compress_block(&mut self.state, &blk);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let blk = self.block;
+        Self::compress_block(&mut self.state, &blk);
+
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (used for fail-closed `SHA256SUMS`
+/// model weight verification and deterministic framebuffer hashing without
+/// adding an extra crate dependency).
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize_hex()
+}
+
+/// Deterministic SHA-256 hex digest over `(width, height, bgra)` with zero
+/// intermediate buffer allocation.
+pub fn sha256_frame_hex(width: u32, height: u32, bgra: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(&width.to_le_bytes());
+    h.update(&height.to_le_bytes());
+    h.update(bgra);
+    h.finalize_hex()
 }
 
 /// Converts packed BGRA8888 into a caller-supplied 8-bit grayscale luma buffer
