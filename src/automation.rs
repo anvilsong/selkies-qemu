@@ -41,7 +41,7 @@ use crate::automation_plan::{
     HostUiTree, HostUploadResult, HostWaitChange, HostWaitStable, PlanEngine, PlanRequest,
     ResumePlanRequest,
 };
-use crate::checkpoints::{CheckpointError, CheckpointManager};
+use crate::checkpoints::{CheckpointError, CheckpointManager, CheckpointMode};
 use crate::config::{Backend, Config, FileTransferMode};
 use crate::dbus::serial::{
     BOOTSTRAP_READY_SENTINEL, BOOTSTRAP_STAGE1_SENTINEL, BootstrapOs, DEFAULT_BOOTSTRAP_IDLE_SECS,
@@ -5879,14 +5879,20 @@ async fn route_checkpoints(
             label: Option<String>,
             #[serde(default)]
             pinned: bool,
+            #[serde(default)]
+            mode: Option<String>,
+            #[serde(default)]
+            disk_only: Option<bool>,
         }
         let req: CreateReq = if request.body.is_empty() {
             CreateReq::default()
         } else {
             request.json()?
         };
+        let mode = CheckpointMode::from_request(req.mode.as_deref(), req.disk_only)
+            .map_err(api_error_from_ckpt)?;
         let acc = ckpt
-            .start_create(req.label, req.pinned)
+            .start_create_with_mode(req.label, req.pinned, mode)
             .await
             .map_err(api_error_from_ckpt)?;
         return Ok(json_response(
@@ -10460,5 +10466,174 @@ mod tests {
         sd_tx.send(true).unwrap();
         let _ = unix_task.await;
         let _ = tcp_task.await;
+    }
+
+    #[tokio::test]
+    async fn checkpoints_http_accepts_disk_only_mode_when_full_is_blocked() {
+        use crate::checkpoints::{CheckpointConfig, CheckpointManager};
+        use crate::qmp::QmpClient;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let _ = server_sock
+                .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                .await;
+            let mut reader = BufReader::new(server_sock);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let id = val.get("id").cloned().unwrap_or(Value::Null);
+                let exec = val.get("execute").and_then(Value::as_str).unwrap_or("");
+                let ret = match exec {
+                    "query-commands" => json!([
+                        {"name": "snapshot-save"},
+                        {"name": "snapshot-load"},
+                        {"name": "snapshot-delete"},
+                        {"name": "blockdev-snapshot-internal-sync"},
+                        {"name": "blockdev-snapshot-delete-internal-sync"}
+                    ]),
+                    "query-block" => json!([{
+                        "device": "virtio0",
+                        "inserted": {"ro": false, "drv": "qcow2", "node-name": "drive0"}
+                    }]),
+                    "qom-list" => {
+                        let p = val
+                            .get("arguments")
+                            .and_then(|a| a.get("path"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if p == "/machine/peripheral-anon" {
+                            json!([{"name": "device[2]", "type": "child<virtio-gpu-gl-pci>"}])
+                        } else {
+                            json!([])
+                        }
+                    }
+                    "query-migrate" => json!({
+                        "status": "none",
+                        "blocked-reasons": ["non-migratable device: 0000:00:03.0/3/usb-audio"]
+                    }),
+                    "blockdev-snapshot-internal-sync" => json!({}),
+                    _ => json!({}),
+                };
+                let mut out = serde_json::to_vec(&json!({"return": ret, "id": id})).unwrap();
+                out.push(b'\n');
+                if reader.get_mut().write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let temp = TestDir::new("ckpt-disk-only");
+        let ckpt_dir = temp.path.join("ckpt");
+        let sock_path = temp.path.join("a.sock");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (input_tx, _input_rx) = mpsc::channel(16);
+        let ckpt = Arc::new(CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: ckpt_dir,
+                max_unpinned: 4,
+                max_pinned: 2,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            None,
+            None,
+        ));
+        ckpt.set_qmp(Some(Arc::new(
+            QmpClient::from_stream(client_sock).await.unwrap(),
+        )))
+        .await;
+
+        let mut cfg = test_config(Some(sock_path.clone()), Some("ckpt-secret"));
+        cfg.checkpoints_enabled = true;
+        let state = Arc::new(ServerState::new_full(
+            cfg,
+            Arc::clone(&hub),
+            input_tx,
+            None,
+            None,
+            None,
+            Some(Arc::clone(&ckpt)),
+        ));
+        let unix_listener = bind_unix_listener(&sock_path).await.unwrap();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let unix_task = tokio::spawn(run_unix_listener(unix_listener, state, sd_rx));
+
+        // 1. Capabilities reports full.available=false, disk_only.available=true.
+        let caps = unix_request(&sock_path, "GET", "/api/v1/vm/checkpoints/capabilities", "").await;
+        assert_eq!(caps.status, 200);
+        assert_eq!(caps.json()["full"]["available"], false);
+        assert_eq!(caps.json()["disk_only"]["available"], true);
+
+        // 2. Default (full) create returns 409 Conflict.
+        let full_err = unix_request(&sock_path, "POST", "/api/v1/vm/checkpoints", "{}").await;
+        assert_eq!(full_err.status, 409);
+
+        // 3. Conflicting mode returns 400 Bad Request.
+        let conflict = unix_request(
+            &sock_path,
+            "POST",
+            "/api/v1/vm/checkpoints",
+            r#"{"mode":"full","disk_only":true}"#,
+        )
+        .await;
+        assert_eq!(conflict.status, 400);
+
+        // 4. `{"mode":"disk_only"}` returns 202 and completes cleanly.
+        let create_a = unix_request(
+            &sock_path,
+            "POST",
+            "/api/v1/vm/checkpoints",
+            r#"{"mode":"disk_only","label":"venus-a"}"#,
+        )
+        .await;
+        assert_eq!(create_a.status, 202);
+        let job_a = create_a.json()["job_id"].as_str().unwrap().to_string();
+        for _ in 0..40 {
+            let j = unix_request(
+                &sock_path,
+                "GET",
+                &format!("/api/v1/vm/checkpoints/jobs/{job_a}"),
+                "",
+            )
+            .await;
+            if j.json()["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(ckpt.get_job(&job_a).unwrap().status, "succeeded");
+
+        // 5. `{"disk_only":true}` returns 202 and completes cleanly.
+        let create_b = unix_request(
+            &sock_path,
+            "POST",
+            "/api/v1/vm/checkpoints",
+            r#"{"disk_only":true,"label":"venus-b"}"#,
+        )
+        .await;
+        assert_eq!(create_b.status, 202);
+        let job_b = create_b.json()["job_id"].as_str().unwrap().to_string();
+        for _ in 0..40 {
+            if ckpt.get_job(&job_b).unwrap().status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(ckpt.get_job(&job_b).unwrap().status, "succeeded");
+        assert_eq!(ckpt.list().checkpoints.len(), 2);
+
+        sd_tx.send(true).unwrap();
+        let _ = unix_task.await;
     }
 }

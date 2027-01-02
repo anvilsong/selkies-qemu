@@ -32,13 +32,15 @@ use tracing::{debug, info, warn};
 
 use crate::automation::{FrameSnapshotHub, encode_jpeg, encode_png};
 use crate::checkpoints::CheckpointManager;
-use crate::config::{Config, UiToolsAuthMode};
+use crate::config::{Backend, Config, UiToolsAuthMode};
 use crate::dbus::audio::{MicRingBuffer, PcmDropOldestQueue, PcmFormat};
+use crate::dbus::serial::SerialConsoleManager;
 use crate::files_api::TransferManager;
 use crate::types::{CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, InputEvent, TouchKind};
 use crate::ui_proxy::{
-    BasicAuthRole, ParsedHead, SqToolAuth, classify_basic_auth, handle_checkpoints_route,
-    handle_files_route, paste_ascii_to_evdev,
+    BasicAuthRole, CHECKPOINTS_HTML, DRAWER_CSS, DRAWER_JS, FILES_HTML, ParsedHead, SERIAL_HTML,
+    SqToolAuth, classify_basic_auth, handle_checkpoints_route, handle_files_route,
+    handle_serial_ws_route, paste_ascii_to_evdev, percent_decode, write_asset_response_inner,
 };
 use crate::usbredir::{Ds4State, UsbRedirGamepadHandle, UsbRedirWebcamHandle};
 
@@ -237,6 +239,9 @@ pub struct MobileConsoleConfig {
     pub viewonly_password: Option<String>,
     pub token: Option<String>,
     pub auth_mode: UiToolsAuthMode,
+    pub ui_tools_enabled: bool,
+    pub serial_enabled: bool,
+    pub guest_os: Option<String>,
 }
 
 impl MobileConsoleConfig {
@@ -271,6 +276,9 @@ impl MobileConsoleConfig {
             viewonly_password,
             token: cfg.automation_token.clone(),
             auth_mode: cfg.ui_tools_auth,
+            ui_tools_enabled: cfg.enable_ui_tools,
+            serial_enabled: cfg.backend == Backend::DBus && cfg.automation_enable_serial,
+            guest_os: cfg.guest_os.clone(),
         }
     }
 
@@ -361,6 +369,7 @@ pub struct MobileConsoleState {
     pub min_frame_interval: Duration,
     pub hub: Option<Arc<FrameSnapshotHub>>,
     pub input_tx: Option<mpsc::Sender<InputEvent>>,
+    pub serial: Option<Arc<SerialConsoleManager>>,
     pub transfers: Option<Arc<TransferManager>>,
     pub checkpoints: Option<Arc<CheckpointManager>>,
     pub subscriber_count: Arc<AtomicUsize>,
@@ -478,6 +487,35 @@ pub async fn run_mobile_console_full(
     checkpoints: Option<Arc<CheckpointManager>>,
     media: MobileMediaHandles,
     subscriber_count: Arc<AtomicUsize>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    run_mobile_console_with_serial(
+        config,
+        hub,
+        input_tx,
+        None,
+        transfers,
+        checkpoints,
+        media,
+        subscriber_count,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs the standalone built-in HTTP console with full tools + serial + media
+/// parity (`/sq/serial`, `/sq/serial/ws`, `/sq/drawer.*`, `/sq/meta`, files,
+/// checkpoints, audio out/in, virtual UVC webcam, virtual DS4 gamepad).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_mobile_console_with_serial(
+    config: MobileConsoleConfig,
+    hub: Arc<FrameSnapshotHub>,
+    input_tx: mpsc::Sender<InputEvent>,
+    serial: Option<Arc<SerialConsoleManager>>,
+    transfers: Option<Arc<TransferManager>>,
+    checkpoints: Option<Arc<CheckpointManager>>,
+    media: MobileMediaHandles,
+    subscriber_count: Arc<AtomicUsize>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(&config.listen_addr)
@@ -489,6 +527,8 @@ pub async fn run_mobile_console_full(
         layout = config.layout.as_str(),
         form_factor = config.form_factor.as_str(),
         fps = config.fps,
+        ui_tools_enabled = config.ui_tools_enabled,
+        serial_enabled = config.ui_tools_enabled && config.serial_enabled,
         files_enabled = transfers.as_ref().is_some_and(|t| t.jail().is_enabled()),
         checkpoints_enabled = checkpoints.as_ref().is_some_and(|c| c.is_enabled()),
         audio_enabled = media.audio_out.is_some(),
@@ -508,6 +548,7 @@ pub async fn run_mobile_console_full(
         min_frame_interval: config.min_frame_interval(),
         hub: Some(hub),
         input_tx: Some(input_tx),
+        serial,
         transfers,
         checkpoints,
         subscriber_count,
@@ -564,12 +605,26 @@ async fn handle_standalone_conn(
         return Ok(());
     };
 
-    let is_files_route = req.path.starts_with("/sq/mobile/files/");
-    let is_ckpt_route =
-        req.path == "/sq/mobile/checkpoints" || req.path.starts_with("/sq/mobile/checkpoints/");
-    let is_tool_route = is_files_route || is_ckpt_route;
+    let is_files_route = req.path.starts_with("/sq/mobile/files/")
+        || (cfg.ui_tools_enabled && req.path.starts_with("/sq/files/"));
+    let is_ckpt_route = req.path == "/sq/mobile/checkpoints"
+        || req.path.starts_with("/sq/mobile/checkpoints/")
+        || (cfg.ui_tools_enabled
+            && (req.path == "/sq/checkpoints" || req.path.starts_with("/sq/checkpoints/")));
+    let is_sq_ui_route = cfg.ui_tools_enabled
+        && matches!(
+            req.path.as_str(),
+            "/sq/drawer.css"
+                | "/sq/drawer.js"
+                | "/sq/meta"
+                | "/sq/serial"
+                | "/sq/serial/ws"
+                | "/sq/files"
+        );
+    let is_tool_route = is_files_route || is_ckpt_route || is_sq_ui_route;
     let is_ticket_download = matches!(req.method.as_str(), "GET" | "HEAD")
-        && req.path == "/sq/mobile/files/download"
+        && (req.path == "/sq/mobile/files/download"
+            || (cfg.ui_tools_enabled && req.path == "/sq/files/download"))
         && req.query.contains_key("ticket");
 
     let basic_role = classify_basic_auth(
@@ -629,32 +684,196 @@ async fn handle_standalone_conn(
         }
     }
 
-    // Delegate `/sq/mobile/files/*` and `/sq/mobile/checkpoints*` directly to
-    // `ui_proxy`'s shared handlers without buffering bodies (preserves zero-OOM
-    // streaming, Range downloads, resumable uploads, and identical auth/caps).
+    // Delegate `/sq/serial*`, `/sq/drawer.*`, `/sq/meta`, `/sq/{mobile/}files*`,
+    // and `/sq/{mobile/}checkpoints*` directly to `ui_proxy`'s shared handlers
+    // without buffering bodies (preserves zero-OOM streaming, Range downloads,
+    // resumable uploads, WebSocket serial upgrade, and identical auth/caps).
     if is_tool_route {
         let auth = SqToolAuth {
             basic_auth: cfg.basic_auth,
             token: cfg.token,
             auth_mode: cfg.auth_mode,
         };
-        if let Some(rest) = req.path.strip_prefix("/sq/mobile/files/") {
+        if is_sq_ui_route {
+            return match (req.method.as_str(), req.path.as_str()) {
+                ("GET" | "HEAD", "/sq/drawer.css") => {
+                    write_asset_response_inner(
+                        &mut stream,
+                        "text/css; charset=utf-8",
+                        DRAWER_CSS.as_bytes(),
+                        req.method == "HEAD",
+                    )
+                    .await
+                }
+                ("GET" | "HEAD", "/sq/drawer.js") => {
+                    write_asset_response_inner(
+                        &mut stream,
+                        "application/javascript; charset=utf-8",
+                        DRAWER_JS.as_bytes(),
+                        req.method == "HEAD",
+                    )
+                    .await
+                }
+                ("GET" | "HEAD", "/sq/serial") => {
+                    if !cfg.serial_enabled {
+                        return write_json(
+                            &mut stream,
+                            404,
+                            json!({"error": "serial console disabled (AUTOMATION_ENABLE_SERIAL=false)"}),
+                        )
+                        .await;
+                    }
+                    write_asset_response_inner(
+                        &mut stream,
+                        "text/html; charset=utf-8",
+                        SERIAL_HTML.as_bytes(),
+                        req.method == "HEAD",
+                    )
+                    .await
+                }
+                ("GET", "/sq/serial/ws") => {
+                    let mapped = ParsedHead::from_parts(
+                        req.method,
+                        req.path,
+                        req.query,
+                        req.headers,
+                        req.leftover,
+                    );
+                    handle_serial_ws_route(
+                        stream,
+                        mapped,
+                        cfg.serial_enabled,
+                        state.serial,
+                        state.hub,
+                        state.input_tx,
+                        &auth,
+                        basic_role,
+                        shutdown,
+                    )
+                    .await
+                }
+                ("GET" | "HEAD", "/sq/files") => {
+                    write_asset_response_inner(
+                        &mut stream,
+                        "text/html; charset=utf-8",
+                        FILES_HTML.as_bytes(),
+                        req.method == "HEAD",
+                    )
+                    .await
+                }
+                ("GET" | "HEAD", "/sq/meta") => {
+                    let serial_attached =
+                        state.serial.as_ref().is_some_and(|s| s.status().attached);
+                    let effective_basic = auth.effective_basic_ui_auth();
+                    let has_token = auth.token.as_deref().is_some_and(|t| !t.is_empty());
+                    let basic_misconfigured =
+                        auth.auth_mode == UiToolsAuthMode::Basic && !effective_basic;
+                    let auth_mode = if effective_basic { "basic" } else { "bearer" };
+                    let token_required = !effective_basic && (has_token || basic_misconfigured);
+                    let files_enabled = state
+                        .transfers
+                        .as_ref()
+                        .is_some_and(|t| t.jail().is_enabled());
+                    let files_mode = state
+                        .transfers
+                        .as_ref()
+                        .map_or("none", |t| t.jail().mode_name());
+                    let files_chunk_bytes = state
+                        .transfers
+                        .as_ref()
+                        .map_or(0, |t| t.config().chunk_bytes);
+                    let files_auth_required =
+                        has_token || auth.basic_auth.is_some() || basic_misconfigured;
+                    let checkpoints_enabled =
+                        state.checkpoints.as_ref().is_some_and(|c| c.is_enabled());
+                    let detected_os = match cfg
+                        .guest_os
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("windows") => "windows",
+                        Some("macos") => "macos",
+                        Some("linux") => "linux",
+                        _ => "unknown",
+                    };
+                    let payload = json!({
+                        "ui_tools": true,
+                        "auth_mode": auth_mode,
+                        "token_required": token_required,
+                        "detected_os": detected_os,
+                        "serial_enabled": cfg.serial_enabled,
+                        "serial_attached": serial_attached,
+                        "serial_auth_required": !effective_basic,
+                        "files_enabled": files_enabled,
+                        "files_mode": files_mode,
+                        "files_auth_required": files_auth_required,
+                        "files_token_required": token_required,
+                        "files_streaming": true,
+                        "files_chunk_bytes": files_chunk_bytes,
+                        "checkpoints_enabled": checkpoints_enabled,
+                        "checkpoints_auth_required": !effective_basic,
+                        "cad_available": false,
+                        "paste_type_available": false,
+                        "power_controls_available": false,
+                    });
+                    let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        &[("Cache-Control", "no-store")],
+                        &bytes,
+                        req.method == "HEAD",
+                    )
+                    .await
+                }
+                _ => write_json(&mut stream, 404, json!({"error": "endpoint not found"})).await,
+            };
+        }
+        if is_files_route {
+            let mapped_path = if let Some(rest) = req.path.strip_prefix("/sq/mobile/files/") {
+                format!("/sq/files/{rest}")
+            } else {
+                req.path
+            };
             let mapped = ParsedHead::from_parts(
                 req.method,
-                format!("/sq/files/{rest}"),
+                mapped_path,
                 req.query,
                 req.headers,
                 req.leftover,
             );
             return handle_files_route(stream, mapped, state.transfers, &auth, basic_role).await;
         }
-        let rest = req
-            .path
-            .strip_prefix("/sq/mobile/checkpoints")
-            .unwrap_or("");
+        if req.method == "GET"
+            && req.path == "/sq/checkpoints"
+            && state.checkpoints.as_ref().is_some_and(|c| c.is_enabled())
+            && !req
+                .headers
+                .get("authorization")
+                .is_some_and(|v| v.trim_start().starts_with("Bearer "))
+            && req
+                .headers
+                .get("accept")
+                .is_some_and(|a| a.contains("text/html"))
+        {
+            return write_asset_response_inner(
+                &mut stream,
+                "text/html; charset=utf-8",
+                CHECKPOINTS_HTML.as_bytes(),
+                false,
+            )
+            .await;
+        }
+        let mapped_path = if let Some(rest) = req.path.strip_prefix("/sq/mobile/checkpoints") {
+            format!("/sq/checkpoints{rest}")
+        } else {
+            req.path
+        };
         let mapped = ParsedHead::from_parts(
             req.method,
-            format!("/sq/checkpoints{rest}"),
+            mapped_path,
             req.query,
             req.headers,
             req.leftover,
@@ -788,6 +1007,7 @@ pub async fn handle_mobile_route(
                 "power_controls_available": state.input_tx.is_some(),
                 "files_enabled": state.transfers.as_ref().is_some_and(|t| t.jail().is_enabled()),
                 "checkpoints_enabled": state.checkpoints.as_ref().is_some_and(|c| c.is_enabled()),
+                "serial_attached": state.serial.as_ref().is_some_and(|s| s.status().attached),
                 "audio_available": state.media.audio_out.is_some(),
                 "audio_rate": audio_fmt.rate,
                 "audio_channels": audio_fmt.channels,
@@ -1911,7 +2131,7 @@ fn parse_qs(raw: &str) -> HashMap<String, String> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(k.to_string(), v.to_string());
+        map.insert(percent_decode(k), percent_decode(v));
     }
     map
 }
@@ -2145,6 +2365,9 @@ mod tests {
             viewonly_password: None,
             token: None,
             auth_mode: UiToolsAuthMode::Bearer,
+            ui_tools_enabled: true,
+            serial_enabled: false,
+            guest_os: None,
         };
         let task = tokio::spawn(run_mobile_console(
             cfg,
@@ -2330,6 +2553,9 @@ mod tests {
             viewonly_password: Some("ro-pass".to_string()),
             token: Some(token.to_string()),
             auth_mode: UiToolsAuthMode::Bearer,
+            ui_tools_enabled: true,
+            serial_enabled: false,
+            guest_os: None,
         };
         let task = tokio::spawn(run_mobile_console_with_tools(
             cfg,
@@ -2539,6 +2765,9 @@ mod tests {
             viewonly_password: Some("ro".to_string()),
             token: Some("tok".to_string()),
             auth_mode: UiToolsAuthMode::Basic,
+            ui_tools_enabled: true,
+            serial_enabled: false,
+            guest_os: None,
         };
         let task = tokio::spawn(run_mobile_console_full(
             cfg,
@@ -2749,6 +2978,9 @@ mod tests {
                 viewonly_password: None,
                 token: None,
                 auth_mode: UiToolsAuthMode::Bearer,
+                ui_tools_enabled: true,
+                serial_enabled: false,
+                guest_os: None,
             },
             Arc::clone(&hub),
             input_tx,
@@ -2860,6 +3092,286 @@ mod tests {
 
         let _ = sd_tx.send(true);
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn mobile_console_serves_sq_serial_html_meta_and_ws_and_404_when_disabled() {
+        use crate::checkpoints::{CheckpointConfig, CheckpointManager};
+        use crate::config::FileTransferMode;
+        use crate::files_api::{JailedFiles, TransferConfig, TransferManager};
+
+        async fn send_req(port: u16, req: &[u8]) -> Vec<u8> {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(req).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            buf
+        }
+
+        fn encode_client_ws_text(text: &str) -> Vec<u8> {
+            let payload = text.as_bytes();
+            let mask = [0x12u8, 0x34, 0x56, 0x78];
+            let mut frame = Vec::with_capacity(14 + payload.len());
+            frame.push(0x81);
+            if payload.len() < 126 {
+                frame.push(0x80 | (payload.len() as u8));
+            } else {
+                frame.push(0x80 | 126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(&mask);
+            for (i, &b) in payload.iter().enumerate() {
+                frame.push(b ^ mask[i & 3]);
+            }
+            frame
+        }
+
+        let tmp =
+            std::env::temp_dir().join(format!("sq-mobile-serial-test-{}", std::process::id()));
+        let files_dir = tmp.join("files");
+        let ckpt_dir = tmp.join("ckpt");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&files_dir).unwrap();
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (input_tx, _input_rx) = mpsc::channel::<InputEvent>(8);
+        let serial = Arc::new(SerialConsoleManager::new(true));
+        let transfers = Arc::new(TransferManager::new(
+            JailedFiles::new(files_dir, FileTransferMode::Both),
+            TransferConfig::default(),
+        ));
+        let checkpoints = Arc::new(CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: ckpt_dir,
+                max_unpinned: 3,
+                max_pinned: 2,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            None,
+            Some(Arc::clone(&serial)),
+        ));
+        let subs = Arc::new(AtomicUsize::new(0));
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let token = "mobile-serial-secret-token";
+
+        let cfg = MobileConsoleConfig {
+            listen_addr: format!("127.0.0.1:{port}"),
+            layout: UiLayout::Desktop,
+            form_factor: DeviceFormFactor::Phone,
+            display_width: 1920,
+            display_height: 1200,
+            fps: 30,
+            jpeg_quality: 80,
+            basic_auth: Some(("admin".to_string(), "rw-pass".to_string())),
+            viewonly_password: Some("ro-pass".to_string()),
+            token: Some(token.to_string()),
+            auth_mode: UiToolsAuthMode::Bearer,
+            ui_tools_enabled: true,
+            serial_enabled: true,
+            guest_os: Some("linux".to_string()),
+        };
+        let task = tokio::spawn(run_mobile_console_with_serial(
+            cfg,
+            Arc::clone(&hub),
+            input_tx,
+            Some(Arc::clone(&serial)),
+            Some(Arc::clone(&transfers)),
+            Some(Arc::clone(&checkpoints)),
+            MobileMediaHandles::default(),
+            Arc::clone(&subs),
+            sd_rx,
+        ));
+        for _ in 0..50 {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let bearer_hdr = format!("Bearer {token}");
+        let ro_b64 = base64_encode("viewer:ro-pass");
+
+        // 1. GET /sq/serial returns 200 text/html with CSP allowing ws:/wss:.
+        let resp = send_req(
+            port,
+            format!(
+                "GET /sq/serial HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "serial html: {text}");
+        assert!(text.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(text.contains("connect-src 'self' ws: wss:"));
+        assert!(text.contains("Selkies-QEMU Serial Console"));
+
+        // 2. /sq/drawer.css, /sq/drawer.js, /sq/meta, /sq/files, /sq/checkpoints (HTML & JSON) work.
+        let css = send_req(
+            port,
+            format!("GET /sq/drawer.css HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&css).starts_with("HTTP/1.1 200 OK"));
+        let js = send_req(
+            port,
+            format!("GET /sq/drawer.js HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&js).starts_with("HTTP/1.1 200 OK"));
+
+        let meta_raw = send_req(
+            port,
+            format!(
+                "GET /sq/meta HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        let meta_str = String::from_utf8_lossy(&meta_raw);
+        assert!(meta_str.starts_with("HTTP/1.1 200 OK"), "meta: {meta_str}");
+        let meta: Value = serde_json::from_str(meta_str.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(meta["ui_tools"], true);
+        assert_eq!(meta["serial_enabled"], true);
+        assert_eq!(meta["files_enabled"], true);
+        assert_eq!(meta["checkpoints_enabled"], true);
+        assert_eq!(meta["detected_os"], "linux");
+
+        let ckpt_json = send_req(
+            port,
+            format!("GET /sq/checkpoints HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        let ckpt_str = String::from_utf8_lossy(&ckpt_json);
+        assert!(ckpt_str.starts_with("HTTP/1.1 200 OK") && ckpt_str.contains("\"checkpoints\":[]"));
+
+        let files_list = send_req(
+            port,
+            format!("GET /sq/files/list HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&files_list).starts_with("HTTP/1.1 200 OK"));
+
+        // 3. View-only Basic auth is strictly rejected with 403 on /sq/serial and /sq/meta.
+        let vo_serial = send_req(
+            port,
+            format!("GET /sq/serial HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {ro_b64}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&vo_serial).starts_with("HTTP/1.1 403"));
+        let vo_meta = send_req(
+            port,
+            format!(
+                "GET /sq/meta HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {ro_b64}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&vo_meta).starts_with("HTTP/1.1 403"));
+
+        // 4. GET /sq/serial/ws performs RFC 6455 upgrade + first-frame JSON auth -> auth_ok!
+        let mut ws = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        ws.write_all(
+            format!(
+                "GET /sq/serial/ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: {bearer_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut hdr_buf = [0u8; 512];
+        let n = ws.read(&mut hdr_buf).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&hdr_buf[..n]).starts_with("HTTP/1.1 101 Switching Protocols"),
+            "ws upgrade: {}",
+            String::from_utf8_lossy(&hdr_buf[..n])
+        );
+        let auth_frame =
+            encode_client_ws_text(&json!({"type":"auth","token":token,"owner":"test"}).to_string());
+        ws.write_all(&auth_frame).await.unwrap();
+        let mut frame_buf = [0u8; 1024];
+        let fn_bytes = tokio::time::timeout(Duration::from_secs(2), ws.read(&mut frame_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&frame_buf[..fn_bytes]).contains("\"type\":\"auth_ok\""),
+            "expected auth_ok frame, got: {:?}",
+            String::from_utf8_lossy(&frame_buf[..fn_bytes])
+        );
+        drop(ws);
+
+        let _ = sd_tx.send(true);
+        let _ = task.await;
+
+        // 5. When serial_enabled == false, GET /sq/serial and /sq/serial/ws MUST return 404.
+        let probe2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = probe2.local_addr().unwrap().port();
+        drop(probe2);
+        let (input_tx2, _input_rx2) = mpsc::channel::<InputEvent>(8);
+        let (sd_tx2, sd_rx2) = watch::channel(false);
+        let cfg_disabled = MobileConsoleConfig {
+            listen_addr: format!("127.0.0.1:{port2}"),
+            layout: UiLayout::Desktop,
+            form_factor: DeviceFormFactor::Phone,
+            display_width: 1920,
+            display_height: 1200,
+            fps: 30,
+            jpeg_quality: 80,
+            basic_auth: None,
+            viewonly_password: None,
+            token: Some(token.to_string()),
+            auth_mode: UiToolsAuthMode::Bearer,
+            ui_tools_enabled: true,
+            serial_enabled: false,
+            guest_os: None,
+        };
+        let task2 = tokio::spawn(run_mobile_console_with_serial(
+            cfg_disabled,
+            Arc::clone(&hub),
+            input_tx2,
+            None,
+            None,
+            None,
+            MobileMediaHandles::default(),
+            Arc::clone(&subs),
+            sd_rx2,
+        ));
+        for _ in 0..50 {
+            if TcpStream::connect(("127.0.0.1", port2)).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let disabled_html =
+            send_req(port2, b"GET /sq/serial HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(
+            String::from_utf8_lossy(&disabled_html).starts_with("HTTP/1.1 404"),
+            "expected 404 when serial disabled, got: {}",
+            String::from_utf8_lossy(&disabled_html)
+        );
+        let disabled_ws = send_req(
+            port2,
+            b"GET /sq/serial/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&disabled_ws).starts_with("HTTP/1.1 404"));
+
+        let _ = sd_tx2.send(true);
+        let _ = task2.await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     fn base64_encode(input: &str) -> String {

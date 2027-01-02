@@ -33,7 +33,7 @@ use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::automation::{FrameSnapshotHub, inject_serial_bootstrap_hid_raw};
-use crate::checkpoints::{CheckpointError, CheckpointManager};
+use crate::checkpoints::{CheckpointError, CheckpointManager, CheckpointMode};
 use crate::config::{Backend, Config, UiToolsAuthMode};
 use crate::dbus::serial::{
     BOOTSTRAP_READY_SENTINEL, BOOTSTRAP_STAGE1_SENTINEL, BootstrapOs, DEFAULT_BOOTSTRAP_IDLE_SECS,
@@ -58,11 +58,11 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_FRAME_BYTES: usize = 64 * 1024;
 const MAX_WS_CONTROL_FRAME_BYTES: usize = 125;
 
-const DRAWER_CSS: &str = include_str!("../ui/drawer.css");
-const DRAWER_JS: &str = include_str!("../ui/drawer.js");
-const SERIAL_HTML: &str = include_str!("../ui/serial.html");
-const FILES_HTML: &str = include_str!("../ui/files.html");
-const CHECKPOINTS_HTML: &str = include_str!("../ui/checkpoints.html");
+pub(crate) const DRAWER_CSS: &str = include_str!("../ui/drawer.css");
+pub(crate) const DRAWER_JS: &str = include_str!("../ui/drawer.js");
+pub(crate) const SERIAL_HTML: &str = include_str!("../ui/serial.html");
+pub(crate) const FILES_HTML: &str = include_str!("../ui/files.html");
+pub(crate) const CHECKPOINTS_HTML: &str = include_str!("../ui/checkpoints.html");
 
 #[derive(Clone)]
 pub struct UiProxyConfig {
@@ -1064,6 +1064,7 @@ async fn handle_sq_route(
                 min_frame_interval: Duration::from_millis(33),
                 hub: state.hub.clone(),
                 input_tx: state.input_tx.clone(),
+                serial: state.serial.clone(),
                 transfers: Some(Arc::clone(&state.transfers)),
                 checkpoints: state.checkpoints.clone(),
                 subscriber_count: Arc::clone(&state.mobile_subscribers),
@@ -1101,6 +1102,7 @@ async fn handle_sq_route(
                 min_frame_interval: Duration::from_millis(33),
                 hub: state.hub.clone(),
                 input_tx: state.input_tx.clone(),
+                serial: state.serial.clone(),
                 transfers: Some(Arc::clone(&state.transfers)),
                 checkpoints: state.checkpoints.clone(),
                 subscriber_count: Arc::clone(&state.mobile_subscribers),
@@ -1662,6 +1664,10 @@ pub(crate) async fn handle_checkpoints_route(
             label: Option<String>,
             #[serde(default)]
             pinned: bool,
+            #[serde(default)]
+            mode: Option<String>,
+            #[serde(default)]
+            disk_only: Option<bool>,
         }
         let parsed: CreateReq = if body.is_empty() {
             CreateReq::default()
@@ -1678,7 +1684,14 @@ pub(crate) async fn handle_checkpoints_route(
                 }
             }
         };
-        return match ckpt.start_create(parsed.label, parsed.pinned).await {
+        let mode = match CheckpointMode::from_request(parsed.mode.as_deref(), parsed.disk_only) {
+            Ok(m) => m,
+            Err(e) => return write_ckpt_err(&mut stream, e).await,
+        };
+        return match ckpt
+            .start_create_with_mode(parsed.label, parsed.pinned, mode)
+            .await
+        {
             Ok(acc) => {
                 write_json(
                     &mut stream,
@@ -2345,9 +2358,36 @@ async fn handle_vm_power(
 }
 
 async fn handle_serial_ws(
-    mut stream: TcpStream,
+    stream: TcpStream,
     req: ParsedHead,
     state: Arc<UiProxyState>,
+    basic_role: BasicAuthRole,
+    shutdown: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let auth = SqToolAuth::from_ui_proxy(&state.config);
+    handle_serial_ws_route(
+        stream,
+        req,
+        state.config.serial_enabled,
+        state.serial.clone(),
+        state.hub.clone(),
+        state.input_tx.clone(),
+        &auth,
+        basic_role,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_serial_ws_route(
+    mut stream: TcpStream,
+    req: ParsedHead,
+    serial_enabled: bool,
+    serial: Option<Arc<SerialConsoleManager>>,
+    hub: Option<Arc<FrameSnapshotHub>>,
+    input_tx: Option<mpsc::Sender<InputEvent>>,
+    auth: &SqToolAuth,
     basic_role: BasicAuthRole,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
@@ -2359,7 +2399,7 @@ async fn handle_serial_ws(
         )
         .await;
     }
-    if !state.config.serial_enabled {
+    if !serial_enabled {
         return write_json(
             &mut stream,
             404,
@@ -2367,12 +2407,11 @@ async fn handle_serial_ws(
         )
         .await;
     }
-    let basic_authed = basic_ui_authorized(&state.config, basic_role);
+    let basic_authed = basic_ui_authorized_with(auth, basic_role);
     let expected_token = if basic_authed {
         None
     } else {
-        let Some(tok) = state
-            .config
+        let Some(tok) = auth
             .token
             .as_deref()
             .filter(|t| !t.is_empty())
@@ -2387,7 +2426,7 @@ async fn handle_serial_ws(
         };
         Some(tok)
     };
-    let Some(serial) = state.serial.as_ref().map(Arc::clone) else {
+    let Some(serial) = serial else {
         return write_json(
             &mut stream,
             503,
@@ -2571,7 +2610,8 @@ async fn handle_serial_ws(
                                     .and_then(Value::as_u64)
                                     .unwrap_or(DEFAULT_BOOTSTRAP_IDLE_SECS);
                                 let res = run_ws_bootstrap(
-                                    &state,
+                                    input_tx.as_ref(),
+                                    hub.as_ref(),
                                     &serial,
                                     &lease_id,
                                     os_raw,
@@ -2650,8 +2690,10 @@ async fn handle_serial_ws(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ws_bootstrap(
-    state: &UiProxyState,
+    input_tx: Option<&mpsc::Sender<InputEvent>>,
+    hub: Option<&Arc<FrameSnapshotHub>>,
     serial: &SerialConsoleManager,
     lease_id: &str,
     os_raw: &str,
@@ -2666,7 +2708,7 @@ async fn run_ws_bootstrap(
         Ok(s) => s,
         Err(e) => return json!({"type":"bootstrap_result","ok":false,"ready":false,"detail":e}),
     };
-    let (Some(input_tx), Some(hub)) = (state.input_tx.as_ref(), state.hub.as_ref()) else {
+    let (Some(input_tx), Some(hub)) = (input_tx, hub) else {
         return json!({
             "type": "bootstrap_result",
             "ok": false,
@@ -3017,7 +3059,7 @@ async fn write_asset_response(
     write_asset_response_inner(stream, content_type, body, false).await
 }
 
-async fn write_asset_response_inner(
+pub(crate) async fn write_asset_response_inner(
     stream: &mut TcpStream,
     content_type: &str,
     body: &[u8],
@@ -3129,7 +3171,7 @@ fn parse_query(target: &str) -> Result<(String, HashMap<String, String>), &'stat
     Ok((path.to_string(), map))
 }
 
-fn percent_decode(raw: &str) -> String {
+pub(crate) fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -3210,10 +3252,6 @@ pub(crate) enum BasicAuthRole {
 
 fn basic_ui_authorized_with(auth: &SqToolAuth, basic_role: BasicAuthRole) -> bool {
     auth.effective_basic_ui_auth() && basic_role == BasicAuthRole::ReadWrite
-}
-
-fn basic_ui_authorized(config: &UiProxyConfig, basic_role: BasicAuthRole) -> bool {
-    basic_ui_authorized_with(&SqToolAuth::from_ui_proxy(config), basic_role)
 }
 
 /// Authorizes `/sq/files/*` (non-ticket) and `/sq/vm/cad`. Fails closed with an

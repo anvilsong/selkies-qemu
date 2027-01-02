@@ -508,6 +508,7 @@ async fn run_dbus_backend(
             let console_cfg = selkies_qemu::mobile_console::MobileConsoleConfig::from_config(&cfg);
             let console_hub = Arc::clone(hub);
             let console_input = input_tx.clone();
+            let console_serial = serial_manager.clone();
             let console_transfers = Some(Arc::clone(&transfer_manager));
             let console_checkpoints = checkpoint_manager.clone();
             let console_media = selkies_qemu::mobile_console::MobileMediaHandles {
@@ -519,10 +520,11 @@ async fn run_dbus_backend(
             let console_subs = Arc::clone(&builtin_subscribers);
             let console_sd = shutdown_rx.clone();
             handles.push(tokio::spawn(async move {
-                if let Err(err) = selkies_qemu::mobile_console::run_mobile_console_full(
+                if let Err(err) = selkies_qemu::mobile_console::run_mobile_console_with_serial(
                     console_cfg,
                     console_hub,
                     console_input,
+                    console_serial,
                     console_transfers,
                     console_checkpoints,
                     console_media,

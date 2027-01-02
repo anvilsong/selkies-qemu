@@ -96,6 +96,56 @@ impl CheckpointError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointMode {
+    #[default]
+    Full,
+    DiskOnly,
+}
+
+impl CheckpointMode {
+    pub fn from_request(
+        mode: Option<&str>,
+        disk_only: Option<bool>,
+    ) -> Result<Self, CheckpointError> {
+        let parsed_mode = match mode.map(str::trim).filter(|m| !m.is_empty()) {
+            None => None,
+            Some(m) if m.eq_ignore_ascii_case("full") => Some(Self::Full),
+            Some(m)
+                if m.eq_ignore_ascii_case("disk_only") || m.eq_ignore_ascii_case("disk-only") =>
+            {
+                Some(Self::DiskOnly)
+            }
+            Some(other) => {
+                return Err(CheckpointError::BadRequest(format!(
+                    "unsupported checkpoint mode {other:?} (expected \"full\" or \"disk_only\")"
+                )));
+            }
+        };
+        match (parsed_mode, disk_only) {
+            (Some(Self::Full), Some(true)) => Err(CheckpointError::BadRequest(
+                "conflicting checkpoint mode: mode=\"full\" cannot be combined with disk_only=true"
+                    .to_string(),
+            )),
+            (Some(Self::DiskOnly), Some(false)) => Err(CheckpointError::BadRequest(
+                "conflicting checkpoint mode: mode=\"disk_only\" cannot be combined with disk_only=false"
+                    .to_string(),
+            )),
+            (Some(m), _) => Ok(m),
+            (None, Some(true)) => Ok(Self::DiskOnly),
+            (None, Some(false) | None) => Ok(Self::Full),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::DiskOnly => "disk_only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointRecord {
     pub id: String,
@@ -103,6 +153,8 @@ pub struct CheckpointRecord {
     pub label: String,
     pub pinned: bool,
     pub created_ms: u64,
+    #[serde(default)]
+    pub mode: CheckpointMode,
     pub vmstate: String,
     pub devices: Vec<String>,
     pub vm_generation: u64,
@@ -120,6 +172,10 @@ pub struct FullCheckpointCaps {
 pub struct DiskOnlyCaps {
     pub available: bool,
     pub requires_reboot: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -281,8 +337,13 @@ impl CheckpointManager {
     }
 
     /// Queries QEMU live via QMP to discover writable `qcow2` nodes and any
-    /// device/format blockers preventing Tier 1 `snapshot-save`.
+    /// device/format blockers preventing Tier 1 `snapshot-save` or `disk_only`
+    /// internal `qcow2` snapshots.
     pub async fn discover_capabilities(&self) -> CheckpointCapabilities {
+        self.discover_capabilities_inner().await.0
+    }
+
+    async fn discover_capabilities_inner(&self) -> (CheckpointCapabilities, bool) {
         let active_job = self
             .state
             .lock()
@@ -294,30 +355,36 @@ impl CheckpointManager {
 
         let qmp = self.qmp.read().await.clone();
         let Some(qmp) = qmp else {
-            return CheckpointCapabilities {
-                enabled: self.cfg.enabled,
-                full: FullCheckpointCaps {
-                    available: false,
-                    blockers: vec!["qmp_unavailable".to_string()],
-                    vmstate: None,
-                    devices: Vec::new(),
+            return (
+                CheckpointCapabilities {
+                    enabled: self.cfg.enabled,
+                    full: FullCheckpointCaps {
+                        available: false,
+                        blockers: vec!["qmp_unavailable".to_string()],
+                        vmstate: None,
+                        devices: Vec::new(),
+                    },
+                    disk_only: DiskOnlyCaps {
+                        available: false,
+                        requires_reboot: true,
+                        blockers: vec!["qmp_unavailable".to_string()],
+                        devices: Vec::new(),
+                    },
+                    active_job,
+                    vm_generation,
+                    free_bytes,
                 },
-                disk_only: DiskOnlyCaps {
-                    available: false,
-                    requires_reboot: true,
-                },
-                active_job,
-                vm_generation,
-                free_bytes,
-            };
+                false,
+            );
         };
 
         let mut blockers = Vec::new();
+        let mut disk_only_blockers = Vec::new();
         let mut devices = Vec::new();
         let mut vmstate: Option<String> = None;
         let mut vmstate_file: Option<PathBuf> = None;
 
-        // 1. Check snapshot-* QMP commands exist.
+        // 1. Check snapshot-* and disk-only blockdev-snapshot QMP commands exist.
         let commands = qmp.cmd("query-commands", None).await.unwrap_or(Value::Null);
         let has_cmd = |name: &str| -> bool {
             commands
@@ -331,6 +398,10 @@ impl CheckpointManager {
         if !(has_cmd("snapshot-save") && has_cmd("snapshot-load") && has_cmd("snapshot-delete")) {
             blockers.push("snapshot_commands_unsupported".to_string());
         }
+        if !has_cmd("blockdev-snapshot-internal-sync") {
+            disk_only_blockers.push("blockdev_snapshot_unsupported".to_string());
+        }
+        let has_transaction = has_cmd("transaction");
 
         // 2. Inspect writable guest-visible block nodes via `query-block`.
         let blocks = qmp.cmd("query-block", None).await.unwrap_or(Value::Null);
@@ -400,10 +471,16 @@ impl CheckpointManager {
         }
         // Never fall back to selecting a pflash NVRAM node as `vmstate`: require a
         // non-pflash writable qcow2 OS disk to host the VM RAM state cleanly (T2-06).
-        if devices.is_empty() && !blockers.iter().any(|b| b == "writable_raw_disk") {
+        let has_writable_raw_disk = blockers.iter().any(|b| b == "writable_raw_disk");
+        if has_writable_raw_disk {
+            disk_only_blockers.push("writable_raw_disk".to_string());
+        }
+        if devices.is_empty() && !has_writable_raw_disk {
             blockers.push("no_writable_qcow2_disk".to_string());
-        } else if vmstate.is_none() && !blockers.iter().any(|b| b == "writable_raw_disk") {
+            disk_only_blockers.push("no_writable_qcow2_disk".to_string());
+        } else if vmstate.is_none() && !has_writable_raw_disk {
             blockers.push("no_qcow2_os_disk".to_string());
+            disk_only_blockers.push("no_qcow2_os_disk".to_string());
         }
 
         // 3. Check `/machine/peripheral`, `/machine/peripheral-anon`, and
@@ -523,22 +600,37 @@ impl CheckpointManager {
             .unwrap_or(free_bytes);
 
         let available = blockers.is_empty() && vmstate.is_some() && !devices.is_empty();
-        CheckpointCapabilities {
-            enabled: self.cfg.enabled,
-            full: FullCheckpointCaps {
-                available,
-                blockers,
-                vmstate,
-                devices,
+        // Disk-only QCOW2 snapshots do not save RAM/device migration state, so
+        // non-migratable devices (e.g. virtio-gpu-gl-pci, usb-audio, virtio-sound)
+        // never block `disk_only.available`.
+        let disk_only_available =
+            disk_only_blockers.is_empty() && vmstate.is_some() && !devices.is_empty();
+        let disk_only_devices = if disk_only_available {
+            devices.clone()
+        } else {
+            Vec::new()
+        };
+        (
+            CheckpointCapabilities {
+                enabled: self.cfg.enabled,
+                full: FullCheckpointCaps {
+                    available,
+                    blockers,
+                    vmstate,
+                    devices,
+                },
+                disk_only: DiskOnlyCaps {
+                    available: disk_only_available,
+                    requires_reboot: true,
+                    blockers: disk_only_blockers,
+                    devices: disk_only_devices,
+                },
+                active_job,
+                vm_generation,
+                free_bytes,
             },
-            disk_only: DiskOnlyCaps {
-                available: false,
-                requires_reboot: true,
-            },
-            active_job,
-            vm_generation,
-            free_bytes,
-        }
+            has_transaction,
+        )
     }
 
     pub fn list(&self) -> CheckpointListResponse {
@@ -603,19 +695,51 @@ impl CheckpointManager {
         Ok(updated)
     }
 
-    /// Starts an asynchronous QMP `snapshot-save` job (`202 Accepted`).
+    /// Starts an asynchronous full-state QMP `snapshot-save` job (`202 Accepted`).
     pub async fn start_create(
         self: &Arc<Self>,
         label: Option<String>,
         pinned: bool,
     ) -> Result<CheckpointJobAccepted, CheckpointError> {
-        let caps = self.discover_capabilities().await;
-        if !caps.full.available {
-            return Err(CheckpointError::Conflict(format!(
-                "live full checkpoint unavailable: {}",
-                caps.full.blockers.join(", ")
-            )));
-        }
+        self.start_create_with_mode(label, pinned, CheckpointMode::Full)
+            .await
+    }
+
+    /// Starts an asynchronous checkpoint save job (`202 Accepted`) in either
+    /// [`CheckpointMode::Full`] (QMP `snapshot-save`) or
+    /// [`CheckpointMode::DiskOnly`] (QMP `blockdev-snapshot-internal-sync` /
+    /// `transaction`, bypassing RAM/device migration blockers).
+    pub async fn start_create_with_mode(
+        self: &Arc<Self>,
+        label: Option<String>,
+        pinned: bool,
+        mode: CheckpointMode,
+    ) -> Result<CheckpointJobAccepted, CheckpointError> {
+        let (caps, has_transaction) = self.discover_capabilities_inner().await;
+        let (vmstate, devices) = match mode {
+            CheckpointMode::Full => {
+                if !caps.full.available {
+                    return Err(CheckpointError::Conflict(format!(
+                        "live full checkpoint unavailable: {}",
+                        caps.full.blockers.join(", ")
+                    )));
+                }
+                let vmstate = caps
+                    .full
+                    .vmstate
+                    .ok_or_else(|| CheckpointError::Conflict("no vmstate node".to_string()))?;
+                (vmstate, caps.full.devices)
+            }
+            CheckpointMode::DiskOnly => {
+                if !caps.disk_only.available {
+                    return Err(CheckpointError::Conflict(format!(
+                        "disk-only checkpoint unavailable: {}",
+                        caps.disk_only.blockers.join(", ")
+                    )));
+                }
+                (String::new(), caps.disk_only.devices)
+            }
+        };
         if self.cfg.min_free_bytes > 0 {
             let storage_path = self
                 .state
@@ -645,12 +769,6 @@ impl CheckpointManager {
             .clone()
             .ok_or_else(|| CheckpointError::Unavailable("QMP is not connected".to_string()))?;
 
-        let (vmstate, devices) = (
-            caps.full
-                .vmstate
-                .ok_or_else(|| CheckpointError::Conflict("no vmstate node".to_string()))?,
-            caps.full.devices,
-        );
         let checkpoint_id = random_hex(6);
         let tag = format!("sq_{checkpoint_id}");
         let job_id = format!("job_save_{checkpoint_id}");
@@ -695,20 +813,29 @@ impl CheckpointManager {
         let cid = checkpoint_id.clone();
         tokio::spawn(async move {
             // Release any held HID keys/buttons before capturing VM state.
-            if let Some(tx) = mgr.input_tx.as_ref() {
+            if mode == CheckpointMode::Full
+                && let Some(tx) = mgr.input_tx.as_ref()
+            {
                 let _ = tx.send(InputEvent::ReleaseAll).await;
             }
-            let mut args = Map::new();
-            args.insert("job-id".into(), Value::String(jid.clone()));
-            args.insert("tag".into(), Value::String(tag.clone()));
-            args.insert("vmstate".into(), Value::String(vmstate.clone()));
-            args.insert(
-                "devices".into(),
-                Value::Array(devices.iter().cloned().map(Value::String).collect()),
-            );
-
-            let outcome = run_qmp_job(&qmp, "snapshot-save", args, &jid).await;
-            let mut prune_candidates: Vec<(String, String, Vec<String>)> = Vec::new();
+            let outcome = match mode {
+                CheckpointMode::Full => {
+                    let mut args = Map::new();
+                    args.insert("job-id".into(), Value::String(jid.clone()));
+                    args.insert("tag".into(), Value::String(tag.clone()));
+                    args.insert("vmstate".into(), Value::String(vmstate.clone()));
+                    args.insert(
+                        "devices".into(),
+                        Value::Array(devices.iter().cloned().map(Value::String).collect()),
+                    );
+                    run_qmp_job(&qmp, "snapshot-save", args, &jid).await
+                }
+                CheckpointMode::DiskOnly => {
+                    save_disk_only_snapshot(&qmp, &tag, &devices, has_transaction).await
+                }
+            };
+            let mut prune_candidates: Vec<(String, String, CheckpointMode, Vec<String>)> =
+                Vec::new();
             let mut save_succeeded = false;
             {
                 let mut guard = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -725,6 +852,7 @@ impl CheckpointManager {
                             label: clean_label,
                             pinned,
                             created_ms: now_ms,
+                            mode,
                             vmstate: vmstate.clone(),
                             devices: devices.clone(),
                             vm_generation: mgr.vm_generation(),
@@ -741,12 +869,18 @@ impl CheckpointManager {
                                     prune_candidates.push((
                                         rec.id.clone(),
                                         rec.tag.clone(),
+                                        rec.mode,
                                         rec.devices.clone(),
                                     ));
                                 }
                             }
                         }
-                        info!(target: "checkpoints", checkpoint_id = %cid, "saved VM checkpoint");
+                        info!(
+                            target: "checkpoints",
+                            checkpoint_id = %cid,
+                            mode = mode.as_str(),
+                            "saved VM checkpoint"
+                        );
                     }
                     Err((status, err)) => {
                         if let Some(job) = guard.jobs.get_mut(&jid) {
@@ -760,25 +894,27 @@ impl CheckpointManager {
 
             if save_succeeded {
                 // Run auto-prune INSIDE active_job lock using each pruned checkpoint's own
-                // `old_devices`, and remove from manifest ONLY after QMP delete succeeds (T2-06).
+                // `old_devices` and `old_mode`, and remove from manifest ONLY after QMP delete succeeds (T2-06).
                 let mut deleted_ids = Vec::new();
-                for (old_id, old_tag, old_devices) in prune_candidates {
+                for (old_id, old_tag, old_mode, old_devices) in prune_candidates {
                     let del_jid = format!("job_prune_{old_id}");
-                    let mut dargs = Map::new();
-                    dargs.insert("job-id".into(), Value::String(del_jid.clone()));
-                    dargs.insert("tag".into(), Value::String(old_tag));
-                    dargs.insert(
-                        "devices".into(),
-                        Value::Array(old_devices.into_iter().map(Value::String).collect()),
-                    );
-                    match run_qmp_job(&qmp, "snapshot-delete", dargs, &del_jid).await {
+                    match delete_checkpoint_via_qmp(
+                        &qmp,
+                        old_mode,
+                        &old_tag,
+                        &old_devices,
+                        &del_jid,
+                    )
+                    .await
+                    {
                         Ok(()) => deleted_ids.push(old_id),
                         Err((_, err)) => {
                             warn!(
                                 target: "checkpoints",
                                 checkpoint_id = %old_id,
+                                mode = old_mode.as_str(),
                                 err = %err,
-                                "auto-prune snapshot-delete failed; keeping record in manifest"
+                                "auto-prune snapshot delete failed; keeping record in manifest"
                             );
                         }
                     }
@@ -846,6 +982,11 @@ impl CheckpointManager {
                     "checkpoint {id:?} not found"
                 )));
             };
+            if rec.mode == CheckpointMode::DiskOnly || rec.vmstate.is_empty() {
+                return Err(CheckpointError::Conflict(format!(
+                    "checkpoint {id:?} is disk-only and requires an offline reboot restore"
+                )));
+            }
             guard.active_job = Some(job_id.clone());
             guard.insert_job(CheckpointJobView {
                 job_id: job_id.clone(),
@@ -1008,15 +1149,8 @@ impl CheckpointManager {
         let jid = job_id.clone();
         let cid = rec.id.clone();
         tokio::spawn(async move {
-            let mut args = Map::new();
-            args.insert("job-id".into(), Value::String(jid.clone()));
-            args.insert("tag".into(), Value::String(rec.tag.clone()));
-            args.insert(
-                "devices".into(),
-                Value::Array(rec.devices.iter().cloned().map(Value::String).collect()),
-            );
-
-            let outcome = run_qmp_job(&qmp, "snapshot-delete", args, &jid).await;
+            let outcome =
+                delete_checkpoint_via_qmp(&qmp, rec.mode, &rec.tag, &rec.devices, &jid).await;
             let mut guard = mgr.state.lock().unwrap_or_else(|e| e.into_inner());
             match outcome {
                 Ok(()) => {
@@ -1042,6 +1176,97 @@ impl CheckpointManager {
             checkpoint_id: id.to_string(),
             status: "running".to_string(),
         })
+    }
+}
+
+/// Saves an internal disk-only QCOW2 snapshot across `devices` via QMP
+/// `transaction` (when multiple devices and supported) or
+/// `blockdev-snapshot-internal-sync`, bypassing RAM/device migration checks.
+async fn save_disk_only_snapshot(
+    qmp: &QmpClient,
+    tag: &str,
+    devices: &[String],
+    has_transaction: bool,
+) -> Result<(), (String, String)> {
+    if devices.is_empty() {
+        return Err((
+            "failed".to_string(),
+            "no writable qcow2 devices available for disk-only snapshot".to_string(),
+        ));
+    }
+    if devices.len() > 1 && has_transaction {
+        let actions: Vec<Value> = devices
+            .iter()
+            .map(|dev| {
+                let mut data = Map::new();
+                data.insert("device".into(), Value::String(dev.clone()));
+                data.insert("name".into(), Value::String(tag.to_string()));
+                let mut act = Map::new();
+                act.insert(
+                    "type".into(),
+                    Value::String("blockdev-snapshot-internal-sync".to_string()),
+                );
+                act.insert("data".into(), Value::Object(data));
+                Value::Object(act)
+            })
+            .collect();
+        let mut args = Map::new();
+        args.insert("actions".into(), Value::Array(actions));
+        return qmp
+            .cmd_with_timeout("transaction", Some(args), QMP_SNAPSHOT_CMD_TIMEOUT)
+            .await
+            .map(|_| ())
+            .map_err(|err| ("failed".to_string(), err));
+    }
+    for dev in devices {
+        let mut args = Map::new();
+        args.insert("device".into(), Value::String(dev.clone()));
+        args.insert("name".into(), Value::String(tag.to_string()));
+        qmp.cmd_with_timeout(
+            "blockdev-snapshot-internal-sync",
+            Some(args),
+            QMP_SNAPSHOT_CMD_TIMEOUT,
+        )
+        .await
+        .map_err(|err| ("failed".to_string(), err))?;
+    }
+    Ok(())
+}
+
+/// Deletes a full or disk-only internal QCOW2 snapshot via QMP.
+async fn delete_checkpoint_via_qmp(
+    qmp: &QmpClient,
+    mode: CheckpointMode,
+    tag: &str,
+    devices: &[String],
+    job_id: &str,
+) -> Result<(), (String, String)> {
+    match mode {
+        CheckpointMode::Full => {
+            let mut args = Map::new();
+            args.insert("job-id".into(), Value::String(job_id.to_string()));
+            args.insert("tag".into(), Value::String(tag.to_string()));
+            args.insert(
+                "devices".into(),
+                Value::Array(devices.iter().cloned().map(Value::String).collect()),
+            );
+            run_qmp_job(qmp, "snapshot-delete", args, job_id).await
+        }
+        CheckpointMode::DiskOnly => {
+            for dev in devices {
+                let mut args = Map::new();
+                args.insert("device".into(), Value::String(dev.clone()));
+                args.insert("name".into(), Value::String(tag.to_string()));
+                qmp.cmd_with_timeout(
+                    "blockdev-snapshot-delete-internal-sync",
+                    Some(args),
+                    QMP_SNAPSHOT_CMD_TIMEOUT,
+                )
+                .await
+                .map_err(|err| ("failed".to_string(), err))?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2162,6 +2387,215 @@ mod tests {
         );
         assert!(enriched.contains("ich9-intel-hda"));
         assert!(enriched.contains("usb-audio"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn disk_only_stays_available_and_creates_when_gpu_gl_and_usb_audio_block_full() {
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+        let saved_tags = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let deleted_tags = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let saved_srv = Arc::clone(&saved_tags);
+        let deleted_srv = Arc::clone(&deleted_tags);
+
+        tokio::spawn(async move {
+            let _ = server_sock
+                .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                .await;
+            let mut reader = BufReader::new(server_sock);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let id = val.get("id").cloned().unwrap_or(Value::Null);
+                let exec = val.get("execute").and_then(Value::as_str).unwrap_or("");
+                let ret = match exec {
+                    "query-commands" => json!([
+                        {"name": "snapshot-save"},
+                        {"name": "snapshot-load"},
+                        {"name": "snapshot-delete"},
+                        {"name": "blockdev-snapshot-internal-sync"},
+                        {"name": "blockdev-snapshot-delete-internal-sync"},
+                        {"name": "transaction"}
+                    ]),
+                    "query-block" => json!([{
+                        "device": "",
+                        "qdev": "/machine/peripheral-anon/device[0]/virtio-backend",
+                        "inserted": {"ro": false, "drv": "qcow2", "node-name": "os_disk"}
+                    }]),
+                    "qom-list" => {
+                        let p = val
+                            .get("arguments")
+                            .and_then(|a| a.get("path"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if p == "/machine/peripheral-anon" {
+                            json!([{"name": "device[2]", "type": "child<virtio-gpu-gl-pci>"}])
+                        } else {
+                            json!([])
+                        }
+                    }
+                    "query-migrate" => json!({
+                        "status": "none",
+                        "blocked-reasons": [
+                            "virgl is not yet migratable",
+                            "non-migratable device: 0000:00:03.0/3/usb-audio"
+                        ]
+                    }),
+                    "blockdev-snapshot-internal-sync" => {
+                        let dev = val["arguments"]["device"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let name = val["arguments"]["name"].as_str().unwrap_or("").to_string();
+                        saved_srv.lock().unwrap().push((dev, name));
+                        json!({})
+                    }
+                    "blockdev-snapshot-delete-internal-sync" => {
+                        let dev = val["arguments"]["device"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        let name = val["arguments"]["name"].as_str().unwrap_or("").to_string();
+                        deleted_srv.lock().unwrap().push((dev, name.clone()));
+                        json!({"id": "1", "name": name})
+                    }
+                    _ => json!({}),
+                };
+                let mut out = serde_json::to_vec(&json!({"return": ret, "id": id})).unwrap();
+                out.push(b'\n');
+                if reader.get_mut().write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Verify CheckpointMode parsing accepts both `mode` and `disk_only` and rejects conflicts.
+        assert_eq!(
+            CheckpointMode::from_request(None, None).unwrap(),
+            CheckpointMode::Full
+        );
+        assert_eq!(
+            CheckpointMode::from_request(Some("disk_only"), None).unwrap(),
+            CheckpointMode::DiskOnly
+        );
+        assert_eq!(
+            CheckpointMode::from_request(None, Some(true)).unwrap(),
+            CheckpointMode::DiskOnly
+        );
+        assert_eq!(
+            CheckpointMode::from_request(Some("disk_only"), Some(true)).unwrap(),
+            CheckpointMode::DiskOnly
+        );
+        assert_eq!(
+            CheckpointMode::from_request(Some("full"), Some(true))
+                .unwrap_err()
+                .status(),
+            400
+        );
+        assert_eq!(
+            CheckpointMode::from_request(Some("bogus"), None)
+                .unwrap_err()
+                .status(),
+            400
+        );
+
+        let dir = temp_state_dir("disk-only");
+        let mgr = Arc::new(CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: dir.clone(),
+                max_unpinned: 3,
+                max_pinned: 5,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            None,
+            None,
+        ));
+        mgr.set_qmp(Some(Arc::new(
+            QmpClient::from_stream(client_sock).await.unwrap(),
+        )))
+        .await;
+
+        let caps = mgr.discover_capabilities().await;
+        assert!(!caps.full.available);
+        assert!(
+            caps.full
+                .blockers
+                .iter()
+                .any(|b| b.starts_with("virtio_gpu_gl_attached"))
+        );
+        assert!(caps.full.blockers.iter().any(|b| b.contains("usb-audio")));
+        assert!(
+            caps.disk_only.available,
+            "disk_only must remain available despite GPU GL / usb-audio blockers: {:?}",
+            caps.disk_only.blockers
+        );
+        assert!(caps.disk_only.requires_reboot);
+        assert!(caps.disk_only.blockers.is_empty());
+        assert_eq!(caps.disk_only.devices, vec!["os_disk".to_string()]);
+
+        // Full create is rejected with 409 Conflict.
+        assert_eq!(
+            mgr.start_create(Some("full-blocked".into()), false)
+                .await
+                .unwrap_err()
+                .status(),
+            409
+        );
+
+        // Disk-only create succeeds cleanly without checking RAM migration blockers.
+        let acc = mgr
+            .start_create_with_mode(
+                Some("venus-disk-snap".into()),
+                false,
+                CheckpointMode::DiskOnly,
+            )
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if mgr.get_job(&acc.job_id).unwrap().status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(mgr.get_job(&acc.job_id).unwrap().status, "succeeded");
+        let list = mgr.list();
+        assert_eq!(list.checkpoints.len(), 1);
+        assert_eq!(list.checkpoints[0].mode, CheckpointMode::DiskOnly);
+        assert!(list.checkpoints[0].vmstate.is_empty());
+        assert_eq!(saved_tags.lock().unwrap().len(), 1);
+        assert_eq!(saved_tags.lock().unwrap()[0].0, "os_disk");
+
+        // Live restore of disk-only checkpoint fails closed with 409 Conflict (requires reboot).
+        let restore_err = mgr
+            .start_restore(&acc.checkpoint_id, &acc.checkpoint_id, 1, true)
+            .await
+            .unwrap_err();
+        assert_eq!(restore_err.status(), 409);
+
+        // Delete removes disk-only snapshot via blockdev-snapshot-delete-internal-sync.
+        let del = mgr
+            .start_delete(&acc.checkpoint_id, Some(&acc.checkpoint_id), Some(true))
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if mgr.get_job(&del.job_id).unwrap().status == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(mgr.get_job(&del.job_id).unwrap().status, "succeeded");
+        assert!(mgr.list().checkpoints.is_empty());
+        assert_eq!(deleted_tags.lock().unwrap().len(), 1);
+        assert_eq!(deleted_tags.lock().unwrap()[0].0, "os_disk");
 
         let _ = fs::remove_dir_all(&dir);
     }
