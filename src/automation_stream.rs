@@ -10,10 +10,13 @@
 //! - `POST /api/v1/wait/settle`: in-process D-Bus frame-rate visual settle wait.
 //! - `POST /api/v1/actions/batch`: single-RTT humanized multi-action execution
 //!   with per-step results and change-conditional final frame capture.
+//! - `POST /api/v1/2fa/totp`: pure-Rust RFC 6238 TOTP generator with optional
+//!   humanized HID typing and Enter submission.
 //! - `GET /api/v1/stream`: authenticated full-duplex RFC 6455 WebSocket for
 //!   hash-gated frame/metadata push and correlated inline command execution.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -38,6 +41,7 @@ use super::{
     parse_modifier, payload_too_large, validate_clipboard_event, write_response,
 };
 use crate::automation_perception::sha256_frame_hex;
+use crate::totp::{DEFAULT_TOTP_DIGITS, DEFAULT_TOTP_PERIOD, TotpAlgorithm, generate_totp_now};
 use crate::types::{CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -134,6 +138,7 @@ pub(super) async fn frame_hash_async(
         return Ok(None);
     };
     let seq = snap.frame_seq;
+    state.hub.record_hash_computation();
     let hash = state
         .run_cpu_job(move || sha256_frame_hex(snap.width, snap.height, &snap.pixels))
         .await?;
@@ -635,14 +640,11 @@ async fn execute_wait_settle(
             &initial_snap.pixels,
         )
     });
-    let initial_hash = sha256_frame_hex(
-        initial_snap.width,
-        initial_snap.height,
-        &initial_snap.pixels,
-    );
-    hub.store_frame_hash(initial_snap.frame_seq, initial_hash.clone());
+    let (initial_seq, initial_hash) = frame_hash_async(state)
+        .await?
+        .ok_or_else(|| ApiError::unavailable("no framebuffer has been captured yet"))?;
 
-    let mut prev_seq = initial_snap.frame_seq;
+    let mut prev_seq = initial_seq.max(initial_snap.frame_seq);
     let mut prev_thumb = initial_thumb.clone();
     let mut frames_seen: u64 = 0;
     let mut saw_initial_change = !require_initial_change;
@@ -1475,10 +1477,156 @@ async fn execute_rich_step(
             execute_input_with_budget(state, Action::ReleaseAll, budget).await?;
             Ok(("release_all".to_string(), None))
         }
+        "totp" => {
+            let secret = field_str(obj, "secret")?
+                .ok_or_else(|| ApiError::bad_request("totp requires secret"))?
+                .to_string();
+            let type_code = match obj.get("type") {
+                Some(Value::Bool(b)) => *b,
+                // When `"type": "totp"` is used as the step discriminator, allow
+                // optional `"type_code": true|false` without colliding.
+                Some(Value::String(_)) | Some(Value::Null) | None => {
+                    field_bool(obj, "type_code")?.unwrap_or(false)
+                }
+                Some(_) => {
+                    return Err(ApiError::bad_request("field \"type\" must be a boolean"));
+                }
+            };
+            let req = TotpRequest {
+                secret,
+                digits: field_u32(obj, "digits")?,
+                period: field_u64(obj, "period")?,
+                algorithm: field_str(obj, "algorithm")?.map(str::to_string),
+                type_code,
+                humanize: field_bool(obj, "humanize")?.unwrap_or(default_humanize),
+                submit: field_bool(obj, "submit")?.unwrap_or(false),
+                console_idx,
+            };
+            let val = execute_totp(state, req, false, budget).await?;
+            Ok(("totp".to_string(), Some(val)))
+        }
         other => Err(ApiError::bad_request(format!(
             "unsupported batch action {other:?}"
         ))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/v1/2fa/totp — Pure-Rust RFC 6238 TOTP & Optional HID Injection
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TotpRequest {
+    secret: String,
+    #[serde(default)]
+    digits: Option<u32>,
+    #[serde(default)]
+    period: Option<u64>,
+    #[serde(default)]
+    algorithm: Option<String>,
+    #[serde(rename = "type", alias = "type_code", default)]
+    type_code: bool,
+    #[serde(default = "default_true_bool")]
+    humanize: bool,
+    #[serde(default)]
+    submit: bool,
+    #[serde(default)]
+    console_idx: u32,
+}
+
+impl fmt::Debug for TotpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TotpRequest")
+            .field("secret", &"<redacted>")
+            .field("digits", &self.digits)
+            .field("period", &self.period)
+            .field("algorithm", &self.algorithm)
+            .field("type", &self.type_code)
+            .field("humanize", &self.humanize)
+            .field("submit", &self.submit)
+            .field("console_idx", &self.console_idx)
+            .finish()
+    }
+}
+
+pub(super) async fn handle_totp(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    let req: TotpRequest = request.json()?;
+    let val = execute_totp(state, req, true, MAX_INPUT_REQUEST_TIMEOUT).await?;
+    Ok(json_response(200, val))
+}
+
+async fn execute_totp(
+    state: &Arc<ServerState>,
+    req: TotpRequest,
+    acquire_console_lock: bool,
+    budget: Duration,
+) -> Result<Value, ApiError> {
+    let digits = req.digits.unwrap_or(DEFAULT_TOTP_DIGITS);
+    let period = req.period.unwrap_or(DEFAULT_TOTP_PERIOD);
+    let algorithm = match req.algorithm.as_deref() {
+        Some(raw) => TotpAlgorithm::parse(raw).map_err(ApiError::bad_request)?,
+        None => TotpAlgorithm::Sha1,
+    };
+    let generated =
+        generate_totp_now(&req.secret, digits, period, algorithm).map_err(ApiError::bad_request)?;
+
+    let mut typed = false;
+    if req.type_code {
+        let _console_guard = if acquire_console_lock {
+            let lock = state.console_lock(req.console_idx)?;
+            Some(lock.lock_owned().await)
+        } else {
+            None
+        };
+        let started = Instant::now();
+        let type_req = KeyboardTypeRequest {
+            console_idx: req.console_idx,
+            text: generated.code.clone(),
+            key_delay_ms: default_type_delay(),
+            hold_ms: None,
+            paste: false,
+            paste_shortcut: None,
+            paste_fallback: None,
+            humanize: Some(req.humanize),
+            expected_frame: None,
+            region_tol: None,
+            settle: None,
+        };
+        execute_input_with_budget(state, Action::Type(type_req), budget).await?;
+        if req.submit {
+            let rem = budget.saturating_sub(started.elapsed());
+            if rem.is_zero() {
+                return Err(ApiError {
+                    status: 408,
+                    message: "totp submit exceeded timeout".to_string(),
+                });
+            }
+            let enter_req = KeyboardKeyRequest {
+                console_idx: req.console_idx,
+                key: "Return".to_string(),
+                action: "tap".to_string(),
+                modifiers: Vec::new(),
+                hold_ms: None,
+                humanize: Some(req.humanize),
+                expected_frame: None,
+                region_tol: None,
+                settle: None,
+            };
+            execute_input_with_budget(state, Action::Key(enter_req), rem).await?;
+        }
+        typed = true;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "code": generated.code,
+        "remaining_seconds": generated.remaining_seconds,
+        "typed": typed,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1617,12 +1765,44 @@ async fn read_exact_buffered<R: AsyncRead + Unpin>(
     leftover: &mut Vec<u8>,
     out: &mut [u8],
 ) -> io::Result<bool> {
+    if out.is_empty() {
+        return Ok(true);
+    }
     let mut filled = 0usize;
     if !leftover.is_empty() {
         let take = leftover.len().min(out.len());
         out[..take].copy_from_slice(&leftover[..take]);
         leftover.drain(..take);
         filled += take;
+    }
+    if filled == out.len() {
+        return Ok(true);
+    }
+    // For small reads (WS headers, mask keys, compact JSON commands), read up
+    // to 4 KiB into `leftover` in one syscall so an entire client WS frame is
+    // parsed without 3-4 separate tiny `read()` syscalls.
+    if out.len() - filled <= 4096 {
+        let mut scratch = [0u8; 4096];
+        while filled < out.len() {
+            let n = reader.read(&mut scratch).await?;
+            if n == 0 {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated ws frame",
+                ));
+            }
+            let need = out.len() - filled;
+            let take = need.min(n);
+            out[filled..filled + take].copy_from_slice(&scratch[..take]);
+            filled += take;
+            if n > take {
+                leftover.extend_from_slice(&scratch[take..n]);
+            }
+        }
+        return Ok(true);
     }
     while filled < out.len() {
         let n = reader.read(&mut out[filled..]).await?;
@@ -1790,20 +1970,30 @@ async fn ws_write_raw<W: AsyncWrite + Unpin>(
     opcode: u8,
     payload: &[u8],
 ) -> io::Result<()> {
-    let mut header = Vec::with_capacity(10);
-    header.push(0x80 | (opcode & 0x0F));
-    if payload.len() < 126 {
-        header.push(payload.len() as u8);
+    let mut header = [0u8; 10];
+    header[0] = 0x80 | (opcode & 0x0F);
+    let hdr_len = if payload.len() < 126 {
+        header[1] = payload.len() as u8;
+        2
     } else if payload.len() <= u16::MAX as usize {
-        header.push(126);
-        header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        header[1] = 126;
+        header[2..4].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        4
     } else {
-        header.push(127);
-        header.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    }
+        header[1] = 127;
+        header[2..10].copy_from_slice(&(payload.len() as u64).to_be_bytes());
+        10
+    };
     tokio::time::timeout(WS_WRITE_TIMEOUT, async {
-        writer.write_all(&header).await?;
-        if !payload.is_empty() {
+        if payload.is_empty() {
+            writer.write_all(&header[..hdr_len]).await?;
+        } else if payload.len() <= 256 * 1024 {
+            let mut combined = Vec::with_capacity(hdr_len + payload.len());
+            combined.extend_from_slice(&header[..hdr_len]);
+            combined.extend_from_slice(payload);
+            writer.write_all(&combined).await?;
+        } else {
+            writer.write_all(&header[..hdr_len]).await?;
             writer.write_all(payload).await?;
         }
         writer.flush().await
@@ -2194,11 +2384,47 @@ async fn handle_ws_client_text(
             }
         }
         "screenshot" => {
+            let cur_cfg = *cfg_tx.borrow();
+            let params = match parse_ws_screenshot_params(cur_cfg, &val) {
+                Ok(p) => p,
+                Err(err_msg) => {
+                    let _ = out_tx
+                        .send(OutboundWs::Text(
+                            json!({
+                                "type": "result",
+                                "cmd": "screenshot",
+                                "id": id,
+                                "ok": false,
+                                "error": err_msg,
+                            })
+                            .to_string(),
+                        ))
+                        .await;
+                    return;
+                }
+            };
+            // Ultra-fast unchanged short-circuit: when no refresh is pending and
+            // the cached frame hash already matches `since_hash`, reply directly
+            // without spawning a task, touching raw pixels, or re-hashing BGRA.
+            if !state.hub.needs_refresh()
+                && let Some(ref since) = params.since_hash
+                && let Some((frame_seq, frame_hash)) = state.hub.cached_frame_hash()
+                && since_hash_matches(since, &frame_hash)
+            {
+                let msg = build_ws_screenshot_unchanged(
+                    state,
+                    &id,
+                    frame_seq,
+                    frame_hash,
+                    params.max_width,
+                );
+                let _ = out_tx.send(OutboundWs::Text(msg.to_string())).await;
+                return;
+            }
             let st = Arc::clone(state);
             let tx = out_tx.clone();
-            let cur_cfg = *cfg_tx.borrow();
             immediate_tasks.spawn(async move {
-                let msg = execute_ws_screenshot(&st, &id, cur_cfg, val).await;
+                let msg = execute_ws_screenshot(&st, &id, params).await;
                 let _ = tx.send(OutboundWs::Text(msg.to_string())).await;
             });
         }
@@ -2292,87 +2518,84 @@ fn apply_configure(mut cfg: StreamConfig, payload: &Value) -> Result<StreamConfi
     Ok(cfg)
 }
 
-async fn execute_ws_screenshot(
-    state: &Arc<ServerState>,
-    id: &Value,
+struct WsScreenshotParams {
+    format: FrameFormat,
+    max_width: Option<u32>,
+    quality: u8,
+    since_hash: Option<String>,
+}
+
+fn parse_ws_screenshot_params(
     cur_cfg: StreamConfig,
-    val: Value,
-) -> Value {
-    let payload = val.get("payload").unwrap_or(&val);
+    val: &Value,
+) -> Result<WsScreenshotParams, String> {
+    let payload = val.get("payload").unwrap_or(val);
     let Some(obj) = payload.as_object() else {
-        return json!({
-            "type": "result",
-            "cmd": "screenshot",
-            "id": id,
-            "ok": false,
-            "error": "screenshot payload must be an object",
-        });
+        return Err("screenshot payload must be an object".to_string());
     };
-    let fmt = match field_str(obj, "format") {
-        Ok(Some(f)) => match FrameFormat::parse(f) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                return json!({
-                    "type": "result",
-                    "cmd": "screenshot",
-                    "id": id,
-                    "ok": false,
-                    "error": err.message,
-                });
-            }
-        },
-        Ok(None) => cur_cfg.format,
-        Err(err) => {
-            return json!({
-                "type": "result",
-                "cmd": "screenshot",
-                "id": id,
-                "ok": false,
-                "error": err.message,
-            });
-        }
+    let format = match field_str(obj, "format").map_err(|e| e.message)? {
+        Some(f) => FrameFormat::parse(f).map_err(|e| e.message)?,
+        None => cur_cfg.format,
     };
-    let max_width = match field_u32(obj, "max_width").and_then(validate_max_width) {
-        Ok(Some(w)) => Some(w),
-        Ok(None) => cur_cfg.max_width,
-        Err(err) => {
-            return json!({
-                "type": "result",
-                "cmd": "screenshot",
-                "id": id,
-                "ok": false,
-                "error": err.message,
-            });
-        }
+    let max_width = match field_u32(obj, "max_width")
+        .and_then(validate_max_width)
+        .map_err(|e| e.message)?
+    {
+        Some(w) => Some(w),
+        None => cur_cfg.max_width,
     };
-    let quality = match field_u32(obj, "quality") {
-        Ok(Some(q)) if (1..=100).contains(&q) => q as u8,
-        Ok(Some(_)) => {
-            return json!({
-                "type": "result",
-                "cmd": "screenshot",
-                "id": id,
-                "ok": false,
-                "error": "quality must be between 1 and 100",
-            });
-        }
-        Ok(None) => cur_cfg.quality,
-        Err(err) => {
-            return json!({
-                "type": "result",
-                "cmd": "screenshot",
-                "id": id,
-                "ok": false,
-                "error": err.message,
-            });
-        }
+    let quality = match field_u32(obj, "quality").map_err(|e| e.message)? {
+        Some(q) if (1..=100).contains(&q) => q as u8,
+        Some(_) => return Err("quality must be between 1 and 100".to_string()),
+        None => cur_cfg.quality,
     };
     let since_hash = field_str(obj, "since_hash")
         .ok()
         .flatten()
         .map(str::to_string);
+    Ok(WsScreenshotParams {
+        format,
+        max_width,
+        quality,
+        since_hash,
+    })
+}
 
-    state.hub.request_refresh(Duration::from_millis(500)).await;
+fn build_ws_screenshot_unchanged(
+    state: &ServerState,
+    id: &Value,
+    frame_seq: u64,
+    frame_hash: String,
+    max_width: Option<u32>,
+) -> Value {
+    let changed_pct = round_pct(state.hub.last_changed_pct());
+    let (w, h) = state
+        .hub
+        .dimensions()
+        .unwrap_or((state.config.display_width, state.config.display_height));
+    let (out_w, out_h) = scaled_dims_for_max_width(w, h, max_width);
+    json!({
+        "type": "result",
+        "cmd": "screenshot",
+        "id": id,
+        "ok": true,
+        "unchanged": true,
+        "frame_seq": frame_seq,
+        "frame_hash": frame_hash,
+        "changed_pct": changed_pct,
+        "width": out_w,
+        "height": out_h,
+    })
+}
+
+async fn execute_ws_screenshot(
+    state: &Arc<ServerState>,
+    id: &Value,
+    params: WsScreenshotParams,
+) -> Value {
+    if state.hub.needs_refresh() {
+        state.hub.request_refresh(Duration::from_millis(500)).await;
+    }
     let hash_pair = match frame_hash_async(state).await {
         Ok(Some(pair)) => pair,
         Ok(None) => {
@@ -2395,30 +2618,14 @@ async fn execute_ws_screenshot(
         }
     };
     let (frame_seq, frame_hash) = hash_pair;
-    let changed_pct = round_pct(state.hub.last_changed_pct());
 
-    if let Some(ref since) = since_hash
+    if let Some(ref since) = params.since_hash
         && since_hash_matches(since, &frame_hash)
     {
-        let (w, h) = state
-            .hub
-            .dimensions()
-            .unwrap_or((state.config.display_width, state.config.display_height));
-        let (out_w, out_h) = scaled_dims_for_max_width(w, h, max_width);
-        return json!({
-            "type": "result",
-            "cmd": "screenshot",
-            "id": id,
-            "ok": true,
-            "unchanged": true,
-            "frame_seq": frame_seq,
-            "frame_hash": frame_hash,
-            "changed_pct": changed_pct,
-            "width": out_w,
-            "height": out_h,
-        });
+        return build_ws_screenshot_unchanged(state, id, frame_seq, frame_hash, params.max_width);
     }
 
+    let changed_pct = round_pct(state.hub.last_changed_pct());
     let Some(snap) = state.hub.snapshot() else {
         return json!({
             "type": "result",
@@ -2428,6 +2635,9 @@ async fn execute_ws_screenshot(
             "error": "no framebuffer has been captured yet",
         });
     };
+    let fmt = params.format;
+    let max_width = params.max_width;
+    let quality = params.quality;
     match state
         .run_cpu_job(move || encode_snapshot_frame(&snap, fmt, max_width, quality))
         .await
@@ -2868,6 +3078,7 @@ mod tests {
         assert_eq!(caps_json["wait_settle"], true);
         assert_eq!(caps_json["actions_batch"], true);
         assert_eq!(caps_json["ws_stream"], true);
+        assert_eq!(caps_json["totp"], true);
 
         let info = route_request(
             Request {
@@ -3556,5 +3767,374 @@ mod tests {
 
         let _ = sd_tx.send(true);
         let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn ws_screenshot_reuses_cached_frame_hash_and_short_circuits_unchanged() {
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        // Use a realistic 1280x720 framebuffer (3.68 MB BGRA) so any accidental
+        // re-hashing is immediately caught by both `hash_computations()` and timing.
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let bg = solid_bgra(1280, 720, 24, 48, 72);
+        hub.update_full_bgra(1280, 720, 1280 * 4, &bg).unwrap();
+        let (input_tx, _input_rx) = mpsc::channel(64);
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let cfg = AutomationServerConfig {
+            socket: None,
+            listen: Some(addr.to_string()),
+            token: Some("hash-cache-tok".to_string()),
+            allow_remote: false,
+            backend: Backend::DBus,
+            default_input_transport: "qemu-dbus",
+            display_width: 1280,
+            display_height: 720,
+            upload_dir: None,
+            ocr_model_dir: None,
+            enable_serial: false,
+            enable_ui_tools: false,
+            file_transfers: FileTransferMode::None,
+            file_transfer_dir: std::path::PathBuf::from("/transfer"),
+            checkpoints_enabled: false,
+            input_style: InputStyle::Deterministic,
+        };
+        let srv_hub = Arc::clone(&hub);
+        let srv_task = tokio::spawn(async move {
+            let _ = run_server(cfg, srv_hub, input_tx, None, sd_rx).await;
+        });
+        let mut connected = false;
+        for _ in 0..40 {
+            if TcpStream::connect(addr).await.is_ok() {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(connected);
+
+        let mut ws = TcpStream::connect(addr).await.unwrap();
+        let _ = ws.set_nodelay(true);
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let req = format!(
+            "GET /api/v1/stream?mode=meta&max_fps=30 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer hash-cache-tok\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.write_all(req.as_bytes()).await.unwrap();
+        let mut leftover = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            if let Some(pos) = leftover.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = ws.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            leftover.extend_from_slice(&chunk[..n]);
+        };
+        leftover.drain(..header_end);
+
+        // Initial frame_meta hashes the 1280x720 framebuffer exactly once.
+        let m0 = ws_client_read_json(&mut ws, &mut leftover).await;
+        assert_eq!(m0["type"], "frame_meta");
+        let h0 = m0["frame_hash"].as_str().unwrap().to_string();
+        assert_eq!(hub.hash_computations(), 1);
+
+        // Repeated WS `screenshot` calls with matching `since_hash` must reuse the
+        // cached hash (0 extra SHA-256 computations) and short-circuit immediately.
+        let payload =
+            json!({"id": "unchanged", "type": "screenshot", "since_hash": h0}).to_string();
+        for i in 0..20 {
+            ws_client_send_masked(&mut ws, 0x1, payload.as_bytes()).await;
+            let res = ws_client_read_json(&mut ws, &mut leftover).await;
+            assert_eq!(res["ok"], true, "iter {i}: {res}");
+            assert_eq!(res["unchanged"], true, "iter {i}: {res}");
+            assert_eq!(res["frame_hash"], h0);
+            assert!(res.get("frame_b64").is_none());
+        }
+        assert_eq!(
+            hub.hash_computations(),
+            1,
+            "unchanged WS screenshots must never re-hash BGRA bytes"
+        );
+
+        // Duplicate identical-pixel full & dirty-rect updates bump frame_seq but
+        // carry forward the cached hash — still ZERO re-hashing!
+        hub.update_full_bgra(1280, 720, 1280 * 4, &bg).unwrap();
+        let rect_same = solid_bgra(32, 32, 24, 48, 72);
+        hub.update_rect_bgra(0, 0, 32, 32, 32 * 4, &rect_same)
+            .unwrap();
+        assert_eq!(hub.frame_seq(), 3);
+
+        ws_client_send_masked(&mut ws, 0x1, payload.as_bytes()).await;
+        let res_dup = ws_client_read_json(&mut ws, &mut leftover).await;
+        assert_eq!(res_dup["ok"], true);
+        assert_eq!(res_dup["unchanged"], true);
+        assert_eq!(res_dup["frame_seq"], 3);
+        assert_eq!(res_dup["frame_hash"], h0);
+        assert_eq!(
+            hub.hash_computations(),
+            1,
+            "identical-pixel seq bumps must carry forward cached hash without re-hashing"
+        );
+
+        // Actual pixel modification invalidates cache, recomputes hash once, and
+        // returns `unchanged: false` with a fresh frame.
+        let rect_changed = solid_bgra(32, 32, 240, 240, 240);
+        hub.update_rect_bgra(0, 0, 32, 32, 32 * 4, &rect_changed)
+            .unwrap();
+        // Wait for the server push (`frame_meta`) from the visual change.
+        let m1 = ws_client_read_json(&mut ws, &mut leftover).await;
+        assert_eq!(m1["type"], "frame_meta");
+        let h1 = m1["frame_hash"].as_str().unwrap().to_string();
+        assert_ne!(h1, h0);
+        assert_eq!(hub.hash_computations(), 2);
+
+        ws_client_send_masked(
+            &mut ws,
+            0x1,
+            json!({"id": "changed", "type": "screenshot", "since_hash": h0, "max_width": 320})
+                .to_string()
+                .as_bytes(),
+        )
+        .await;
+        let sc_chg = ws_client_read_json(&mut ws, &mut leftover).await;
+        assert_eq!(sc_chg["id"], "changed");
+        assert_eq!(sc_chg["ok"], true);
+        assert_eq!(sc_chg["unchanged"], false);
+        assert_eq!(sc_chg["frame_hash"], h1);
+        assert_eq!(sc_chg["width"], 320);
+        assert!(sc_chg["frame_b64"].as_str().is_some());
+        assert_eq!(
+            hub.hash_computations(),
+            2,
+            "screenshot after frame_meta push must reuse the newly cached hash"
+        );
+
+        let _ = sd_tx.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn totp_http_route_batch_step_ws_and_invalid_base32_handling() {
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let bg = solid_bgra(64, 32, 10, 20, 30);
+        hub.update_full_bgra(64, 32, 64 * 4, &bg).unwrap();
+        let (state, mut input_rx) = make_state(Arc::clone(&hub));
+
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+        // 0. Debug impl must redact secret.
+        let dbg_req = TotpRequest {
+            secret: secret.to_string(),
+            digits: Some(6),
+            period: Some(30),
+            algorithm: Some("sha1".to_string()),
+            type_code: false,
+            humanize: true,
+            submit: false,
+            console_idx: 0,
+        };
+        let dbg_str = format!("{dbg_req:?}");
+        assert!(dbg_str.contains("<redacted>"));
+        assert!(!dbg_str.contains(secret));
+
+        // 1. GET /api/v1/2fa/totp returns 405 Method Not Allowed.
+        let method_resp = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/2fa/totp".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(method_resp.status, 405);
+
+        // 2. POST /api/v1/2fa/totp (generate only, type defaults to false).
+        let gen_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/2fa/totp".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({ "secret": secret })).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(gen_resp.status, 200);
+        let j_gen: Value = serde_json::from_slice(&gen_resp.body).unwrap();
+        assert_eq!(j_gen["ok"], true);
+        let code = j_gen["code"].as_str().unwrap();
+        assert_eq!(code.len(), 6);
+        assert!(code.bytes().all(|b| b.is_ascii_digit()));
+        let rem = j_gen["remaining_seconds"].as_u64().unwrap();
+        assert!((1..=30).contains(&rem));
+        assert_eq!(j_gen["typed"], false);
+        assert!(
+            input_rx.try_recv().is_err(),
+            "type=false must not emit HID events"
+        );
+
+        // 3. POST /api/v1/2fa/totp with type=true, submit=true, digits=8, algorithm=sha256, humanize=false.
+        let type_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/2fa/totp".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "secret": secret,
+                    "digits": 8,
+                    "period": 30,
+                    "algorithm": "sha256",
+                    "type": true,
+                    "humanize": false,
+                    "submit": true
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(type_resp.status, 200);
+        let j_type: Value = serde_json::from_slice(&type_resp.body).unwrap();
+        assert_eq!(j_type["ok"], true);
+        assert_eq!(j_type["code"].as_str().unwrap().len(), 8);
+        assert_eq!(j_type["typed"], true);
+        let mut keys = Vec::new();
+        while let Ok(ev) = input_rx.try_recv() {
+            if let InputEvent::Key {
+                evdev_code,
+                pressed,
+            } = ev
+            {
+                keys.push((evdev_code, pressed));
+            }
+        }
+        // 8 digits (16 events) + Enter (2 events) = 18 key events; last two are KEY_ENTER (28).
+        assert_eq!(keys.len(), 18, "expected 8 digits + Enter, got {keys:?}");
+        assert_eq!(keys[16], (28, true));
+        assert_eq!(keys[17], (28, false));
+
+        // 4. Invalid Base32, digits, period, and algorithm return 400 and never echo secret.
+        let bad_secret = "BAD-SECRET-0189!!!";
+        for bad_body in [
+            json!({ "secret": bad_secret }),
+            json!({ "secret": "" }),
+            json!({ "secret": secret, "digits": 5 }),
+            json!({ "secret": secret, "digits": 9 }),
+            json!({ "secret": secret, "period": 0 }),
+            json!({ "secret": secret, "algorithm": "md5" }),
+        ] {
+            let err_resp = route_request(
+                Request {
+                    method: "POST".to_string(),
+                    path: "/api/v1/2fa/totp".to_string(),
+                    query: HashMap::new(),
+                    headers: HashMap::new(),
+                    body: serde_json::to_vec(&bad_body).unwrap(),
+                    keep_alive: false,
+                },
+                &state,
+            )
+            .await;
+            assert_eq!(err_resp.status, 400, "expected 400 for {bad_body}");
+            let body_txt = String::from_utf8_lossy(&err_resp.body);
+            assert!(
+                !body_txt.contains(bad_secret) && !body_txt.contains(secret),
+                "400 response must never echo TOTP secret: {body_txt}"
+            );
+        }
+
+        // 5. `totp` step inside POST /api/v1/actions/batch (with type=true & submit=true).
+        let batch_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/actions/batch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "humanize": false,
+                    "actions": [
+                        {
+                            "action": "totp",
+                            "secret": secret,
+                            "digits": 6,
+                            "algorithm": "sha512",
+                            "type": true,
+                            "submit": true
+                        }
+                    ]
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(batch_resp.status, 200);
+        let j_batch: Value = serde_json::from_slice(&batch_resp.body).unwrap();
+        assert_eq!(j_batch["ok"], true, "{j_batch}");
+        let step0 = &j_batch["steps"][0];
+        assert_eq!(step0["action"], "totp");
+        assert_eq!(step0["ok"], true);
+        assert_eq!(step0["data"]["ok"], true);
+        assert_eq!(step0["data"]["typed"], true);
+        assert_eq!(step0["data"]["code"].as_str().unwrap().len(), 6);
+        let mut batch_keys = Vec::new();
+        while let Ok(ev) = input_rx.try_recv() {
+            if let InputEvent::Key {
+                evdev_code,
+                pressed,
+            } = ev
+            {
+                batch_keys.push((evdev_code, pressed));
+            }
+        }
+        assert_eq!(batch_keys.len(), 14); // 6 digits + Enter
+        assert_eq!(batch_keys[12], (28, true));
+        assert_eq!(batch_keys[13], (28, false));
+
+        // 6. `totp` via WS `action` and `batch` commands.
+        let ws_action = execute_queued_ws_command(
+            &state,
+            &json!("ws-totp-1"),
+            "action",
+            json!({
+                "id": "ws-totp-1",
+                "type": "action",
+                "payload": {
+                    "action": "totp",
+                    "secret": secret,
+                    "digits": 7,
+                    "type": true,
+                    "humanize": false,
+                    "submit": false
+                }
+            }),
+        )
+        .await;
+        assert_eq!(ws_action["ok"], true, "{ws_action}");
+        assert_eq!(ws_action["action"], "totp");
+        assert_eq!(ws_action["data"]["typed"], true);
+        assert_eq!(ws_action["data"]["code"].as_str().unwrap().len(), 7);
+        let mut ws_keys = Vec::new();
+        while let Ok(ev) = input_rx.try_recv() {
+            if let InputEvent::Key {
+                evdev_code,
+                pressed,
+            } = ev
+            {
+                ws_keys.push((evdev_code, pressed));
+            }
+        }
+        assert_eq!(ws_keys.len(), 14); // 7 digits, no Enter
     }
 }

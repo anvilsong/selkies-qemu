@@ -170,6 +170,8 @@ pub struct FrameSnapshotHub {
     thumb_ring: RwLock<frame_guard::ThumbRing>,
     hash_cache: RwLock<Option<(u64, String)>>,
     last_changed_pct: AtomicU64,
+    #[cfg(test)]
+    hash_computations: AtomicU64,
 }
 
 impl Default for FrameSnapshotHub {
@@ -206,6 +208,8 @@ impl FrameSnapshotHub {
             thumb_ring: RwLock::new(frame_guard::ThumbRing::default()),
             hash_cache: RwLock::new(None),
             last_changed_pct: AtomicU64::new(0.0f64.to_bits()),
+            #[cfg(test)]
+            hash_computations: AtomicU64::new(0),
         }
     }
 
@@ -230,6 +234,8 @@ impl FrameSnapshotHub {
             thumb_ring: RwLock::new(frame_guard::ThumbRing::default()),
             hash_cache: RwLock::new(None),
             last_changed_pct: AtomicU64::new(0.0f64.to_bits()),
+            #[cfg(test)]
+            hash_computations: AtomicU64::new(0),
         }
     }
 
@@ -251,6 +257,47 @@ impl FrameSnapshotHub {
                 .store(pct.to_bits(), Ordering::Relaxed);
             ring.push(thumb);
         }
+    }
+
+    /// Reuses the latest thumbnail with updated `frame_seq` and `0.0` change
+    /// percentage when a framebuffer update is byte-identical to the prior frame.
+    fn record_unchanged_thumb(&self, frame_seq: u64) {
+        let mut ring = self.thumb_ring.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut prev) = ring.latest().cloned() {
+            self.last_changed_pct
+                .store(0.0f64.to_bits(), Ordering::Relaxed);
+            prev.frame_seq = frame_seq;
+            ring.push(prev);
+        }
+    }
+
+    /// Carries forward an already-cached SHA-256 hash across a byte-identical
+    /// `frame_seq` increment so static/duplicate scanouts never invalidate the
+    /// hash cache or trigger full-frame re-hashing.
+    fn carry_forward_frame_hash(&self, old_seq: u64, new_seq: u64) {
+        if old_seq == 0 || new_seq == 0 {
+            return;
+        }
+        let mut guard = self.hash_cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_seq, _)) = guard.as_mut()
+            && *cached_seq == old_seq
+        {
+            *cached_seq = new_seq;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_hash_computation(&self) {
+        self.hash_computations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    pub(crate) fn record_hash_computation(&self) {}
+
+    #[cfg(test)]
+    pub(crate) fn hash_computations(&self) -> u64 {
+        self.hash_computations.load(Ordering::Relaxed)
     }
 
     /// Returns the cached deterministic SHA-256 hex digest for the current
@@ -289,6 +336,7 @@ impl FrameSnapshotHub {
             return Some(hit);
         }
         let snap = self.snapshot()?;
+        self.record_hash_computation();
         let hash = sha256_frame_hex(snap.width, snap.height, &snap.pixels);
         self.store_frame_hash(snap.frame_seq, hash.clone());
         Some((snap.frame_seq, hash))
@@ -550,6 +598,25 @@ impl FrameSnapshotHub {
         Ok(true)
     }
 
+    /// Returns `false` when the hub already holds an up-to-date frame and no
+    /// mapped-scanout or on-demand capture refresh is needed.
+    pub fn needs_refresh(&self) -> bool {
+        if let Ok(guard) = self.mapped_source.lock()
+            && guard.is_some()
+        {
+            return self.frame_seq() == 0
+                || self.captured_gen.load(Ordering::Acquire) < self.damage_gen();
+        }
+        if self.refresh_notify.is_none() {
+            return false;
+        }
+        if self.frame_seq() == 0 {
+            return true;
+        }
+        self.on_demand_active.load(Ordering::Acquire)
+            && self.captured_gen.load(Ordering::Acquire) < self.damage_gen()
+    }
+
     /// Signals an on-demand capture producer (when configured and active) and
     /// waits up to `timeout` for capture to cover the current `damage_gen`
     /// (or for `frame_seq` to advance on backends that do not track
@@ -673,6 +740,20 @@ impl FrameSnapshotHub {
     }
 
     fn publish(&self, guard: &mut Option<StoredFrame>, width: u32, height: u32, pixels: Vec<u8>) {
+        if let Some(existing) = guard.as_mut()
+            && existing.width == width
+            && existing.height == height
+            && existing.pixels.as_ref() == pixels.as_slice()
+        {
+            let old_seq = existing.frame_seq;
+            let frame_seq = old_seq.wrapping_add(1);
+            existing.frame_seq = frame_seq;
+            existing.updated_at = Instant::now();
+            self.carry_forward_frame_hash(old_seq, frame_seq);
+            self.record_unchanged_thumb(frame_seq);
+            self.change_tx.send_replace(frame_seq);
+            return;
+        }
         let frame_seq = guard.as_ref().map_or(1, |f| f.frame_seq.wrapping_add(1));
         self.record_thumb(frame_seq, width, height, &pixels);
         *guard = Some(StoredFrame {
@@ -742,19 +823,36 @@ impl FrameSnapshotHub {
             && frame.pixels.len() == packed_len
             && let Some(buf) = Arc::get_mut(&mut frame.pixels)
         {
-            if stride as usize == row_bytes {
-                buf.copy_from_slice(&src[..packed_len]);
+            let identical = if stride as usize == row_bytes {
+                buf[..] == src[..packed_len]
             } else {
-                for row in 0..height as usize {
+                (0..height as usize).all(|row| {
                     let src_start = row * stride as usize;
                     buf[row * row_bytes..(row + 1) * row_bytes]
-                        .copy_from_slice(&src[src_start..src_start + row_bytes]);
+                        == src[src_start..src_start + row_bytes]
+                })
+            };
+            let old_seq = frame.frame_seq;
+            if !identical {
+                if stride as usize == row_bytes {
+                    buf.copy_from_slice(&src[..packed_len]);
+                } else {
+                    for row in 0..height as usize {
+                        let src_start = row * stride as usize;
+                        buf[row * row_bytes..(row + 1) * row_bytes]
+                            .copy_from_slice(&src[src_start..src_start + row_bytes]);
+                    }
                 }
             }
-            frame.frame_seq = frame.frame_seq.wrapping_add(1);
+            frame.frame_seq = old_seq.wrapping_add(1);
             frame.updated_at = Instant::now();
             let frame_seq = frame.frame_seq;
-            self.record_thumb(frame_seq, width, height, buf);
+            if identical {
+                self.carry_forward_frame_hash(old_seq, frame_seq);
+                self.record_unchanged_thumb(frame_seq);
+            } else {
+                self.record_thumb(frame_seq, width, height, buf);
+            }
             drop(guard);
             self.change_tx.send_replace(frame_seq);
             return Ok(());
@@ -807,27 +905,40 @@ impl FrameSnapshotHub {
             ));
         }
         let dst_stride = frame.width as usize * 4;
-        if let Some(buf) = Arc::get_mut(&mut frame.pixels) {
-            for row in 0..h as usize {
-                let src_start = row * src_stride as usize;
-                let dst_start = (y as usize + row) * dst_stride + x as usize * 4;
-                buf[dst_start..dst_start + row_bytes]
-                    .copy_from_slice(&src[src_start..src_start + row_bytes]);
+        let identical = (0..h as usize).all(|row| {
+            let src_start = row * src_stride as usize;
+            let dst_start = (y as usize + row) * dst_stride + x as usize * 4;
+            frame.pixels[dst_start..dst_start + row_bytes] == src[src_start..src_start + row_bytes]
+        });
+        let old_seq = frame.frame_seq;
+        if !identical {
+            if let Some(buf) = Arc::get_mut(&mut frame.pixels) {
+                for row in 0..h as usize {
+                    let src_start = row * src_stride as usize;
+                    let dst_start = (y as usize + row) * dst_stride + x as usize * 4;
+                    buf[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&src[src_start..src_start + row_bytes]);
+                }
+            } else {
+                let mut buf = frame.pixels.to_vec();
+                for row in 0..h as usize {
+                    let src_start = row * src_stride as usize;
+                    let dst_start = (y as usize + row) * dst_stride + x as usize * 4;
+                    buf[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&src[src_start..src_start + row_bytes]);
+                }
+                frame.pixels = Arc::from(buf);
             }
-        } else {
-            let mut buf = frame.pixels.to_vec();
-            for row in 0..h as usize {
-                let src_start = row * src_stride as usize;
-                let dst_start = (y as usize + row) * dst_stride + x as usize * 4;
-                buf[dst_start..dst_start + row_bytes]
-                    .copy_from_slice(&src[src_start..src_start + row_bytes]);
-            }
-            frame.pixels = Arc::from(buf);
         }
-        frame.frame_seq = frame.frame_seq.wrapping_add(1);
+        frame.frame_seq = old_seq.wrapping_add(1);
         frame.updated_at = Instant::now();
         let frame_seq = frame.frame_seq;
-        self.record_thumb(frame_seq, frame.width, frame.height, &frame.pixels);
+        if identical {
+            self.carry_forward_frame_hash(old_seq, frame_seq);
+            self.record_unchanged_thumb(frame_seq);
+        } else {
+            self.record_thumb(frame_seq, frame.width, frame.height, &frame.pixels);
+        }
         drop(guard);
         self.change_tx.send_replace(frame_seq);
         Ok(())
@@ -4961,6 +5072,7 @@ async fn route_inner(
                     "wait_settle": true,
                     "actions_batch": true,
                     "ws_stream": true,
+                    "totp": true,
                     "paste_fallback": true,
                     "thumb_ring_capacity": frame_guard::THUMB_RING_CAPACITY,
                     "input_style": state.config.input_style.as_str(),
@@ -5140,6 +5252,7 @@ async fn route_inner(
         }
         ("POST", "/api/v1/wait/settle") => stream::handle_wait_settle(request, state).await,
         ("POST", "/api/v1/actions/batch") => stream::handle_actions_batch(request, state).await,
+        ("POST", "/api/v1/2fa/totp") => stream::handle_totp(request, state).await,
         ("GET", "/api/v1/stream") => Err(ApiError::bad_request(
             "WebSocket upgrade required (Upgrade: websocket and Sec-WebSocket-Key)",
         )),
@@ -6001,6 +6114,7 @@ fn is_api_path(path: &str) -> bool {
             | "/api/v1/wait-stable"
             | "/api/v1/wait/settle"
             | "/api/v1/actions/batch"
+            | "/api/v1/2fa/totp"
             | "/api/v1/stream"
             | "/api/v1/ui-tree"
             | "/api/v1/ui-tree/crop"

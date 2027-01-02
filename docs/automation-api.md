@@ -27,17 +27,19 @@ Everything works across **Linux**, **Windows 11**, and **macOS (SIP ON, zero gue
 | `IDLE_KEEPALIVE_SECS` | `0` | Opt-in viewer-gated idle keepalive interval in seconds (`0` = disabled; non-zero clamped `30..=3600`). While at least one viewer is connected and no user input has arrived for this duration, emits a benign `1 px` pointer round-trip (`+1 -> -1`) so the guest display stays awake. Emits zero events when `viewers == 0`. |
 | `QEMU_REFRESH_BREATHING_ADAPTIVE` | `1` | Adaptive QMP screendump BQL breathing gap (`60 -> 16 ms` under low BQL contention, instant backoff on slow dumps). Set `0` to revert to the fixed `QEMU_REFRESH_BREATHING_GAP_MS` breathing gap. |
 
-### Opt-in Pure-Rust OCR Image (`Dockerfile.ocr`)
+### Opt-in Pure-Rust OCR (`--features automation-ocr` & `Dockerfile.ocr`)
 
-The default `Dockerfile` (`ghcr.io/anvilsong/selkies-qemu:1.7.1`) contains **0 MB of ML weights** and ships pure-Rust geometry perception (`ui-tree` buttons/inputs/dirty tiles) + template matching. For built-in pure-Rust OCR (`ocrs` + `rten`, lazy-loaded on first OCR call with fail-closed `SHA256SUMS` verification and zero runtime downloads), pull the published GHCR OCR tag (`ghcr.io/anvilsong/selkies-qemu:<version>-ocr` / `:ocr`) or build `Dockerfile.ocr` locally:
+The default `Dockerfile` (`ghcr.io/anvilsong/selkies-qemu:latest`) contains **0 MB of ML weights** and ships pure-Rust geometry perception (`ui-tree` buttons/inputs/dirty tiles) + template matching. For built-in pure-Rust OCR (`ocrs` + `rten`, lazy-loaded on first OCR call with fail-closed `SHA256SUMS` verification and zero runtime downloads), pull the published GHCR OCR tag (`ghcr.io/anvilsong/selkies-qemu:<version>-ocr` / `:ocr`), build `Dockerfile.ocr`, or compile natively with `--features automation-ocr`:
 
 ```bash
 docker pull ghcr.io/anvilsong/selkies-qemu:ocr
-# or build locally:
-docker build --platform linux/amd64 -f Dockerfile.ocr -t selkies-qemu:1.7.1-ocr .
+# or build container locally:
+docker build --platform linux/amd64 -f Dockerfile.ocr -t selkies-qemu:ocr .
+# or build native binary locally:
+cargo build --release --locked --features automation-ocr --bin selkies-qemu
 ```
 
-`Dockerfile.ocr` pre-populates `/opt/selkies/models/ocr` in an immutable layer and sets `AUTOMATION_OCR_MODEL_DIR=/opt/selkies/models/ocr`.
+`Dockerfile.ocr` pre-populates `/opt/selkies/models/ocr` in an immutable layer and sets `AUTOMATION_OCR_MODEL_DIR=/opt/selkies/models/ocr`. For native binaries, point `AUTOMATION_OCR_MODEL_DIR` to an absolute directory containing a model pair (`text-detection.onnx` + `text-recognition.onnx`, or `text-detection.rten` + `text-recognition.rten`) alongside a `SHA256SUMS` file listing their SHA-256 digests.
 
 ### Starting the API
 
@@ -401,7 +403,7 @@ All pointer/keyboard actions accept optional `"console_idx": 0` (primary) and se
 - `POST /api/v1/keyboard/type`: `{"text":"hello","key_delay_ms":12,"hold_ms":12,"paste":false,"console_idx":0,"humanize":true}` (default `12 ms` hold + `12 ms` gap keeps QEMU's 16-slot `usb-kbd` FIFO lossless on macOS `xhci` `8–10 ms` polling; non-paste humanized typing is capped at `256` chars; use `paste: true` or `humanize: false` for longer text)
 - `POST /api/v1/keyboard/release-all`: releases all held keys, mouse buttons, and active touch slots.
 - `POST /api/v1/batch`: up to 64 sequential actions (`move`, `click`, `drag`, `scroll`, `rel`, `touch`, `key`, `type`, `sleep`, `wait_change`, `release_all`); top-level `"humanize"` propagates as default to batch items unless overridden. Single-request and batch execution enforce a `30 s` wall-clock guard and automatically release held buttons/modifiers/touch slots on error, timeout, or client disconnect.
-- `POST /api/v1/actions/batch`: high-level single-RTT action batch with humanized input enabled by default (`"humanize": true`), per-step telemetry (`{index, action, ok, elapsed_ms, error?, data?}`), configurable error policy (`"stop_on_error": true|false`), and change-conditional final frame capture (`"return_frame": "none"|"if_changed"|"always"`, `"format": "jpeg"|"png"|"webp"`, `"max_width"`, `"quality"`). Supported step `action` (or `type`) values: `click`, `double_click`, `right_click`, `move`, `hover`, `drag`, `scroll`, `type`, `key`, `chord` (`keys: ["ctrl","c"]` or `chord: "ctrl+c"`), `sleep`, `wait_settle`, `clipboard_set`, `clipboard_get` (plus `touch`, `rel`, `release_all`).
+- `POST /api/v1/actions/batch`: high-level single-RTT action batch with humanized input enabled by default (`"humanize": true`), per-step telemetry (`{index, action, ok, elapsed_ms, error?, data?}`), configurable error policy (`"stop_on_error": true|false`), and change-conditional final frame capture (`"return_frame": "none"|"if_changed"|"always"`, `"format": "jpeg"|"png"|"webp"`, `"max_width"`, `"quality"`). Supported step `action` (or `type`) values: `click`, `double_click`, `right_click`, `move`, `hover`, `drag`, `scroll`, `type`, `key`, `chord` (`keys: ["ctrl","c"]` or `chord: "ctrl+c"`), `sleep`, `wait_settle`, `clipboard_set`, `clipboard_get`, `totp` (plus `touch`, `rel`, `release_all`).
 
 ```bash
 curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
@@ -439,10 +441,43 @@ Authenticated identically to every other `/api/v1/*` endpoint (`Authorization: B
 - **Full-duplex JSON commands:** Client sends `{"id":"<corr>", "type":"<cmd>", ...}` and receives correlated `ack` / `result` messages on the same socket:
   - `ping`: immediate `{"type":"result","cmd":"ping","id":...,"ok":true,"pong":true,"frame_seq":...,"frame_hash":...}`.
   - `configure`: live-update `mode`, `max_fps`, `max_width`, `quality`, `format` without reconnecting.
-  - `screenshot`: on-demand frame capture supporting `since_hash` (returns `{"unchanged":true,"frame_hash":...}` with zero encode when unchanged).
-  - `action`: immediate `{"type":"ack","cmd":"action","id":...,"accepted":true}` followed by `{"type":"result",...}` (supports all `/api/v1/actions/batch` step actions).
+  - `screenshot`: on-demand frame capture supporting `since_hash` (reuses the cached SHA-256 `frame_hash` without re-hashing BGRA pixels and returns `{"unchanged":true,"frame_hash":...}` with zero encode when unchanged).
+  - `action`: immediate `{"type":"ack","cmd":"action","id":...,"accepted":true}` followed by `{"type":"result",...}` (supports all `/api/v1/actions/batch` step actions, including `totp`).
   - `batch`: immediate `ack` followed by full `/api/v1/actions/batch` `result`.
   - `wait_settle`: immediate `ack` followed by full `/api/v1/wait/settle` `result`.
+
+---
+
+### 11c. `POST /api/v1/2fa/totp` (Pure-Rust RFC 6238 TOTP & Optional HID Injection)
+
+Generates a time-based one-time password (RFC 6238 / RFC 4226) in pure safe Rust (`#![forbid(unsafe_code)]`) from an RFC 4648 Base32 secret (case-insensitive, spaces/hyphens and optional `=` padding accepted) using HMAC-SHA1, HMAC-SHA256, or HMAC-SHA512. Optionally types the generated code directly into the focused VM input field via the existing HID typing pipeline and presses Enter.
+
+Secrets are **never** logged or echoed in error messages, and key buffers are wiped after HMAC computation. Advertised as `"totp": true` in `GET /api/v1/capabilities` and also available as a `"totp"` step inside `POST /api/v1/actions/batch` and `GET /api/v1/stream` (`action` / `batch`).
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `secret` | _(required)_ | RFC 4648 Base32-encoded shared secret. Invalid Base32 returns `400 Bad Request`. |
+| `digits` | `6` | Output code length: `6`, `7`, or `8`. |
+| `period` | `30` | Time step in seconds (`1..=3600`). |
+| `algorithm` | `"sha1"` | HMAC hash algorithm: `"sha1"`, `"sha256"`, or `"sha512"`. |
+| `type` | `false` | When `true`, immediately types the generated code into the focused VM input via HID. |
+| `humanize` | `true` | Uses humanized keyboard dwell/cadence (`human_input`) when `type: true` (`false` for deterministic pacing). |
+| `submit` | `false` | When `true` (and `type: true`), taps `Return` immediately after typing the code. |
+| `console_idx` | `0` | Target console index (`0` primary). |
+
+```bash
+# Generate TOTP code only
+curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
+  -d '{"secret":"JBSWY3DPEHPK3PXP"}' \
+  "$BASE/2fa/totp"
+# -> {"ok":true,"code":"123456","remaining_seconds":17,"typed":false}
+
+# Generate, type with humanized cadence, and press Enter
+curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
+  -d '{"secret":"JBSWY3DPEHPK3PXP","digits":6,"period":30,"algorithm":"sha1","type":true,"humanize":true,"submit":true}' \
+  "$BASE/2fa/totp"
+# -> {"ok":true,"code":"123456","remaining_seconds":17,"typed":true}
+```
 
 ---
 

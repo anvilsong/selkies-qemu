@@ -1524,7 +1524,8 @@ fn convert_s16le_pcm(
         let idx = frame_idx.min(in_frames - 1) * in_frame + ch.min(in_ch - 1) * 2;
         i16::from_le_bytes([trimmed[idx], trimmed[idx + 1]])
     };
-    let out_frames = ((in_frames as u64).saturating_mul(u64::from(or)) / u64::from(ir)).max(1) as usize;
+    let out_frames =
+        ((in_frames as u64).saturating_mul(u64::from(or)) / u64::from(ir)).max(1) as usize;
     let mut out = Vec::with_capacity(out_frames * out_ch * 2);
     let ratio = f64::from(ir) / f64::from(or);
     for i in 0..out_frames {
@@ -1588,7 +1589,12 @@ async fn handle_audio_in(
     };
     let pushed = pcm.len();
     if pushed == 0 {
-        return write_json(stream, 400, json!({"error": "audio chunk shorter than one frame"})).await;
+        return write_json(
+            stream,
+            400,
+            json!({"error": "audio chunk shorter than one frame"}),
+        )
+        .await;
     }
     mic_ring.push(&pcm);
     write_json(
@@ -1622,9 +1628,7 @@ async fn handle_webcam_frame(
     }
     let bytes = body.len();
     webcam.push_mjpeg_frame(body.to_vec());
-    let resolution = webcam
-        .negotiated_resolution()
-        .map(|(w, h)| json!([w, h]));
+    let resolution = webcam.negotiated_resolution().map(|(w, h)| json!([w, h]));
     write_json(
         stream,
         200,
@@ -1790,10 +1794,9 @@ async fn handle_gamepad_state(
         if req.touchpad {
             buttons |= Ds4State::TOUCHPAD;
         }
-        let hat = req
-            .hat
-            .map(|h| h.min(8))
-            .unwrap_or_else(|| dpad_to_ds4_hat(req.dpad_up, req.dpad_down, req.dpad_left, req.dpad_right));
+        let hat = req.hat.map(|h| h.min(8)).unwrap_or_else(|| {
+            dpad_to_ds4_hat(req.dpad_up, req.dpad_down, req.dpad_left, req.dpad_right)
+        });
         Ds4State {
             lx: req.lx.map(axis_f32_to_u8).unwrap_or(128),
             ly: req.ly.map(axis_f32_to_u8).unwrap_or(128),
@@ -2192,9 +2195,11 @@ mod tests {
             body.len()
         );
         s.write_all(req.as_bytes()).await.unwrap();
-        s.write_all(body).await.unwrap();
+        let _ = s.write_all(body).await;
         buf.clear();
-        s.read_to_end(&mut buf).await.unwrap();
+        if let Err(err) = s.read_to_end(&mut buf).await {
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err}");
+        }
         assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 403"));
 
         // POST /sq/mobile/touch with CSRF dispatches InputEvent::Touch.
@@ -2560,7 +2565,11 @@ mod tests {
         assert_eq!(meta["gamepad_ready"], true);
 
         // 2. ViewOnly session is blocked from mutating media endpoints.
-        for path in ["/sq/mobile/audio/in", "/sq/mobile/webcam", "/sq/mobile/gamepad"] {
+        for path in [
+            "/sq/mobile/audio/in",
+            "/sq/mobile/webcam",
+            "/sq/mobile/gamepad",
+        ] {
             let r = send_req(
                 port,
                 format!(
@@ -2701,8 +2710,7 @@ mod tests {
     }
 
     fn base64_encode(input: &str) -> String {
-        const LUT: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let bytes = input.as_bytes();
         let mut out = String::new();
         for chunk in bytes.chunks(3) {

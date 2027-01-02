@@ -496,7 +496,7 @@ impl Sha256 {
         }
     }
 
-    pub fn finalize_hex(mut self) -> String {
+    pub fn finalize_bytes(mut self) -> [u8; 32] {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.block[self.block_len] = 0x80;
         self.block_len += 1;
@@ -511,9 +511,18 @@ impl Sha256 {
         let blk = self.block;
         Self::compress_block(&mut self.state, &blk);
 
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn finalize_hex(self) -> String {
+        let bytes = self.finalize_bytes();
         let mut out = String::with_capacity(64);
-        for word in self.state {
-            let _ = write!(&mut out, "{word:08x}");
+        for b in bytes {
+            let _ = write!(&mut out, "{b:02x}");
         }
         out
     }

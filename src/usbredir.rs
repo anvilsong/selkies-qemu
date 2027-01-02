@@ -2305,9 +2305,10 @@ impl UsbRedirWebcamHandle {
 
     #[cfg(test)]
     pub(crate) fn set_test_streaming(&self, width: u16, height: u16) {
-        self.shared
-            .resolution
-            .store((u32::from(width) << 16) | u32::from(height), Ordering::Release);
+        self.shared.resolution.store(
+            (u32::from(width) << 16) | u32::from(height),
+            Ordering::Release,
+        );
         self.shared.streaming.store(true, Ordering::Release);
         let _ = self.shared.streaming_tx.send(true);
     }

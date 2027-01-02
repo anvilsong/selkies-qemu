@@ -16,6 +16,7 @@ pub mod qga;
 pub mod qmp;
 pub mod rdp;
 pub mod selkies;
+pub mod totp;
 pub mod types;
 pub mod ui_proxy;
 pub mod usbredir;
