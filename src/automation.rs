@@ -6721,41 +6721,57 @@ impl Drop for TempFileCleanup {
     }
 }
 
-fn create_secure_temp_ppm() -> Result<TempFileCleanup, ApiError> {
-    let dir = std::env::temp_dir();
+fn create_secure_temp_ppm(preferred_dir: Option<&Path>) -> Result<TempFileCleanup, ApiError> {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(d) = preferred_dir
+        && !d.as_os_str().is_empty()
+    {
+        dirs.push(d.to_path_buf());
+    }
+    let fallback = std::env::temp_dir();
+    if dirs.first().is_none_or(|d| d != &fallback) {
+        dirs.push(fallback);
+    }
     let pid = std::process::id();
-    for _ in 0..4 {
-        let mut rnd = [0u8; 16];
-        getrandom::fill(&mut rnd).map_err(|e| ApiError {
-            status: 500,
-            message: format!("failed to generate random temp filename: {e}"),
-        })?;
-        let mut hex = String::with_capacity(32);
-        for b in rnd {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        let path = dir.join(format!("selkies-screendump-{pid}-{hex}.ppm"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
-            Ok(_) => return Ok(TempFileCleanup { path }),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(ApiError {
-                    status: 500,
-                    message: format!("create temp screendump file: {e}"),
-                });
+    let mut last_err = None;
+    for dir in dirs {
+        for _ in 0..4 {
+            let mut rnd = [0u8; 16];
+            getrandom::fill(&mut rnd).map_err(|e| ApiError {
+                status: 500,
+                message: format!("failed to generate random temp filename: {e}"),
+            })?;
+            let mut hex = String::with_capacity(32);
+            for b in rnd {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            let path = dir.join(format!(".selkies-screendump-{pid}-{hex}.ppm"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(_) => return Ok(TempFileCleanup { path }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
             }
         }
     }
-    Err(ApiError {
-        status: 500,
-        message: "failed to allocate unique temp screendump file".to_string(),
-    })
+    match last_err {
+        Some(e) => Err(ApiError {
+            status: 500,
+            message: format!("create temp screendump file: {e}"),
+        }),
+        None => Err(ApiError {
+            status: 500,
+            message: "failed to allocate unique temp screendump file".to_string(),
+        }),
+    }
 }
 
 async fn handle_vm_screendump(
@@ -6809,7 +6825,12 @@ async fn handle_vm_screendump(
     }
 
     let qmp = state.acquire_qmp().await?;
-    let temp = create_secure_temp_ppm()?;
+    let qmp_dir = state
+        .config
+        .qmp_socket
+        .as_deref()
+        .and_then(|p| Path::new(p).parent());
+    let temp = create_secure_temp_ppm(qmp_dir)?;
     let path_str = temp
         .path
         .to_str()
