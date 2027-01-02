@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Async QEMU Machine Protocol (QMP) client over Unix domain sockets.
 //!
 //! Implements the exact QMP subset required by the D-Bus display bridge:
@@ -13,16 +15,20 @@
 use std::io::IoSlice;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+use rustix::net::{
+    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown, sendmsg, shutdown,
+};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Interest};
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, Notify, RwLock, watch};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, oneshot, watch};
+use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 use tracing::{debug, info, warn};
 
@@ -94,26 +100,140 @@ pub const NATIVE_PUSH_STREAK: u64 = 3;
 /// detecting active native push frames (re-armed on each fast native frame).
 pub const NATIVE_PUSH_SUPPRESS_WINDOW: Duration = Duration::from_secs(2);
 
+/// Maximum single JSON line size read from QMP (`1 MiB`) to prevent OOM.
+pub const QMP_MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Capacity of the QMP asynchronous event broadcast ring.
+pub const QMP_EVENT_CHANNEL_CAPACITY: usize = 128;
+
+/// Asynchronous QMP event emitted by QEMU (e.g. `SHUTDOWN`, `STOP`, `RESUME`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QmpEvent {
+    pub event: String,
+    pub timestamp: Option<Value>,
+    pub data: Option<Value>,
+}
+
+/// Returns `true` if `event` is one of the VM lifecycle / device events
+/// forwarded to `/api/v1/stream` WebSocket clients as `{"type": "vm_event", ...}`.
+pub fn is_vm_stream_event(event: &str) -> bool {
+    matches!(
+        event,
+        "SHUTDOWN" | "RESET" | "STOP" | "RESUME" | "BLOCK_IO_ERROR" | "NIC_RX_FILTER_CHANGED"
+    )
+}
+
+/// Summary returned by QMP `query-status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VmStatus {
+    pub status: String,
+    pub running: bool,
+    pub singlestep: bool,
+}
+
+/// Aggregated block I/O telemetry returned by QMP `query-blockstats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockIoStats {
+    pub rd_bytes: u64,
+    pub wr_bytes: u64,
+    pub rd_ops: u64,
+    pub wr_ops: u64,
+}
+
+/// Target identifier for QMP removable media commands (`eject` / `blockdev-change-medium`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaDeviceTarget {
+    /// Legacy block backend name (`"device": "..."`).
+    Device(String),
+    /// QOM / qdev device ID (`"id": "..."`).
+    Id(String),
+}
+
+impl MediaDeviceTarget {
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Device(s) | Self::Id(s) => s.as_str(),
+        }
+    }
+
+    fn insert_into(&self, args: &mut Map<String, Value>) {
+        match self {
+            Self::Device(dev) => {
+                args.insert("device".to_string(), Value::String(dev.clone()));
+            }
+            Self::Id(id) => {
+                args.insert("id".to_string(), Value::String(id.clone()));
+            }
+        }
+    }
+}
+
+enum QmpReplyError {
+    Protocol(String),
+    Transport(String),
+}
+
+struct PendingReply {
+    id: u64,
+    allow_untagged: bool,
+    tx: oneshot::Sender<Result<Value, QmpReplyError>>,
+}
+
 struct QmpInner {
-    reader: Option<BufReader<UnixStream>>,
+    writer: Option<OwnedWriteHalf>,
     next_id: u64,
 }
 
 /// Async QMP client guarding a single-client QEMU QMP Unix socket.
+///
+/// Uses a dedicated background reader task on the split Unix stream so QEMU
+/// asynchronous events (`SHUTDOWN`, `RESET`, `STOP`, `RESUME`, `BLOCK_IO_ERROR`,
+/// `NIC_RX_FILTER_CHANGED`) are delivered in real time via [`Self::subscribe_events`]
+/// even while no QMP command is in flight, while keeping command execution
+/// strictly in-flight-1 via an internal mutex.
 pub struct QmpClient {
     inner: Mutex<QmpInner>,
+    pending: Arc<StdMutex<Option<PendingReply>>>,
+    events_tx: broadcast::Sender<QmpEvent>,
+    forward_tx: Arc<StdMutex<Option<broadcast::Sender<QmpEvent>>>>,
+    closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
+    reader_abort: AbortHandle,
+}
+
+impl Drop for QmpClient {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        self.reader_abort.abort();
+        if let Some(ref w) = self.inner.get_mut().writer {
+            let _ = shutdown(w.as_ref().as_fd(), Shutdown::Both);
+        }
+        self.closed_notify.notify_waiters();
+    }
 }
 
 /// Shared handle to the single live [`QmpClient`] connection for QEMU's
-/// single-client `-qmp unix:...,server=on,wait=off` socket.
+/// single-client `-qmp unix:...,server=on,wait=off` socket, plus a persistent
+/// broadcast channel for asynchronous QMP VM events across reconnects.
 ///
-/// The D-Bus display supervisor installs its live `Arc<QmpClient>` via
-/// [`Self::set`] on connect and clears it on disconnect so `ui_proxy`
-/// (`POST /sq/vm/powerdown` & `POST /sq/vm/reset`) reuses the live connection
-/// instead of deadlocking in QEMU's single-client listen backlog.
-#[derive(Default)]
+/// The D-Bus display supervisor (or standalone QMP event supervisor when
+/// `BACKEND != dbus`) installs its live `Arc<QmpClient>` via [`Self::set`] on
+/// connect and clears it on disconnect so `ui_proxy`, `checkpoints`, and
+/// `/api/v1/vm/*` reuse the single live connection instead of deadlocking in
+/// QEMU's single-client listen backlog.
 pub struct SharedQmp {
     live: RwLock<Option<Arc<QmpClient>>>,
+    events_tx: broadcast::Sender<QmpEvent>,
+}
+
+impl Default for SharedQmp {
+    fn default() -> Self {
+        let (events_tx, _) = broadcast::channel(QMP_EVENT_CHANNEL_CAPACITY);
+        Self {
+            live: RwLock::new(None),
+            events_tx,
+        }
+    }
 }
 
 impl std::fmt::Debug for SharedQmp {
@@ -128,12 +248,109 @@ impl SharedQmp {
     }
 
     pub async fn set(&self, client: Option<Arc<QmpClient>>) {
-        *self.live.write().await = client;
+        if let Some(ref c) = client {
+            c.set_event_forwarder(Some(self.events_tx.clone()));
+        }
+        let prev = {
+            let mut guard = self.live.write().await;
+            std::mem::replace(&mut *guard, client)
+        };
+        if let Some(old) = prev {
+            old.set_event_forwarder(None);
+        }
     }
 
     pub async fn get(&self) -> Option<Arc<QmpClient>> {
-        self.live.read().await.clone()
+        let guard = self.live.read().await;
+        guard.as_ref().filter(|c| !c.is_closed()).cloned()
     }
+
+    /// Subscribes to asynchronous QEMU QMP events forwarded through this
+    /// [`SharedQmp`] across the lifetime of the server (including reconnects).
+    pub fn subscribe_events(&self) -> broadcast::Receiver<QmpEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Broadcasts a QMP event directly (primarily used by unit tests).
+    pub fn publish_event(&self, event: QmpEvent) {
+        let _ = self.events_tx.send(event);
+    }
+}
+
+/// Maintains a single live [`QmpClient`] connection to `qmp_path` inside
+/// `shared_qmp` so `/api/v1/vm/*` commands and `/api/v1/stream` live `vm_event`
+/// broadcasts remain active without requiring `BACKEND=dbus`.
+pub async fn run_qmp_event_supervisor(
+    qmp_path: PathBuf,
+    shared_qmp: Arc<SharedQmp>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut backoff = Duration::from_millis(200);
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        // If another caller (e.g. on-demand acquire) already connected a live
+        // QmpClient, monitor that connection instead of opening a second one.
+        let live = if let Some(existing) = shared_qmp.get().await {
+            existing
+        } else {
+            let conn_fut = QmpClient::connect(&qmp_path);
+            let conn_res = tokio::select! {
+                res = conn_fut => res,
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            match conn_res {
+                Ok(client) => {
+                    let arc = Arc::new(client);
+                    shared_qmp.set(Some(Arc::clone(&arc))).await;
+                    backoff = Duration::from_millis(200);
+                    debug!(path = %qmp_path.display(), "QMP event supervisor connected");
+                    arc
+                }
+                Err(err) => {
+                    debug!(
+                        path = %qmp_path.display(),
+                        err = %err,
+                        retry_ms = backoff.as_millis() as u64,
+                        "QMP event supervisor connect failed; retrying"
+                    );
+                    tokio::select! {
+                        _ = sleep(backoff) => {}
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                    continue;
+                }
+            }
+        };
+
+        tokio::select! {
+            _ = live.wait_closed() => {
+                debug!(path = %qmp_path.display(), "QMP event supervisor connection closed");
+                if let Some(current) = shared_qmp.live.read().await.clone()
+                    && Arc::ptr_eq(&current, &live)
+                {
+                    shared_qmp.set(None).await;
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    shared_qmp.set(None).await;
 }
 
 impl QmpClient {
@@ -151,29 +368,116 @@ impl QmpClient {
     /// Runs the QMP greeting + `qmp_capabilities` handshake on an already
     /// connected Unix stream (also used by unit tests over `socketpair`).
     pub async fn from_stream(stream: UnixStream) -> Result<Self, String> {
-        let client = Self {
-            inner: Mutex::new(QmpInner {
-                reader: Some(BufReader::new(stream)),
-                next_id: 0,
-            }),
-        };
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let (events_tx, _) = broadcast::channel(QMP_EVENT_CHANNEL_CAPACITY);
+
         timeout(QMP_HANDSHAKE_TIMEOUT, async {
-            {
-                let mut g = client.inner.lock().await;
-                let reader = g
-                    .reader
-                    .as_mut()
-                    .ok_or_else(|| "qmp stream closed".to_string())?;
-                read_non_event_line(reader)
-                    .await
-                    .map_err(|e| format!("qmp greeting: {e}"))?;
+            read_non_event_line(&mut reader, &events_tx)
+                .await
+                .map_err(|e| format!("qmp greeting: {e}"))?;
+
+            let mut line = serde_json::to_vec(&json!({
+                "execute": "qmp_capabilities",
+                "id": 1u64,
+            }))
+            .map_err(|e| format!("qmp encode: {e}"))?;
+            line.push(b'\n');
+            write_half
+                .write_all(&line)
+                .await
+                .map_err(|e| format!("qmp write qmp_capabilities: {e}"))?;
+
+            loop {
+                let msg = read_non_event_line(&mut reader, &events_tx).await?;
+                if msg.get("id").and_then(Value::as_u64) != Some(1) {
+                    continue;
+                }
+                if let Some(err_obj) = msg.get("error").and_then(Value::as_object) {
+                    let desc = err_obj
+                        .get("desc")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error");
+                    return Err(format!("qmp qmp_capabilities: {desc}"));
+                }
+                return Ok::<(), String>(());
             }
-            client.cmd("qmp_capabilities", None).await?;
-            Ok::<(), String>(())
         })
         .await
         .map_err(|_| "qmp handshake timed out".to_string())??;
-        Ok(client)
+
+        let pending: Arc<StdMutex<Option<PendingReply>>> = Arc::new(StdMutex::new(None));
+        let forward_tx: Arc<StdMutex<Option<broadcast::Sender<QmpEvent>>>> =
+            Arc::new(StdMutex::new(None));
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_notify = Arc::new(Notify::new());
+
+        let reader_handle = tokio::spawn(run_qmp_reader_loop(
+            reader,
+            Arc::clone(&pending),
+            events_tx.clone(),
+            Arc::clone(&forward_tx),
+            Arc::clone(&closed),
+            Arc::clone(&closed_notify),
+        ));
+
+        Ok(Self {
+            inner: Mutex::new(QmpInner {
+                writer: Some(write_half),
+                next_id: 1,
+            }),
+            pending,
+            events_tx,
+            forward_tx,
+            closed,
+            closed_notify,
+            reader_abort: reader_handle.abort_handle(),
+        })
+    }
+
+    /// Returns `true` once the underlying QMP socket has closed or timed out.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Resolves when the underlying QMP connection closes.
+    pub async fn wait_closed(&self) {
+        while !self.closed.load(Ordering::Acquire) {
+            let notified = self.closed_notify.notified();
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Subscribes to asynchronous QMP events received on this connection.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<QmpEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Attaches or clears an external broadcast sink (used by [`SharedQmp`]).
+    pub fn set_event_forwarder(&self, tx: Option<broadcast::Sender<QmpEvent>>) {
+        *self.forward_tx.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+    }
+
+    fn close_locked(&self, g: &mut QmpInner) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(pending) = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = pending.tx.send(Err(QmpReplyError::Transport(
+                "qmp socket closed".to_string(),
+            )));
+        }
+        if let Some(w) = g.writer.take() {
+            let _ = shutdown(w.as_ref().as_fd(), Shutdown::Both);
+        }
+        self.reader_abort.abort();
+        self.closed_notify.notify_waiters();
     }
 
     /// Executes one QMP command synchronously (strictly in-flight-1 via mutex)
@@ -197,7 +501,8 @@ impl QmpClient {
         cmd_timeout: Duration,
     ) -> Result<Value, String> {
         let mut g = self.inner.lock().await;
-        if g.reader.is_none() {
+        if g.writer.is_none() || self.closed.load(Ordering::Acquire) {
+            self.close_locked(&mut g);
             return Err(format!(
                 "qmp {execute}: socket closed after prior error/timeout"
             ));
@@ -214,43 +519,47 @@ impl QmpClient {
             serde_json::to_vec(&Value::Object(req)).map_err(|e| format!("qmp encode: {e}"))?;
         line.push(b'\n');
 
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(PendingReply {
+                id,
+                allow_untagged: false,
+                tx,
+            });
+        }
+        if self.closed.load(Ordering::Acquire) {
+            self.close_locked(&mut g);
+            return Err(format!("qmp {execute}: socket closed"));
+        }
+
         let io_res = timeout(cmd_timeout, async {
-            let reader = g
-                .reader
+            let writer = g
+                .writer
                 .as_mut()
-                .ok_or_else(|| format!("qmp {execute}: socket closed"))?;
-            reader
-                .get_mut()
+                .ok_or_else(|| QmpReplyError::Transport(format!("qmp {execute}: socket closed")))?;
+            writer
                 .write_all(&line)
                 .await
-                .map_err(|e| format!("qmp write {execute}: {e}"))?;
-
-            loop {
-                let msg = read_non_event_line(reader).await?;
-                if msg.get("id").and_then(Value::as_u64) != Some(id) {
-                    continue;
-                }
-                if let Some(err_obj) = msg.get("error").and_then(Value::as_object) {
-                    let desc = err_obj
-                        .get("desc")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error");
-                    return Ok(Err(format!("qmp {execute}: {desc}")));
-                }
-                return Ok(Ok(msg.get("return").cloned().unwrap_or(Value::Null)));
+                .map_err(|e| QmpReplyError::Transport(format!("qmp write {execute}: {e}")))?;
+            match rx.await {
+                Ok(res) => res,
+                Err(_) => Err(QmpReplyError::Transport(format!(
+                    "qmp {execute}: socket closed"
+                ))),
             }
         })
         .await;
 
         match io_res {
-            Ok(Ok(cmd_result)) => cmd_result,
-            Ok(Err(transport_err)) => {
-                // Drop wedged/broken stream so callers reconnect cleanly.
-                g.reader = None;
-                Err(transport_err)
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(QmpReplyError::Protocol(desc))) => Err(format!("qmp {execute}: {desc}")),
+            Ok(Err(QmpReplyError::Transport(err))) => {
+                self.close_locked(&mut g);
+                Err(err)
             }
             Err(_) => {
-                g.reader = None;
+                self.close_locked(&mut g);
                 Err(format!(
                     "qmp {execute}: timed out after {}ms",
                     cmd_timeout.as_millis()
@@ -263,7 +572,8 @@ impl QmpClient {
     /// subsequent `add_client` call.
     pub async fn getfd(&self, name: &str, fd: BorrowedFd<'_>) -> Result<(), String> {
         let mut g = self.inner.lock().await;
-        if g.reader.is_none() {
+        if g.writer.is_none() || self.closed.load(Ordering::Acquire) {
+            self.close_locked(&mut g);
             return Err("qmp getfd: socket closed after prior error/timeout".to_string());
         }
         g.next_id += 1;
@@ -276,40 +586,46 @@ impl QmpClient {
         .map_err(|e| format!("qmp getfd encode: {e}"))?;
         payload.push(b'\n');
 
-        let io_res = timeout(QMP_DEFAULT_CMD_TIMEOUT, async {
-            let reader = g
-                .reader
-                .as_mut()
-                .ok_or_else(|| "qmp getfd: socket closed".to_string())?;
-            send_with_fd(reader.get_ref(), &payload, fd).await?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slot = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(PendingReply {
+                id,
+                allow_untagged: true,
+                tx,
+            });
+        }
+        if self.closed.load(Ordering::Acquire) {
+            self.close_locked(&mut g);
+            return Err("qmp getfd: socket closed".to_string());
+        }
 
-            loop {
-                let msg = read_non_event_line(reader).await?;
-                if let Some(resp_id) = msg.get("id").and_then(Value::as_u64)
-                    && resp_id != id
-                {
-                    continue;
-                }
-                if let Some(err_obj) = msg.get("error").and_then(Value::as_object) {
-                    let desc = err_obj
-                        .get("desc")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error");
-                    return Ok(Err(format!("qmp getfd: {desc}")));
-                }
-                return Ok(Ok(()));
+        let io_res = timeout(QMP_DEFAULT_CMD_TIMEOUT, async {
+            let writer = g
+                .writer
+                .as_ref()
+                .ok_or_else(|| QmpReplyError::Transport("qmp getfd: socket closed".to_string()))?;
+            send_with_fd(writer.as_ref(), &payload, fd)
+                .await
+                .map_err(QmpReplyError::Transport)?;
+            match rx.await {
+                Ok(res) => res.map(|_| ()),
+                Err(_) => Err(QmpReplyError::Transport(
+                    "qmp getfd: socket closed".to_string(),
+                )),
             }
         })
         .await;
 
         match io_res {
-            Ok(Ok(cmd_result)) => cmd_result,
-            Ok(Err(transport_err)) => {
-                g.reader = None;
-                Err(transport_err)
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(QmpReplyError::Protocol(desc))) => Err(format!("qmp getfd: {desc}")),
+            Ok(Err(QmpReplyError::Transport(err))) => {
+                self.close_locked(&mut g);
+                Err(err)
             }
             Err(_) => {
-                g.reader = None;
+                self.close_locked(&mut g);
                 Err(format!(
                     "qmp getfd: timed out after {}ms",
                     QMP_DEFAULT_CMD_TIMEOUT.as_millis()
@@ -349,6 +665,175 @@ impl QmpClient {
     /// Sends an ACPI power-button press to the guest via QMP `system_powerdown`.
     pub async fn system_powerdown(&self) -> Result<(), String> {
         self.cmd("system_powerdown", None).await?;
+        Ok(())
+    }
+
+    /// Queries VM runstate via QMP `query-status`.
+    pub async fn query_status(&self) -> Result<VmStatus, String> {
+        let val = self.cmd("query-status", None).await?;
+        let status = val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let running = val.get("running").and_then(Value::as_bool).unwrap_or(false);
+        let singlestep = val
+            .get("singlestep")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok(VmStatus {
+            status,
+            running,
+            singlestep,
+        })
+    }
+
+    /// Queries and aggregates block I/O statistics across all top-level block
+    /// devices via QMP `query-blockstats`.
+    pub async fn query_blockstats(&self) -> Result<BlockIoStats, String> {
+        let val = self.cmd("query-blockstats", None).await?;
+        let mut total = BlockIoStats::default();
+        if let Some(entries) = val.as_array() {
+            for entry in entries {
+                let Some(stats) = entry.get("stats").and_then(Value::as_object) else {
+                    continue;
+                };
+                total.rd_bytes = total
+                    .rd_bytes
+                    .saturating_add(stats.get("rd_bytes").and_then(Value::as_u64).unwrap_or(0));
+                total.wr_bytes = total
+                    .wr_bytes
+                    .saturating_add(stats.get("wr_bytes").and_then(Value::as_u64).unwrap_or(0));
+                total.rd_ops = total.rd_ops.saturating_add(
+                    stats
+                        .get("rd_operations")
+                        .or_else(|| stats.get("rd_ops"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+                total.wr_ops = total.wr_ops.saturating_add(
+                    stats
+                        .get("wr_operations")
+                        .or_else(|| stats.get("wr_ops"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                );
+            }
+        }
+        Ok(total)
+    }
+
+    /// Pauses vCPU execution via QMP `stop`.
+    pub async fn stop(&self) -> Result<(), String> {
+        self.cmd("stop", None).await?;
+        Ok(())
+    }
+
+    /// Resumes vCPU execution via QMP `cont`.
+    pub async fn cont(&self) -> Result<(), String> {
+        self.cmd("cont", None).await?;
+        Ok(())
+    }
+
+    /// Immediately terminates the QEMU process via QMP `quit`.
+    pub async fn quit(&self) -> Result<(), String> {
+        self.cmd("quit", None).await?;
+        Ok(())
+    }
+
+    /// Sets the link state (`up: true|false`) of network device `name` via QMP `set_link`.
+    pub async fn set_link(&self, name: &str, up: bool) -> Result<(), String> {
+        let mut args = Map::new();
+        args.insert("name".to_string(), Value::String(name.to_string()));
+        args.insert("up".to_string(), Value::Bool(up));
+        self.cmd("set_link", Some(args)).await?;
+        Ok(())
+    }
+
+    /// Auto-discovers the primary named network device ID using QMP `query-pci`
+    /// (recursing across PCI bridges) with a fallback to QOM `/machine/peripheral`.
+    pub async fn discover_primary_net_device(&self) -> Result<Option<String>, String> {
+        if let Ok(Value::Array(buses)) = self.cmd("query-pci", None).await {
+            let mut found = Vec::new();
+            for bus in &buses {
+                if let Some(devs) = bus.get("devices").and_then(Value::as_array) {
+                    collect_pci_net_device_ids(devs, &mut found);
+                }
+            }
+            if let Some(best) = pick_primary_net_id(&found) {
+                return Ok(Some(best));
+            }
+        }
+
+        let peripherals = self.qom_list("/machine/peripheral").await?;
+        let mut found = Vec::new();
+        for (name, ty) in peripherals {
+            if !name.is_empty() && is_qom_net_device_type(&ty) {
+                found.push(name);
+            }
+        }
+        Ok(pick_primary_net_id(&found))
+    }
+
+    /// Auto-discovers the primary removable CD-ROM / media device via QMP `query-block`.
+    pub async fn discover_removable_media_device(
+        &self,
+    ) -> Result<Option<MediaDeviceTarget>, String> {
+        let raw = self.cmd("query-block", None).await?;
+        let Some(entries) = raw.as_array() else {
+            return Ok(None);
+        };
+        let mut fallback: Option<MediaDeviceTarget> = None;
+        for entry in entries {
+            if entry.get("removable").and_then(Value::as_bool) != Some(true) {
+                continue;
+            }
+            let dev = entry
+                .get("device")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let qdev = entry
+                .get("qdev")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(target) = dev
+                .map(|d| MediaDeviceTarget::Device(d.to_string()))
+                .or_else(|| qdev.map(|q| MediaDeviceTarget::Id(q.to_string())))
+            else {
+                continue;
+            };
+            let hint = target.display_name().to_ascii_lowercase();
+            if hint.contains("cd") || hint.contains("dvd") || hint.contains("sr") {
+                return Ok(Some(target));
+            }
+            if fallback.is_none() {
+                fallback = Some(target);
+            }
+        }
+        Ok(fallback)
+    }
+
+    /// Ejects removable media via QMP `eject` (`force: true`).
+    pub async fn eject_media(&self, target: &MediaDeviceTarget) -> Result<(), String> {
+        let mut args = Map::new();
+        target.insert_into(&mut args);
+        args.insert("force".to_string(), Value::Bool(true));
+        self.cmd("eject", Some(args)).await?;
+        Ok(())
+    }
+
+    /// Inserts or replaces removable media via QMP `blockdev-change-medium`.
+    pub async fn insert_media(
+        &self,
+        target: &MediaDeviceTarget,
+        filename: &str,
+    ) -> Result<(), String> {
+        let mut args = Map::new();
+        target.insert_into(&mut args);
+        args.insert("filename".to_string(), Value::String(filename.to_string()));
+        self.cmd("blockdev-change-medium", Some(args)).await?;
         Ok(())
     }
 
@@ -583,25 +1068,199 @@ fn tablet_already_present(err: &str) -> bool {
     lower.contains("already exist") || lower.contains("duplicate") || lower.contains("conflict")
 }
 
-async fn read_non_event_line(reader: &mut BufReader<UnixStream>) -> Result<Value, String> {
-    let mut line = String::new();
+fn collect_pci_net_device_ids(devices: &[Value], out: &mut Vec<String>) {
+    for dev in devices {
+        let is_net_class = dev
+            .get("class_info")
+            .and_then(Value::as_object)
+            .is_some_and(|ci| {
+                let by_code = ci
+                    .get("class")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|code| (code >> 8) == 0x02);
+                let by_desc = ci.get("desc").and_then(Value::as_str).is_some_and(|d| {
+                    let low = d.to_ascii_lowercase();
+                    low.contains("ethernet") || low.contains("network")
+                });
+                by_code || by_desc
+            });
+        if is_net_class
+            && let Some(id) = dev
+                .get("qdev_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            out.push(id.to_string());
+        }
+        if let Some(sub_devs) = dev
+            .get("pci_bridge")
+            .and_then(|b| b.get("devices"))
+            .and_then(Value::as_array)
+        {
+            collect_pci_net_device_ids(sub_devs, out);
+        }
+    }
+}
+
+fn is_qom_net_device_type(ty: &str) -> bool {
+    let low = ty.to_ascii_lowercase();
+    let inner = low
+        .strip_prefix("child<")
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(low.as_str());
+    inner.contains("virtio-net")
+        || inner.starts_with("e1000")
+        || inner.contains("rtl8139")
+        || inner.contains("vmxnet3")
+        || inner == "igb"
+        || inner.starts_with("pcnet")
+        || inner.starts_with("ne2k")
+        || inner.contains("usb-net")
+        || inner.contains("tulip")
+        || inner.contains("sungem")
+        || inner.contains("spapr-vlan")
+        || inner.contains("lan9118")
+        || inner.contains("smc91c111")
+        || inner.contains("cadence_gem")
+}
+
+fn pick_primary_net_id(candidates: &[String]) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    for preferred in ["net0", "nic0", "eth0"] {
+        if let Some(found) = candidates
+            .iter()
+            .find(|c| c.eq_ignore_ascii_case(preferred))
+        {
+            return Some(found.clone());
+        }
+    }
+    Some(candidates[0].clone())
+}
+
+fn parse_qmp_event(val: &Value) -> Option<QmpEvent> {
+    let event = val.get("event")?.as_str()?.to_string();
+    Some(QmpEvent {
+        event,
+        timestamp: val.get("timestamp").cloned(),
+        data: val.get("data").cloned(),
+    })
+}
+
+async fn read_bounded_qmp_line(
+    reader: &mut BufReader<OwnedReadHalf>,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut out = Vec::new();
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
+        let buf = reader
+            .fill_buf()
             .await
             .map_err(|e| format!("qmp read: {e}"))?;
-        if n == 0 {
-            return Err("qmp read: EOF".to_string());
+        if buf.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(out));
         }
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if out.len().saturating_add(pos) > max_bytes {
+                return Err(format!("qmp line exceeded {max_bytes} bytes"));
+            }
+            out.extend_from_slice(&buf[..pos]);
+            reader.consume(pos + 1);
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(Some(out));
+        }
+        let n = buf.len();
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(format!("qmp line exceeded {max_bytes} bytes"));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(n);
+    }
+}
+
+async fn read_non_event_line(
+    reader: &mut BufReader<OwnedReadHalf>,
+    events_tx: &broadcast::Sender<QmpEvent>,
+) -> Result<Value, String> {
+    loop {
+        let Some(raw) = read_bounded_qmp_line(reader, QMP_MAX_LINE_BYTES).await? else {
+            return Err("qmp read: EOF".to_string());
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
             continue;
         };
-        if val.get("event").is_some() {
+        if let Some(ev) = parse_qmp_event(&val) {
+            let _ = events_tx.send(ev);
             continue;
         }
         return Ok(val);
     }
+}
+
+async fn run_qmp_reader_loop(
+    mut reader: BufReader<OwnedReadHalf>,
+    pending: Arc<StdMutex<Option<PendingReply>>>,
+    events_tx: broadcast::Sender<QmpEvent>,
+    forward_tx: Arc<StdMutex<Option<broadcast::Sender<QmpEvent>>>>,
+    closed: Arc<AtomicBool>,
+    closed_notify: Arc<Notify>,
+) {
+    let close_reason = loop {
+        match read_bounded_qmp_line(&mut reader, QMP_MAX_LINE_BYTES).await {
+            Ok(None) => break "qmp read: EOF".to_string(),
+            Err(err) => break err,
+            Ok(Some(raw)) => {
+                let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+                    continue;
+                };
+                if let Some(ev) = parse_qmp_event(&val) {
+                    let _ = events_tx.send(ev.clone());
+                    let fwd = forward_tx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if let Some(tx) = fwd {
+                        let _ = tx.send(ev);
+                    }
+                    continue;
+                }
+                let matched_tx = {
+                    let mut slot = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let resp_id = val.get("id").and_then(Value::as_u64);
+                    let matches = slot.as_ref().is_some_and(|p| match resp_id {
+                        Some(rid) => rid == p.id,
+                        None => p.allow_untagged,
+                    });
+                    if matches {
+                        slot.take().map(|p| p.tx)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(tx) = matched_tx {
+                    let reply = if let Some(err_obj) = val.get("error").and_then(Value::as_object) {
+                        let desc = err_obj
+                            .get("desc")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown error");
+                        Err(QmpReplyError::Protocol(desc.to_string()))
+                    } else {
+                        Ok(val.get("return").cloned().unwrap_or(Value::Null))
+                    };
+                    let _ = tx.send(reply);
+                }
+            }
+        }
+    };
+    closed.store(true, Ordering::Release);
+    if let Some(p) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = p.tx.send(Err(QmpReplyError::Transport(close_reason)));
+    }
+    closed_notify.notify_waiters();
 }
 
 async fn send_with_fd(
@@ -1441,6 +2100,191 @@ mod tests {
                 ("device[1]".to_string(), "child<vmware-svga>".to_string()),
             ]
         );
+        drop(qmp);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_reader_broadcasts_async_events_to_shared_qmp_without_commands_in_flight() {
+        let (client_end, mut server_end) = mock_qmp_pair().await;
+        let server = tokio::spawn(async move {
+            server_end
+                .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}}}}\n")
+                .await
+                .unwrap();
+            let mut r = BufReader::new(server_end);
+            let mut line = String::new();
+            r.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            r.get_mut()
+                .write_all(format!("{{\"return\":{{}},\"id\":{}}}\n", req["id"]).as_bytes())
+                .await
+                .unwrap();
+
+            // Push async QMP events proactively with zero commands in flight.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            r.get_mut()
+                .write_all(
+                    b"{\"event\":\"STOP\",\"timestamp\":{\"seconds\":1700000000,\"microseconds\":123}}\n\
+                      {\"event\":\"BLOCK_IO_ERROR\",\"data\":{\"device\":\"drive0\",\"action\":\"report\"}}\n",
+                )
+                .await
+                .unwrap();
+
+            // Keep socket open until client drops.
+            line.clear();
+            let _ = r.read_line(&mut line).await;
+        });
+
+        let shared = SharedQmp::new();
+        let mut rx = shared.subscribe_events();
+        let qmp = Arc::new(QmpClient::from_stream(client_end).await.unwrap());
+        shared.set(Some(Arc::clone(&qmp))).await;
+
+        let ev1 = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ev1 timeout")
+            .expect("ev1 recv");
+        assert_eq!(ev1.event, "STOP");
+        assert_eq!(ev1.timestamp.unwrap()["seconds"], 1_700_000_000);
+        assert!(is_vm_stream_event(&ev1.event));
+
+        let ev2 = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ev2 timeout")
+            .expect("ev2 recv");
+        assert_eq!(ev2.event, "BLOCK_IO_ERROR");
+        assert_eq!(ev2.data.unwrap()["device"], "drive0");
+        assert!(is_vm_stream_event(&ev2.event));
+        assert!(!is_vm_stream_event("VSERPORT_CHANGE"));
+
+        shared.set(None).await;
+        drop(qmp);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tier1_helpers_cover_status_blockstats_pci_and_qom_net_discovery_and_media() {
+        let (client_end, server_end) = mock_qmp_pair().await;
+        let server = tokio::spawn(async move {
+            let mut r = BufReader::new(server_end);
+            r.get_mut().write_all(b"{\"QMP\":{}}\n").await.unwrap();
+            let mut line = String::new();
+            let mut pci_calls = 0usize;
+            loop {
+                line.clear();
+                let n = r.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let reply = match req["execute"].as_str().unwrap() {
+                    "qmp_capabilities"
+                    | "stop"
+                    | "cont"
+                    | "quit"
+                    | "set_link"
+                    | "eject"
+                    | "blockdev-change-medium" => json!({"return": {}, "id": id}),
+                    "query-status" => json!({
+                        "return": {"status": "running", "running": true, "singlestep": false},
+                        "id": id
+                    }),
+                    "query-blockstats" => json!({
+                        "return": [
+                            {"device": "disk0", "stats": {"rd_bytes": 1000, "wr_bytes": 2000, "rd_operations": 10, "wr_operations": 20}},
+                            {"device": "cd0", "stats": {"rd_bytes": 500, "wr_bytes": 0, "rd_operations": 5, "wr_operations": 0}}
+                        ],
+                        "id": id
+                    }),
+                    "query-pci" => {
+                        pci_calls += 1;
+                        if pci_calls == 1 {
+                            json!({
+                                "return": [{
+                                    "bus": 0,
+                                    "devices": [{
+                                        "qdev_id": "rp0",
+                                        "class_info": {"class": 0x0604, "desc": "PCI bridge"},
+                                        "pci_bridge": {
+                                            "devices": [{
+                                                "qdev_id": "net0",
+                                                "class_info": {"class": 0x0200, "desc": "Ethernet controller"}
+                                            }]
+                                        }
+                                    }]
+                                }],
+                                "id": id
+                            })
+                        } else {
+                            json!({"return": [{"bus": 0, "devices": []}], "id": id})
+                        }
+                    }
+                    "qom-list" => json!({
+                        "return": [
+                            {"name": "usb0", "type": "child<qemu-xhci>"},
+                            {"name": "nic-fallback", "type": "child<virtio-net-pci>"}
+                        ],
+                        "id": id
+                    }),
+                    "query-block" => json!({
+                        "return": [
+                            {"device": "disk0", "removable": false},
+                            {"device": "ide1-cd0", "removable": true}
+                        ],
+                        "id": id
+                    }),
+                    other => panic!("unexpected cmd: {other}"),
+                };
+                let mut out = serde_json::to_vec(&reply).unwrap();
+                out.push(b'\n');
+                r.get_mut().write_all(&out).await.unwrap();
+            }
+        });
+
+        let qmp = QmpClient::from_stream(client_end).await.unwrap();
+        let st = qmp.query_status().await.unwrap();
+        assert_eq!(st.status, "running");
+        assert!(st.running);
+        assert!(!st.singlestep);
+
+        let bio = qmp.query_blockstats().await.unwrap();
+        assert_eq!(
+            bio,
+            BlockIoStats {
+                rd_bytes: 1500,
+                wr_bytes: 2000,
+                rd_ops: 15,
+                wr_ops: 20,
+            }
+        );
+
+        assert_eq!(
+            qmp.discover_primary_net_device().await.unwrap().as_deref(),
+            Some("net0")
+        );
+        assert_eq!(
+            qmp.discover_primary_net_device().await.unwrap().as_deref(),
+            Some("nic-fallback")
+        );
+        qmp.set_link("net0", false).await.unwrap();
+
+        let media = qmp
+            .discover_removable_media_device()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(media, MediaDeviceTarget::Device("ide1-cd0".to_string()));
+        qmp.eject_media(&media).await.unwrap();
+        qmp.insert_media(&media, "/transfer/boot.iso")
+            .await
+            .unwrap();
+
+        qmp.stop().await.unwrap();
+        qmp.cont().await.unwrap();
+        qmp.quit().await.unwrap();
+
         drop(qmp);
         server.await.unwrap();
     }

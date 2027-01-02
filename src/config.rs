@@ -616,6 +616,9 @@ pub struct Config {
     // Opt-in feature toggles (all default to safe locked-down values).
     pub file_transfers: FileTransferMode,
     pub file_transfer_dir: String,
+    /// Optional explicit allowlist of host directories permitted for QMP
+    /// removable media insertion (`MEDIA_DIR`, single path or `:`-separated).
+    pub media_dirs: Vec<PathBuf>,
     pub vdagent_file_xfer_dir: Option<String>,
     pub enable_microphone: bool,
     pub enable_webcam: bool,
@@ -824,6 +827,7 @@ impl fmt::Debug for Config {
             .field("viewonly_password_file", &self.viewonly_password_file)
             .field("file_transfers", &self.file_transfers)
             .field("file_transfer_dir", &self.file_transfer_dir)
+            .field("media_dirs", &self.media_dirs)
             .field("vdagent_file_xfer_dir", &self.vdagent_file_xfer_dir)
             .field("enable_microphone", &self.enable_microphone)
             .field("enable_webcam", &self.enable_webcam)
@@ -1229,6 +1233,7 @@ impl Config {
             file_transfer_dir: env_or(&get, "FILE_TRANSFER_DIR", "/transfer")
                 .trim()
                 .to_string(),
+            media_dirs: parse_media_dirs_env(getenv("MEDIA_DIR"))?,
             vdagent_file_xfer_dir: if file_transfers.allows_upload() {
                 let explicit = get("VDAGENT_FILE_XFER_DIR").trim().to_string();
                 if !explicit.is_empty() {
@@ -2102,6 +2107,62 @@ pub fn validate_file_transfer_dir(dir: &str) -> Result<(), String> {
     }
     if !has_normal {
         return Err("FILE_TRANSFER_DIR must not be root '/'".to_string());
+    }
+    Ok(())
+}
+
+/// Parses optional `MEDIA_DIR` (single absolute directory or `:`-separated list)
+/// with strict path validation so `/api/v1/vm/media` can never expose `/` or
+/// traverse via `..`.
+pub fn parse_media_dirs_env(raw: Option<String>) -> Result<Vec<PathBuf>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.contains('\0') {
+        return Err("MEDIA_DIR must not contain NUL bytes".to_string());
+    }
+    let mut dirs = Vec::new();
+    for entry in trimmed.split(':') {
+        let dir = entry.trim();
+        if dir.is_empty() {
+            continue;
+        }
+        validate_safe_absolute_dir("MEDIA_DIR", dir)?;
+        dirs.push(PathBuf::from(dir));
+    }
+    Ok(dirs)
+}
+
+fn validate_safe_absolute_dir(env_name: &str, dir: &str) -> Result<(), String> {
+    if dir.is_empty() {
+        return Err(format!("{env_name} must not be empty"));
+    }
+    if !dir.starts_with('/') {
+        return Err(format!("{env_name} {dir:?} must be an absolute path"));
+    }
+    if dir.contains('\0') || dir.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(format!("{env_name} {dir:?} contains forbidden characters"));
+    }
+    let path = Path::new(dir);
+    let mut has_normal = false;
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                return Err(format!("{env_name} {dir:?} must not contain '..'"));
+            }
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::Prefix(_) => {
+                return Err(format!("{env_name} {dir:?} has invalid prefix"));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!("{env_name} must not be root '/'"));
     }
     Ok(())
 }
@@ -3310,6 +3371,40 @@ mod tests {
         assert_eq!(set.qga_socket, Some(PathBuf::from("/run/shm/qga.sock")));
 
         assert!(Config::load(map_env(&[qmp, ("QGA_SOCKET", "/run/shm/\0bad.sock")])).is_err());
+    }
+
+    #[test]
+    fn media_dir_env_parsing_accepts_list_and_rejects_unsafe_paths() {
+        let qmp = ("QMP_SOCKET", "/run/shm/qmp.sock");
+        assert!(Config::load(map_env(&[qmp])).unwrap().media_dirs.is_empty());
+        assert!(
+            Config::load(map_env(&[qmp, ("MEDIA_DIR", "  ")]))
+                .unwrap()
+                .media_dirs
+                .is_empty()
+        );
+        let single = Config::load(map_env(&[qmp, ("MEDIA_DIR", "/srv/isos")])).unwrap();
+        assert_eq!(single.media_dirs, vec![PathBuf::from("/srv/isos")]);
+
+        let multi = Config::load(map_env(&[
+            qmp,
+            ("MEDIA_DIR", "/srv/isos:/var/lib/media/cdroms"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            multi.media_dirs,
+            vec![
+                PathBuf::from("/srv/isos"),
+                PathBuf::from("/var/lib/media/cdroms"),
+            ]
+        );
+
+        for bad in ["/", "/srv/../etc", "relative/isos", "/srv/isos\0bad"] {
+            assert!(
+                Config::load(map_env(&[qmp, ("MEDIA_DIR", bad)])).is_err(),
+                "expected MEDIA_DIR {bad:?} to be rejected"
+            );
+        }
     }
 
     #[test]

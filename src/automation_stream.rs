@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::debug;
 
@@ -37,9 +37,9 @@ use super::{
     MouseRelRequest, MouseScrollRequest, Request, SerialExecRequest, ServerState, StreamingRequest,
     TouchRequest, base64_decode, base64_encode, default_drag_duration, default_drag_steps,
     default_key_action, default_move_steps, default_true_bool, default_type_delay, encode_jpeg,
-    encode_png, encode_rgb_jpeg, encode_rgb_png, execute_serial_exec, frame_guard, json_error,
-    json_response, parse_key_code, parse_modifier, payload_too_large, validate_clipboard_event,
-    write_response,
+    encode_png, encode_rgb_jpeg, encode_rgb_png, execute_serial_exec, execute_vm_pause,
+    execute_vm_resume, frame_guard, json_error, json_response, parse_key_code, parse_modifier,
+    payload_too_large, validate_clipboard_event, write_response,
 };
 use crate::automation_perception::sha256_frame_hex;
 use crate::totp::{DEFAULT_TOTP_DIGITS, DEFAULT_TOTP_PERIOD, TotpAlgorithm, generate_totp_now};
@@ -1515,6 +1515,25 @@ async fn execute_rich_step(
             let val = execute_serial_exec(state, req).await?;
             Ok(("serial_exec".to_string(), Some(val)))
         }
+        "vm_pause" => {
+            let val = tokio::time::timeout(budget, execute_vm_pause(state))
+                .await
+                .map_err(|_| ApiError {
+                    status: 408,
+                    message: "vm_pause exceeded batch timeout".to_string(),
+                })??;
+            Ok(("vm_pause".to_string(), Some(val)))
+        }
+        "vm_resume" => {
+            let sync_clock = field_bool(obj, "sync_clock")?;
+            let val = tokio::time::timeout(budget, execute_vm_resume(state, sync_clock))
+                .await
+                .map_err(|_| ApiError {
+                    status: 408,
+                    message: "vm_resume exceeded batch timeout".to_string(),
+                })??;
+            Ok(("vm_resume".to_string(), Some(val)))
+        }
         other => Err(ApiError::bad_request(format!(
             "unsupported batch action {other:?}"
         ))),
@@ -2100,15 +2119,57 @@ where
     // Change-driven, hash-gated frame / metadata push task.
     let pusher_state = Arc::clone(&state);
     let pusher_out = out_tx.clone();
+    let pusher_stop = stop_rx.clone();
     let pusher_task = tokio::spawn(async move {
         run_frame_pusher(
             pusher_state,
             cfg_rx,
-            stop_rx,
+            pusher_stop,
             pusher_out,
             initial_since_hash,
         )
         .await;
+    });
+
+    // Live QMP async VM event push task (`SHUTDOWN`, `RESET`, `STOP`, `RESUME`,
+    // `BLOCK_IO_ERROR`, `NIC_RX_FILTER_CHANGED`).
+    let mut vm_events_rx = state.shared_qmp.subscribe_events();
+    let vm_ev_out = out_tx.clone();
+    let mut vm_ev_stop = stop_rx;
+    let vm_event_task = tokio::spawn(async move {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = vm_ev_stop.changed() => break,
+                res = vm_events_rx.recv() => match res {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+            };
+            if !crate::qmp::is_vm_stream_event(&ev.event) {
+                continue;
+            }
+            let mut msg = json!({
+                "type": "vm_event",
+                "event": ev.event,
+            });
+            if let Value::Object(ref mut map) = msg {
+                if let Some(ts) = ev.timestamp {
+                    map.insert("timestamp".to_string(), ts);
+                }
+                if let Some(data) = ev.data {
+                    map.insert("data".to_string(), data);
+                }
+            }
+            if vm_ev_out
+                .send(OutboundWs::Text(msg.to_string()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
     });
 
     // Ordered per-connection command queue for stateful HID/settle commands.
@@ -2171,6 +2232,7 @@ where
     immediate_tasks.abort_all();
     while immediate_tasks.join_next().await.is_some() {}
     pusher_task.abort();
+    vm_event_task.abort();
     executor_task.abort();
     let _ = writer_task.await;
     Ok(())
@@ -2438,7 +2500,7 @@ async fn handle_ws_client_text(
                 let _ = tx.send(OutboundWs::Text(msg.to_string())).await;
             });
         }
-        "action" | "batch" | "wait_settle" | "serial_exec" => {
+        "action" | "batch" | "wait_settle" | "serial_exec" | "vm_pause" | "vm_resume" => {
             let ack = json!({
                 "type": "ack",
                 "cmd": cmd,
@@ -2879,6 +2941,59 @@ async fn execute_queued_ws_command(
                 }),
             }
         }
+        "vm_pause" => match execute_vm_pause(state).await {
+            Ok(mut res) => {
+                if let Value::Object(ref mut map) = res {
+                    map.insert("type".to_string(), json!("result"));
+                    map.insert("cmd".to_string(), json!("vm_pause"));
+                    map.insert("id".to_string(), id.clone());
+                }
+                res
+            }
+            Err(err) => json!({
+                "type": "result",
+                "cmd": "vm_pause",
+                "id": id,
+                "ok": false,
+                "error": err.message,
+            }),
+        },
+        "vm_resume" => {
+            let payload = val.get("payload").unwrap_or(&val);
+            let sync_clock = match payload
+                .as_object()
+                .map(|o| field_bool(o, "sync_clock"))
+                .transpose()
+            {
+                Ok(v) => v.flatten(),
+                Err(err) => {
+                    return json!({
+                        "type": "result",
+                        "cmd": "vm_resume",
+                        "id": id,
+                        "ok": false,
+                        "error": err.message,
+                    });
+                }
+            };
+            match execute_vm_resume(state, sync_clock).await {
+                Ok(mut res) => {
+                    if let Value::Object(ref mut map) = res {
+                        map.insert("type".to_string(), json!("result"));
+                        map.insert("cmd".to_string(), json!("vm_resume"));
+                        map.insert("id".to_string(), id.clone());
+                    }
+                    res
+                }
+                Err(err) => json!({
+                    "type": "result",
+                    "cmd": "vm_resume",
+                    "id": id,
+                    "ok": false,
+                    "error": err.message,
+                }),
+            }
+        }
         other => json!({
             "type": "result",
             "cmd": other,
@@ -2940,6 +3055,9 @@ mod tests {
             enable_ui_tools: false,
             file_transfers: FileTransferMode::None,
             file_transfer_dir: std::path::PathBuf::from("/transfer"),
+            media_dirs: Vec::new(),
+            qmp_socket: None,
+            qga_socket: None,
             checkpoints_enabled: false,
             input_style: InputStyle::Deterministic,
         };
@@ -3598,6 +3716,9 @@ mod tests {
             enable_ui_tools: false,
             file_transfers: FileTransferMode::None,
             file_transfer_dir: std::path::PathBuf::from("/transfer"),
+            media_dirs: Vec::new(),
+            qmp_socket: None,
+            qga_socket: None,
             checkpoints_enabled: false,
             input_style: InputStyle::Deterministic,
         };
@@ -3847,6 +3968,9 @@ mod tests {
             enable_ui_tools: false,
             file_transfers: FileTransferMode::None,
             file_transfer_dir: std::path::PathBuf::from("/transfer"),
+            media_dirs: Vec::new(),
+            qmp_socket: None,
+            qga_socket: None,
             checkpoints_enabled: false,
             input_style: InputStyle::Deterministic,
         };
@@ -4261,6 +4385,9 @@ mod tests {
             enable_ui_tools: false,
             file_transfers: FileTransferMode::None,
             file_transfer_dir: std::path::PathBuf::from("/transfer"),
+            media_dirs: Vec::new(),
+            qmp_socket: None,
+            qga_socket: None,
             checkpoints_enabled: false,
             input_style: InputStyle::Deterministic,
         };
@@ -4361,5 +4488,251 @@ mod tests {
         let _ = sd_tx.send(true);
         let _ = session.await;
         let _ = guest.await;
+    }
+
+    #[tokio::test]
+    async fn actions_batch_and_ws_stream_execute_vm_pause_resume_and_push_live_qmp_vm_events() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let mut rnd = [0u8; 4];
+        let _ = getrandom::fill(&mut rnd);
+        let suffix = u32::from_le_bytes(rnd);
+        let qmp_path = std::env::temp_dir().join(format!(
+            "selkies-stream-qmp-{}-{suffix:08x}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&qmp_path);
+        let qmp_listener = UnixListener::bind(&qmp_path).unwrap();
+
+        let (emit_tx, mut emit_rx) = mpsc::channel::<String>(16);
+        let qmp_srv = tokio::spawn(async move {
+            let (stream, _) = qmp_listener.accept().await.unwrap();
+            let (rd, mut wr) = stream.into_split();
+            wr.write_all(
+                b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}},\"capabilities\":[]}}\n",
+            )
+            .await
+            .unwrap();
+            let mut reader = BufReader::new(rd);
+            let mut line = String::new();
+            loop {
+                tokio::select! {
+                    Some(ev_line) = emit_rx.recv() => {
+                        if wr.write_all(ev_line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    res = reader.read_line(&mut line) => {
+                        match res {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let req: Value = serde_json::from_str(&line).unwrap();
+                                let id = req["id"].as_u64().unwrap();
+                                let cmd = req["execute"].as_str().unwrap();
+                                let reply = format!("{{\"return\":{{}},\"id\":{id}}}\n");
+                                if wr.write_all(reply.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                if cmd == "stop" {
+                                    let _ = wr.write_all(
+                                        b"{\"event\":\"STOP\",\"timestamp\":{\"seconds\":1700000001,\"microseconds\":50}}\n",
+                                    ).await;
+                                } else if cmd == "cont" {
+                                    let _ = wr.write_all(
+                                        b"{\"event\":\"RESUME\",\"timestamp\":{\"seconds\":1700000002,\"microseconds\":60}}\n",
+                                    ).await;
+                                }
+                                line.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Pick a free loopback TCP port for the real automation server.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        hub.update_full_bgra(64, 32, 64 * 4, &solid_bgra(64, 32, 10, 20, 30))
+            .unwrap();
+        let (input_tx, _input_rx) = mpsc::channel(64);
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let cfg = AutomationServerConfig {
+            socket: None,
+            listen: Some(addr.to_string()),
+            token: Some("vm-stream-tok".to_string()),
+            allow_remote: false,
+            backend: Backend::DBus,
+            default_input_transport: "qemu-dbus",
+            display_width: 64,
+            display_height: 32,
+            upload_dir: None,
+            ocr_model_dir: None,
+            enable_serial: false,
+            enable_ui_tools: false,
+            file_transfers: FileTransferMode::None,
+            file_transfer_dir: std::path::PathBuf::from("/transfer"),
+            media_dirs: Vec::new(),
+            qmp_socket: Some(qmp_path.clone()),
+            qga_socket: None,
+            checkpoints_enabled: false,
+            input_style: InputStyle::Deterministic,
+        };
+        let srv_hub = Arc::clone(&hub);
+        let srv_task = tokio::spawn(async move {
+            let _ = run_server(cfg, srv_hub, input_tx, None, sd_rx).await;
+        });
+
+        let mut connected = false;
+        for _ in 0..40 {
+            if TcpStream::connect(addr).await.is_ok() {
+                connected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(connected);
+
+        // 1. Connect WS client to GET /api/v1/stream?mode=meta&max_fps=0
+        let mut ws = TcpStream::connect(addr).await.unwrap();
+        let upgrade = format!(
+            "GET /api/v1/stream?mode=meta&max_fps=0 HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Authorization: Bearer vm-stream-tok\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws.write_all(upgrade.as_bytes()).await.unwrap();
+        let mut leftover = Vec::new();
+        let mut hdr_buf = Vec::new();
+        let mut tmp_b = [0u8; 512];
+        loop {
+            let n = ws.read(&mut tmp_b).await.unwrap();
+            assert!(n > 0);
+            hdr_buf.extend_from_slice(&tmp_b[..n]);
+            if let Some(end) = hdr_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                leftover.extend_from_slice(&hdr_buf[end + 4..]);
+                let head = String::from_utf8_lossy(&hdr_buf[..end]);
+                assert!(head.contains("101 Switching Protocols"), "{head}");
+                break;
+            }
+        }
+
+        // 2. Execute `vm_pause` + `vm_resume` via WS `batch` command and verify both
+        //    result AND live pushed `vm_event` frames (`STOP` and `RESUME`)!
+        let batch_cmd = json!({
+            "type": "batch",
+            "id": "vm-b1",
+            "actions": [
+                {"action": "vm_pause"},
+                {"action": "vm_resume", "sync_clock": false}
+            ]
+        })
+        .to_string();
+        ws_client_send_masked(&mut ws, 0x1, batch_cmd.as_bytes()).await;
+
+        let mut saw_batch_result = false;
+        let mut saw_events: Vec<Value> = Vec::new();
+
+        // Also emit an unrelated event (must be filtered out) + BLOCK_IO_ERROR + SHUTDOWN.
+        emit_tx
+            .send("{\"event\":\"VSERPORT_CHANGE\",\"data\":{\"id\":\"s0\"}}\n".to_string())
+            .await
+            .unwrap();
+        emit_tx
+            .send(
+                "{\"event\":\"BLOCK_IO_ERROR\",\"data\":{\"device\":\"disk0\",\"operation\":\"write\"}}\n"
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+        emit_tx
+            .send(
+                "{\"event\":\"SHUTDOWN\",\"timestamp\":{\"seconds\":1700000010,\"microseconds\":0},\"data\":{\"guest\":true}}\n"
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if saw_batch_result
+                && saw_events.iter().any(|e| e["event"] == "STOP")
+                && saw_events.iter().any(|e| e["event"] == "RESUME")
+                && saw_events.iter().any(|e| e["event"] == "BLOCK_IO_ERROR")
+                && saw_events.iter().any(|e| e["event"] == "SHUTDOWN")
+            {
+                break;
+            }
+            let (opcode, payload) = tokio::time::timeout(
+                Duration::from_millis(500),
+                ws_client_read_server_frame(&mut ws, &mut leftover),
+            )
+            .await
+            .expect("ws read timed out");
+            assert_eq!(opcode, 0x1);
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            match msg["type"].as_str() {
+                Some("result") if msg["id"] == "vm-b1" => {
+                    assert_eq!(msg["ok"], true, "{msg}");
+                    assert_eq!(msg["steps"][0]["action"], "vm_pause");
+                    assert_eq!(msg["steps"][0]["data"]["status"], "paused");
+                    assert_eq!(msg["steps"][1]["action"], "vm_resume");
+                    assert_eq!(msg["steps"][1]["data"]["status"], "running");
+                    saw_batch_result = true;
+                }
+                Some("vm_event") => {
+                    assert_ne!(
+                        msg["event"], "VSERPORT_CHANGE",
+                        "non-allowlisted QMP event must not leak to WS stream"
+                    );
+                    saw_events.push(msg);
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_batch_result, "expected batch result");
+        let shutdown_ev = saw_events
+            .iter()
+            .find(|e| e["event"] == "SHUTDOWN")
+            .expect("expected SHUTDOWN vm_event");
+        assert_eq!(shutdown_ev["data"]["guest"], true);
+        assert_eq!(shutdown_ev["timestamp"]["seconds"], 1_700_000_010);
+
+        // 3. Top-level WS `vm_pause` command also works cleanly.
+        let top_cmd = json!({"type": "vm_pause", "id": "vm-p1"}).to_string();
+        ws_client_send_masked(&mut ws, 0x1, top_cmd.as_bytes()).await;
+        let mut saw_top_pause = false;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline2 && !saw_top_pause {
+            let (opcode, payload) = tokio::time::timeout(
+                Duration::from_millis(500),
+                ws_client_read_server_frame(&mut ws, &mut leftover),
+            )
+            .await
+            .expect("ws read top vm_pause");
+            assert_eq!(opcode, 0x1);
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            if msg["type"] == "result" && msg["id"] == "vm-p1" {
+                assert_eq!(msg["ok"], true, "{msg}");
+                assert_eq!(msg["status"], "paused");
+                assert_eq!(msg["running"], false);
+                saw_top_pause = true;
+            }
+        }
+        assert!(saw_top_pause);
+
+        let _ = sd_tx.send(true);
+        drop(ws);
+        let _ = srv_task.await;
+        qmp_srv.abort();
+        let _ = std::fs::remove_file(&qmp_path);
     }
 }

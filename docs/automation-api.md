@@ -101,7 +101,7 @@ For Unix sockets, omit `"${AUTH[@]}"` and pass `--unix-socket /run/vmshare/autom
 
 ### 1. `GET /api/v1/info`
 
-Returns current display geometry, backend, active input transport, framebuffer freshness, and `selkies-qemu` version.
+Returns current display geometry, backend, active input transport, framebuffer freshness, `selkies-qemu` version, and an optional best-effort `"vm_status"` summary (`status`, `running`, `singlestep`) when `QMP_SOCKET` is attached (non-blocking fallback; omitted if QMP is unavailable).
 
 ```bash
 curl -fsS "${AUTH[@]}" "$BASE/info"
@@ -118,6 +118,7 @@ curl -fsS "${AUTH[@]}" "$BASE/info"
   "frame_age_ms": 7,
   "frame_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "changed_pct": 0.0,
+  "vm_status": { "status": "running", "running": true, "singlestep": false },
   "version": "1.10.1"
 }
 ```
@@ -444,7 +445,7 @@ All pointer/keyboard actions accept optional `"console_idx": 0` (primary) and se
 - `POST /api/v1/keyboard/type`: `{"text":"hello","key_delay_ms":12,"hold_ms":12,"paste":false,"console_idx":0,"humanize":true}` (default `12 ms` hold + `12 ms` gap keeps QEMU's 16-slot `usb-kbd` FIFO lossless on macOS `xhci` `8–10 ms` polling; non-paste humanized typing is capped at `256` chars; use `paste: true` or `humanize: false` for longer text)
 - `POST /api/v1/keyboard/release-all`: releases all held keys, mouse buttons, and active touch slots.
 - `POST /api/v1/batch`: up to 64 sequential actions (`move`, `click`, `drag`, `scroll`, `rel`, `touch`, `key`, `type`, `sleep`, `wait_change`, `release_all`); top-level `"humanize"` propagates as default to batch items unless overridden. Single-request and batch execution enforce a `30 s` wall-clock guard and automatically release held buttons/modifiers/touch slots on error, timeout, or client disconnect.
-- `POST /api/v1/actions/batch`: high-level single-RTT action batch with humanized input enabled by default (`"humanize": true`), per-step telemetry (`{index, action, ok, elapsed_ms, error?, data?}`), configurable error policy (`"stop_on_error": true|false`), and change-conditional final frame capture (`"return_frame": "none"|"if_changed"|"always"`, `"format": "jpeg"|"png"|"webp"`, `"max_width"`, `"quality"`). Supported step `action` (or `type`) values: `click`, `double_click`, `right_click`, `move`, `hover`, `drag`, `scroll`, `type`, `key`, `chord` (`keys: ["ctrl","c"]` or `chord: "ctrl+c"`), `sleep`, `wait_settle`, `clipboard_set`, `clipboard_get`, `totp`, `serial_exec` (plus `touch`, `rel`, `release_all`).
+- `POST /api/v1/actions/batch`: high-level single-RTT action batch with humanized input enabled by default (`"humanize": true`), per-step telemetry (`{index, action, ok, elapsed_ms, error?, data?}`), configurable error policy (`"stop_on_error": true|false`), and change-conditional final frame capture (`"return_frame": "none"|"if_changed"|"always"`, `"format": "jpeg"|"png"|"webp"`, `"max_width"`, `"quality"`). Supported step `action` (or `type`) values: `click`, `double_click`, `right_click`, `move`, `hover`, `drag`, `scroll`, `type`, `key`, `chord` (`keys: ["ctrl","c"]` or `chord: "ctrl+c"`), `sleep`, `wait_settle`, `clipboard_set`, `clipboard_get`, `totp`, `serial_exec`, `vm_pause`, `vm_resume` (plus `touch`, `rel`, `release_all`).
 
 ```bash
 curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
@@ -479,14 +480,16 @@ Authenticated identically to every other `/api/v1/*` endpoint (`Authorization: B
   - `format`: `jpeg` (default), `png`, or `webp` (pure-Rust lossless VP8L).
   - `since_hash`: optional initial SHA-256 hash to suppress the initial push if unchanged.
 - **Hash-gated server push:** Pushes `frame` / `frame_meta` ONLY when the deterministic SHA-256 `frame_hash` actually changes (duplicate frames with identical pixels emit zero traffic).
+- **Live QMP VM event push:** When `QMP_SOCKET` is configured, asynchronously forwards QEMU lifecycle and device events (`SHUTDOWN`, `RESET`, `STOP`, `RESUME`, `BLOCK_IO_ERROR`, `NIC_RX_FILTER_CHANGED`) in real time as `{"type":"vm_event","event":"...","timestamp"?:...,"data"?:...}`.
 - **Full-duplex JSON commands:** Client sends `{"id":"<corr>", "type":"<cmd>", ...}` and receives correlated `ack` / `result` messages on the same socket:
   - `ping`: immediate `{"type":"result","cmd":"ping","id":...,"ok":true,"pong":true,"frame_seq":...,"frame_hash":...}`.
   - `configure`: live-update `mode`, `max_fps`, `max_width`, `quality`, `format` without reconnecting.
   - `screenshot`: on-demand frame capture supporting `since_hash` (reuses the cached SHA-256 `frame_hash` without re-hashing BGRA pixels and returns `{"unchanged":true,"frame_hash":...}` with zero encode when unchanged).
-  - `action`: immediate `{"type":"ack","cmd":"action","id":...,"accepted":true}` followed by `{"type":"result",...}` (supports all `/api/v1/actions/batch` step actions, including `totp` and `serial_exec`).
+  - `action`: immediate `{"type":"ack","cmd":"action","id":...,"accepted":true}` followed by `{"type":"result",...}` (supports all `/api/v1/actions/batch` step actions, including `totp`, `serial_exec`, `vm_pause`, and `vm_resume`).
   - `batch`: immediate `ack` followed by full `/api/v1/actions/batch` `result`.
   - `wait_settle`: immediate `ack` followed by full `/api/v1/wait/settle` `result`.
   - `serial_exec`: immediate `ack` followed by structured `POST /api/v1/serial/exec` `result` (`{"type":"result","cmd":"serial_exec","id":...,"ok":bool,"exit_code":i32,"stdout":"...","stderr":"...","timed_out":bool,"elapsed_ms":u64}`).
+  - `vm_pause` / `vm_resume`: immediate `ack` followed by QMP `stop` / `cont` (+ optional QGA clock sync) `result`.
 
 ---
 
@@ -753,3 +756,39 @@ Opt-in live VM checkpoints (RAM + CPU + devices + `qcow2` disks) via native QEMU
   - **macOS 14.8.9 & OVMF (`pflash1`)**: Convert writable `raw` OVMF NVRAM (`pflash1`) to `qcow2` and wrap raw OS disks with a `qcow2` overlay via `scripts/prepare-checkpoint-qcow2.sh`; live checkpoints work out-of-the-box with stock macOS QEMU CPU flags (`isa-applesmc`, `vmware-svga`, OpenCore).
   - **Optional Post-Restore Guest Clock Sync (`QGA_SOCKET`)**: Set `QGA_SOCKET=/path/to/qga.sock` (or `--qga-socket`) to have `selkies-qemu` automatically run QEMU Guest Agent `guest-sync-delimited` + `guest-set-time` (3 s timeout, 64 KiB line cap) immediately after `snapshot-load` completes. Restore jobs report `clock_sync: "synced"` on success, `clock_sync: "qga_failed"` with a non-fatal `warning` (never failing the restore) if QGA is unreachable or returns an error, and `clock_sync: "unverified"` when `QGA_SOCKET` is unset.
 - **Safety Notes**: Restoring increments `vm_generation` (invalidating stale plans, paused `resume_token`s, and revoking active serial leases), releases held HID keys before save, resets serial backlog boundaries, auto-prunes oldest unpinned checkpoints after save inside the active job lock, and syncs guest wall-clock time when `QGA_SOCKET` is configured (or reports `clock_sync: "unverified"` when unset).
+
+---
+
+## Tier 1 QMP VM Control & Telemetry (`/api/v1/vm/*`)
+
+Available whenever `QMP_SOCKET` is configured (advertised as `"vm_control": true` in `GET /api/v1/capabilities`; returns `404` when `QMP_SOCKET` is unset and `503` when disconnected/unattached). Authenticated identically to every other `/api/v1/*` route (Bearer token on TCP, `0600` filesystem permissions on Unix sockets) and shares the single live QMP connection (`SharedQmp`) with zero socket contention.
+
+| Method | Path | Request / Query | Response |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/v1/vm/status` | — | `{"ok":true,"status":"running","running":true,"singlestep":false,"block_io":{"rd_bytes":...,"wr_bytes":...,"rd_ops":...,"wr_ops":...}}` (QMP `query-status` + `query-blockstats`) |
+| `POST` | `/api/v1/vm/pause` | `{}` (optional) | `{"ok":true,"status":"paused","running":false}` (QMP `stop`) |
+| `POST` | `/api/v1/vm/resume` | `{"sync_clock"?: bool}` (optional) | `{"ok":true,"status":"running","running":true,"clock_synced":bool}` (QMP `cont` + best-effort QGA `guest-set-time` when `sync_clock != false` and `QGA_SOCKET` is attached) |
+| `POST` | `/api/v1/vm/power` | `{"action":"shutdown"\|"reset"\|"poweroff","confirm"?:bool}` (`deny_unknown_fields`) | `{"ok":true,"action":"..."}`. `shutdown` sends ACPI `system_powerdown`; destructive `reset` (`system_reset`) and `poweroff` (`quit`) require `"confirm": true` (else `400`). |
+| `POST` | `/api/v1/vm/network/link` | `{"up":bool,"name"?:string}` (`deny_unknown_fields`) | `{"ok":true,"name":"...","up":bool}` (QMP `set_link`; when `name` is omitted, auto-discovers primary NIC via `query-pci` / QOM `/machine/peripheral`, returning `404` if none found) |
+| `POST` | `/api/v1/vm/media` | `{"action":"eject"\|"insert","device"?:string,"path"?:string}` (`deny_unknown_fields`) | `{"ok":true,"action":"eject"\|"insert","device":"...","path"?:...}` (QMP `eject` / `blockdev-change-medium`; auto-discovers removable CD-ROM via `query-block` if `device` omitted). `"insert"` strictly rejects empty paths, `..`, NUL bytes, `.sqpart`, symlinks escaping the jail, and any canonical path outside `MEDIA_DIR` or `FILE_TRANSFER_DIR`. |
+| `GET` / `POST` | `/api/v1/vm/screendump` | `?format=jpeg\|png&quality=80&max_width=...` (default `jpeg`; `POST` also accepts JSON body) | Raw `image/jpeg` or `image/png` (`X-Screendump-Width`, `X-Screendump-Height`). Uses QMP `screendump` to a `0600` temp PPM deleted immediately after read and pure-Rust PPM P6 decoding — works even during early BIOS/UEFI/OpenCore boot before D-Bus display renders. |
+
+```bash
+# Inspect VM runstate and aggregated disk I/O
+curl -fsS "${AUTH[@]}" "$BASE/vm/status"
+
+# Pause, capture early-boot UEFI screendump as PNG, then resume with QGA clock sync
+curl -fsS "${AUTH[@]}" -X POST "$BASE/vm/pause"
+curl -fsS "${AUTH[@]}" "$BASE/vm/screendump?format=png&max_width=1280" -o boot.png
+curl -fsS "${AUTH[@]}" -X POST "$BASE/vm/resume"
+
+# Toggle primary NIC link down/up (auto-discovers NIC ID if name omitted)
+curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
+  -d '{"up":false}' "$BASE/vm/network/link"
+
+# Insert an allowlisted ISO from FILE_TRANSFER_DIR / MEDIA_DIR or eject
+curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
+  -d '{"action":"insert","path":"drivers.iso"}' "$BASE/vm/media"
+curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
+  -d '{"action":"eject"}' "$BASE/vm/media"
+```

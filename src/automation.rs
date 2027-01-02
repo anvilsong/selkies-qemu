@@ -56,6 +56,7 @@ use crate::human_input::{
     HumanRng, InputStyle, MAX_HUMAN_SCROLL_TICKS, MAX_HUMAN_TYPE_CHARS, is_typing_pause_char,
     plan_human_move, plan_human_scroll,
 };
+use crate::qmp::{MediaDeviceTarget, QmpClient, SharedQmp, VmStatus, run_qmp_event_supervisor};
 use crate::types::{
     CLIPBOARD_SELECTION_CLIPBOARD, ClipboardEvent, DisplayEvent, InputEvent,
     MAX_CLIPBOARD_PNG_BYTES, PIXMAN_B8G8R8A8, PIXMAN_B8G8R8X8, PIXMAN_R8G8B8A8, PIXMAN_R8G8B8X8,
@@ -67,6 +68,8 @@ use crate::usbredir::UsbRedirInput;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_SCREENDUMP_PPM_BYTES: u64 = 128 * 1024 * 1024;
+const VM_INFO_QMP_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_UPLOAD_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
@@ -3943,6 +3946,12 @@ pub struct AutomationServerConfig {
     pub file_transfers: FileTransferMode,
     /// Jailed file-transfer root directory (`FILE_TRANSFER_DIR`).
     pub file_transfer_dir: PathBuf,
+    /// Optional explicit allowlist of directories permitted for QMP media insertion (`MEDIA_DIR`).
+    pub media_dirs: Vec<PathBuf>,
+    /// Optional QEMU QMP Unix socket (`QMP_SOCKET`) enabling `/api/v1/vm/*` control & events.
+    pub qmp_socket: Option<PathBuf>,
+    /// Optional QEMU Guest Agent Unix socket (`QGA_SOCKET`) for post-resume clock sync.
+    pub qga_socket: Option<PathBuf>,
     /// Opt-in Tier 1 QEMU VM Checkpoints (`CHECKPOINTS_ENABLED`).
     pub checkpoints_enabled: bool,
     /// Default input style (`AUTOMATION_INPUT_STYLE=deterministic|human`).
@@ -3969,6 +3978,9 @@ impl AutomationServerConfig {
             enable_ui_tools: config.enable_ui_tools,
             file_transfers: config.file_transfers,
             file_transfer_dir: PathBuf::from(&config.file_transfer_dir),
+            media_dirs: config.media_dirs.clone(),
+            qmp_socket: (!config.qmp_socket.is_empty()).then(|| PathBuf::from(&config.qmp_socket)),
+            qga_socket: config.qga_socket.clone(),
             checkpoints_enabled: config.checkpoints_enabled,
             input_style: config.automation_input_style,
         }
@@ -3996,6 +4008,8 @@ struct ServerState {
     serial: Option<Arc<SerialConsoleManager>>,
     transfers: Arc<TransferManager>,
     checkpoints: Option<Arc<CheckpointManager>>,
+    shared_qmp: Arc<SharedQmp>,
+    external_qmp_owner: bool,
     perception: Arc<Mutex<PerceptionEngine>>,
     templates: Arc<Mutex<TemplateRegistry>>,
     plans: PlanEngine,
@@ -4017,6 +4031,7 @@ impl ServerState {
         Self::new_full(config, hub, input_tx, usb_input, serial, None, None)
     }
 
+    #[cfg(test)]
     fn new_full(
         config: AutomationServerConfig,
         hub: Arc<FrameSnapshotHub>,
@@ -4026,6 +4041,31 @@ impl ServerState {
         transfers: Option<Arc<TransferManager>>,
         checkpoints: Option<Arc<CheckpointManager>>,
     ) -> Self {
+        Self::new_with_qmp(
+            config,
+            hub,
+            input_tx,
+            usb_input,
+            serial,
+            transfers,
+            checkpoints,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_qmp(
+        config: AutomationServerConfig,
+        hub: Arc<FrameSnapshotHub>,
+        input_tx: mpsc::Sender<InputEvent>,
+        usb_input: Option<Arc<UsbRedirInput>>,
+        serial: Option<Arc<SerialConsoleManager>>,
+        transfers: Option<Arc<TransferManager>>,
+        checkpoints: Option<Arc<CheckpointManager>>,
+        shared_qmp: Option<Arc<SharedQmp>>,
+    ) -> Self {
+        let external_qmp_owner = shared_qmp.is_some();
+        let shared_qmp = shared_qmp.unwrap_or_default();
         let transfers = transfers.unwrap_or_else(|| {
             Arc::new(TransferManager::new(
                 JailedFiles::new(config.file_transfer_dir.clone(), config.file_transfers),
@@ -4059,6 +4099,8 @@ impl ServerState {
             serial,
             transfers,
             checkpoints,
+            shared_qmp,
+            external_qmp_owner,
             perception: Arc::new(Mutex::new(PerceptionEngine::new(ocr_backend))),
             templates: Arc::new(Mutex::new(TemplateRegistry::new())),
             plans: PlanEngine::new(),
@@ -4069,6 +4111,40 @@ impl ServerState {
                 SCREENSHOT_CACHE_SLOTS,
             )),
         }
+    }
+
+    async fn acquire_qmp(&self) -> Result<Arc<QmpClient>, ApiError> {
+        if let Some(live) = self.shared_qmp.get().await {
+            return Ok(live);
+        }
+        let Some(qmp_path) = self.config.qmp_socket.as_deref() else {
+            return Err(ApiError {
+                status: 404,
+                message: "VM control unavailable: QMP_SOCKET is not configured".to_string(),
+            });
+        };
+        if self.external_qmp_owner {
+            return Err(ApiError::unavailable("QMP socket is not attached"));
+        }
+        let client = QmpClient::connect(qmp_path)
+            .await
+            .map_err(|e| ApiError::unavailable(format!("QMP socket unavailable: {e}")))?;
+        let arc = Arc::new(client);
+        self.shared_qmp.set(Some(Arc::clone(&arc))).await;
+        Ok(arc)
+    }
+
+    async fn probe_vm_status_best_effort(&self) -> Option<VmStatus> {
+        if self.config.qmp_socket.is_none() && self.shared_qmp.get().await.is_none() {
+            return None;
+        }
+        tokio::time::timeout(VM_INFO_QMP_TIMEOUT, async {
+            let qmp = self.acquire_qmp().await.ok()?;
+            qmp.query_status().await.ok()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     fn lookup_screenshot_cache(&self, key: ScreenshotCacheKey) -> Option<Arc<[u8]>> {
@@ -4151,6 +4227,9 @@ impl std::fmt::Debug for AutomationServerConfig {
             .field("upload_dir", &self.upload_dir)
             .field("ocr_model_dir", &self.ocr_model_dir)
             .field("enable_serial", &self.enable_serial)
+            .field("qmp_socket", &self.qmp_socket)
+            .field("qga_socket", &self.qga_socket)
+            .field("media_dirs", &self.media_dirs)
             .finish()
     }
 }
@@ -4195,6 +4274,34 @@ pub async fn run_server_full(
     checkpoints: Option<Arc<CheckpointManager>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    run_server_with_qmp(
+        config,
+        hub,
+        input_tx,
+        usb_input,
+        serial,
+        transfers,
+        checkpoints,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs all configured listeners with shared [`TransferManager`], optional
+/// [`SerialConsoleManager`], [`CheckpointManager`], and live [`SharedQmp`] handle.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_server_with_qmp(
+    config: AutomationServerConfig,
+    hub: Arc<FrameSnapshotHub>,
+    input_tx: mpsc::Sender<InputEvent>,
+    usb_input: Option<Arc<UsbRedirInput>>,
+    serial: Option<Arc<SerialConsoleManager>>,
+    transfers: Option<Arc<TransferManager>>,
+    checkpoints: Option<Arc<CheckpointManager>>,
+    shared_qmp: Option<Arc<SharedQmp>>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
     if config.socket.is_none() && config.listen.is_none() {
         return Ok(());
     }
@@ -4209,7 +4316,7 @@ pub async fn run_server_full(
     if config.checkpoints_enabled && config.token.as_deref().is_none_or(|token| token.is_empty()) {
         return Err("CHECKPOINTS_ENABLED=true requires a non-empty AUTOMATION_TOKEN".to_string());
     }
-    let state = Arc::new(ServerState::new_full(
+    let state = Arc::new(ServerState::new_with_qmp(
         config,
         hub,
         input_tx,
@@ -4217,7 +4324,24 @@ pub async fn run_server_full(
         serial,
         transfers,
         checkpoints,
+        shared_qmp,
     ));
+
+    // When `QMP_SOCKET` is configured and no external supervisor (such as
+    // `dbus/display.rs`) owns `SharedQmp`, maintain a single lightweight
+    // background QMP connection so async events broadcast immediately to
+    // `/api/v1/stream` clients and `/api/v1/vm/*` commands reuse one socket.
+    let qmp_supervisor = if !state.external_qmp_owner
+        && let Some(qmp_path) = state.config.qmp_socket.clone()
+    {
+        let sq = Arc::clone(&state.shared_qmp);
+        let sd = shutdown.clone();
+        Some(tokio::spawn(async move {
+            run_qmp_event_supervisor(qmp_path, sq, sd).await;
+        }))
+    } else {
+        None
+    };
 
     let unix = async {
         if let Some(path) = state.config.socket.as_deref() {
@@ -4237,7 +4361,11 @@ pub async fn run_server_full(
         }
         Ok::<(), String>(())
     };
-    tokio::try_join!(unix, tcp).map(|_| ())
+    let res = tokio::try_join!(unix, tcp).map(|_| ());
+    if let Some(handle) = qmp_supervisor {
+        handle.abort();
+    }
+    res
 }
 
 async fn bind_unix_listener(path: &Path) -> Result<UnixListener, String> {
@@ -5075,12 +5203,25 @@ async fn route_inner(
     if path == "/api/v1/vm/checkpoints" || path.starts_with("/api/v1/vm/checkpoints/") {
         return route_checkpoints(request, state, transport, method, path).await;
     }
+    if matches!(
+        path,
+        "/api/v1/vm/status"
+            | "/api/v1/vm/pause"
+            | "/api/v1/vm/resume"
+            | "/api/v1/vm/power"
+            | "/api/v1/vm/network/link"
+            | "/api/v1/vm/media"
+            | "/api/v1/vm/screendump"
+    ) {
+        return route_vm_control(request, state, method, path).await;
+    }
     match (method, path) {
         ("GET", "/api/v1/health") => Ok(json_response(200, json!({"ok": true}))),
         ("GET", "/api/v1/capabilities") => {
             let serial_enabled = state.config.enable_serial && state.serial.is_some();
             let serial_attached = state.serial.as_ref().is_some_and(|s| s.status().attached);
             let checkpoints_enabled = state.checkpoints.as_ref().is_some_and(|c| c.is_enabled());
+            let vm_control = state.config.qmp_socket.is_some();
             Ok(json_response(
                 200,
                 json!({
@@ -5093,6 +5234,7 @@ async fn route_inner(
                     "files_chunk_bytes": state.transfers.config().chunk_bytes,
                     "ui_tools_enabled": state.config.enable_ui_tools,
                     "checkpoints_enabled": checkpoints_enabled,
+                    "vm_control": vm_control,
                     "multitouch_enabled": state.hub.multitouch_max_slots() > 0,
                     "multitouch_max_slots": state.hub.multitouch_max_slots(),
                     "frame_guard": true,
@@ -5131,22 +5273,31 @@ async fn route_inner(
                 .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
             let frame_hash = stream::frame_hash_async(state).await?.map(|(_, h)| h);
             let changed_pct = (state.hub.last_changed_pct() * 1000.0).round() / 1000.0;
-            Ok(json_response(
-                200,
-                json!({
-                    "width": width,
-                    "height": height,
-                    "backend": state.config.backend.as_str(),
-                    "input_transport": if ready { "usbredir-1000hz" } else { state.config.default_input_transport },
-                    "usbredir_ready": ready,
-                    "multitouch_max_slots": state.hub.multitouch_max_slots(),
-                    "frame_seq": state.hub.frame_seq(),
-                    "frame_age_ms": frame_age_ms,
-                    "frame_hash": frame_hash,
-                    "changed_pct": changed_pct,
-                    "version": VERSION,
-                }),
-            ))
+            let vm_status = state.probe_vm_status_best_effort().await;
+            let mut info = json!({
+                "width": width,
+                "height": height,
+                "backend": state.config.backend.as_str(),
+                "input_transport": if ready { "usbredir-1000hz" } else { state.config.default_input_transport },
+                "usbredir_ready": ready,
+                "multitouch_max_slots": state.hub.multitouch_max_slots(),
+                "frame_seq": state.hub.frame_seq(),
+                "frame_age_ms": frame_age_ms,
+                "frame_hash": frame_hash,
+                "changed_pct": changed_pct,
+                "version": VERSION,
+            });
+            if let (Some(vm), Value::Object(map)) = (vm_status, &mut info) {
+                map.insert(
+                    "vm_status".to_string(),
+                    json!({
+                        "status": vm.status,
+                        "running": vm.running,
+                        "singlestep": vm.singlestep,
+                    }),
+                );
+            }
+            Ok(json_response(200, info))
         }
         ("GET", "/api/v1/screenshot") => screenshot(request, state).await,
         ("GET", "/api/v1/clipboard") => {
@@ -6036,6 +6187,885 @@ async fn route_checkpoints(
         status: 404,
         message: "endpoint not found".to_string(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// QMP Tier-1 VM Control & Telemetry (`/api/v1/vm/*`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmEmptyRequest {}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmResumeRequest {
+    #[serde(default)]
+    sync_clock: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmPowerRequest {
+    action: String,
+    #[serde(default)]
+    confirm: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmNetworkLinkRequest {
+    up: bool,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmMediaRequest {
+    action: String,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VmScreendumpRequest {
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    quality: Option<u32>,
+    #[serde(default)]
+    max_width: Option<u32>,
+}
+
+fn api_error_from_qmp(err: String) -> ApiError {
+    let low = err.to_ascii_lowercase();
+    if low.contains("not found") || low.contains("devicenotfound") {
+        return ApiError {
+            status: 404,
+            message: err,
+        };
+    }
+    if low.contains("socket closed")
+        || low.contains("timed out")
+        || low.contains("qmp connect")
+        || low.contains("qmp read: eof")
+    {
+        return ApiError::unavailable(err);
+    }
+    ApiError {
+        status: 502,
+        message: err,
+    }
+}
+
+async fn execute_vm_pause(state: &Arc<ServerState>) -> Result<Value, ApiError> {
+    let qmp = state.acquire_qmp().await?;
+    qmp.stop().await.map_err(api_error_from_qmp)?;
+    Ok(json!({
+        "ok": true,
+        "status": "paused",
+        "running": false,
+    }))
+}
+
+async fn execute_vm_resume(
+    state: &Arc<ServerState>,
+    sync_clock: Option<bool>,
+) -> Result<Value, ApiError> {
+    let qmp = state.acquire_qmp().await?;
+    qmp.cont().await.map_err(api_error_from_qmp)?;
+    let clock_synced = if sync_clock != Some(false)
+        && let Some(qga_path) = state.config.qga_socket.as_deref()
+    {
+        match crate::qga::sync_guest_clock(qga_path, crate::qga::QGA_DEFAULT_TIMEOUT).await {
+            Ok(()) => true,
+            Err(err) => {
+                debug!(
+                    target: "automation",
+                    qga_socket = %qga_path.display(),
+                    err = %err,
+                    "post-resume QGA clock sync failed (non-fatal)"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    Ok(json!({
+        "ok": true,
+        "status": "running",
+        "running": true,
+        "clock_synced": clock_synced,
+    }))
+}
+
+async fn route_vm_control(
+    request: &Request,
+    state: &Arc<ServerState>,
+    method: &str,
+    path: &str,
+) -> Result<HttpResponse, ApiError> {
+    match (method, path) {
+        ("GET", "/api/v1/vm/status") => handle_vm_status(state).await,
+        ("POST", "/api/v1/vm/pause") => handle_vm_pause(request, state).await,
+        ("POST", "/api/v1/vm/resume") => handle_vm_resume(request, state).await,
+        ("POST", "/api/v1/vm/power") => handle_vm_power(request, state).await,
+        ("POST", "/api/v1/vm/network/link") => handle_vm_network_link(request, state).await,
+        ("POST", "/api/v1/vm/media") => handle_vm_media(request, state).await,
+        ("GET" | "POST", "/api/v1/vm/screendump") => handle_vm_screendump(request, state).await,
+        _ => Err(ApiError {
+            status: 405,
+            message: "method not allowed".to_string(),
+        }),
+    }
+}
+
+async fn handle_vm_status(state: &Arc<ServerState>) -> Result<HttpResponse, ApiError> {
+    let qmp = state.acquire_qmp().await?;
+    let status = qmp.query_status().await.map_err(api_error_from_qmp)?;
+    let block_io = qmp.query_blockstats().await.map_err(api_error_from_qmp)?;
+    Ok(json_response(
+        200,
+        json!({
+            "ok": true,
+            "status": status.status,
+            "running": status.running,
+            "singlestep": status.singlestep,
+            "block_io": {
+                "rd_bytes": block_io.rd_bytes,
+                "wr_bytes": block_io.wr_bytes,
+                "rd_ops": block_io.rd_ops,
+                "wr_ops": block_io.wr_ops,
+            }
+        }),
+    ))
+}
+
+async fn handle_vm_pause(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    if !request.body.is_empty() {
+        let _: VmEmptyRequest = request.json()?;
+    }
+    let body = execute_vm_pause(state).await?;
+    Ok(json_response(200, body))
+}
+
+async fn handle_vm_resume(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    let req: VmResumeRequest = if request.body.is_empty() {
+        VmResumeRequest::default()
+    } else {
+        request.json()?
+    };
+    let body = execute_vm_resume(state, req.sync_clock).await?;
+    Ok(json_response(200, body))
+}
+
+async fn handle_vm_power(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    if state.config.qmp_socket.is_none() && state.shared_qmp.get().await.is_none() {
+        return Err(ApiError {
+            status: 404,
+            message: "VM control unavailable: QMP_SOCKET is not configured".to_string(),
+        });
+    }
+    let req: VmPowerRequest = request.json()?;
+    let action = req.action.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "shutdown" => {
+            let qmp = state.acquire_qmp().await?;
+            qmp.system_powerdown().await.map_err(api_error_from_qmp)?;
+            Ok(json_response(
+                200,
+                json!({"ok": true, "action": "shutdown"}),
+            ))
+        }
+        "reset" => {
+            if req.confirm != Some(true) {
+                return Err(ApiError::bad_request(
+                    "destructive action \"reset\" requires \"confirm\": true",
+                ));
+            }
+            let qmp = state.acquire_qmp().await?;
+            qmp.system_reset().await.map_err(api_error_from_qmp)?;
+            Ok(json_response(200, json!({"ok": true, "action": "reset"})))
+        }
+        "poweroff" => {
+            if req.confirm != Some(true) {
+                return Err(ApiError::bad_request(
+                    "destructive action \"poweroff\" requires \"confirm\": true",
+                ));
+            }
+            let qmp = state.acquire_qmp().await?;
+            qmp.quit().await.map_err(api_error_from_qmp)?;
+            Ok(json_response(
+                200,
+                json!({"ok": true, "action": "poweroff"}),
+            ))
+        }
+        other => Err(ApiError::bad_request(format!(
+            "invalid power action {other:?} (expected shutdown, reset, or poweroff)"
+        ))),
+    }
+}
+
+async fn handle_vm_network_link(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    if state.config.qmp_socket.is_none() && state.shared_qmp.get().await.is_none() {
+        return Err(ApiError {
+            status: 404,
+            message: "VM control unavailable: QMP_SOCKET is not configured".to_string(),
+        });
+    }
+    let req: VmNetworkLinkRequest = request.json()?;
+    let explicit_name = match req.name {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+            {
+                return Err(ApiError::bad_request(
+                    "network device name must be a non-empty printable string",
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let qmp = state.acquire_qmp().await?;
+    let name = match explicit_name {
+        Some(name) => name,
+        None => qmp
+            .discover_primary_net_device()
+            .await
+            .map_err(api_error_from_qmp)?
+            .ok_or_else(|| ApiError {
+                status: 404,
+                message: "no network device found".to_string(),
+            })?,
+    };
+    qmp.set_link(&name, req.up)
+        .await
+        .map_err(api_error_from_qmp)?;
+    Ok(json_response(
+        200,
+        json!({
+            "ok": true,
+            "name": name,
+            "up": req.up,
+        }),
+    ))
+}
+
+async fn handle_vm_media(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    if state.config.qmp_socket.is_none() && state.shared_qmp.get().await.is_none() {
+        return Err(ApiError {
+            status: 404,
+            message: "VM control unavailable: QMP_SOCKET is not configured".to_string(),
+        });
+    }
+    let req: VmMediaRequest = request.json()?;
+    let action = req.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "eject" | "insert") {
+        return Err(ApiError::bad_request(format!(
+            "invalid media action {action:?} (expected eject or insert)"
+        )));
+    }
+    let explicit_target = match req.device {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F)
+            {
+                return Err(ApiError::bad_request(
+                    "media device name must be a non-empty printable string",
+                ));
+            }
+            if trimmed.starts_with('/') {
+                Some(MediaDeviceTarget::Id(trimmed))
+            } else {
+                Some(MediaDeviceTarget::Device(trimmed))
+            }
+        }
+        None => None,
+    };
+
+    let resolved_insert_path = if action == "insert" {
+        let raw_path = req
+            .path
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("media insert requires a non-empty path"))?;
+        let canon = resolve_allowed_media_path(raw_path, &state.config)?;
+        let canon_str = canon
+            .to_str()
+            .ok_or_else(|| ApiError::bad_request("media path must be valid UTF-8"))?
+            .to_string();
+        Some(canon_str)
+    } else {
+        if req.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+            return Err(ApiError::bad_request(
+                "media eject does not accept a path parameter",
+            ));
+        }
+        None
+    };
+
+    let qmp = state.acquire_qmp().await?;
+    let target = match explicit_target {
+        Some(t) => t,
+        None => qmp
+            .discover_removable_media_device()
+            .await
+            .map_err(api_error_from_qmp)?
+            .ok_or_else(|| ApiError {
+                status: 404,
+                message: "no removable media device found".to_string(),
+            })?,
+    };
+
+    match action.as_str() {
+        "eject" => {
+            qmp.eject_media(&target).await.map_err(api_error_from_qmp)?;
+            Ok(json_response(
+                200,
+                json!({
+                    "ok": true,
+                    "action": "eject",
+                    "device": target.display_name(),
+                }),
+            ))
+        }
+        "insert" => {
+            let path_str = resolved_insert_path.expect("validated insert path");
+            qmp.insert_media(&target, &path_str)
+                .await
+                .map_err(api_error_from_qmp)?;
+            Ok(json_response(
+                200,
+                json!({
+                    "ok": true,
+                    "action": "insert",
+                    "device": target.display_name(),
+                    "path": path_str,
+                }),
+            ))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn resolve_allowed_media_path(
+    raw: &str,
+    config: &AutomationServerConfig,
+) -> Result<PathBuf, ApiError> {
+    if raw.contains('\0') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(ApiError::bad_request(
+            "media path contains forbidden characters",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("media path must not be empty"));
+    }
+    let raw_path = Path::new(trimmed);
+    for comp in raw_path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                return Err(ApiError::bad_request(
+                    "media path must not contain '..' traversal",
+                ));
+            }
+            std::path::Component::Prefix(_) => {
+                return Err(ApiError::bad_request("media path has invalid prefix"));
+            }
+            std::path::Component::Normal(seg) if seg == ".sqpart" => {
+                return Err(ApiError {
+                    status: 403,
+                    message: "staging directory is reserved".to_string(),
+                });
+            }
+            std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::Normal(_) => {}
+        }
+    }
+
+    // Build allowlist roots from explicit `MEDIA_DIR` plus configured `FILE_TRANSFER_DIR`.
+    let mut configured_roots: Vec<PathBuf> = config.media_dirs.clone();
+    if !config.file_transfer_dir.as_os_str().is_empty()
+        && config.file_transfer_dir != Path::new("/")
+        && !configured_roots
+            .iter()
+            .any(|d| d == &config.file_transfer_dir)
+    {
+        configured_roots.push(config.file_transfer_dir.clone());
+    }
+
+    let mut canonical_roots: Vec<PathBuf> = Vec::new();
+    for root in &configured_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(root)
+            && canon_root.is_dir()
+            && canon_root != Path::new("/")
+            && !canonical_roots.iter().any(|r| r == &canon_root)
+        {
+            canonical_roots.push(canon_root);
+        }
+    }
+    if canonical_roots.is_empty() {
+        return Err(ApiError {
+            status: 403,
+            message: "media insert denied: no allowed media directory is accessible".to_string(),
+        });
+    }
+
+    if raw_path.is_absolute() {
+        match std::fs::canonicalize(raw_path) {
+            Ok(canon) => {
+                let inside = canonical_roots
+                    .iter()
+                    .any(|root| canon.starts_with(root) && canon != *root);
+                if !inside {
+                    return Err(ApiError {
+                        status: 403,
+                        message: "media path is outside allowed directories".to_string(),
+                    });
+                }
+                if canon
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Normal(s) if s == ".sqpart"))
+                {
+                    return Err(ApiError {
+                        status: 403,
+                        message: "staging directory is reserved".to_string(),
+                    });
+                }
+                if !canon.is_file() {
+                    return Err(ApiError::bad_request("media path must be a regular file"));
+                }
+                Ok(canon)
+            }
+            Err(_) => {
+                let syntactically_allowed = configured_roots
+                    .iter()
+                    .chain(canonical_roots.iter())
+                    .any(|root| raw_path.starts_with(root) && raw_path != *root);
+                if !syntactically_allowed {
+                    return Err(ApiError {
+                        status: 403,
+                        message: "media path is outside allowed directories".to_string(),
+                    });
+                }
+                Err(ApiError {
+                    status: 404,
+                    message: "media file not found".to_string(),
+                })
+            }
+        }
+    } else {
+        for root in &canonical_roots {
+            let candidate = root.join(raw_path);
+            if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                if !canon.starts_with(root) || canon == *root {
+                    return Err(ApiError {
+                        status: 403,
+                        message: "media path escapes allowed directory".to_string(),
+                    });
+                }
+                if canon
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::Normal(s) if s == ".sqpart"))
+                {
+                    return Err(ApiError {
+                        status: 403,
+                        message: "staging directory is reserved".to_string(),
+                    });
+                }
+                if !canon.is_file() {
+                    return Err(ApiError::bad_request("media path must be a regular file"));
+                }
+                return Ok(canon);
+            }
+        }
+        Err(ApiError {
+            status: 404,
+            message: "media file not found in allowed directories".to_string(),
+        })
+    }
+}
+
+struct TempFileCleanup {
+    path: PathBuf,
+}
+
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn create_secure_temp_ppm() -> Result<TempFileCleanup, ApiError> {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..4 {
+        let mut rnd = [0u8; 16];
+        getrandom::fill(&mut rnd).map_err(|e| ApiError {
+            status: 500,
+            message: format!("failed to generate random temp filename: {e}"),
+        })?;
+        let mut hex = String::with_capacity(32);
+        for b in rnd {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let path = dir.join(format!("selkies-screendump-{pid}-{hex}.ppm"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(_) => return Ok(TempFileCleanup { path }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(ApiError {
+                    status: 500,
+                    message: format!("create temp screendump file: {e}"),
+                });
+            }
+        }
+    }
+    Err(ApiError {
+        status: 500,
+        message: "failed to allocate unique temp screendump file".to_string(),
+    })
+}
+
+async fn handle_vm_screendump(
+    request: &Request,
+    state: &Arc<ServerState>,
+) -> Result<HttpResponse, ApiError> {
+    if state.config.qmp_socket.is_none() && state.shared_qmp.get().await.is_none() {
+        return Err(ApiError {
+            status: 404,
+            message: "VM control unavailable: QMP_SOCKET is not configured".to_string(),
+        });
+    }
+    let body_req: VmScreendumpRequest = if request.method == "POST" && !request.body.is_empty() {
+        request.json()?
+    } else {
+        VmScreendumpRequest::default()
+    };
+
+    let format_raw = request
+        .query
+        .get("format")
+        .cloned()
+        .or(body_req.format)
+        .unwrap_or_else(|| "jpeg".to_string());
+    let is_jpeg = match format_raw.trim().to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => true,
+        "png" => false,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "invalid screendump format {other:?} (expected jpeg or png)"
+            )));
+        }
+    };
+    let quality = match query_u32(request, "quality")? {
+        Some(q) => q,
+        None => body_req.quality.unwrap_or(80),
+    };
+    if !(1..=100).contains(&quality) {
+        return Err(ApiError::bad_request("quality must be between 1 and 100"));
+    }
+    let max_width = match query_u32(request, "max_width")? {
+        Some(w) => Some(w),
+        None => body_req.max_width,
+    };
+    if let Some(mw) = max_width
+        && !(1..=MAX_AUTOMATION_FRAME_DIM).contains(&mw)
+    {
+        return Err(ApiError::bad_request(format!(
+            "max_width must be between 1 and {MAX_AUTOMATION_FRAME_DIM}"
+        )));
+    }
+
+    let qmp = state.acquire_qmp().await?;
+    let temp = create_secure_temp_ppm()?;
+    let path_str = temp
+        .path
+        .to_str()
+        .ok_or_else(|| ApiError {
+            status: 500,
+            message: "temporary screendump path is not valid UTF-8".to_string(),
+        })?
+        .to_string();
+
+    qmp.screendump_sync(&path_str)
+        .await
+        .map_err(api_error_from_qmp)?;
+
+    let meta = tokio::fs::metadata(&temp.path)
+        .await
+        .map_err(|e| ApiError {
+            status: 502,
+            message: format!("screendump output missing: {e}"),
+        })?;
+    if meta.len() > MAX_SCREENDUMP_PPM_BYTES {
+        return Err(ApiError {
+            status: 502,
+            message: format!(
+                "screendump PPM size {} exceeds {} byte safety cap",
+                meta.len(),
+                MAX_SCREENDUMP_PPM_BYTES
+            ),
+        });
+    }
+    let ppm_bytes = tokio::fs::read(&temp.path).await.map_err(|e| ApiError {
+        status: 502,
+        message: format!("read screendump PPM: {e}"),
+    })?;
+    // Delete temporary PPM immediately after reading into memory.
+    drop(temp);
+
+    let quality_u8 = quality as u8;
+    let (out_w, out_h, encoded) = state
+        .run_cpu_job(move || -> Result<(u32, u32, Vec<u8>), String> {
+            let (w, h, rgb) = decode_ppm_p6(&ppm_bytes)?;
+            let (out_w, out_h, rgb) = if max_width.is_some_and(|mw| mw < w) {
+                resize_rgb_max_width(w, h, &rgb, max_width)?
+            } else {
+                (w, h, rgb)
+            };
+            let encoded = if is_jpeg {
+                encode_rgb_jpeg(out_w, out_h, &rgb, quality_u8)?
+            } else {
+                encode_rgb_png(out_w, out_h, &rgb)?
+            };
+            Ok((out_w, out_h, encoded))
+        })
+        .await?
+        .map_err(|e| ApiError {
+            status: 502,
+            message: format!("decode/encode screendump PPM: {e}"),
+        })?;
+
+    Ok(HttpResponse {
+        status: 200,
+        content_type: if is_jpeg { "image/jpeg" } else { "image/png" },
+        body: ResponseBody::Owned(encoded),
+        extra_headers: vec![
+            ("X-Screendump-Width".to_string(), out_w.to_string()),
+            ("X-Screendump-Height".to_string(), out_h.to_string()),
+            ("Cache-Control".to_string(), "no-store".to_string()),
+        ],
+    })
+}
+
+/// Pure-Rust Netpbm PPM P6 (`binary RGB`) decoder with comment support and strict
+/// dimension bounds (`1..=MAX_AUTOMATION_FRAME_DIM`).
+pub(crate) fn decode_ppm_p6(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if data.len() < 3 || &data[..2] != b"P6" || !data[2].is_ascii_whitespace() {
+        return Err("invalid PPM P6 header magic".to_string());
+    }
+    let mut pos = 2usize;
+    let width = read_ppm_u32_token(data, &mut pos, "width")?;
+    let height = read_ppm_u32_token(data, &mut pos, "height")?;
+    let maxval = read_ppm_u32_token(data, &mut pos, "maxval")?;
+
+    // Netpbm P6 mandates exactly ONE whitespace byte after `maxval` before raw pixel bytes.
+    if pos >= data.len() || !data[pos].is_ascii_whitespace() {
+        return Err("PPM P6 missing single whitespace delimiter after maxval".to_string());
+    }
+    pos += 1;
+
+    if width == 0
+        || height == 0
+        || width > MAX_AUTOMATION_FRAME_DIM
+        || height > MAX_AUTOMATION_FRAME_DIM
+    {
+        return Err(format!(
+            "PPM P6 dimensions {width}x{height} out of bounds (1..={MAX_AUTOMATION_FRAME_DIM})"
+        ));
+    }
+    if maxval == 0 || maxval > 65_535 {
+        return Err(format!("PPM P6 maxval {maxval} out of bounds (1..=65535)"));
+    }
+
+    let samples = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "PPM P6 pixel buffer size overflow".to_string())?;
+    let payload = &data[pos..];
+
+    if maxval == 255 {
+        if payload.len() < samples {
+            return Err(format!(
+                "PPM P6 truncated pixel data: got {} bytes, expected {samples}",
+                payload.len()
+            ));
+        }
+        return Ok((width, height, payload[..samples].to_vec()));
+    }
+
+    if maxval < 255 {
+        if payload.len() < samples {
+            return Err(format!(
+                "PPM P6 truncated pixel data: got {} bytes, expected {samples}",
+                payload.len()
+            ));
+        }
+        let mut rgb = Vec::with_capacity(samples);
+        for &b in &payload[..samples] {
+            let scaled = (u32::from(b) * 255 + maxval / 2) / maxval;
+            rgb.push(scaled.min(255) as u8);
+        }
+        return Ok((width, height, rgb));
+    }
+
+    let expected_bytes = samples
+        .checked_mul(2)
+        .ok_or_else(|| "PPM P6 16-bit buffer overflow".to_string())?;
+    if payload.len() < expected_bytes {
+        return Err(format!(
+            "PPM P6 truncated 16-bit pixel data: got {} bytes, expected {expected_bytes}",
+            payload.len()
+        ));
+    }
+    let mut rgb = Vec::with_capacity(samples);
+    for pair in payload[..expected_bytes].as_chunks::<2>().0 {
+        let v = u32::from(u16::from_be_bytes(*pair));
+        let scaled = (v * 255 + maxval / 2) / maxval;
+        rgb.push(scaled.min(255) as u8);
+    }
+    Ok((width, height, rgb))
+}
+
+fn read_ppm_u32_token(data: &[u8], pos: &mut usize, field: &str) -> Result<u32, String> {
+    loop {
+        while *pos < data.len() && data[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos < data.len() && data[*pos] == b'#' {
+            while *pos < data.len() && data[*pos] != b'\n' {
+                *pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let start = *pos;
+    while *pos < data.len() && data[*pos].is_ascii_digit() {
+        *pos += 1;
+    }
+    if *pos == start {
+        return Err(format!("PPM P6 missing {field} header token"));
+    }
+    let token = std::str::from_utf8(&data[start..*pos])
+        .map_err(|_| format!("PPM P6 non-UTF8 {field} token"))?;
+    token
+        .parse::<u32>()
+        .map_err(|_| format!("PPM P6 invalid {field} token {token:?}"))
+}
+
+fn resize_rgb_max_width(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    max_width: Option<u32>,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if width == 0 || height == 0 {
+        return Err("image dimensions must be non-zero".to_string());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "RGB buffer size overflow".to_string())?;
+    if rgb.len() != expected {
+        return Err(format!(
+            "RGB buffer has {} bytes, expected {expected}",
+            rgb.len()
+        ));
+    }
+    let (out_w, out_h) = stream::scaled_dims_for_max_width(width, height, max_width);
+    if out_w == width && out_h == height {
+        return Ok((width, height, rgb.to_vec()));
+    }
+    let out_len = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| "resized RGB buffer overflow".to_string())?;
+    let mut out = vec![0u8; out_len];
+
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let dst_w = out_w as usize;
+    let dst_h = out_h as usize;
+    let stride = src_w * 3;
+    let x_scale = (src_w as f64) / (dst_w as f64);
+    let y_scale = (src_h as f64) / (dst_h as f64);
+
+    let mut x_lut: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(dst_w);
+    for dx in 0..dst_w {
+        let sx = ((dx as f64 + 0.5) * x_scale - 0.5).clamp(0.0, (src_w - 1) as f64);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(src_w - 1);
+        let fx = ((sx - x0 as f64) * 256.0).round() as u32;
+        x_lut.push((x0 * 3, x1 * 3, 256 - fx, fx));
+    }
+
+    for dy in 0..dst_h {
+        let sy = ((dy as f64 + 0.5) * y_scale - 0.5).clamp(0.0, (src_h - 1) as f64);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fy = ((sy - y0 as f64) * 256.0).round() as u32;
+        let iy = 256 - fy;
+        let row0 = y0 * stride;
+        let row1 = y1 * stride;
+        let dst_row = &mut out[dy * dst_w * 3..(dy + 1) * dst_w * 3];
+        let dst_px = dst_row.as_chunks_mut::<3>().0;
+
+        for (dst, &(x0_off, x1_off, ix, fx)) in dst_px.iter_mut().zip(x_lut.iter()) {
+            let p00 = row0 + x0_off;
+            let p10 = row0 + x1_off;
+            let p01 = row1 + x0_off;
+            let p11 = row1 + x1_off;
+
+            let w00 = ix * iy;
+            let w10 = fx * iy;
+            let w01 = ix * fy;
+            let w11 = fx * fy;
+
+            for c in 0..3 {
+                let v = (u32::from(rgb[p00 + c]) * w00
+                    + u32::from(rgb[p10 + c]) * w10
+                    + u32::from(rgb[p01 + c]) * w01
+                    + u32::from(rgb[p11 + c]) * w11
+                    + 32_768)
+                    >> 16;
+                dst[c] = v as u8;
+            }
+        }
+    }
+    Ok((out_w, out_h, out))
 }
 
 /// Shared HID bootstrap injector used by both `:9090` `POST /v1/serial/bootstrap`
@@ -8177,6 +9207,9 @@ mod tests {
             enable_ui_tools: false,
             file_transfers: FileTransferMode::None,
             file_transfer_dir: PathBuf::from("/transfer"),
+            media_dirs: Vec::new(),
+            qmp_socket: None,
+            qga_socket: None,
             checkpoints_enabled: false,
             input_style: InputStyle::Deterministic,
         }
@@ -10907,5 +11940,686 @@ mod tests {
         let _ = tcp_task.await;
         let _ = session_task.await;
         let _ = guest_task.await;
+    }
+
+    #[test]
+    fn decode_ppm_p6_handles_comments_whitespace_first_pixel_16bit_and_rejects_corrupt() {
+        // 2x1 PPM P6 with comment AND first pixel starting with 0x20 (' ') and 0x0A ('\n')
+        // so we prove we consume EXACTLY one whitespace byte after maxval.
+        let mut ppm = b"P6\n# generated by mock qemu\n2 1\n255\n".to_vec();
+        ppm.extend_from_slice(&[0x20, 0x0A, 0x7F, 0xFF, 0x00, 0x11]);
+        let (w, h, rgb) = decode_ppm_p6(&ppm).expect("valid 8-bit ppm");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb, vec![0x20, 0x0A, 0x7F, 0xFF, 0x00, 0x11]);
+
+        // 1x1 16-bit maxval=65535 -> scaled cleanly to 8-bit RGB.
+        let mut ppm16 = b"P6 1 1 65535 ".to_vec();
+        ppm16.extend_from_slice(&[0xFF, 0xFF, 0x80, 0x00, 0x00, 0x00]);
+        let (w16, h16, rgb16) = decode_ppm_p6(&ppm16).expect("valid 16-bit ppm");
+        assert_eq!((w16, h16), (1, 1));
+        assert_eq!(rgb16, vec![255, 128, 0]);
+
+        // Corrupt headers / truncated pixels rejected.
+        assert!(decode_ppm_p6(b"P3\n1 1\n255\n0 0 0").is_err());
+        assert!(decode_ppm_p6(b"P6\n2 2\n255\n123").is_err());
+        assert!(decode_ppm_p6(b"P6\n0 2\n255\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn vm_control_endpoints_end_to_end_over_mock_qmp_and_qga_unix_sockets() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut rnd = [0u8; 4];
+        let _ = getrandom::fill(&mut rnd);
+        let tmp = std::env::temp_dir().join(format!(
+            "selkies-vm-tier1-{}-{:08x}",
+            std::process::id(),
+            u32::from_le_bytes(rnd)
+        ));
+        fn response_bytes(resp: &HttpResponse) -> &[u8] {
+            match &resp.body {
+                ResponseBody::Owned(b) => b.as_slice(),
+                ResponseBody::Shared(b) => b.as_ref(),
+            }
+        }
+        let transfer_dir = tmp.join("transfer");
+        let media_dir = tmp.join("media");
+        let outside_dir = tmp.join("outside");
+        std::fs::create_dir_all(&transfer_dir).unwrap();
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(transfer_dir.join(".sqpart")).unwrap();
+
+        let iso_in_transfer = transfer_dir.join("drivers.iso");
+        let iso_in_media = media_dir.join("installer.iso");
+        let secret_outside = outside_dir.join("host-secret.img");
+        let staging_iso = transfer_dir.join(".sqpart").join("partial.iso");
+        std::fs::write(&iso_in_transfer, b"ISO-TRANSFER").unwrap();
+        std::fs::write(&iso_in_media, b"ISO-MEDIA").unwrap();
+        std::fs::write(&secret_outside, b"HOST-SECRET").unwrap();
+        std::fs::write(&staging_iso, b"PARTIAL").unwrap();
+        let escaping_link = transfer_dir.join("escape.iso");
+        std::os::unix::fs::symlink(&secret_outside, &escaping_link).unwrap();
+
+        // 1. Unset QMP_SOCKET -> capabilities vm_control=false and /api/v1/vm/* returns 404 cleanly.
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (no_qmp_state, _rx0) = test_state(test_config(None, Some("tok")), Arc::clone(&hub));
+        let cap_off = route_inner(
+            &Request {
+                method: "GET".to_string(),
+                path: "/api/v1/capabilities".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            Transport::Unix,
+            &no_qmp_state,
+        )
+        .await
+        .unwrap();
+        let cap_off_json: Value = serde_json::from_slice(response_bytes(&cap_off)).unwrap();
+        assert_eq!(cap_off_json["vm_control"], false);
+
+        let unset_err = route_inner(
+            &Request {
+                method: "GET".to_string(),
+                path: "/api/v1/vm/status".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            Transport::Unix,
+            &no_qmp_state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unset_err.status, 404);
+
+        // 2. Unattached QMP_SOCKET (socket path does not exist) -> 503 cleanly.
+        let mut bad_cfg = test_config(None, Some("tok"));
+        bad_cfg.qmp_socket = Some(tmp.join("missing-qmp.sock"));
+        let (bad_qmp_state, _rx_bad) = test_state(bad_cfg, Arc::clone(&hub));
+        let unattached_err = route_inner(
+            &Request {
+                method: "GET".to_string(),
+                path: "/api/v1/vm/status".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            Transport::Unix,
+            &bad_qmp_state,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unattached_err.status, 503);
+
+        // 3. Spin up mock QMP + mock QGA Unix socket servers.
+        let qmp_path = tmp.join("qmp.sock");
+        let qga_path = tmp.join("qga.sock");
+        let qmp_listener = UnixListener::bind(&qmp_path).unwrap();
+        let qga_listener = UnixListener::bind(&qga_path).unwrap();
+
+        let recorded_cmds = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded_cmds_srv = Arc::clone(&recorded_cmds);
+        let last_screendump_path = Arc::new(std::sync::Mutex::new(Option::<PathBuf>::None));
+        let last_screendump_srv = Arc::clone(&last_screendump_path);
+        let net_mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let net_mode_srv = Arc::clone(&net_mode);
+
+        let qmp_srv = tokio::spawn(async move {
+            let (stream, _) = qmp_listener.accept().await.unwrap();
+            let mut r = BufReader::new(stream);
+            r.get_mut()
+                .write_all(
+                    b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":11}},\"capabilities\":[]}}\n",
+                )
+                .await
+                .unwrap();
+            let mut line = String::new();
+            let mut running = true;
+            loop {
+                line.clear();
+                let n = r.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let cmd = req["execute"].as_str().unwrap().to_string();
+                let args = req.get("arguments").cloned().unwrap_or(Value::Null);
+                if cmd != "qmp_capabilities" {
+                    recorded_cmds_srv
+                        .lock()
+                        .unwrap()
+                        .push((cmd.clone(), args.clone()));
+                }
+                let reply = match cmd.as_str() {
+                    "qmp_capabilities" => json!({"return": {}, "id": id}),
+                    "query-status" => json!({
+                        "return": {
+                            "status": if running { "running" } else { "paused" },
+                            "running": running,
+                            "singlestep": false
+                        },
+                        "id": id
+                    }),
+                    "query-blockstats" => json!({
+                        "return": [
+                            {"device": "vda", "stats": {"rd_bytes": 4096, "wr_bytes": 8192, "rd_operations": 4, "wr_operations": 8}},
+                            {"device": "ide1-cd0", "stats": {"rd_bytes": 1024, "wr_bytes": 0, "rd_operations": 1, "wr_operations": 0}}
+                        ],
+                        "id": id
+                    }),
+                    "stop" => {
+                        running = false;
+                        json!({"return": {}, "id": id})
+                    }
+                    "cont" => {
+                        running = true;
+                        json!({"return": {}, "id": id})
+                    }
+                    "system_powerdown"
+                    | "system_reset"
+                    | "quit"
+                    | "set_link"
+                    | "eject"
+                    | "blockdev-change-medium" => json!({"return": {}, "id": id}),
+                    "query-pci" => match net_mode_srv.load(Ordering::Relaxed) {
+                        0 => json!({
+                            "return": [{
+                                "bus": 0,
+                                "devices": [{
+                                    "qdev_id": "net0",
+                                    "class_info": {"class": 0x0200, "desc": "Ethernet controller"}
+                                }]
+                            }],
+                            "id": id
+                        }),
+                        _ => json!({"return": [{"bus": 0, "devices": []}], "id": id}),
+                    },
+                    "qom-list" => match net_mode_srv.load(Ordering::Relaxed) {
+                        1 => json!({
+                            "return": [
+                                {"name": "nic-qom", "type": "child<e1000e>"}
+                            ],
+                            "id": id
+                        }),
+                        _ => json!({"return": [], "id": id}),
+                    },
+                    "query-block" => json!({
+                        "return": [
+                            {"device": "vda", "removable": false},
+                            {"device": "ide1-cd0", "removable": true}
+                        ],
+                        "id": id
+                    }),
+                    "screendump" => {
+                        let fname = args["filename"].as_str().unwrap();
+                        *last_screendump_srv.lock().unwrap() = Some(PathBuf::from(fname));
+                        // Write a valid 8x4 PPM P6 image with header comment.
+                        let mut ppm = b"P6\n# bios screen\n8 4\n255\n".to_vec();
+                        for y in 0..4u8 {
+                            for x in 0..8u8 {
+                                ppm.push(x * 30);
+                                ppm.push(y * 60);
+                                ppm.push(180);
+                            }
+                        }
+                        std::fs::write(fname, &ppm).unwrap();
+                        json!({"return": {}, "id": id})
+                    }
+                    other => panic!("unexpected mock QMP cmd: {other}"),
+                };
+                let mut out = serde_json::to_vec(&reply).unwrap();
+                out.push(b'\n');
+                if r.get_mut().write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let qga_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let qga_hits_srv = Arc::clone(&qga_hits);
+        let qga_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = qga_listener.accept().await {
+                qga_hits_srv.fetch_add(1, Ordering::Relaxed);
+                let mut r = BufReader::new(stream);
+                let mut raw = Vec::new();
+                let _ = r.read_until(b'\n', &mut raw).await;
+                let json_start = raw.iter().position(|&b| b == b'{').unwrap_or(0);
+                let sync_req: Value = serde_json::from_slice(&raw[json_start..]).unwrap();
+                let id = sync_req["arguments"]["id"].as_i64().unwrap();
+                let mut resp = vec![0xFFu8];
+                resp.extend_from_slice(format!("{{\"return\":{id}}}\n").as_bytes());
+                r.get_mut().write_all(&resp).await.unwrap();
+                let mut set_line = String::new();
+                let _ = r.read_line(&mut set_line).await;
+                let set_req: Value = serde_json::from_str(&set_line).unwrap();
+                assert_eq!(set_req["execute"], "guest-set-time");
+                r.get_mut().write_all(b"{\"return\":{}}\n").await.unwrap();
+            }
+        });
+
+        let mut cfg = test_config(None, Some("tok"));
+        cfg.qmp_socket = Some(qmp_path.clone());
+        cfg.qga_socket = Some(qga_path.clone());
+        cfg.file_transfer_dir = transfer_dir.clone();
+        cfg.media_dirs = vec![media_dir.clone()];
+        let (state, _rx) = test_state(cfg, Arc::clone(&hub));
+
+        let call = |method: &str, path: &str, query: Vec<(&str, &str)>, body: Option<Value>| {
+            let st = Arc::clone(&state);
+            let m = method.to_string();
+            let p = path.to_string();
+            let q: HashMap<String, String> = query
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let b = body
+                .map(|v| serde_json::to_vec(&v).unwrap())
+                .unwrap_or_default();
+            async move {
+                route_inner(
+                    &Request {
+                        method: m,
+                        path: p,
+                        query: q,
+                        headers: HashMap::new(),
+                        body: b,
+                        keep_alive: false,
+                    },
+                    Transport::Unix,
+                    &st,
+                )
+                .await
+            }
+        };
+
+        // Capabilities advertises vm_control: true
+        let cap_resp = call("GET", "/api/v1/capabilities", vec![], None)
+            .await
+            .unwrap();
+        let cap_json: Value = serde_json::from_slice(response_bytes(&cap_resp)).unwrap();
+        assert_eq!(cap_json["vm_control"], true);
+
+        // GET /api/v1/info includes best-effort vm_status summary
+        let info_resp = call("GET", "/api/v1/info", vec![], None).await.unwrap();
+        let info_json: Value = serde_json::from_slice(response_bytes(&info_resp)).unwrap();
+        assert_eq!(info_json["vm_status"]["status"], "running");
+        assert_eq!(info_json["vm_status"]["running"], true);
+        assert_eq!(info_json["vm_status"]["singlestep"], false);
+
+        // GET /api/v1/vm/status returns status + aggregated block_io
+        let status_resp = call("GET", "/api/v1/vm/status", vec![], None)
+            .await
+            .unwrap();
+        let status_json: Value = serde_json::from_slice(response_bytes(&status_resp)).unwrap();
+        assert_eq!(status_json["ok"], true);
+        assert_eq!(status_json["status"], "running");
+        assert_eq!(status_json["running"], true);
+        assert_eq!(status_json["singlestep"], false);
+        assert_eq!(status_json["block_io"]["rd_bytes"], 5120);
+        assert_eq!(status_json["block_io"]["wr_bytes"], 8192);
+        assert_eq!(status_json["block_io"]["rd_ops"], 5);
+        assert_eq!(status_json["block_io"]["wr_ops"], 8);
+
+        // POST /api/v1/vm/pause -> stop
+        let pause_resp = call("POST", "/api/v1/vm/pause", vec![], None)
+            .await
+            .unwrap();
+        let pause_json: Value = serde_json::from_slice(response_bytes(&pause_resp)).unwrap();
+        assert_eq!(
+            pause_json,
+            json!({"ok": true, "status": "paused", "running": false})
+        );
+
+        // POST /api/v1/vm/resume -> cont + QGA clock sync
+        let resume_resp = call("POST", "/api/v1/vm/resume", vec![], None)
+            .await
+            .unwrap();
+        let resume_json: Value = serde_json::from_slice(response_bytes(&resume_resp)).unwrap();
+        assert_eq!(
+            resume_json,
+            json!({"ok": true, "status": "running", "running": true, "clock_synced": true})
+        );
+        assert_eq!(qga_hits.load(Ordering::Relaxed), 1);
+
+        // POST /api/v1/vm/resume with sync_clock: false skips QGA
+        let resume_nosync = call(
+            "POST",
+            "/api/v1/vm/resume",
+            vec![],
+            Some(json!({"sync_clock": false})),
+        )
+        .await
+        .unwrap();
+        let nosync_json: Value = serde_json::from_slice(response_bytes(&resume_nosync)).unwrap();
+        assert_eq!(nosync_json["clock_synced"], false);
+        assert_eq!(qga_hits.load(Ordering::Relaxed), 1);
+
+        // POST /api/v1/vm/power: shutdown ok without confirm; reset/poweroff require confirm: true
+        let sd_resp = call(
+            "POST",
+            "/api/v1/vm/power",
+            vec![],
+            Some(json!({"action": "shutdown"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sd_resp.status, 200);
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/power",
+                vec![],
+                Some(json!({"action": "reset"})),
+            )
+            .await
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/power",
+                vec![],
+                Some(json!({"action": "poweroff", "confirm": false})),
+            )
+            .await
+            .unwrap_err()
+            .status,
+            400
+        );
+        // Unknown field rejected by deny_unknown_fields
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/power",
+                vec![],
+                Some(json!({"action": "shutdown", "extra": 1})),
+            )
+            .await
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/power",
+                vec![],
+                Some(json!({"action": "reset", "confirm": true})),
+            )
+            .await
+            .unwrap()
+            .status,
+            200
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/power",
+                vec![],
+                Some(json!({"action": "poweroff", "confirm": true})),
+            )
+            .await
+            .unwrap()
+            .status,
+            200
+        );
+
+        // POST /api/v1/vm/network/link: explicit + auto-discover (PCI, QOM, 404 none)
+        let net_exp = call(
+            "POST",
+            "/api/v1/vm/network/link",
+            vec![],
+            Some(json!({"up": false, "name": "eth-custom"})),
+        )
+        .await
+        .unwrap();
+        let net_exp_json: Value = serde_json::from_slice(response_bytes(&net_exp)).unwrap();
+        assert_eq!(
+            net_exp_json,
+            json!({"ok": true, "name": "eth-custom", "up": false})
+        );
+
+        net_mode.store(0, Ordering::Relaxed);
+        let net_pci = call(
+            "POST",
+            "/api/v1/vm/network/link",
+            vec![],
+            Some(json!({"up": true})),
+        )
+        .await
+        .unwrap();
+        let net_pci_json: Value = serde_json::from_slice(response_bytes(&net_pci)).unwrap();
+        assert_eq!(net_pci_json["name"], "net0");
+
+        net_mode.store(1, Ordering::Relaxed);
+        let net_qom = call(
+            "POST",
+            "/api/v1/vm/network/link",
+            vec![],
+            Some(json!({"up": false})),
+        )
+        .await
+        .unwrap();
+        let net_qom_json: Value = serde_json::from_slice(response_bytes(&net_qom)).unwrap();
+        assert_eq!(net_qom_json["name"], "nic-qom");
+
+        net_mode.store(2, Ordering::Relaxed);
+        let net_none = call(
+            "POST",
+            "/api/v1/vm/network/link",
+            vec![],
+            Some(json!({"up": true})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(net_none.status, 404);
+
+        // POST /api/v1/vm/media: eject auto-discovered CD-ROM + insert allowlist + security rejections
+        let eject_resp = call(
+            "POST",
+            "/api/v1/vm/media",
+            vec![],
+            Some(json!({"action": "eject"})),
+        )
+        .await
+        .unwrap();
+        let eject_json: Value = serde_json::from_slice(response_bytes(&eject_resp)).unwrap();
+        assert_eq!(
+            eject_json,
+            json!({"ok": true, "action": "eject", "device": "ide1-cd0"})
+        );
+
+        // Allowed inside FILE_TRANSFER_DIR (relative and absolute) & MEDIA_DIR
+        let ins_transfer = call(
+            "POST",
+            "/api/v1/vm/media",
+            vec![],
+            Some(json!({"action": "insert", "path": "drivers.iso"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ins_transfer.status, 200);
+        let ins_media = call(
+            "POST",
+            "/api/v1/vm/media",
+            vec![],
+            Some(json!({"action": "insert", "path": iso_in_media.to_str().unwrap()})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ins_media.status, 200);
+
+        // Reject empty path, `..` traversal, NUL byte, arbitrary host path, symlink escape, `.sqpart`
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/media",
+                vec![],
+                Some(json!({"action": "insert", "path": ""})),
+            )
+            .await
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/media",
+                vec![],
+                Some(json!({"action": "insert", "path": "../outside/host-secret.img"})),
+            )
+            .await
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/media",
+                vec![],
+                Some(json!({"action": "insert", "path": "drivers.iso\0.png"})),
+            )
+            .await
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/media",
+                vec![],
+                Some(json!({"action": "insert", "path": secret_outside.to_str().unwrap()})),
+            )
+            .await
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/media",
+                vec![],
+                Some(json!({"action": "insert", "path": escaping_link.to_str().unwrap()})),
+            )
+            .await
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/vm/media",
+                vec![],
+                Some(json!({"action": "insert", "path": ".sqpart/partial.iso"})),
+            )
+            .await
+            .unwrap_err()
+            .status,
+            403
+        );
+
+        // GET & POST /api/v1/vm/screendump -> JPEG default & PNG with max_width + temp PPM deleted
+        let dump_jpg = call(
+            "GET",
+            "/api/v1/vm/screendump",
+            vec![("quality", "85")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dump_jpg.status, 200);
+        assert_eq!(dump_jpg.content_type, "image/jpeg");
+        let jpg_bytes = response_bytes(&dump_jpg);
+        assert!(
+            jpg_bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+            "expected JPEG SOI"
+        );
+        let temp_ppm_1 = last_screendump_path.lock().unwrap().clone().unwrap();
+        assert!(
+            !temp_ppm_1.exists(),
+            "temp PPM {} must be deleted immediately after read",
+            temp_ppm_1.display()
+        );
+
+        let dump_png = call(
+            "POST",
+            "/api/v1/vm/screendump",
+            vec![("format", "png"), ("max_width", "4")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dump_png.status, 200);
+        assert_eq!(dump_png.content_type, "image/png");
+        let png_bytes = response_bytes(&dump_png);
+        assert!(png_bytes.starts_with(PNG_MAGIC), "expected PNG magic");
+        let width_hdr = dump_png
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k == "X-Screendump-Width")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(width_hdr, Some("4"));
+        let temp_ppm_2 = last_screendump_path.lock().unwrap().clone().unwrap();
+        assert!(!temp_ppm_2.exists());
+
+        // POST /api/v1/actions/batch supports `vm_pause` and `vm_resume` steps directly.
+        let batch_resp = call(
+            "POST",
+            "/api/v1/actions/batch",
+            vec![],
+            Some(json!({
+                "actions": [
+                    {"action": "vm_pause"},
+                    {"action": "vm_resume", "sync_clock": false}
+                ]
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch_resp.status, 200);
+        let batch_json: Value = serde_json::from_slice(response_bytes(&batch_resp)).unwrap();
+        assert_eq!(batch_json["ok"], true);
+        assert_eq!(batch_json["steps"][0]["action"], "vm_pause");
+        assert_eq!(batch_json["steps"][0]["data"]["status"], "paused");
+        assert_eq!(batch_json["steps"][1]["action"], "vm_resume");
+        assert_eq!(batch_json["steps"][1]["data"]["status"], "running");
+        assert_eq!(batch_json["steps"][1]["data"]["clock_synced"], false);
+
+        // Verify QMP saw exact expected commands.
+        let cmds: Vec<String> = recorded_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect();
+        assert!(cmds.contains(&"stop".to_string()));
+        assert!(cmds.contains(&"cont".to_string()));
+        assert!(cmds.contains(&"system_powerdown".to_string()));
+        assert!(cmds.contains(&"system_reset".to_string()));
+        assert!(cmds.contains(&"quit".to_string()));
+        assert!(cmds.contains(&"set_link".to_string()));
+        assert!(cmds.contains(&"eject".to_string()));
+        assert!(cmds.contains(&"blockdev-change-medium".to_string()));
+        assert!(cmds.contains(&"screendump".to_string()));
+
+        state.shared_qmp.set(None).await;
+        drop(state);
+        qga_srv.abort();
+        let _ = qmp_srv.await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

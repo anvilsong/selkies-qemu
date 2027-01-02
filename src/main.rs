@@ -573,9 +573,10 @@ async fn run_dbus_backend(
         let server_serial = serial_manager.clone();
         let server_transfers = Some(Arc::clone(&transfer_manager));
         let server_checkpoints = checkpoint_manager.clone();
+        let server_qmp = Some(Arc::clone(&shared_qmp));
         let server_shutdown = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
-            if let Err(err) = selkies_qemu::automation::run_server_full(
+            if let Err(err) = selkies_qemu::automation::run_server_with_qmp(
                 server_cfg,
                 server_hub,
                 server_input,
@@ -583,6 +584,7 @@ async fn run_dbus_backend(
                 server_serial,
                 server_transfers,
                 server_checkpoints,
+                server_qmp,
                 server_shutdown,
             )
             .await
