@@ -6819,9 +6819,49 @@ async fn handle_vm_screendump(
         })?
         .to_string();
 
-    qmp.screendump_sync(&path_str)
-        .await
-        .map_err(api_error_from_qmp)?;
+    match qmp.screendump_sync(&path_str).await {
+        Ok(()) => {}
+        Err(qmp_err) if qmp_err.to_ascii_lowercase().contains("no surface") => {
+            // QEMU GL/Venus/DMABUF scanouts (`virtio-gpu-gl-pci` with `-display dbus,gl=on`)
+            // have no legacy CPU `DisplaySurface`, so QMP `screendump` returns `"no surface"`.
+            // Fall back cleanly to the live D-Bus scanout captured in `state.hub`.
+            drop(temp);
+            state.hub.request_refresh(Duration::from_millis(500)).await;
+            let Some(snapshot) = state.hub.snapshot_region(None) else {
+                return Err(api_error_from_qmp(qmp_err));
+            };
+            let fmt = if is_jpeg {
+                stream::FrameFormat::Jpeg
+            } else {
+                stream::FrameFormat::Png
+            };
+            let quality_u8 = quality as u8;
+            let (out_w, out_h, encoded) = state
+                .run_cpu_job(move || {
+                    stream::encode_snapshot_frame(&snapshot, fmt, max_width, quality_u8)
+                })
+                .await?
+                .map_err(|e| ApiError {
+                    status: 502,
+                    message: format!("encode screendump fallback frame: {e}"),
+                })?;
+            return Ok(HttpResponse {
+                status: 200,
+                content_type: if is_jpeg { "image/jpeg" } else { "image/png" },
+                body: ResponseBody::Owned(encoded),
+                extra_headers: vec![
+                    ("X-Screendump-Width".to_string(), out_w.to_string()),
+                    ("X-Screendump-Height".to_string(), out_h.to_string()),
+                    (
+                        "X-Screendump-Source".to_string(),
+                        "dbus-scanout".to_string(),
+                    ),
+                    ("Cache-Control".to_string(), "no-store".to_string()),
+                ],
+            });
+        }
+        Err(qmp_err) => return Err(api_error_from_qmp(qmp_err)),
+    }
 
     let meta = tokio::fs::metadata(&temp.path)
         .await
@@ -6875,6 +6915,7 @@ async fn handle_vm_screendump(
         extra_headers: vec![
             ("X-Screendump-Width".to_string(), out_w.to_string()),
             ("X-Screendump-Height".to_string(), out_h.to_string()),
+            ("X-Screendump-Source".to_string(), "qmp".to_string()),
             ("Cache-Control".to_string(), "no-store".to_string()),
         ],
     })
