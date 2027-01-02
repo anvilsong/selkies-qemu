@@ -40,7 +40,7 @@ use selkies_qemu::usbredir::{
     UsbRedirWebcamHandle, spawn_from_config, spawn_webcam_feeder_from_config,
 };
 use selkies_qemu::wayland::run_wayland_client;
-use selkies_qemu::x11_resize::run_x11_automation_bridge;
+use selkies_qemu::x11_resize::{run_x11_automation_bridge, run_x11_clipboard_sink};
 use tokio::sync::{Notify, mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -188,7 +188,7 @@ where
             }
             "help" | "h" => {
                 return Err(
-                    "usage: selkies-qemu [--healthcheck] [--version] [--backend dbus|rdp] [--qmp-socket PATH] [--port N] ..."
+                    "usage: selkies-qemu [--healthcheck] [--version] [--backend dbus|rdp|x11] [--qmp-socket PATH] [--port N] ..."
                         .to_string(),
                 );
             }
@@ -374,6 +374,7 @@ async fn async_main(cli: CliArgs) -> ExitCode {
             .await
         }
         Backend::Rdp => run_rdp_backend(cfg, shutdown_tx.clone(), shutdown_rx, usb_input).await,
+        Backend::X11 => run_x11_backend(cfg, shutdown_tx.clone(), shutdown_rx, usb_input).await,
     };
 
     let _ = shutdown_tx.send(true);
@@ -1171,6 +1172,143 @@ async fn run_rdp_backend(
     outcome
 }
 
+/// Attaches directly to an existing X11/Xvfb display (`/tmp/.X11-unix/X<display>`)
+/// with zero QEMU and zero FreeRDP, serving the full `/api/v1/*` automation plane
+/// and built-in (or external Selkies) browser console.
+async fn run_x11_backend(
+    cfg: Config,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    usb_input: Option<Arc<UsbRedirInput>>,
+) -> Result<(), String> {
+    let mut handles = Vec::new();
+    let refresh_notify = Arc::new(Notify::new());
+    let hub = Arc::new(FrameSnapshotHub::with_on_demand_refresh(Arc::clone(
+        &refresh_notify,
+    )));
+    let (input_tx, input_rx) = mpsc::channel::<InputEvent>(256);
+
+    let (clip_tx, clip_rx) = mpsc::channel::<ClipboardEvent>(16);
+    hub.set_clipboard_tx(Some(clip_tx));
+    {
+        let clip_display = cfg.display_num.clone();
+        let clip_sd = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            run_x11_clipboard_sink(clip_display, clip_rx, clip_sd).await;
+        }));
+    }
+
+    let transfer_manager = Arc::new(TransferManager::new(
+        JailedFiles::new(
+            std::path::PathBuf::from(&cfg.file_transfer_dir),
+            cfg.file_transfers,
+        ),
+        TransferConfig::from_config(&cfg),
+    ));
+
+    {
+        let display_num = cfg.display_num.clone();
+        let bridge_hub = Arc::clone(&hub);
+        let bridge_usb = usb_input.clone();
+        let bridge_sd = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            run_x11_automation_bridge(
+                display_num,
+                bridge_hub,
+                refresh_notify,
+                input_rx,
+                bridge_usb,
+                bridge_sd,
+            )
+            .await;
+        }));
+    }
+
+    if cfg.automation_enabled() {
+        let server_cfg = AutomationServerConfig::from_config(&cfg);
+        let server_hub = Arc::clone(&hub);
+        let server_input = input_tx.clone();
+        let server_transfers = Some(Arc::clone(&transfer_manager));
+        let server_sd = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            if let Err(err) = selkies_qemu::automation::run_server_full(
+                server_cfg,
+                server_hub,
+                server_input,
+                usb_input,
+                None,
+                server_transfers,
+                None,
+                server_sd,
+            )
+            .await
+            {
+                error!(err = %err, "automation server stopped");
+            }
+        }));
+    }
+
+    let use_builtin = selkies_qemu::mobile_console::should_use_builtin_console(&cfg);
+    let outcome: Result<(), String> = if use_builtin {
+        let console_cfg = selkies_qemu::mobile_console::MobileConsoleConfig::from_config(&cfg);
+        let console_hub = Arc::clone(&hub);
+        let console_input = input_tx.clone();
+        let console_transfers = Some(Arc::clone(&transfer_manager));
+        let console_subs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let console_sd = shutdown_rx.clone();
+        let console_task = tokio::spawn(async move {
+            selkies_qemu::mobile_console::run_mobile_console_with_serial(
+                console_cfg,
+                console_hub,
+                console_input,
+                None,
+                console_transfers,
+                None,
+                selkies_qemu::mobile_console::MobileMediaHandles::default(),
+                console_subs,
+                console_sd,
+            )
+            .await
+        });
+        let mut sd_wait = shutdown_rx.clone();
+        tokio::select! {
+            res = console_task => match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("built-in console panicked: {e}")),
+            },
+            _ = sd_wait.changed() => Ok(()),
+        }
+    } else {
+        if let Some(h) = spawn_rdp_ui_proxy_if_enabled(
+            &cfg,
+            Arc::clone(&transfer_manager),
+            Some(Arc::clone(&hub)),
+            Some(input_tx),
+            shutdown_rx.clone(),
+        ) {
+            handles.push(h);
+        }
+        let cfg_selkies = cfg.clone();
+        let sd_selkies = shutdown_rx.clone();
+        let selkies_task =
+            tokio::spawn(async move { run_selkies_stack(&cfg_selkies, sd_selkies).await });
+        let mut sd_wait = shutdown_rx.clone();
+        tokio::select! {
+            res = selkies_task => match res {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("selkies supervisor panicked: {e}")),
+            },
+            _ = sd_wait.changed() => Ok(()),
+        }
+    };
+
+    let _ = shutdown_tx.send(true);
+    for h in handles {
+        h.abort();
+    }
+    outcome
+}
+
 fn spawn_rdp_ui_proxy_if_enabled(
     cfg: &Config,
     transfer_manager: Arc<TransferManager>,
@@ -1357,5 +1495,18 @@ mod tests {
         let _ = sd_tx.send(true);
         let _ = handle.await;
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn cli_parses_backend_x11_and_display_override() {
+        let cli = parse_cli(["--backend", "x11", "--display", ":5"]).expect("valid x11 cli flags");
+        assert_eq!(
+            cli.overrides.get("BACKEND").map(String::as_str),
+            Some("x11")
+        );
+        assert_eq!(
+            cli.overrides.get("DISPLAY_NUM").map(String::as_str),
+            Some(":5")
+        );
     }
 }

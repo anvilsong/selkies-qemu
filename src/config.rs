@@ -76,6 +76,7 @@ pub use crate::mobile_console::{DeviceFormFactor, UiLayout, UiMode};
 pub enum Backend {
     DBus,
     Rdp,
+    X11,
 }
 
 impl Backend {
@@ -83,6 +84,7 @@ impl Backend {
         match self {
             Self::DBus => "dbus",
             Self::Rdp => "rdp",
+            Self::X11 => "x11",
         }
     }
 }
@@ -915,6 +917,7 @@ impl Config {
         match self.backend {
             Backend::DBus => self.dbus_display_server == DbusDisplayServer::Wayland,
             Backend::Rdp => self.rdp_display_server == RdpDisplayServer::Wayland,
+            Backend::X11 => false,
         }
     }
 
@@ -938,8 +941,11 @@ impl Config {
         let backend = match backend_raw.as_str() {
             "dbus" => Backend::DBus,
             "rdp" => Backend::Rdp,
+            "x11" => Backend::X11,
             other => {
-                return Err(format!("BACKEND {other:?} must be \"dbus\" or \"rdp\""));
+                return Err(format!(
+                    "BACKEND {other:?} must be \"dbus\", \"rdp\", or \"x11\""
+                ));
             }
         };
 
@@ -1157,7 +1163,17 @@ impl Config {
                 .to_string(),
             rdp_resize: parse_bool_env("RDP_RESIZE", &get("RDP_RESIZE"), true)?,
 
-            display_num: env_or(&get, "DISPLAY_NUM", ":99").trim().to_string(),
+            display_num: if backend == Backend::X11 {
+                let explicit = get("DISPLAY_NUM");
+                let explicit = explicit.trim();
+                if !explicit.is_empty() {
+                    explicit.to_string()
+                } else {
+                    env_or(&get, "DISPLAY", ":1").trim().to_string()
+                }
+            } else {
+                env_or(&get, "DISPLAY_NUM", ":99").trim().to_string()
+            },
             display_width: parse_positive_u32_env(
                 "DISPLAY_WIDTH",
                 &env_or(&get, "DISPLAY_WIDTH", "1920"),
@@ -1528,6 +1544,7 @@ impl Config {
                     return Err("RDP_PORT must be between 1 and 65535".to_string());
                 }
             }
+            Backend::X11 => {}
         }
 
         validate_display_num(&self.display_num)?;
@@ -1628,7 +1645,7 @@ impl Config {
         }
         if self.automation_enabled() {
             match self.backend {
-                Backend::DBus => {}
+                Backend::DBus | Backend::X11 => {}
                 Backend::Rdp if self.rdp_display_server == RdpDisplayServer::X11 => {}
                 Backend::Rdp => {
                     return Err(
@@ -3351,5 +3368,49 @@ mod tests {
                 .idle_keepalive_secs,
             3600
         );
+    }
+
+    #[test]
+    fn backend_x11_config_parsing_display_defaults_and_automation() {
+        // Default BACKEND=x11 requires neither QMP_SOCKET nor RDP_HOST and defaults DISPLAY to :1.
+        let def = Config::load(map_env(&[("BACKEND", "x11")])).expect("default x11 config");
+        assert_eq!(def.backend, Backend::X11);
+        assert_eq!(def.backend.as_str(), "x11");
+        assert_eq!(def.display_num, ":1");
+        assert!(!def.uses_wayland());
+        assert!(!def.enable_webcam);
+
+        // Reads DISPLAY when DISPLAY_NUM is unset (including screen suffix :7.0).
+        let from_display = Config::load(map_env(&[("BACKEND", "x11"), ("DISPLAY", ":42")]))
+            .expect("x11 DISPLAY=:42");
+        assert_eq!(from_display.display_num, ":42");
+        let with_screen = Config::load(map_env(&[("BACKEND", "x11"), ("DISPLAY", ":7.0")]))
+            .expect("x11 DISPLAY=:7.0");
+        assert_eq!(with_screen.display_num, ":7.0");
+
+        // Explicit DISPLAY_NUM (or --display CLI override) takes precedence over DISPLAY.
+        let override_num = Config::load(map_env(&[
+            ("BACKEND", "x11"),
+            ("DISPLAY", ":42"),
+            ("DISPLAY_NUM", ":12"),
+        ]))
+        .expect("x11 DISPLAY_NUM override");
+        assert_eq!(override_num.display_num, ":12");
+
+        // Invalid DISPLAY rejected cleanly.
+        assert!(Config::load(map_env(&[("BACKEND", "x11"), ("DISPLAY", "127.0.0.1:0")])).is_err());
+
+        // Automation plane (TCP + UDS) and builtin console enabled cleanly without QEMU/RDP.
+        let auto_cfg = Config::load(map_env(&[
+            ("BACKEND", "x11"),
+            ("DISPLAY", ":1"),
+            ("AUTOMATION_LISTEN", "127.0.0.1:9090"),
+            ("AUTOMATION_TOKEN", "x11-secret-token"),
+            ("AUTOMATION_SOCKET", "/tmp/x11-auto.sock"),
+            ("UI_MODE", "builtin"),
+        ]))
+        .expect("x11 with full automation");
+        assert!(auto_cfg.automation_enabled());
+        assert_eq!(auto_cfg.ui_mode, UiMode::Builtin);
     }
 }

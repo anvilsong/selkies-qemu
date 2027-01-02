@@ -27,7 +27,7 @@ use tracing::{debug, info, warn};
 
 use crate::automation::FrameSnapshotHub;
 use crate::selkies::{display_unix_socket, sleep_or_shutdown, wait_shutdown};
-use crate::types::InputEvent;
+use crate::types::{ClipboardEvent, InputEvent, TouchKind};
 use crate::usbredir::UsbRedirInput;
 
 // X11 core request opcodes.
@@ -1112,8 +1112,50 @@ impl XTestTracker {
             InputEvent::ReleaseAll => {
                 out.extend(self.release_all(major_opcode, root));
             }
-            InputEvent::Touch { .. }
-            | InputEvent::Resize { .. }
+            InputEvent::Touch {
+                kind, slot, x, y, ..
+            } => {
+                // Map primary touch slot 0 to XTEST absolute pointer motion + left button
+                // so built-in console clicks/drags and `/api/v1/touch` work on X11 displays.
+                if slot == 0 {
+                    let rx = x.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                    let ry = y.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+                    out.push(encode_xtest_fake_input(
+                        major_opcode,
+                        X11_MOTION_NOTIFY,
+                        0,
+                        root,
+                        rx,
+                        ry,
+                    ));
+                    match kind {
+                        TouchKind::Begin => {
+                            self.pressed_buttons.insert(1);
+                            out.push(encode_xtest_fake_input(
+                                major_opcode,
+                                X11_BUTTON_PRESS,
+                                1,
+                                root,
+                                0,
+                                0,
+                            ));
+                        }
+                        TouchKind::Update => {}
+                        TouchKind::End | TouchKind::Cancel => {
+                            self.pressed_buttons.remove(&1);
+                            out.push(encode_xtest_fake_input(
+                                major_opcode,
+                                X11_BUTTON_RELEASE,
+                                1,
+                                root,
+                                0,
+                                0,
+                            ));
+                        }
+                    }
+                }
+            }
+            InputEvent::Resize { .. }
             | InputEvent::OutputDisable { .. }
             | InputEvent::Clipboard(_) => {}
         }
@@ -1349,6 +1391,28 @@ async fn drive_x11_automation_connection<S: AsyncRead + AsyncWrite + Unpin>(
         "X11 automation bridge attached"
     );
 
+    // Populate an initial snapshot immediately on attach so `/api/v1/info` and
+    // the first `/api/v1/screenshot` observe live screen dimensions right away.
+    if root_w > 0 && root_h > 0 {
+        if let Some((w, h)) = conn.get_geometry(setup.root, shutdown).await?
+            && w > 0
+            && h > 0
+        {
+            root_w = w;
+            root_h = h;
+        }
+        if let Some(pixels) = conn
+            .get_image_bgra(setup.root, root_w, root_h, shutdown)
+            .await?
+        {
+            let w = u32::from(root_w);
+            let h = u32::from(root_h);
+            hub.update_full_bgra(w, h, w * 4, &pixels)?;
+        } else {
+            return Ok(());
+        }
+    }
+
     let mut next_poll: Option<tokio::time::Instant> = None;
 
     loop {
@@ -1434,6 +1498,54 @@ async fn drive_x11_automation_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let _ = conn.send_request(&pkt).await?;
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Drains automation clipboard updates for `BACKEND=x11` so `GET/POST /api/v1/clipboard`
+/// and paste-mode typing work cleanly, optionally syncing into the X11 `CLIPBOARD`
+/// selection when `xclip` is present on `PATH`.
+pub async fn run_x11_clipboard_sink(
+    display_num: String,
+    mut rx: mpsc::Receiver<ClipboardEvent>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let ev = tokio::select! {
+            msg = rx.recv() => match msg {
+                Some(ev) => ev,
+                None => return,
+            },
+            () = wait_shutdown(&mut shutdown) => return,
+        };
+        let (mime, payload): (&str, Vec<u8>) = match ev {
+            ClipboardEvent::Grab { text, .. } => ("UTF8_STRING", text.into_bytes()),
+            ClipboardEvent::GrabPng { png, .. } => ("image/png", png),
+            ClipboardEvent::Release { .. } => ("UTF8_STRING", Vec::new()),
+        };
+        let mut cmd = tokio::process::Command::new("xclip");
+        cmd.env("DISPLAY", &display_num)
+            .args(["-selection", "clipboard", "-target", mime, "-in"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), stdin.write_all(&payload))
+                        .await;
+                    let _ = stdin.shutdown().await;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            }
+            Err(err) => {
+                debug!(
+                    target: "x11-automation",
+                    display = %display_num,
+                    err = %err,
+                    "xclip unavailable; keeping X11 clipboard state in automation hub"
+                );
             }
         }
     }
@@ -2134,5 +2246,270 @@ mod tests {
         assert_eq!(released.len(), 1);
         assert_eq!((released[0][4], released[0][5]), (X11_KEY_RELEASE, 22));
         assert!(!tracker.has_held());
+    }
+
+    #[test]
+    fn xtest_touch_slot0_maps_to_motion_and_left_button() {
+        let mut tracker = XTestTracker::default();
+        let begin = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::Touch {
+                console_idx: 0,
+                kind: TouchKind::Begin,
+                slot: 0,
+                x: 120.0,
+                y: 240.0,
+                surface_w: 1280,
+                surface_h: 720,
+            },
+        );
+        assert_eq!(begin.len(), 2);
+        assert_eq!((begin[0][4], begin[0][5]), (X11_MOTION_NOTIFY, 0));
+        assert_eq!(i16::from_le_bytes([begin[0][24], begin[0][25]]), 120);
+        assert_eq!(i16::from_le_bytes([begin[0][26], begin[0][27]]), 240);
+        assert_eq!((begin[1][4], begin[1][5]), (X11_BUTTON_PRESS, 1));
+        assert!(tracker.has_held());
+
+        let update = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::Touch {
+                console_idx: 0,
+                kind: TouchKind::Update,
+                slot: 0,
+                x: 180.0,
+                y: 260.0,
+                surface_w: 1280,
+                surface_h: 720,
+            },
+        );
+        assert_eq!(update.len(), 1);
+        assert_eq!((update[0][4], update[0][5]), (X11_MOTION_NOTIFY, 0));
+
+        // Secondary touch slots are ignored without corrupting slot-0 button state.
+        let slot1 = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::Touch {
+                console_idx: 0,
+                kind: TouchKind::Begin,
+                slot: 1,
+                x: 300.0,
+                y: 300.0,
+                surface_w: 1280,
+                surface_h: 720,
+            },
+        );
+        assert!(slot1.is_empty());
+
+        let end = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::Touch {
+                console_idx: 0,
+                kind: TouchKind::End,
+                slot: 0,
+                x: 180.0,
+                y: 260.0,
+                surface_w: 1280,
+                surface_h: 720,
+            },
+        );
+        assert_eq!(end.len(), 2);
+        assert_eq!((end[0][4], end[0][5]), (X11_MOTION_NOTIFY, 0));
+        assert_eq!((end[1][4], end[1][5]), (X11_BUTTON_RELEASE, 1));
+        assert!(!tracker.has_held());
+    }
+
+    #[tokio::test]
+    async fn x11_automation_bridge_captures_frames_and_routes_xtest_input_end_to_end() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let sock_path =
+            std::env::temp_dir().join(format!("sq-x11-backend-e2e-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock X11 socket");
+
+        const ROOT: u32 = 0x0000_0055;
+        const XTEST_OPCODE: u8 = 132;
+        const W: u16 = 8;
+        const H: u16 = 4;
+
+        let fill_byte = Arc::new(AtomicU8::new(0x2A));
+        let fill_srv = Arc::clone(&fill_byte);
+        let (xtest_tx, mut xtest_rx) = mpsc::channel::<(u8, u8, i16, i16)>(32);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept x11 bridge");
+            let mut setup_req = [0u8; 12];
+            sock.read_exact(&mut setup_req).await.unwrap();
+            let (hdr, body) = build_setup_reply(ROOT, W, H, b"MockXvfb");
+            sock.write_all(&hdr).await.unwrap();
+            sock.write_all(&body).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let mut seq: u16 = 0;
+            loop {
+                let mut req_hdr = [0u8; 4];
+                if sock.read_exact(&mut req_hdr).await.is_err() {
+                    break;
+                }
+                seq = seq.wrapping_add(1);
+                let op = req_hdr[0];
+                let minor = req_hdr[1];
+                let words = read_u16_le(&req_hdr, 2) as usize;
+                let mut payload = vec![0u8; words * 4 - 4];
+                if !payload.is_empty() && sock.read_exact(&mut payload).await.is_err() {
+                    break;
+                }
+                match op {
+                    OP_QUERY_EXTENSION => {
+                        let mut reply = [0u8; 32];
+                        reply[0] = PACKET_REPLY;
+                        reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                        reply[8] = 1;
+                        reply[9] = XTEST_OPCODE;
+                        sock.write_all(&reply).await.unwrap();
+                        sock.flush().await.unwrap();
+                    }
+                    OP_GET_GEOMETRY => {
+                        let mut reply = [0u8; 32];
+                        reply[0] = PACKET_REPLY;
+                        reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                        reply[16..18].copy_from_slice(&W.to_le_bytes());
+                        reply[18..20].copy_from_slice(&H.to_le_bytes());
+                        sock.write_all(&reply).await.unwrap();
+                        sock.flush().await.unwrap();
+                    }
+                    OP_GET_IMAGE => {
+                        let req_w = read_u16_le(&payload, 8);
+                        let req_h = read_u16_le(&payload, 10);
+                        let band_bytes = usize::from(req_w) * usize::from(req_h) * 4;
+                        let mut reply = [0u8; 32];
+                        reply[0] = PACKET_REPLY;
+                        reply[1] = 24;
+                        reply[2..4].copy_from_slice(&seq.to_le_bytes());
+                        reply[4..8].copy_from_slice(&((band_bytes / 4) as u32).to_le_bytes());
+                        let px = vec![fill_srv.load(Ordering::Relaxed); band_bytes];
+                        sock.write_all(&reply).await.unwrap();
+                        sock.write_all(&px).await.unwrap();
+                        sock.flush().await.unwrap();
+                    }
+                    XTEST_OPCODE if minor == XTEST_OP_FAKE_INPUT => {
+                        let ev_type = payload[0];
+                        let detail = payload[1];
+                        let rx = i16::from_le_bytes([payload[20], payload[21]]);
+                        let ry = i16::from_le_bytes([payload[22], payload[23]]);
+                        let _ = xtest_tx.send((ev_type, detail, rx, ry)).await;
+                    }
+                    other => panic!("unexpected X11 opcode {other}"),
+                }
+            }
+        });
+
+        let refresh = Arc::new(Notify::new());
+        let hub = Arc::new(FrameSnapshotHub::with_on_demand_refresh(Arc::clone(
+            &refresh,
+        )));
+        let (input_tx, input_rx) = mpsc::channel(32);
+        let (sd_tx, sd_rx) = watch::channel(false);
+
+        let bridge_path = sock_path.clone();
+        let bridge_hub = Arc::clone(&hub);
+        let bridge_task = tokio::spawn(async move {
+            run_x11_automation_bridge_on_path(
+                &bridge_path,
+                bridge_hub,
+                refresh,
+                input_rx,
+                None,
+                sd_rx,
+            )
+            .await;
+        });
+
+        // 1. Initial frame is populated automatically on attach.
+        for _ in 0..50 {
+            if hub.frame_seq() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let snap1 = hub.snapshot().expect("initial X11 snapshot");
+        assert_eq!((snap1.width, snap1.height), (u32::from(W), u32::from(H)));
+        assert!(snap1.pixels.iter().all(|&b| b == 0x2A));
+
+        // 2. On-demand refresh captures updated framebuffer pixels.
+        fill_byte.store(0x7C, Ordering::Relaxed);
+        hub.request_refresh(Duration::from_secs(1)).await;
+        let snap2 = hub.snapshot().expect("refreshed X11 snapshot");
+        assert!(snap2.frame_seq > snap1.frame_seq);
+        assert!(snap2.pixels.iter().all(|&b| b == 0x7C));
+
+        // 3. Input events (move, click, scroll, key, release_all) route through XTEST.
+        input_tx
+            .send(InputEvent::PointerMotionAbs {
+                console_idx: 0,
+                x: 4.0,
+                y: 2.0,
+                surface_w: 8,
+                surface_h: 4,
+                delta: None,
+            })
+            .await
+            .unwrap();
+        input_tx
+            .send(InputEvent::PointerButton {
+                console_idx: 0,
+                linux_button: BTN_LEFT,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        input_tx
+            .send(InputEvent::Key {
+                evdev_code: 30,
+                pressed: true,
+            })
+            .await
+            .unwrap();
+        input_tx.send(InputEvent::ReleaseAll).await.unwrap();
+
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            received.push(
+                tokio::time::timeout(Duration::from_secs(1), xtest_rx.recv())
+                    .await
+                    .expect("xtest packet timeout")
+                    .expect("xtest channel open"),
+            );
+        }
+        assert_eq!(received[0], (X11_MOTION_NOTIFY, 0, 4, 2));
+        assert_eq!(received[1], (X11_BUTTON_PRESS, 1, 0, 0));
+        assert_eq!(received[2], (X11_KEY_PRESS, 38, 0, 0));
+        assert_eq!(received[3], (X11_BUTTON_RELEASE, 1, 0, 0));
+        assert_eq!(received[4], (X11_KEY_RELEASE, 38, 0, 0));
+
+        // 4. Active waiter (stream/settle/builtin MJPEG) triggers periodic refresh automatically.
+        let before_seq = hub.frame_seq();
+        fill_byte.store(0xBB, Ordering::Relaxed);
+        {
+            let _waiter = hub.acquire_waiter();
+            for _ in 0..30 {
+                if hub.frame_seq() > before_seq {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let snap3 = hub.snapshot().expect("periodic refresh snapshot");
+        assert!(snap3.frame_seq > before_seq);
+        assert!(snap3.pixels.iter().all(|&b| b == 0xBB));
+
+        let _ = sd_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), bridge_task).await;
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

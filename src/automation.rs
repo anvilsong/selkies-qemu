@@ -180,7 +180,7 @@ impl Default for FrameSnapshotHub {
     }
 }
 
-struct ActiveWaiterGuard<'a> {
+pub struct ActiveWaiterGuard<'a> {
     counter: &'a AtomicUsize,
 }
 
@@ -504,6 +504,19 @@ impl FrameSnapshotHub {
     /// Number of in-flight `wait_change` requests currently observing this hub.
     pub fn active_waiters(&self) -> usize {
         self.active_waiters.load(Ordering::Acquire)
+    }
+
+    /// Registers an active frame consumer (e.g. MJPEG viewer, WS stream, or
+    /// settle waiter), waking any on-demand capture producer until the returned
+    /// guard is dropped.
+    pub fn acquire_waiter(&self) -> ActiveWaiterGuard<'_> {
+        self.active_waiters.fetch_add(1, Ordering::AcqRel);
+        if let Some(notify) = self.refresh_notify.as_ref() {
+            notify.notify_one();
+        }
+        ActiveWaiterGuard {
+            counter: &self.active_waiters,
+        }
     }
 
     /// Registers or updates the demand-driven zero-copy mapped scanout source
@@ -3946,7 +3959,7 @@ impl AutomationServerConfig {
             backend: config.backend,
             default_input_transport: match config.backend {
                 Backend::DBus => "qemu-dbus",
-                Backend::Rdp => "x11-xtest",
+                Backend::Rdp | Backend::X11 => "x11-xtest",
             },
             display_width: config.display_width,
             display_height: config.display_height,
@@ -5054,7 +5067,7 @@ async fn route_inner(
     // Canonical `/v1/serial/*` plus `/api/v1/serial/*` alias for consistency with existing routes.
     let serial_path = path.strip_prefix("/api").unwrap_or(path);
     if serial_path.starts_with("/v1/serial/") {
-        return route_serial(request, state, method, serial_path).await;
+        return route_serial(request, state, transport, method, serial_path).await;
     }
     if path.starts_with("/api/v1/files/") {
         return route_files(request, state, method, path).await;
@@ -5065,13 +5078,15 @@ async fn route_inner(
     match (method, path) {
         ("GET", "/api/v1/health") => Ok(json_response(200, json!({"ok": true}))),
         ("GET", "/api/v1/capabilities") => {
+            let serial_enabled = state.config.enable_serial && state.serial.is_some();
             let serial_attached = state.serial.as_ref().is_some_and(|s| s.status().attached);
             let checkpoints_enabled = state.checkpoints.as_ref().is_some_and(|c| c.is_enabled());
             Ok(json_response(
                 200,
                 json!({
-                    "serial_enabled": state.config.enable_serial,
+                    "serial_enabled": serial_enabled,
                     "serial_attached": serial_attached,
+                    "serial_exec": serial_enabled,
                     "files_enabled": state.config.file_transfers.is_enabled(),
                     "files_mode": files_mode_name(state.config.file_transfers),
                     "files_streaming": true,
@@ -5089,7 +5104,7 @@ async fn route_inner(
                     "paste_fallback": true,
                     "thumb_ring_capacity": frame_guard::THUMB_RING_CAPACITY,
                     "input_style": state.config.input_style.as_str(),
-                    "supported_shells": ["posix", "powershell", "cmd"],
+                    "supported_shells": ["sh", "bash", "posix", "powershell", "cmd"],
                     "limits": {
                         "serial_ring_bytes": SERIAL_RING_CAPACITY,
                         "serial_max_read_bytes": MAX_READ_BYTES,
@@ -5398,13 +5413,45 @@ struct SerialWriteRequest {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SerialExecRequest {
-    lease_id: String,
-    command: String,
+    #[serde(alias = "command")]
+    cmd: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
     #[serde(default)]
     shell: Option<String>,
     #[serde(default)]
-    timeout_ms: Option<u64>,
+    lease_id: Option<String>,
+}
+
+/// Shared structured serial exec runner used by `POST /api/v1/serial/exec`
+/// (`/v1/serial/exec`), `POST /api/v1/actions/batch`, and `GET /api/v1/stream`.
+async fn execute_serial_exec(
+    state: &Arc<ServerState>,
+    req: SerialExecRequest,
+) -> Result<Value, ApiError> {
+    if !state.config.enable_serial {
+        return Err(ApiError {
+            status: 404,
+            message: "serial console API is disabled (set AUTOMATION_ENABLE_SERIAL=true)"
+                .to_string(),
+        });
+    }
+    let Some(serial) = state.serial.as_ref() else {
+        return Err(ApiError::unavailable(
+            "serial console manager is not initialized",
+        ));
+    };
+    let shell = match req.shell.as_deref() {
+        Some(raw) => SerialShell::parse(raw).map_err(ApiError::bad_request)?,
+        None => SerialShell::Posix,
+    };
+    let res = serial
+        .exec_structured(req.lease_id.as_deref(), &req.cmd, shell, req.timeout_ms)
+        .await
+        .map_err(api_error_from_serial)?;
+    Ok(serde_json::to_value(res).unwrap_or_else(|_| json!({"ok": false})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -5422,6 +5469,7 @@ struct SerialBootstrapRequest {
 async fn route_serial(
     request: &Request,
     state: &Arc<ServerState>,
+    transport: Transport,
     method: &str,
     serial_path: &str,
 ) -> Result<HttpResponse, ApiError> {
@@ -5432,17 +5480,19 @@ async fn route_serial(
                 .to_string(),
         });
     }
-    let Some(token) = state.config.token.as_deref().filter(|tok| !tok.is_empty()) else {
-        return Err(ApiError {
-            status: 401,
-            message: "serial console API requires non-empty AUTOMATION_TOKEN".to_string(),
-        });
-    };
-    if !authorized_headers(&request.headers, Some(token)) {
-        return Err(ApiError {
-            status: 401,
-            message: "missing or invalid Authorization: Bearer token".to_string(),
-        });
+    if transport == Transport::Tcp {
+        let Some(token) = state.config.token.as_deref().filter(|tok| !tok.is_empty()) else {
+            return Err(ApiError {
+                status: 401,
+                message: "serial console API requires non-empty AUTOMATION_TOKEN".to_string(),
+            });
+        };
+        if !authorized_headers(&request.headers, Some(token)) {
+            return Err(ApiError {
+                status: 401,
+                message: "missing or invalid Authorization: Bearer token".to_string(),
+            });
+        }
     }
     let Some(serial) = state.serial.as_ref() else {
         return Err(ApiError::unavailable(
@@ -5535,18 +5585,8 @@ async fn route_serial(
         }
         ("POST", "/v1/serial/exec") => {
             let req: SerialExecRequest = request.json()?;
-            let shell = match req.shell.as_deref() {
-                Some(raw) => SerialShell::parse(raw).map_err(ApiError::bad_request)?,
-                None => SerialShell::Posix,
-            };
-            let res = serial
-                .exec(&req.lease_id, &req.command, shell, req.timeout_ms)
-                .await
-                .map_err(api_error_from_serial)?;
-            Ok(json_response(
-                200,
-                serde_json::to_value(res).unwrap_or_else(|_| json!({"ok": false})),
-            ))
+            let val = execute_serial_exec(state, req).await?;
+            Ok(json_response(200, val))
         }
         ("POST", "/v1/serial/bootstrap") => {
             let req: SerialBootstrapRequest = request.json()?;
@@ -10635,5 +10675,237 @@ mod tests {
 
         sd_tx.send(true).unwrap();
         let _ = unix_task.await;
+    }
+
+    #[tokio::test]
+    async fn serial_exec_http_uds_tcp_auth_capabilities_and_error_cases() {
+        let temp = TestDir::new("serial-exec-http");
+        let sock_path = temp.path.join("a.sock");
+        let hub = Arc::new(FrameSnapshotHub::new());
+
+        // 1. Disabled serial -> capabilities reports serial_exec=false and POST returns 404.
+        let (disabled_state, _rx_d) = test_state(test_config(None, Some("tok")), Arc::clone(&hub));
+        let cap_disabled = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/capabilities".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::from([("authorization".to_string(), "Bearer tok".to_string())]),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &disabled_state,
+        )
+        .await;
+        assert_eq!(cap_disabled.status, 200);
+        let cap_disabled_json: Value = serde_json::from_slice(&cap_disabled.body).unwrap();
+        assert_eq!(cap_disabled_json["serial_exec"], false);
+
+        let exec_disabled = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/serial/exec".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::from([("authorization".to_string(), "Bearer tok".to_string())]),
+                body: serde_json::to_vec(&json!({"cmd": "echo hi"})).unwrap(),
+                keep_alive: false,
+            },
+            &disabled_state,
+        )
+        .await;
+        assert_eq!(exec_disabled.status, 404);
+
+        // 2. Enabled + unattached serial -> 503 Service Unavailable.
+        let serial = Arc::new(SerialConsoleManager::new(true));
+        let mut cfg = test_config(Some(sock_path.clone()), Some("serial-secret"));
+        cfg.enable_serial = true;
+        let (input_tx, _input_rx) = mpsc::channel(16);
+        let state = Arc::new(ServerState::new(
+            cfg,
+            Arc::clone(&hub),
+            input_tx,
+            None,
+            Some(Arc::clone(&serial)),
+        ));
+        let unattached = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/serial/exec".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer serial-secret".to_string(),
+                )]),
+                body: serde_json::to_vec(&json!({"cmd": "echo hi"})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(unattached.status, 503);
+
+        // Unknown field rejected by deny_unknown_fields -> 400.
+        let bad_field = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/serial/exec".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::from([(
+                    "authorization".to_string(),
+                    "Bearer serial-secret".to_string(),
+                )]),
+                body: serde_json::to_vec(&json!({"cmd": "echo hi", "bogus": 1})).unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(bad_field.status, 400);
+
+        // 3. Attach mock serial console and bind both 0600 UDS + loopback TCP listeners.
+        let (host_stream, mut guest_stream) = UnixStream::pair().unwrap();
+        let (sd_tx, mut sd_rx) = watch::channel(false);
+        let s_clone = Arc::clone(&serial);
+        let session_task = tokio::spawn(async move {
+            let _ = s_clone
+                .run_session(
+                    "org.qemu.console.serial.0".to_string(),
+                    host_stream,
+                    None,
+                    &mut sd_rx,
+                )
+                .await;
+        });
+        for _ in 0..50 {
+            if serial.status().attached {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(serial.status().attached);
+
+        let guest_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            for _ in 0..4 {
+                let n = guest_stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf[..n]).to_string();
+                guest_stream.write_all(line.as_bytes()).await.unwrap();
+                let nonce = line
+                    .split('\'')
+                    .find(|tok| tok.len() == 16 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .unwrap();
+                if line.contains("sleep-forever") {
+                    continue;
+                } else if line.contains("exit-9") {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\nout-before-err\n__SQ_EXEC_ERR_{nonce}__\nfatal\n__SQ_EXEC_E_{nonce}_9__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                } else if line.contains("multi-out") {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\nalpha\nbeta\ngamma\n__SQ_EXEC_ERR_{nonce}__\n\n__SQ_EXEC_E_{nonce}_0__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                } else {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\nhello-uds\n__SQ_EXEC_ERR_{nonce}__\n\n__SQ_EXEC_E_{nonce}_0__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let unix_listener = bind_unix_listener(&sock_path).await.unwrap();
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let unix_task = tokio::spawn(run_unix_listener(
+            unix_listener,
+            Arc::clone(&state),
+            sd_tx.subscribe(),
+        ));
+        let tcp_task = tokio::spawn(run_tcp_listener(
+            tcp_listener,
+            Arc::clone(&state),
+            sd_tx.subscribe(),
+        ));
+
+        // Capabilities on UDS (no Bearer needed) advertises serial_exec=true.
+        let uds_caps = unix_request(&sock_path, "GET", "/api/v1/capabilities", "").await;
+        assert_eq!(uds_caps.status, 200);
+        assert_eq!(uds_caps.json()["serial_exec"], true);
+        assert_eq!(uds_caps.json()["serial_attached"], true);
+
+        // Normal stdout over 0600 UDS without Bearer header.
+        let uds_ok = unix_request(
+            &sock_path,
+            "POST",
+            "/api/v1/serial/exec",
+            r#"{"cmd":"echo hello-uds","shell":"sh","timeout_ms":2000}"#,
+        )
+        .await;
+        assert_eq!(uds_ok.status, 200);
+        let j_uds = uds_ok.json();
+        assert_eq!(j_uds["ok"], true);
+        assert_eq!(j_uds["exit_code"], 0);
+        assert_eq!(j_uds["stdout"], "hello-uds");
+        assert_eq!(j_uds["stderr"], "");
+        assert_eq!(j_uds["timed_out"], false);
+        assert!(j_uds["elapsed_ms"].is_u64());
+
+        // TCP requires Bearer auth (401 without, 200 with).
+        let tcp_post = |body: &'static str, auth: Option<&'static str>| async move {
+            let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+            stream
+                .write_all(raw_request("POST", "/api/v1/serial/exec", body, auth).as_bytes())
+                .await
+                .unwrap();
+            read_test_response(stream).await
+        };
+        assert_eq!(tcp_post(r#"{"cmd":"multi-out"}"#, None).await.status, 401);
+
+        // Multiline output over TCP with Bearer.
+        let tcp_ml = tcp_post(
+            r#"{"cmd":"multi-out","shell":"bash"}"#,
+            Some("Bearer serial-secret"),
+        )
+        .await;
+        assert_eq!(tcp_ml.status, 200);
+        let j_ml = tcp_ml.json();
+        assert_eq!(j_ml["ok"], true);
+        assert_eq!(j_ml["stdout"], "alpha\nbeta\ngamma");
+        assert_eq!(j_ml["stderr"], "");
+
+        // Non-zero exit code + stderr over TCP.
+        let tcp_err = tcp_post(r#"{"cmd":"exit-9"}"#, Some("Bearer serial-secret")).await;
+        assert_eq!(tcp_err.status, 200);
+        let j_err = tcp_err.json();
+        assert_eq!(j_err["ok"], false);
+        assert_eq!(j_err["exit_code"], 9);
+        assert_eq!(j_err["stdout"], "out-before-err");
+        assert_eq!(j_err["stderr"], "fatal");
+        assert_eq!(j_err["timed_out"], false);
+
+        // Timeout over UDS.
+        let uds_to = unix_request(
+            &sock_path,
+            "POST",
+            "/api/v1/serial/exec",
+            r#"{"cmd":"sleep-forever","timeout_ms":120}"#,
+        )
+        .await;
+        assert_eq!(uds_to.status, 200);
+        let j_to = uds_to.json();
+        assert_eq!(j_to["ok"], false);
+        assert_eq!(j_to["exit_code"], -1);
+        assert_eq!(j_to["timed_out"], true);
+
+        sd_tx.send(true).unwrap();
+        let _ = unix_task.await;
+        let _ = tcp_task.await;
+        let _ = session_task.await;
+        let _ = guest_task.await;
     }
 }

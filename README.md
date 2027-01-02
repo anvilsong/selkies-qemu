@@ -11,7 +11,8 @@
 `selkies-qemu` is a standalone, **pure-Rust (MPL-2.0, zero C-FFI)** sidecar that bridges either:
 
 - **QEMU's native D-Bus display + QMP (`BACKEND=dbus`)** — feeds QEMU's `ScanoutMap` (`Unix.Map` `memfd`) and `ScanoutDMABUF2` straight into Selkies 2.3.1's embedded **Smithay Wayland compositor** (`wl_shm` / `zwp_linux_dmabuf_v1`) with **zero `Xvfb`**, **zero pixel copies**, **audio-safe BQL-paced refresh**, native **`org.qemu.Display1.Audio`** + `/run/shm/audio.sock` fallback, **`CursorDefine` hardware cursor plane**, and **`Console.SetUIInfo` dynamic resize**, or
-- **FreeRDP 3.x (`BACKEND=rdp`)** — a drop-in 60 fps video + low-latency audio (`rdpsnd latency:30`) + bidirectional `CLIPRDR` clipboard + dynamic browser resize replacement for noVNC alongside Windows QEMU containers (such as [`dockurr/windows`](https://hub.docker.com/r/dockurr/windows)), supporting both `xfreerdp3` (on XLibre `Xvfb` `SELKIES-FRAMEBUFFER`, default) and `wlfreerdp3` (opt-in Wayland)
+- **FreeRDP 3.x (`BACKEND=rdp`)** — a drop-in 60 fps video + low-latency audio (`rdpsnd latency:30`) + bidirectional `CLIPRDR` clipboard + dynamic browser resize replacement for noVNC alongside Windows QEMU containers (such as [`dockurr/windows`](https://hub.docker.com/r/dockurr/windows)), supporting both `xfreerdp3` (on XLibre `Xvfb` `SELKIES-FRAMEBUFFER`, default) and `wlfreerdp3` (opt-in Wayland), or
+- **Existing X11 / Xvfb Display (`BACKEND=x11`)** — attaches directly to an existing `/tmp/.X11-unix/X<display>` socket (`DISPLAY`, default `:1`) via pure-Rust X11 `GetImage` + `XTEST` with **zero QEMU and zero FreeRDP**, exposing the full `/api/v1/*` automation plane (screenshots/`304`, `ui-tree` + optional `ocrs` OCR, `crop`, templates, `plan`, `actions/batch`, `wait/settle`, `stream` WS, `2fa/totp`, `files/*`, `clipboard`) and the built-in HTTP/MJPEG console (`UI_MODE=builtin`).
 
 into an embedded headless **Selkies 2.3.1** (`pixelflux` + `pcmflux` + embedded web client) + PulseAudio stack — with **zero Python runtime** in the container image.
 
@@ -148,6 +149,21 @@ Replace noVNC on a Windows QEMU container (`dockurr/windows`) with 60 fps Selkie
 
 3. Wait for Windows to boot and open `http://127.0.0.1:8080`. Neither port `8006` (noVNC) nor port `3389` (RDP) needs to be exposed on the host.
 
+### Mode 3: Existing X11 / Xvfb Display (`BACKEND=x11`, Zero QEMU / Zero FreeRDP)
+
+Attach `selkies-qemu` directly to an existing X11 or `Xvfb` display (`/tmp/.X11-unix/X<display>`) without launching QEMU, FreeRDP, or a second `Xvfb`:
+
+```bash
+export BACKEND=x11
+export DISPLAY=:1                       # default :1 (override via DISPLAY or DISPLAY_NUM)
+export UI_MODE=builtin                  # pure-Rust HTTP/MJPEG console on :8080 (or auto)
+export AUTOMATION_LISTEN=127.0.0.1:9090
+export AUTOMATION_TOKEN="$(openssl rand -hex 24)"
+selkies-qemu
+```
+
+Frames are captured directly via pure-Rust X11 `GetImage` (on-demand at `0%` idle CPU, plus lightweight `50 ms` periodic refresh while `/api/v1/stream`, `/api/v1/wait/settle`, or built-in MJPEG viewers are active), and all pointer, drag, scroll, touch, keyboard, and TOTP inputs route through pure-Rust X11 `XTEST` (`input_transport = "x11-xtest"`). The entire `/api/v1/*` automation plane (`screenshot`/`304`, `ui-tree` + `ocrs` OCR, `crop`, `templates`, `find-template`, `plan`, `actions/batch`, `wait/settle`, `stream` WS, `2fa/totp`, `files/*`, `clipboard`) works identically to QEMU VMs.
+
 ### WebRTC Deployment (`SELKIES_MODE=webrtc`)
 
 WebRTC uses `SELKIES_PORT` (default `8080/tcp`) for the web interface and signaling, plus UDP for media. Expose a bounded media range and forward the same ports without remapping; size the range for the expected concurrent sessions. For example, `SELKIES_WEBRTC_PORT_RANGE=50000-50063` requires `50000-50063:50000-50063/udp` in Compose. A single shared port can instead use `SELKIES_WEBRTC_UDP_MUX_PORT`; a configured mux port takes precedence over the range.
@@ -178,7 +194,7 @@ All configuration is environment-first for container deployments.
 
 | Variable | Default | Required | Description |
 | --- | --- | --- | --- |
-| `BACKEND` | `dbus` | No | Capture/render backend: `dbus` (QEMU D-Bus + QMP) or `rdp` (FreeRDP 3.x). |
+| `BACKEND` | `dbus` | No | Capture/render backend: `dbus` (QEMU D-Bus + QMP), `rdp` (FreeRDP 3.x), or `x11` (attach directly to an existing X11/Xvfb display via `DISPLAY`, zero QEMU/FreeRDP). |
 | `DBUS_DISPLAY_SERVER` | `wayland` | No | Display server for `BACKEND=dbus`: `wayland` (embedded Smithay 0-copy, 0 `Xvfb`, default) or `x11`. |
 | `QMP_SOCKET` | _(empty)_ | When `BACKEND=dbus` | Path to QEMU's QMP Unix socket (e.g. `/run/vmshare/qmp.sock`). |
 | `QGA_SOCKET` | _(empty)_ | No | Optional QEMU Guest Agent Unix socket for automatic post-restore guest UTC clock sync (`guest-sync-delimited` + `guest-set-time`, `3 s` timeout, non-fatal `qga_failed` fallback). |
@@ -194,11 +210,11 @@ All configuration is environment-first for container deployments.
 | `VDAGENT_FILE_XFER_DIR` | _(auto: `FILE_TRANSFER_DIR`)_ | No | Optional directory watched by the pure-Rust SPICE `vdagent` bridge (`com.redhat.spice.0`) for atomic Browser → Guest file upload (`VD_AGENT_FILE_XFER_*`, `< 300 KiB` RAM, ignores `.selkies-upload-*.part`). Strictly gated on `ENABLE_FILE_TRANSFERS` allowing `upload`. |
 | `QEMU_REFRESH_PUMP` | `auto` | No | QMP `screendump /dev/null` fallback refresh pump mode: `auto` (suppresses redundant dumps when native QEMU updates arrive fast), `on`, or `off`. |
 | `QEMU_REFRESH_BREATHING_GAP_MS` | `60` | No | Minimum delay (`4`–`250` ms) after each fallback QMP `screendump` to protect QEMU BQL headroom for guest audio. |
-| `AUTOMATION_SOCKET` | _(empty)_ | No | Opt-in Decision-Model-Native host automation HTTP/1.1 API on a Unix socket (mode `0600`). Supported on `BACKEND=dbus` and `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); disabled by default. See [`docs/automation-api.md`](docs/automation-api.md). |
-| `AUTOMATION_LISTEN` | _(empty)_ | No | Opt-in automation TCP listen address (`127.0.0.1`, `[::1]`, or `localhost` by default; enforces loopback `Host`/`Origin` `403` guard) on `BACKEND=dbus` or `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); requires `AUTOMATION_TOKEN`. |
+| `AUTOMATION_SOCKET` | _(empty)_ | No | Opt-in Decision-Model-Native host automation HTTP/1.1 API on a Unix socket (mode `0600`). Supported on `BACKEND=dbus`, `BACKEND=x11`, and `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); disabled by default. See [`docs/automation-api.md`](docs/automation-api.md). |
+| `AUTOMATION_LISTEN` | _(empty)_ | No | Opt-in automation TCP listen address (`127.0.0.1`, `[::1]`, or `localhost` by default; enforces loopback `Host`/`Origin` `403` guard) on `BACKEND=dbus`, `BACKEND=x11`, or `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`); requires `AUTOMATION_TOKEN`. |
 | `AUTOMATION_TOKEN` | _(empty)_ | With `AUTOMATION_LISTEN` | Non-empty Bearer token verified pre-body with constant-time comparison (`>= 16` bytes when `AUTOMATION_ALLOW_REMOTE=1`; redacted from debug output). Unix sockets use `0600` filesystem permissions instead. |
 | `AUTOMATION_ALLOW_REMOTE` | `0` | No | Set `1` to explicitly permit a non-loopback automation TCP bind; use a trusted network or authenticated TLS tunnel. |
-| `AUTOMATION_ENABLE_SERIAL` | `0` | No | Set `1` on `BACKEND=dbus` to enable the native QEMU D-Bus serial console & zero-install shell plane (`/api/v1/serial/*` and `/sq/serial/ws`; requires `AUTOMATION_TOKEN` unless running `:8080`-only with `UI_TOOLS_AUTH=basic` + Basic auth). |
+| `AUTOMATION_ENABLE_SERIAL` | `0` | No | Set `1` on `BACKEND=dbus` to enable the native QEMU D-Bus serial console & structured command execution plane (`POST /api/v1/serial/exec`, `/v1/serial/*`, and `/sq/serial/ws`; requires `AUTOMATION_TOKEN` unless running `:8080`-only with `UI_TOOLS_AUTH=basic` + Basic auth). |
 | `AUTOMATION_INPUT_STYLE` | `deterministic` | No | Default `:9090` HID kinematics style: `deterministic` (exact linear/fixed timing) or `human` (curved cubic-Bezier paths, Fitts's-law easing, variable key/click dwell, chunked scroll). Overridable per request via `"humanize": true\|false`. |
 | `AUTOMATION_OCR_MODEL_DIR` | _(empty)_ | No | Optional absolute path to SHA-256-verified `ocrs` ONNX weights (`SHA256SUMS`) for opt-in `--features automation-ocr` / `Dockerfile.ocr` builds (lazy-loaded, zero runtime downloads). |
 | `CHECKPOINTS_ENABLED` | `0` | No | Set `1` on `BACKEND=dbus` to enable live QMP `qcow2` Time Machine checkpoints (`snapshot-save`/`snapshot-load`/`snapshot-delete`; requires `AUTOMATION_TOKEN` unless running `:8080`-only with `UI_TOOLS_AUTH=basic` + Basic auth; state stored in `CHECKPOINT_STATE_DIR`). |
@@ -246,7 +262,7 @@ All configuration is environment-first for container deployments.
 | `ENABLE_SECOND_SCREEN` | `0` | No | Set `1` on `BACKEND=dbus` with multi-head `virtio-vga,max_outputs=2` to unlock Selkies `Add Screen +` and bridge a dynamic 2nd Wayland `wl_output` (`xdg_toplevel`) to `/org/qemu/Display1/Console_1`. Locked off (`SELKIES_SECOND_SCREEN=false\|locked`) on single-console VMs and `BACKEND=rdp`. |
 | `ENABLE_RAW_POINTER` | `0` | No | Set `1` on `BACKEND=dbus` (with `/dev/uinput` + `/dev/input`) to hotplug a per-VM `/dev/uinput` relative mouse (`EV_REL` `REL_X`/`REL_Y`, `virtio-input-host-pci`) so pointer-lock 3D/FPS/CAD apps get unbounded relative deltas even while a desktop `usb-tablet` is attached. When `0`, `zwp_relative_pointer_v1` routes to `Mouse.RelMotion` on relative-only VMs and smoothly integrates into `SetAbsPosition` when a tablet is attached. |
 | `QEMU_RAW_POINTER_BUS` | _(auto)_ | No | Optional Q35 PCIe root-port `id` for `ENABLE_RAW_POINTER=1` (defaults to the next root port after `QEMU_GAMEPAD_BUS` + `GAMEPAD_SLOTS`, e.g. `sq-rp1`). |
-| `DISPLAY_NUM` | `:99` | No | XLibre `Xvfb` display number when running in X11 mode (must start with `:`). |
+| `DISPLAY_NUM` | `:99` (`:1` for `x11`) | No | X11 display number (must start with `:`). On `BACKEND=x11`, falls back to `DISPLAY` (default `:1`) and attaches to `/tmp/.X11-unix/X<display>` without launching `Xvfb`. |
 | `DISPLAY_WIDTH` | `1920` | No | Virtual display width in pixels (`1`–`16384`). |
 | `DISPLAY_HEIGHT` | `1080` | No | Virtual display height in pixels (`1`–`16384`). |
 | `FPS` | `60` | No | Target stream framerate (`1`–`240`). |

@@ -312,6 +312,7 @@ pub type BreakSender = mpsc::Sender<oneshot::Sender<Result<(), String>>>;
 #[serde(rename_all = "lowercase")]
 pub enum SerialShell {
     Posix,
+    Bash,
     Powershell,
     Cmd,
 }
@@ -319,11 +320,12 @@ pub enum SerialShell {
 impl SerialShell {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "posix" | "sh" | "bash" | "zsh" => Ok(Self::Posix),
+            "posix" | "sh" | "zsh" => Ok(Self::Posix),
+            "bash" => Ok(Self::Bash),
             "powershell" | "pwsh" => Ok(Self::Powershell),
             "cmd" => Ok(Self::Cmd),
             other => Err(format!(
-                "invalid shell {other:?}; expected posix, powershell, or cmd"
+                "invalid shell {other:?}; expected sh, bash, posix, powershell, or cmd"
             )),
         }
     }
@@ -637,6 +639,20 @@ pub struct SerialExecResult {
     pub timed_out: bool,
 }
 
+/// Structured result returned by `POST /api/v1/serial/exec` (and `serial_exec`
+/// steps in `POST /api/v1/actions/batch` and `GET /api/v1/stream`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StructuredSerialExecResult {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+    pub output: String,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SerialError {
     BadRequest(String),
@@ -759,6 +775,7 @@ impl SerialState {
 pub struct SerialConsoleManager {
     state: Mutex<SerialState>,
     rx_notify: Notify,
+    exec_lock: tokio::sync::Mutex<()>,
 }
 
 impl SerialConsoleManager {
@@ -786,6 +803,7 @@ impl SerialConsoleManager {
                 last_guest_clip_digest: None,
             }),
             rx_notify: Notify::new(),
+            exec_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1607,6 +1625,188 @@ impl SerialConsoleManager {
             }
         }
     }
+
+    /// Executes `command` over the attached serial console using per-call
+    /// randomized `__SQ_EXEC_S_<nonce>__` / `__SQ_EXEC_E_<nonce>_<rc>__`
+    /// sentinels, serialized under a per-serial mutex so concurrent calls
+    /// never interleave.
+    ///
+    /// When `lease_id` is `None`, an ephemeral lease is acquired for the call
+    /// and automatically released on completion, error, or cancellation.
+    pub async fn exec_structured(
+        &self,
+        lease_id: Option<&str>,
+        command: &str,
+        shell: SerialShell,
+        timeout_ms: Option<u64>,
+    ) -> Result<StructuredSerialExecResult, SerialError> {
+        if command.trim().is_empty() {
+            return Err(SerialError::BadRequest("cmd must be non-empty".to_string()));
+        }
+        if command.contains('\0') || command.contains('\r') || command.contains('\n') {
+            return Err(SerialError::BadRequest(
+                "cmd must be a single line without CR, LF, or NUL characters".to_string(),
+            ));
+        }
+        let timeout_ms = match timeout_ms {
+            None => DEFAULT_EXEC_TIMEOUT_MS,
+            Some(0) => {
+                return Err(SerialError::BadRequest(format!(
+                    "timeout_ms must be between 1 and {MAX_EXEC_TIMEOUT_MS}"
+                )));
+            }
+            Some(t) if t > MAX_EXEC_TIMEOUT_MS => {
+                return Err(SerialError::BadRequest(format!(
+                    "timeout_ms must be between 1 and {MAX_EXEC_TIMEOUT_MS}"
+                )));
+            }
+            Some(t) => t,
+        };
+
+        // Serialize all structured exec calls on this serial console so concurrent
+        // requests queue cleanly and never interleave bytes on the UART.
+        let _exec_guard = self.exec_lock.lock().await;
+
+        let (attached, bootstrapped_ps) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.enabled {
+                return Err(SerialError::Unavailable(
+                    "serial console is disabled".to_string(),
+                ));
+            }
+            (guard.attached, guard.bootstrapped_powershell)
+        };
+        if !attached {
+            return Err(SerialError::Unavailable(
+                "serial console is not attached".to_string(),
+            ));
+        }
+
+        struct EphemeralLeaseGuard<'a> {
+            mgr: &'a SerialConsoleManager,
+            lease_id: Option<String>,
+        }
+        impl Drop for EphemeralLeaseGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.lease_id.take() {
+                    let _ = self.mgr.release_lease(&id);
+                }
+            }
+        }
+
+        let lease_ttl_ms = timeout_ms.saturating_add(5_000).min(MAX_LEASE_TTL_MS);
+        let (active_lease_id, _ephemeral_guard) = match lease_id {
+            Some(lid) => {
+                self.extend_lease_for_exec(lid, Duration::from_millis(lease_ttl_ms))?;
+                (
+                    lid.to_string(),
+                    EphemeralLeaseGuard {
+                        mgr: self,
+                        lease_id: None,
+                    },
+                )
+            }
+            None => {
+                let view = self.acquire_or_renew_lease("serial-exec", None, Some(lease_ttl_ms))?;
+                let id = view.lease_id;
+                (
+                    id.clone(),
+                    EphemeralLeaseGuard {
+                        mgr: self,
+                        lease_id: Some(id),
+                    },
+                )
+            }
+        };
+
+        let nonce = random_hex(8)?;
+        let start_marker = format!("__SQ_EXEC_S_{nonce}__");
+        let err_marker = format!("__SQ_EXEC_ERR_{nonce}__");
+        let end_prefix = format!("__SQ_EXEC_E_{nonce}_");
+        let wire_cmd = build_structured_exec_wire_command(command, shell, &nonce, bootstrapped_ps);
+
+        // Snapshot rx_cursor BEFORE transmitting so a fast local guest reply
+        // arriving before write() returns can never be skipped.
+        let mut cursor = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.rx_cursor
+        };
+        let started = Instant::now();
+        self.write(&active_lease_id, wire_cmd.as_bytes()).await?;
+        let deadline = started + Duration::from_millis(timeout_ms);
+        let mut acc = Vec::<u8>::with_capacity(4096);
+
+        loop {
+            let text = String::from_utf8_lossy(&acc);
+            if let Some((stdout, stderr, exit_code)) =
+                parse_structured_sentinel_output(&text, &start_marker, &err_marker, &end_prefix)
+            {
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let output = combine_stdout_stderr(&stdout, &stderr);
+                info!(
+                    target: "serial",
+                    shell = ?shell,
+                    exit_code,
+                    stdout_bytes = stdout.len(),
+                    stderr_bytes = stderr.len(),
+                    elapsed_ms,
+                    "structured serial exec completed"
+                );
+                return Ok(StructuredSerialExecResult {
+                    ok: exit_code == 0,
+                    exit_code,
+                    stdout,
+                    stderr,
+                    timed_out: false,
+                    elapsed_ms,
+                    output,
+                    duration_ms: elapsed_ms,
+                });
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let (stdout, stderr) =
+                    extract_structured_partial_output(&text, &start_marker, &err_marker);
+                let output = combine_stdout_stderr(&stdout, &stderr);
+                warn!(
+                    target: "serial",
+                    shell = ?shell,
+                    stdout_bytes = stdout.len(),
+                    stderr_bytes = stderr.len(),
+                    elapsed_ms,
+                    "structured serial exec timed out"
+                );
+                return Ok(StructuredSerialExecResult {
+                    ok: false,
+                    exit_code: -1,
+                    stdout,
+                    stderr,
+                    timed_out: true,
+                    elapsed_ms,
+                    output,
+                    duration_ms: elapsed_ms,
+                });
+            }
+
+            let rem_ms = u64::try_from(deadline.saturating_duration_since(now).as_millis())
+                .unwrap_or(1)
+                .clamp(1, 500);
+            let chunk = self.read(cursor, rem_ms, MAX_READ_BYTES).await;
+            cursor = chunk.cursor;
+            if !chunk.bytes.is_empty() {
+                acc.extend_from_slice(&chunk.bytes);
+                if acc.len() > SERIAL_RING_CAPACITY * 2 {
+                    let mut drop_n = acc.len() - SERIAL_RING_CAPACITY * 2;
+                    while drop_n < acc.len() && (acc[drop_n] & 0xC0) == 0x80 {
+                        drop_n += 1;
+                    }
+                    acc.drain(..drop_n);
+                }
+            }
+        }
+    }
 }
 
 /// Builds a shell command line whose echoed text NEVER contains the expanded
@@ -1624,6 +1824,12 @@ pub fn build_exec_wire_command(
             let escaped = command.replace('\'', "'\\''");
             format!(
                 "printf '__SQB_%s__\\n' '{nonce}'; ( eval '{escaped}' ) 2>&1; printf '\\n__SQE_%s_%d__\\n' '{nonce}' \"$?\"\n"
+            )
+        }
+        SerialShell::Bash => {
+            let escaped = command.replace('\'', "'\\''");
+            format!(
+                "printf '__SQB_%s__\\n' '{nonce}'; ( bash -c '{escaped}' ) 2>&1; printf '\\n__SQE_%s_%d__\\n' '{nonce}' \"$?\"\n"
             )
         }
         SerialShell::Powershell => {
@@ -1648,6 +1854,132 @@ pub fn build_exec_wire_command(
                 )
             }
         }
+    }
+}
+
+/// Builds a structured exec wire command line whose echoed text NEVER contains
+/// the expanded `__SQ_EXEC_S_<nonce>__`, `__SQ_EXEC_ERR_<nonce>__`, or
+/// `__SQ_EXEC_E_<nonce>_<rc>__` sentinel strings.
+///
+/// On POSIX `sh` and `bash`, stderr is separated in-memory via FD 3 redirection
+/// (zero temporary files, works on read-only rootfs) while stdout streams live.
+pub fn build_structured_exec_wire_command(
+    command: &str,
+    shell: SerialShell,
+    nonce: &str,
+    bootstrapped_powershell: bool,
+) -> String {
+    match shell {
+        SerialShell::Posix => {
+            let escaped = command.replace('\'', "'\\''");
+            format!(
+                "printf '__SQ_EXEC_S_%s__\\n' '{nonce}'; exec 3>&1; __sq_err=$( ( eval '{escaped}' ) 2>&1 1>&3 3>&- ); __sq_rc=$?; exec 3>&-; printf '\\n__SQ_EXEC_ERR_%s__\\n' '{nonce}'; printf '%s' \"$__sq_err\"; printf '\\n__SQ_EXEC_E_%s_%d__\\n' '{nonce}' \"$__sq_rc\"\n"
+            )
+        }
+        SerialShell::Bash => {
+            let escaped = command.replace('\'', "'\\''");
+            format!(
+                "printf '__SQ_EXEC_S_%s__\\n' '{nonce}'; exec 3>&1; __sq_err=$( ( bash -c '{escaped}' ) 2>&1 1>&3 3>&- ); __sq_rc=$?; exec 3>&-; printf '\\n__SQ_EXEC_ERR_%s__\\n' '{nonce}'; printf '%s' \"$__sq_err\"; printf '\\n__SQ_EXEC_E_%s_%d__\\n' '{nonce}' \"$__sq_rc\"\n"
+            )
+        }
+        SerialShell::Powershell => {
+            let escaped = command.replace('\'', "''");
+            format!(
+                "Write-Output ('__SQ_EXEC_S_' + '{nonce}__'); $global:LASTEXITCODE = 0; try {{ & ([ScriptBlock]::Create('{escaped}')) }} catch {{ Write-Output $_; if (-not $global:LASTEXITCODE) {{ $global:LASTEXITCODE = 1 }} }}; $__sq_rc = if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) {{ $LASTEXITCODE }} elseif ($?) {{ 0 }} else {{ 1 }}; Write-Output ('__SQ_EXEC_E_' + '{nonce}_' + $__sq_rc + '__')\r\n"
+            )
+        }
+        SerialShell::Cmd => {
+            if bootstrapped_powershell {
+                let escaped = command.replace('\'', "''");
+                format!(
+                    "Write-Output ('__SQ_EXEC_S_' + '{nonce}__'); $global:LASTEXITCODE = 0; & cmd.exe /d /c '{escaped}' 2>&1; $__sq_rc = if ($LASTEXITCODE -is [int]) {{ $LASTEXITCODE }} else {{ 0 }}; Write-Output ('__SQ_EXEC_E_' + '{nonce}_' + $__sq_rc + '__')\r\n"
+                )
+            } else {
+                format!(
+                    "echo __SQ_EXEC_S_^{nonce}__ & ({command}) & call echo __SQ_EXEC_E_^{nonce}_%ERRORLEVEL%__\r\n"
+                )
+            }
+        }
+    }
+}
+
+fn combine_stdout_stderr(stdout: &str, stderr: &str) -> String {
+    if stderr.is_empty() {
+        stdout.to_string()
+    } else if stdout.is_empty() {
+        stderr.to_string()
+    } else {
+        format!("{stdout}\n{stderr}")
+    }
+}
+
+fn strip_leading_line_break(s: &str) -> &str {
+    s.strip_prefix("\r\n")
+        .or_else(|| s.strip_prefix('\n'))
+        .unwrap_or(s)
+}
+
+fn clean_framed_output(raw: &str) -> String {
+    raw.replace("\r\n", "\n").trim_end_matches('\n').to_string()
+}
+
+fn parse_structured_sentinel_output(
+    text: &str,
+    start_marker: &str,
+    err_marker: &str,
+    end_prefix: &str,
+) -> Option<(String, String, i32)> {
+    let start_pos = text.find(start_marker)?;
+    let after_start = strip_leading_line_break(&text[start_pos + start_marker.len()..]);
+
+    let mut search_from = 0usize;
+    while let Some(rel) = after_start[search_from..].find(end_prefix) {
+        let end_pos = search_from + rel;
+        let tail = &after_start[end_pos + end_prefix.len()..];
+        if let Some(close_rel) = tail.find("__") {
+            let rc_str = &tail[..close_rel];
+            if let Ok(exit_code) = rc_str.parse::<i32>() {
+                let body = &after_start[..end_pos];
+                let (stdout, stderr) = match body.find(err_marker) {
+                    Some(err_pos) => {
+                        let raw_out = &body[..err_pos];
+                        let raw_err = strip_leading_line_break(&body[err_pos + err_marker.len()..]);
+                        (clean_framed_output(raw_out), clean_framed_output(raw_err))
+                    }
+                    None => (clean_framed_output(body), String::new()),
+                };
+                return Some((stdout, stderr, exit_code));
+            }
+        }
+        search_from = end_pos + end_prefix.len();
+    }
+    None
+}
+
+fn extract_structured_partial_output(
+    text: &str,
+    start_marker: &str,
+    err_marker: &str,
+) -> (String, String) {
+    match text.find(start_marker) {
+        Some(pos) => {
+            let after = strip_leading_line_break(&text[pos + start_marker.len()..]);
+            match after.find(err_marker) {
+                Some(err_pos) => {
+                    let raw_out = &after[..err_pos];
+                    let raw_err = strip_leading_line_break(&after[err_pos + err_marker.len()..]);
+                    (
+                        raw_out
+                            .replace("\r\n", "\n")
+                            .trim_end_matches('\n')
+                            .to_string(),
+                        raw_err.replace("\r\n", "\n"),
+                    )
+                }
+                None => (after.replace("\r\n", "\n"), String::new()),
+            }
+        }
+        None => (String::new(), String::new()),
     }
 }
 
@@ -2315,5 +2647,211 @@ mod tests {
 
         let _ = sd_tx.send(true);
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn structured_exec_stdout_stderr_nonzero_multiline_timeout_bash_and_serialization() {
+        // 1. Wire commands must never leak literal expanded sentinels.
+        let nonce = "0123456789abcdef";
+        for (shell, boot_ps) in [
+            (SerialShell::Posix, false),
+            (SerialShell::Bash, false),
+            (SerialShell::Powershell, true),
+            (SerialShell::Cmd, true),
+            (SerialShell::Cmd, false),
+        ] {
+            let wire = build_structured_exec_wire_command("uname -a", shell, nonce, boot_ps);
+            assert!(
+                !wire.contains(&format!("__SQ_EXEC_S_{nonce}__")),
+                "wire leaked start sentinel for {shell:?}"
+            );
+            assert!(
+                !wire.contains(&format!("__SQ_EXEC_ERR_{nonce}__")),
+                "wire leaked err sentinel for {shell:?}"
+            );
+            assert!(
+                !wire.contains(&format!("__SQ_EXEC_E_{nonce}_")),
+                "wire leaked end sentinel for {shell:?}"
+            );
+        }
+        assert!(
+            build_structured_exec_wire_command("echo hi", SerialShell::Bash, nonce, false)
+                .contains("bash -c 'echo hi'")
+        );
+
+        // 2. Disabled and unattached managers return 503 Unavailable.
+        let disabled = SerialConsoleManager::new(false);
+        assert_eq!(
+            disabled
+                .exec_structured(None, "echo hi", SerialShell::Posix, Some(500))
+                .await
+                .unwrap_err()
+                .status(),
+            503
+        );
+        let unattached = SerialConsoleManager::new(true);
+        assert_eq!(
+            unattached
+                .exec_structured(None, "echo hi", SerialShell::Posix, Some(500))
+                .await
+                .unwrap_err()
+                .status(),
+            503
+        );
+
+        // 3. Attached serial stream with full echo + stdout/stderr/multiline/nonzero/timeout/concurrent.
+        let mgr = Arc::new(SerialConsoleManager::new(true));
+        let (host_stream, mut guest_stream) = UnixStream::pair().unwrap();
+        let (sd_tx, mut sd_rx) = watch::channel(false);
+        let mgr_session = Arc::clone(&mgr);
+        let session = tokio::spawn(async move {
+            let _ = mgr_session
+                .run_session(
+                    "org.qemu.console.serial.0".to_string(),
+                    host_stream,
+                    None,
+                    &mut sd_rx,
+                )
+                .await;
+        });
+        for _ in 0..50 {
+            if mgr.status().attached {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(mgr.status().attached);
+
+        let guest = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            for _ in 0..6 {
+                let n = guest_stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf[..n]).to_string();
+                // Echo raw wire command verbatim (must be stripped cleanly!).
+                guest_stream.write_all(line.as_bytes()).await.unwrap();
+                let nonce = line
+                    .split('\'')
+                    .find(|tok| tok.len() == 16 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .unwrap();
+                if line.contains("hang") {
+                    guest_stream
+                        .write_all(format!("__SQ_EXEC_S_{nonce}__\npartial-out").as_bytes())
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                if line.contains("slow-first") {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\nfirst-done\n__SQ_EXEC_ERR_{nonce}__\n\n__SQ_EXEC_E_{nonce}_0__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                } else if line.contains("second-call") {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\nsecond-done\n__SQ_EXEC_ERR_{nonce}__\n\n__SQ_EXEC_E_{nonce}_0__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                } else if line.contains("fail17") {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\n\n__SQ_EXEC_ERR_{nonce}__\npermission denied\n__SQ_EXEC_E_{nonce}_17__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                } else if line.contains("multiline") {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\r\nline1\r\nline2\r\nline3\r\n\r\n__SQ_EXEC_ERR_{nonce}__\r\nwarnA\r\nwarnB\r\n__SQ_EXEC_E_{nonce}_0__\r\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                } else {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\nhello stdout\n\n__SQ_EXEC_ERR_{nonce}__\n\n__SQ_EXEC_E_{nonce}_0__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        // Normal stdout
+        let r_ok = mgr
+            .exec_structured(None, "echo ok", SerialShell::Posix, Some(2_000))
+            .await
+            .unwrap();
+        assert!(r_ok.ok);
+        assert_eq!(r_ok.exit_code, 0);
+        assert_eq!(r_ok.stdout, "hello stdout");
+        assert_eq!(r_ok.stderr, "");
+        assert!(!r_ok.timed_out);
+        assert!(mgr.status().lease.is_none());
+
+        // Non-zero exit code + stderr
+        let r_err = mgr
+            .exec_structured(None, "fail17", SerialShell::Bash, Some(2_000))
+            .await
+            .unwrap();
+        assert!(!r_err.ok);
+        assert_eq!(r_err.exit_code, 17);
+        assert_eq!(r_err.stdout, "");
+        assert_eq!(r_err.stderr, "permission denied");
+        assert!(!r_err.timed_out);
+
+        // Multiline stdout & stderr (CRLF normalized, echo stripped)
+        let r_ml = mgr
+            .exec_structured(None, "multiline", SerialShell::Posix, Some(2_000))
+            .await
+            .unwrap();
+        assert!(r_ml.ok);
+        assert_eq!(r_ml.exit_code, 0);
+        assert_eq!(r_ml.stdout, "line1\nline2\nline3");
+        assert_eq!(r_ml.stderr, "warnA\nwarnB");
+
+        // Concurrent calls serialize cleanly under exec_lock without interleaving or 409
+        let m1 = Arc::clone(&mgr);
+        let m2 = Arc::clone(&mgr);
+        let (c1, c2) = tokio::join!(
+            m1.exec_structured(None, "slow-first", SerialShell::Posix, Some(2_000)),
+            m2.exec_structured(None, "second-call", SerialShell::Posix, Some(2_000)),
+        );
+        let c1 = c1.unwrap();
+        let c2 = c2.unwrap();
+        assert_eq!(c1.stdout, "first-done");
+        assert_eq!(c2.stdout, "second-done");
+        assert!(mgr.status().lease.is_none());
+
+        // Timeout returns partial stdout + timed_out=true + exit_code=-1
+        let r_to = mgr
+            .exec_structured(None, "hang", SerialShell::Posix, Some(120))
+            .await
+            .unwrap();
+        assert!(!r_to.ok);
+        assert_eq!(r_to.exit_code, -1);
+        assert!(r_to.timed_out);
+        assert_eq!(r_to.stdout, "partial-out");
+
+        // Invalid timeout_ms rejected with 400
+        assert_eq!(
+            mgr.exec_structured(None, "echo x", SerialShell::Posix, Some(0))
+                .await
+                .unwrap_err()
+                .status(),
+            400
+        );
+        assert_eq!(
+            mgr.exec_structured(
+                None,
+                "echo x",
+                SerialShell::Posix,
+                Some(MAX_EXEC_TIMEOUT_MS + 1)
+            )
+            .await
+            .unwrap_err()
+            .status(),
+            400
+        );
+
+        let _ = sd_tx.send(true);
+        let _ = session.await;
+        let _ = guest.await;
     }
 }

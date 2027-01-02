@@ -2180,9 +2180,12 @@ async fn detect_guest_os(state: &UiProxyState) -> &'static str {
             _ => {}
         }
     }
-    // Priority 2: BACKEND=rdp always targets Windows.
+    // Priority 2: BACKEND=rdp always targets Windows; BACKEND=x11 attaches to an X11 Linux display.
     if state.config.backend == Backend::Rdp {
         return "windows";
+    }
+    if state.config.backend == Backend::X11 {
+        return "linux";
     }
     // Fast cached path.
     if let Some(cached) = *state.detected_os_cache.read().await {

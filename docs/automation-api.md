@@ -4,12 +4,12 @@
 
 ## Why it works before and outside the guest OS
 
-Screenshots come directly from the QEMU D-Bus display pipeline (`ScanoutMap` / `ScanoutDMABUF2` via on-demand `ext_image_copy_capture_v1` / inline), an optional `FastFrame` transport, or banded X11 `GetImage` under `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`). Input flows through `InputEvent`:
+Screenshots come directly from the QEMU D-Bus display pipeline (`ScanoutMap` / `ScanoutDMABUF2` via on-demand `ext_image_copy_capture_v1` / inline), an optional `FastFrame` transport, or banded X11 `GetImage` under `BACKEND=x11` (existing X11/Xvfb display, zero QEMU/FreeRDP) or `BACKEND=rdp` (`RDP_DISPLAY_SERVER=x11`). Input flows through `InputEvent`:
 
 - When the optional `usbredir` composite HID device is ready (`USBREDIR_INPUT_SOCKET` or native QEMU `org.qemu.usbredir`), input uses its **1000 Hz** keyboard, absolute tablet, and relative mouse interfaces (`input_transport = "usbredir-1000hz"`).
-- During BIOS/OVMF, FileVault/BitLocker PIN prompts, UAC/login screens, or when `usbredir` is absent, events transparently fall back to QEMU D-Bus (`qemu-dbus`) or X11 `XTEST` (`x11-xtest`).
+- During BIOS/OVMF, FileVault/BitLocker PIN prompts, UAC/login screens, on `BACKEND=x11`, or when `usbredir` is absent, events transparently fall back to QEMU D-Bus (`qemu-dbus`) or X11 `XTEST` (`x11-xtest`).
 
-Everything works across **Linux**, **Windows 11**, and **macOS (SIP ON, zero guest agent)** — including `ScanoutDMABUF2` GPU VMs (zero idle overhead; `ext_image_copy_capture_v1` triggers only on demand).
+Everything works across **Linux**, **Windows 11**, **macOS (SIP ON, zero guest agent)**, and **standalone X11/Xvfb displays (`BACKEND=x11`, `DISPLAY` default `:1`)** — including `ScanoutDMABUF2` GPU VMs (zero idle overhead; `ext_image_copy_capture_v1` triggers only on demand).
 
 ---
 
@@ -444,7 +444,7 @@ All pointer/keyboard actions accept optional `"console_idx": 0` (primary) and se
 - `POST /api/v1/keyboard/type`: `{"text":"hello","key_delay_ms":12,"hold_ms":12,"paste":false,"console_idx":0,"humanize":true}` (default `12 ms` hold + `12 ms` gap keeps QEMU's 16-slot `usb-kbd` FIFO lossless on macOS `xhci` `8–10 ms` polling; non-paste humanized typing is capped at `256` chars; use `paste: true` or `humanize: false` for longer text)
 - `POST /api/v1/keyboard/release-all`: releases all held keys, mouse buttons, and active touch slots.
 - `POST /api/v1/batch`: up to 64 sequential actions (`move`, `click`, `drag`, `scroll`, `rel`, `touch`, `key`, `type`, `sleep`, `wait_change`, `release_all`); top-level `"humanize"` propagates as default to batch items unless overridden. Single-request and batch execution enforce a `30 s` wall-clock guard and automatically release held buttons/modifiers/touch slots on error, timeout, or client disconnect.
-- `POST /api/v1/actions/batch`: high-level single-RTT action batch with humanized input enabled by default (`"humanize": true`), per-step telemetry (`{index, action, ok, elapsed_ms, error?, data?}`), configurable error policy (`"stop_on_error": true|false`), and change-conditional final frame capture (`"return_frame": "none"|"if_changed"|"always"`, `"format": "jpeg"|"png"|"webp"`, `"max_width"`, `"quality"`). Supported step `action` (or `type`) values: `click`, `double_click`, `right_click`, `move`, `hover`, `drag`, `scroll`, `type`, `key`, `chord` (`keys: ["ctrl","c"]` or `chord: "ctrl+c"`), `sleep`, `wait_settle`, `clipboard_set`, `clipboard_get`, `totp` (plus `touch`, `rel`, `release_all`).
+- `POST /api/v1/actions/batch`: high-level single-RTT action batch with humanized input enabled by default (`"humanize": true`), per-step telemetry (`{index, action, ok, elapsed_ms, error?, data?}`), configurable error policy (`"stop_on_error": true|false`), and change-conditional final frame capture (`"return_frame": "none"|"if_changed"|"always"`, `"format": "jpeg"|"png"|"webp"`, `"max_width"`, `"quality"`). Supported step `action` (or `type`) values: `click`, `double_click`, `right_click`, `move`, `hover`, `drag`, `scroll`, `type`, `key`, `chord` (`keys: ["ctrl","c"]` or `chord: "ctrl+c"`), `sleep`, `wait_settle`, `clipboard_set`, `clipboard_get`, `totp`, `serial_exec` (plus `touch`, `rel`, `release_all`).
 
 ```bash
 curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
@@ -483,9 +483,10 @@ Authenticated identically to every other `/api/v1/*` endpoint (`Authorization: B
   - `ping`: immediate `{"type":"result","cmd":"ping","id":...,"ok":true,"pong":true,"frame_seq":...,"frame_hash":...}`.
   - `configure`: live-update `mode`, `max_fps`, `max_width`, `quality`, `format` without reconnecting.
   - `screenshot`: on-demand frame capture supporting `since_hash` (reuses the cached SHA-256 `frame_hash` without re-hashing BGRA pixels and returns `{"unchanged":true,"frame_hash":...}` with zero encode when unchanged).
-  - `action`: immediate `{"type":"ack","cmd":"action","id":...,"accepted":true}` followed by `{"type":"result",...}` (supports all `/api/v1/actions/batch` step actions, including `totp`).
+  - `action`: immediate `{"type":"ack","cmd":"action","id":...,"accepted":true}` followed by `{"type":"result",...}` (supports all `/api/v1/actions/batch` step actions, including `totp` and `serial_exec`).
   - `batch`: immediate `ack` followed by full `/api/v1/actions/batch` `result`.
   - `wait_settle`: immediate `ack` followed by full `/api/v1/wait/settle` `result`.
+  - `serial_exec`: immediate `ack` followed by structured `POST /api/v1/serial/exec` `result` (`{"type":"result","cmd":"serial_exec","id":...,"ok":bool,"exit_code":i32,"stdout":"...","stderr":"...","timed_out":bool,"elapsed_ms":u64}`).
 
 ---
 
@@ -538,25 +539,53 @@ When `AUTOMATION_ENABLE_SERIAL=true` (default `false`) **and** a non-empty `AUTO
 
 #### Endpoints & Exclusive Writer Lease
 
-All routes require `Authorization: Bearer <AUTOMATION_TOKEN>` and fail closed when `AUTOMATION_ENABLE_SERIAL` is `false` or `AUTOMATION_TOKEN` is empty. Every `/v1/serial/*` route is also aliased identically at `/api/v1/serial/*` for consistency with existing `:9090` routes.
+Authentication matches every other `/api/v1/*` route: TCP listeners enforce `Authorization: Bearer <AUTOMATION_TOKEN>`, while `0600` local Unix domain sockets authenticate via peer filesystem permissions. All routes fail closed (`404`) when `AUTOMATION_ENABLE_SERIAL` is `false` (and `503` when the QEMU serial console is not attached). Every `/v1/serial/*` route is exposed identically at `/api/v1/serial/*`. `GET /api/v1/capabilities` advertises `"serial_exec": true` when enabled.
 
 | Method & Route | Request / Query | Response |
 | --- | --- | --- |
-| `GET /v1/serial/status` | — | `{"enabled", "attached", "chardev", "rx_cursor", "tx_bytes", "rx_bytes", "lease"}` |
-| `POST /v1/serial/lease` | `{"owner": "agent-1", "ttl_ms": 60000, "lease_id"?: "..."}` (max `300000`) | `200 {"lease_id", "owner", "expires_in_ms"}` or `409 Conflict` if another active owner holds the lease (passing the active `lease_id` renews) |
-| `DELETE /v1/serial/lease` | `{"lease_id": "..."}` | `200 {"released": bool}` |
-| `GET /v1/serial/read` | `?since=<u64>&wait_ms=<0..10000>&max_bytes=<1..65536>` | `200 {"cursor", "text", "base64", "dropped_bytes"}` (event-driven `Notify`, 256 KiB bounded ring) |
-| `POST /v1/serial/write` | `{"lease_id": "...", "text"?: "...", "base64"?: "..."}` | `200 {"written", "rx_cursor"}` |
-| `POST /v1/serial/break` | `{"lease_id": "..."}` | `200 {"sent": bool}` (`Chardev.SendBreak`) |
-| `POST /v1/serial/exec` | `{"lease_id": "...", "command": "...", "shell"?: "posix"\|"powershell"\|"cmd", "timeout_ms"?: 15000}` (max `120000`) | `200 {"ok", "exit_code", "output", "duration_ms", "timed_out"}` (randomized per-call sentinel markers prevent output spoofing) |
-| `POST /v1/serial/bootstrap` | `{"lease_id": "...", "os": "windows"\|"macos"\|"linux", "shell"?: "powershell"\|"cmd"\|"zsh"\|"sh"\|"bash", "idle_timeout_secs"?: 300, "ready_timeout_ms"?: 15000}` | `200 {"ok", "os", "shell", "ready", "detail"}` (one-shot HID launch, waits for `__SQ_READY__` over UART, bounded idle auto-exit, explicit `__SQ_EXIT__` teardown) |
+| `GET /api/v1/serial/status` | — | `{"enabled", "attached", "chardev", "rx_cursor", "tx_bytes", "rx_bytes", "lease"}` |
+| `POST /api/v1/serial/lease` | `{"owner": "agent-1", "ttl_ms": 60000, "lease_id"?: "..."}` (max `300000`) | `200 {"lease_id", "owner", "expires_in_ms"}` or `409 Conflict` if another active owner holds the lease (passing the active `lease_id` renews) |
+| `DELETE /api/v1/serial/lease` | `{"lease_id": "..."}` | `200 {"released": bool}` |
+| `GET /api/v1/serial/read` | `?since=<u64>&wait_ms=<0..10000>&max_bytes=<1..65536>` | `200 {"cursor", "text", "base64", "dropped_bytes"}` (event-driven `Notify`, 256 KiB bounded ring) |
+| `POST /api/v1/serial/write` | `{"lease_id": "...", "text"?: "...", "base64"?: "..."}` | `200 {"written", "rx_cursor"}` |
+| `POST /api/v1/serial/break` | `{"lease_id": "..."}` | `200 {"sent": bool}` (`Chardev.SendBreak`) |
+| `POST /api/v1/serial/exec` | (`deny_unknown_fields`) `{"cmd": "...", "timeout_ms"?: 15000, "shell"?: "sh"\|"bash", "lease_id"?: "..."}` (max `120000`; also accepts `"command"` alias and `"posix"\|"powershell"\|"cmd"`) | `200 {"ok": bool, "exit_code": i32, "stdout": string, "stderr": string, "timed_out": bool, "elapsed_ms": u64}` (plus `"output"` & `"duration_ms"` aliases; serialized under a per-serial mutex with randomized `__SQ_EXEC_S_<nonce>__` … `__SQ_EXEC_E_<nonce>_<rc>__` sentinels and auto-managed ephemeral lease when `lease_id` is omitted) |
+| `POST /api/v1/serial/bootstrap` | `{"lease_id": "...", "os": "windows"\|"macos"\|"linux", "shell"?: "powershell"\|"cmd"\|"zsh"\|"sh"\|"bash", "idle_timeout_secs"?: 300, "ready_timeout_ms"?: 15000}` | `200 {"ok", "os", "shell", "ready", "detail"}` (one-shot HID launch, waits for `__SQ_READY__` over UART, bounded idle auto-exit, explicit `__SQ_EXIT__` teardown) |
+
+```bash
+# Structured single-call command execution over QEMU D-Bus serial (no lease boilerplate required)
+curl -fsS "${AUTH[@]}" -H 'Content-Type: application/json' \
+  -d '{"cmd":"uname -a","shell":"sh","timeout_ms":15000}' \
+  "$BASE/serial/exec"
+# -> {"ok":true,"exit_code":0,"stdout":"Linux ...","stderr":"","timed_out":false,"elapsed_ms":42,...}
+```
 
 #### Security Guardrails
 
-- **Fail-Closed Opt-In:** Disabled by default (`AUTOMATION_ENABLE_SERIAL=0`); refuses to enable without a non-empty `AUTOMATION_TOKEN` (even on Unix sockets).
-- **Exclusive Writer Lease:** Only one caller can write/exec/break/bootstrap at a time (`409 Conflict` on contention); leases auto-expire after `ttl_ms` (max `300 s`).
+- **Fail-Closed Opt-In:** Disabled by default (`AUTOMATION_ENABLE_SERIAL=0`, returning `404`); requires a non-empty `AUTOMATION_TOKEN` in config, enforces Bearer auth on TCP, and trusts `0600` local UDS permissions identically to all other `/api/v1/*` routes.
+- **Serialized Execution & Exclusive Writer Lease:** `POST /api/v1/serial/exec` serializes concurrent calls under a per-serial async mutex and auto-acquires/releases an ephemeral lease when `lease_id` is omitted (returning `409 Conflict` if an interactive `/sq/serial/ws` session holds the lease). Explicit leases auto-expire after `ttl_ms` (max `300 s`).
 - **Bounded Memory & Lifetimes:** Receive buffer is strictly capped at `256 KiB` (reporting `dropped_bytes` on overrun); bootstrapped guest loops auto-exit on idle (`idle_timeout_secs`, max `3600 s`) or explicit `__SQ_EXIT__`.
-- **Zero Payload Logging:** `text`, `base64`, `command`, and `output` are never written to logs — audit logs record only metadata (lease acquire/release, chardev attach, byte counts, and exit codes).
+- **Zero Payload Logging:** `text`, `base64`, `cmd`/`command`, `stdout`, `stderr`, and `output` are never written to logs — audit logs record only metadata (lease acquire/release, chardev attach, byte counts, exit codes, and durations).
+
+---
+
+### 13. Attaching to an Existing X11 / Xvfb Display (`BACKEND=x11`)
+
+When you already have a running X11 server or `Xvfb` display (for example `DISPLAY=:1`) and want the full `/api/v1/*` automation plane and built-in browser console **without** QEMU or FreeRDP:
+
+```bash
+BACKEND=x11 \
+DISPLAY=:1 \
+UI_MODE=builtin \
+AUTOMATION_LISTEN=127.0.0.1:9090 \
+AUTOMATION_TOKEN="$(openssl rand -hex 24)" \
+selkies-qemu
+```
+
+- Connects directly to `/tmp/.X11-unix/X<display>` using zero-dependency pure-Rust X11 wire protocol (`GetImage` + `XTEST`).
+- Defaults to `DISPLAY=:1` when `DISPLAY` and `DISPLAY_NUM` are unset (`DISPLAY_NUM` / `--display` overrides `DISPLAY`).
+- Captures frames on-demand (`0%` idle CPU) and runs a lightweight `50 ms` refresh loop while `/api/v1/stream`, `/api/v1/wait/settle`, `/api/v1/wait-change`, or built-in MJPEG console viewers are active.
+- Serves the full automation API (`screenshot`/`304`, `ui-tree` + `ocrs` OCR, `crop`, `templates`, `find-template`, `plan`, `actions/batch`, `wait/settle`, `stream` WS, `2fa/totp`, `files/*`, `clipboard`, and `mouse/*` / `keyboard/*` / `touch` over `XTEST`) with `GET /api/v1/info` reporting `"backend": "x11"` and `"input_transport": "x11-xtest"`.
 
 ---
 

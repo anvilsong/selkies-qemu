@@ -34,11 +34,12 @@ use super::{
     Action, ActiveWaiterGuard, ApiError, FrameSnapshot, HttpResponse, KeyboardKeyRequest,
     KeyboardTypeRequest, MAX_AUTOMATION_FRAME_DIM, MAX_BATCH_ACTIONS, MAX_BODY_BYTES,
     MAX_INPUT_REQUEST_TIMEOUT, MouseClickRequest, MouseDragRequest, MouseMoveRequest,
-    MouseRelRequest, MouseScrollRequest, Request, ServerState, StreamingRequest, TouchRequest,
-    base64_decode, base64_encode, default_drag_duration, default_drag_steps, default_key_action,
-    default_move_steps, default_true_bool, default_type_delay, encode_jpeg, encode_png,
-    encode_rgb_jpeg, encode_rgb_png, frame_guard, json_error, json_response, parse_key_code,
-    parse_modifier, payload_too_large, validate_clipboard_event, write_response,
+    MouseRelRequest, MouseScrollRequest, Request, SerialExecRequest, ServerState, StreamingRequest,
+    TouchRequest, base64_decode, base64_encode, default_drag_duration, default_drag_steps,
+    default_key_action, default_move_steps, default_true_bool, default_type_delay, encode_jpeg,
+    encode_png, encode_rgb_jpeg, encode_rgb_png, execute_serial_exec, frame_guard, json_error,
+    json_response, parse_key_code, parse_modifier, payload_too_large, validate_clipboard_event,
+    write_response,
 };
 use crate::automation_perception::sha256_frame_hex;
 use crate::totp::{DEFAULT_TOTP_DIGITS, DEFAULT_TOTP_PERIOD, TotpAlgorithm, generate_totp_now};
@@ -1505,6 +1506,15 @@ async fn execute_rich_step(
             let val = execute_totp(state, req, false, budget).await?;
             Ok(("totp".to_string(), Some(val)))
         }
+        "serial_exec" => {
+            let mut exec_obj = obj.clone();
+            exec_obj.remove("action");
+            exec_obj.remove("type");
+            let req: SerialExecRequest = serde_json::from_value(Value::Object(exec_obj))
+                .map_err(|e| ApiError::bad_request(format!("invalid serial_exec params: {e}")))?;
+            let val = execute_serial_exec(state, req).await?;
+            Ok(("serial_exec".to_string(), Some(val)))
+        }
         other => Err(ApiError::bad_request(format!(
             "unsupported batch action {other:?}"
         ))),
@@ -2428,7 +2438,7 @@ async fn handle_ws_client_text(
                 let _ = tx.send(OutboundWs::Text(msg.to_string())).await;
             });
         }
-        "action" | "batch" | "wait_settle" => {
+        "action" | "batch" | "wait_settle" | "serial_exec" => {
             let ack = json!({
                 "type": "ack",
                 "cmd": cmd,
@@ -2824,6 +2834,45 @@ async fn execute_queued_ws_command(
                 Err(err) => json!({
                     "type": "result",
                     "cmd": "wait_settle",
+                    "id": id,
+                    "ok": false,
+                    "error": err.message,
+                }),
+            }
+        }
+        "serial_exec" => {
+            let exec_val = if let Some(payload) = val.get("payload") {
+                payload.clone()
+            } else {
+                let mut m = val.as_object().cloned().unwrap_or_default();
+                m.remove("id");
+                m.remove("type");
+                Value::Object(m)
+            };
+            let req: SerialExecRequest = match serde_json::from_value(exec_val) {
+                Ok(r) => r,
+                Err(err) => {
+                    return json!({
+                        "type": "result",
+                        "cmd": "serial_exec",
+                        "id": id,
+                        "ok": false,
+                        "error": format!("invalid serial_exec payload: {err}"),
+                    });
+                }
+            };
+            match execute_serial_exec(state, req).await {
+                Ok(mut res) => {
+                    if let Value::Object(ref mut map) = res {
+                        map.insert("type".to_string(), json!("result"));
+                        map.insert("cmd".to_string(), json!("serial_exec"));
+                        map.insert("id".to_string(), id.clone());
+                    }
+                    res
+                }
+                Err(err) => json!({
+                    "type": "result",
+                    "cmd": "serial_exec",
                     "id": id,
                     "ok": false,
                     "error": err.message,
@@ -4136,5 +4185,181 @@ mod tests {
             }
         }
         assert_eq!(ws_keys.len(), 14); // 7 digits, no Enter
+    }
+
+    #[tokio::test]
+    async fn serial_exec_in_actions_batch_and_ws_stream() {
+        use crate::dbus::serial::SerialConsoleManager;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let serial = Arc::new(SerialConsoleManager::new(true));
+        let (host_stream, mut guest_stream) = tokio::net::UnixStream::pair().unwrap();
+        let (sd_tx, mut sd_rx) = watch::channel(false);
+        let s_clone = Arc::clone(&serial);
+        let session = tokio::spawn(async move {
+            let _ = s_clone
+                .run_session(
+                    "org.qemu.console.serial.0".to_string(),
+                    host_stream,
+                    None,
+                    &mut sd_rx,
+                )
+                .await;
+        });
+        for _ in 0..50 {
+            if serial.status().attached {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let guest = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            for _ in 0..3 {
+                let n = guest_stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&buf[..n]).to_string();
+                guest_stream.write_all(line.as_bytes()).await.unwrap();
+                let nonce = line
+                    .split('\'')
+                    .find(|tok| tok.len() == 16 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .unwrap();
+                if line.contains("fail7") {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\n\n__SQ_EXEC_ERR_{nonce}__\nbad-arg\n__SQ_EXEC_E_{nonce}_7__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                } else if line.contains("ws-top") {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\nws-ok\n__SQ_EXEC_ERR_{nonce}__\n\n__SQ_EXEC_E_{nonce}_0__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                } else {
+                    let reply = format!(
+                        "__SQ_EXEC_S_{nonce}__\nLinux\n__SQ_EXEC_ERR_{nonce}__\n\n__SQ_EXEC_E_{nonce}_0__\n"
+                    );
+                    guest_stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let cfg = AutomationServerConfig {
+            socket: None,
+            listen: None,
+            token: Some("tok".to_string()),
+            allow_remote: false,
+            backend: Backend::DBus,
+            default_input_transport: "qemu-dbus",
+            display_width: 64,
+            display_height: 32,
+            upload_dir: None,
+            ocr_model_dir: None,
+            enable_serial: true,
+            enable_ui_tools: false,
+            file_transfers: FileTransferMode::None,
+            file_transfer_dir: std::path::PathBuf::from("/transfer"),
+            checkpoints_enabled: false,
+            input_style: InputStyle::Deterministic,
+        };
+        let (input_tx, _input_rx) = mpsc::channel(32);
+        let state = Arc::new(ServerState::new(
+            cfg,
+            Arc::clone(&hub),
+            input_tx,
+            None,
+            Some(serial),
+        ));
+
+        // 1. `serial_exec` step inside POST /api/v1/actions/batch.
+        let batch_resp = route_request(
+            Request {
+                method: "POST".to_string(),
+                path: "/api/v1/actions/batch".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "actions": [
+                        {
+                            "action": "serial_exec",
+                            "cmd": "uname -s",
+                            "shell": "sh",
+                            "timeout_ms": 2000
+                        }
+                    ]
+                }))
+                .unwrap(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(batch_resp.status, 200);
+        let jb: Value = serde_json::from_slice(&batch_resp.body).unwrap();
+        assert_eq!(jb["ok"], true, "{jb}");
+        assert_eq!(jb["steps"][0]["action"], "serial_exec");
+        assert_eq!(jb["steps"][0]["data"]["ok"], true);
+        assert_eq!(jb["steps"][0]["data"]["exit_code"], 0);
+        assert_eq!(jb["steps"][0]["data"]["stdout"], "Linux");
+
+        // 2. Top-level `serial_exec` command over GET /api/v1/stream WS.
+        let ws_top = execute_queued_ws_command(
+            &state,
+            &json!(10),
+            "serial_exec",
+            json!({
+                "id": 10,
+                "type": "serial_exec",
+                "cmd": "echo ws-top",
+                "shell": "bash",
+                "timeout_ms": 2000
+            }),
+        )
+        .await;
+        assert_eq!(ws_top["type"], "result");
+        assert_eq!(ws_top["cmd"], "serial_exec");
+        assert_eq!(ws_top["id"], 10);
+        assert_eq!(ws_top["ok"], true, "{ws_top}");
+        assert_eq!(ws_top["exit_code"], 0);
+        assert_eq!(ws_top["stdout"], "ws-ok");
+
+        // 3. `serial_exec` via WS `action` envelope (non-zero exit code).
+        let ws_act = execute_queued_ws_command(
+            &state,
+            &json!(11),
+            "action",
+            json!({
+                "id": 11,
+                "type": "action",
+                "payload": {
+                    "action": "serial_exec",
+                    "cmd": "fail7"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(ws_act["ok"], true, "{ws_act}");
+        assert_eq!(ws_act["action"], "serial_exec");
+        assert_eq!(ws_act["data"]["ok"], false);
+        assert_eq!(ws_act["data"]["exit_code"], 7);
+        assert_eq!(ws_act["data"]["stderr"], "bad-arg");
+
+        // 4. Disabled serial cleanly surfaces error on WS `serial_exec`.
+        let (disabled_state, _disabled_rx) = make_state(Arc::clone(&hub));
+        let ws_dis = execute_queued_ws_command(
+            &disabled_state,
+            &json!(12),
+            "serial_exec",
+            json!({"id": 12, "type": "serial_exec", "cmd": "id"}),
+        )
+        .await;
+        assert_eq!(ws_dis["ok"], false);
+        assert!(ws_dis["error"].as_str().unwrap_or("").contains("disabled"));
+
+        let _ = sd_tx.send(true);
+        let _ = session.await;
+        let _ = guest.await;
     }
 }

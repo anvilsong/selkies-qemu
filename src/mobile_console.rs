@@ -1125,6 +1125,7 @@ async fn handle_mjpeg_stream(
     };
 
     let _sub_guard = SubscriberGuard::new(Arc::clone(&state.subscriber_count));
+    let _waiter_guard = hub.acquire_waiter();
     let mut changes = hub.subscribe_changes();
 
     let head = format!(

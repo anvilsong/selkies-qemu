@@ -193,7 +193,7 @@ pub async fn run_selkies_stack(
         None
     };
 
-    let xvfb_task = if !cfg.uses_wayland() {
+    let xvfb_task = if !cfg.uses_wayland() && cfg.backend != Backend::X11 {
         let xvfb_cfg = cfg.clone();
         let xvfb_shutdown = shutdown.clone();
         Some(tokio::spawn(async move {
@@ -578,6 +578,7 @@ pub(crate) fn selkies_env(cfg: &Config, base: &[(String, String)]) -> Vec<(Strin
     let dynamic_resize = match cfg.backend {
         Backend::Rdp => cfg.rdp_resize,
         Backend::DBus => cfg.qemu_dbus_resize,
+        Backend::X11 => false,
     };
 
     if dynamic_resize {
