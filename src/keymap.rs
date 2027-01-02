@@ -291,6 +291,125 @@ pub fn dom_key_number(code: &str) -> Option<u32> {
     }
 }
 
+/// Maps a W3C DOM `KeyboardEvent.code` string directly into a Linux `evdev`
+/// keycode (`<linux/input-event-codes.h>`).
+pub fn dom_code_to_evdev(code: &str) -> Option<u32> {
+    match code {
+        // Letters.
+        "KeyA" => Some(30),
+        "KeyB" => Some(48),
+        "KeyC" => Some(46),
+        "KeyD" => Some(32),
+        "KeyE" => Some(18),
+        "KeyF" => Some(33),
+        "KeyG" => Some(34),
+        "KeyH" => Some(35),
+        "KeyI" => Some(23),
+        "KeyJ" => Some(36),
+        "KeyK" => Some(37),
+        "KeyL" => Some(38),
+        "KeyM" => Some(50),
+        "KeyN" => Some(49),
+        "KeyO" => Some(24),
+        "KeyP" => Some(25),
+        "KeyQ" => Some(16),
+        "KeyR" => Some(19),
+        "KeyS" => Some(31),
+        "KeyT" => Some(20),
+        "KeyU" => Some(22),
+        "KeyV" => Some(47),
+        "KeyW" => Some(17),
+        "KeyX" => Some(45),
+        "KeyY" => Some(21),
+        "KeyZ" => Some(44),
+        // Digits.
+        "Digit1" => Some(2),
+        "Digit2" => Some(3),
+        "Digit3" => Some(4),
+        "Digit4" => Some(5),
+        "Digit5" => Some(6),
+        "Digit6" => Some(7),
+        "Digit7" => Some(8),
+        "Digit8" => Some(9),
+        "Digit9" => Some(10),
+        "Digit0" => Some(11),
+        // Punctuation and control row.
+        "Escape" => Some(1),
+        "Backspace" => Some(14),
+        "Tab" => Some(15),
+        "Minus" => Some(12),
+        "Equal" => Some(13),
+        "BracketLeft" => Some(26),
+        "BracketRight" => Some(27),
+        "Backslash" => Some(43),
+        "IntlBackslash" => Some(86),
+        "Semicolon" => Some(39),
+        "Quote" => Some(40),
+        "Backquote" => Some(41),
+        "Enter" => Some(28),
+        "Space" => Some(57),
+        "Comma" => Some(51),
+        "Period" => Some(52),
+        "Slash" => Some(53),
+        // Modifiers.
+        "ShiftLeft" => Some(42),
+        "ShiftRight" => Some(54),
+        "ControlLeft" => Some(29),
+        "ControlRight" => Some(97),
+        "AltLeft" => Some(56),
+        "AltRight" => Some(100),
+        "MetaLeft" => Some(125),
+        "MetaRight" => Some(126),
+        "ContextMenu" => Some(127),
+        "CapsLock" => Some(58),
+        // Navigation cluster.
+        "Insert" => Some(110),
+        "Delete" => Some(111),
+        "Home" => Some(102),
+        "End" => Some(107),
+        "PageUp" => Some(104),
+        "PageDown" => Some(109),
+        "ArrowUp" => Some(103),
+        "ArrowDown" => Some(108),
+        "ArrowLeft" => Some(105),
+        "ArrowRight" => Some(106),
+        // Function keys.
+        "F1" => Some(59),
+        "F2" => Some(60),
+        "F3" => Some(61),
+        "F4" => Some(62),
+        "F5" => Some(63),
+        "F6" => Some(64),
+        "F7" => Some(65),
+        "F8" => Some(66),
+        "F9" => Some(67),
+        "F10" => Some(68),
+        "F11" => Some(87),
+        "F12" => Some(88),
+        // Numpad.
+        "NumLock" => Some(69),
+        "NumpadDivide" => Some(98),
+        "NumpadMultiply" => Some(55),
+        "NumpadSubtract" => Some(74),
+        "NumpadAdd" => Some(78),
+        "NumpadEnter" => Some(96),
+        "NumpadDecimal" => Some(83),
+        "Numpad0" => Some(82),
+        "Numpad1" => Some(79),
+        "Numpad2" => Some(80),
+        "Numpad3" => Some(81),
+        "Numpad4" => Some(75),
+        "Numpad5" => Some(76),
+        "Numpad6" => Some(77),
+        "Numpad7" => Some(71),
+        "Numpad8" => Some(72),
+        "Numpad9" => Some(73),
+        // Locks.
+        "ScrollLock" => Some(70),
+        _ => None,
+    }
+}
+
 /// Maps common X11 keysym / xdotool names onto DOM `KeyboardEvent.code`.
 pub fn legacy_key_alias(name: &str) -> Option<&'static str> {
     match name {
@@ -491,5 +610,68 @@ mod tests {
         assert_eq!(resolve_legacy_key("Return"), Some((0x1C, false)));
         assert_eq!(resolve_legacy_key("Super_L"), Some((0xDB, false)));
         assert_eq!(resolve_legacy_key("unknown_key"), None);
+    }
+
+    #[test]
+    fn dom_code_to_evdev_round_trips_through_qemu_key_numbers() {
+        let codes = [
+            "Escape",
+            "Backspace",
+            "Tab",
+            "Enter",
+            "Space",
+            "KeyA",
+            "KeyZ",
+            "Digit0",
+            "Digit9",
+            "Minus",
+            "Equal",
+            "BracketLeft",
+            "BracketRight",
+            "Backslash",
+            "IntlBackslash",
+            "Semicolon",
+            "Quote",
+            "Backquote",
+            "Comma",
+            "Period",
+            "Slash",
+            "ShiftLeft",
+            "ShiftRight",
+            "ControlLeft",
+            "ControlRight",
+            "AltLeft",
+            "AltRight",
+            "MetaLeft",
+            "MetaRight",
+            "ContextMenu",
+            "CapsLock",
+            "Insert",
+            "Delete",
+            "Home",
+            "End",
+            "PageUp",
+            "PageDown",
+            "ArrowUp",
+            "ArrowDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "F1",
+            "F12",
+            "NumLock",
+            "Numpad0",
+            "NumpadEnter",
+            "ScrollLock",
+        ];
+        assert_eq!(dom_code_to_evdev("Backspace"), Some(14));
+        for code in codes {
+            let evdev = dom_code_to_evdev(code).expect(code);
+            assert_eq!(
+                evdev_to_qemu_key_number(evdev),
+                dom_key_number(code),
+                "dom_code_to_evdev({code}) -> evdev {evdev} disagreed with dom_key_number"
+            );
+        }
+        assert_eq!(dom_code_to_evdev("NotAKey"), None);
     }
 }

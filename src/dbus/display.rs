@@ -8415,4 +8415,68 @@ mod tests {
         let _ = stop_tx.send(true);
         let _ = loop_task.await;
     }
+
+    #[tokio::test]
+    async fn held_and_repeated_backspace_forwards_presses_and_releases_cleanly() {
+        let (a, b) = unix_socketpair().unwrap();
+        let (_reader, writer) = DBusConn::from_authenticated_stream(a).into_split();
+        let client = Arc::new(Mutex::new(writer));
+        let mut qemu = DBusConn::from_authenticated_stream(b);
+        let mut state = DBusInputState::new(
+            client,
+            Arc::new(AtomicU32::new(1920)),
+            Arc::new(AtomicU32::new(1080)),
+        );
+        state.key_pacer = HidKeyPacer::new(Duration::ZERO, HID_KEY_BURST);
+
+        // Repeated Backspace (evdev 14 -> QEMU AT set-1 0x0E) down events must NOT be dropped
+        // and must NOT emit spurious intermediate Release messages.
+        for _ in 0..3 {
+            assert!(
+                state
+                    .handle_event(InputEvent::Key {
+                        evdev_code: 14,
+                        pressed: true,
+                    })
+                    .await
+                    .unwrap()
+            );
+            let msg = qemu.read_message().await.unwrap();
+            assert_eq!(msg.iface, DBUS_KEYBOARD_IFACE);
+            assert_eq!(msg.member, "Press");
+            assert_eq!(u32::from_le_bytes(msg.body[0..4].try_into().unwrap()), 0x0E);
+        }
+
+        // Explicit keyup emits Release(0x0E).
+        assert!(
+            !state
+                .handle_event(InputEvent::Key {
+                    evdev_code: 14,
+                    pressed: false,
+                })
+                .await
+                .unwrap()
+        );
+        let up = qemu.read_message().await.unwrap();
+        assert_eq!(up.iface, DBUS_KEYBOARD_IFACE);
+        assert_eq!(up.member, "Release");
+        assert_eq!(u32::from_le_bytes(up.body[0..4].try_into().unwrap()), 0x0E);
+
+        // Held Backspace followed by blur/disconnect ReleaseAll releases cleanly.
+        assert!(
+            state
+                .handle_event(InputEvent::Key {
+                    evdev_code: 14,
+                    pressed: true,
+                })
+                .await
+                .unwrap()
+        );
+        let _ = qemu.read_message().await.unwrap();
+        assert!(!state.handle_event(InputEvent::ReleaseAll).await.unwrap());
+        let rel = qemu.read_message().await.unwrap();
+        assert_eq!(rel.iface, DBUS_KEYBOARD_IFACE);
+        assert_eq!(rel.member, "Release");
+        assert_eq!(u32::from_le_bytes(rel.body[0..4].try_into().unwrap()), 0x0E);
+    }
 }

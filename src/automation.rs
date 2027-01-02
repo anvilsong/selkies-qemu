@@ -4361,7 +4361,10 @@ where
         {
             Ok(Some(ReadOutcome::Buffered(request))) => {
                 let want_ka = request.keep_alive && (req_count + 1) < MAX_REQUESTS_PER_CONN;
-                (route_request(request, &state).await, want_ka)
+                (
+                    route_request_with_transport(request, transport, &state).await,
+                    want_ka,
+                )
             }
             Ok(Some(ReadOutcome::Streaming(sreq))) => {
                 let _ =
@@ -5025,8 +5028,17 @@ where
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "response write timed out"))?
 }
 
+#[cfg(test)]
 async fn route_request(request: Request, state: &Arc<ServerState>) -> HttpResponse {
-    match route_inner(&request, state).await {
+    route_request_with_transport(request, Transport::Tcp, state).await
+}
+
+async fn route_request_with_transport(
+    request: Request,
+    transport: Transport,
+    state: &Arc<ServerState>,
+) -> HttpResponse {
+    match route_inner(&request, transport, state).await {
         Ok(response) => response,
         Err(err) => api_error(err),
     }
@@ -5034,6 +5046,7 @@ async fn route_request(request: Request, state: &Arc<ServerState>) -> HttpRespon
 
 async fn route_inner(
     request: &Request,
+    transport: Transport,
     state: &Arc<ServerState>,
 ) -> Result<HttpResponse, ApiError> {
     let method = request.method.as_str();
@@ -5047,7 +5060,7 @@ async fn route_inner(
         return route_files(request, state, method, path).await;
     }
     if path == "/api/v1/vm/checkpoints" || path.starts_with("/api/v1/vm/checkpoints/") {
-        return route_checkpoints(request, state, method, path).await;
+        return route_checkpoints(request, state, transport, method, path).await;
     }
     match (method, path) {
         ("GET", "/api/v1/health") => Ok(json_response(200, json!({"ok": true}))),
@@ -5820,6 +5833,7 @@ fn api_error_from_ckpt(err: CheckpointError) -> ApiError {
 async fn route_checkpoints(
     request: &Request,
     state: &Arc<ServerState>,
+    transport: Transport,
     method: &str,
     path: &str,
 ) -> Result<HttpResponse, ApiError> {
@@ -5829,17 +5843,19 @@ async fn route_checkpoints(
             message: "checkpoints are disabled (set CHECKPOINTS_ENABLED=true)".to_string(),
         });
     };
-    let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty()) else {
-        return Err(ApiError {
-            status: 401,
-            message: "AUTOMATION_TOKEN is required for checkpoints".to_string(),
-        });
-    };
-    if !authorized_headers(&request.headers, Some(tok)) {
-        return Err(ApiError {
-            status: 401,
-            message: "missing or invalid Authorization: Bearer token".to_string(),
-        });
+    if transport == Transport::Tcp {
+        let Some(tok) = state.config.token.as_deref().filter(|t| !t.is_empty()) else {
+            return Err(ApiError {
+                status: 401,
+                message: "AUTOMATION_TOKEN is required for checkpoints".to_string(),
+            });
+        };
+        if !authorized_headers(&request.headers, Some(tok)) {
+            return Err(ApiError {
+                status: 401,
+                message: "missing or invalid Authorization: Bearer token".to_string(),
+            });
+        }
     }
 
     if method == "GET" && path == "/api/v1/vm/checkpoints/capabilities" {
@@ -10335,5 +10351,114 @@ mod tests {
         assert_eq!(jcaps["frame_guard"], true);
         assert_eq!(jcaps["paste_fallback"], true);
         assert_eq!(jcaps["thumb_ring_capacity"], 40);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_uds_trusts_socket_permissions_while_tcp_requires_bearer() {
+        use crate::checkpoints::{CheckpointConfig, CheckpointManager};
+
+        let temp = TestDir::new("ckpt-auth");
+        let ckpt_dir = temp.path.join("ckpt");
+        let sock_path = temp.path.join("a.sock");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (input_tx, _input_rx) = mpsc::channel(16);
+        let ckpt = Arc::new(CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: ckpt_dir,
+                max_unpinned: 3,
+                max_pinned: 5,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            None,
+            None,
+        ));
+        let mut cfg = test_config(Some(sock_path.clone()), Some("ckpt-secret"));
+        cfg.checkpoints_enabled = true;
+        let state = Arc::new(ServerState::new_full(
+            cfg,
+            Arc::clone(&hub),
+            input_tx,
+            None,
+            None,
+            None,
+            Some(ckpt),
+        ));
+
+        let unix_listener = bind_unix_listener(&sock_path).await.unwrap();
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_addr = tcp_listener.local_addr().unwrap();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let unix_task = tokio::spawn(run_unix_listener(
+            unix_listener,
+            Arc::clone(&state),
+            sd_rx.clone(),
+        ));
+        let tcp_task = tokio::spawn(run_tcp_listener(tcp_listener, Arc::clone(&state), sd_rx));
+
+        // 1. On 0600 local UDS, checkpoints endpoints match the rest of /api/v1/* (no Bearer needed).
+        let uds_caps =
+            unix_request(&sock_path, "GET", "/api/v1/vm/checkpoints/capabilities", "").await;
+        assert_eq!(uds_caps.status, 200);
+        assert_eq!(uds_caps.json()["enabled"], true);
+
+        let uds_list = unix_request(&sock_path, "GET", "/api/v1/vm/checkpoints", "").await;
+        assert_eq!(uds_list.status, 200);
+        assert!(uds_list.json()["checkpoints"].is_array());
+
+        // UDS with Bearer header also succeeds.
+        let mut uds_auth_stream = UnixStream::connect(&sock_path).await.unwrap();
+        uds_auth_stream
+            .write_all(
+                raw_request(
+                    "GET",
+                    "/api/v1/vm/checkpoints/capabilities",
+                    "",
+                    Some("Bearer ckpt-secret"),
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_test_response(uds_auth_stream).await.status, 200);
+
+        // 2. On TCP, strict Bearer authentication remains enforced (missing/wrong -> 401, valid -> 200).
+        let tcp_get = |auth: Option<&'static str>| async move {
+            let mut stream = TcpStream::connect(tcp_addr).await.unwrap();
+            stream
+                .write_all(
+                    raw_request("GET", "/api/v1/vm/checkpoints/capabilities", "", auth).as_bytes(),
+                )
+                .await
+                .unwrap();
+            read_test_response(stream).await
+        };
+        assert_eq!(tcp_get(None).await.status, 401);
+        assert_eq!(tcp_get(Some("Bearer wrong")).await.status, 401);
+        let tcp_ok = tcp_get(Some("Bearer ckpt-secret")).await;
+        assert_eq!(tcp_ok.status, 200);
+        assert_eq!(tcp_ok.json()["enabled"], true);
+
+        // 3. Direct route_request defaults to Transport::Tcp (fail-closed without Bearer).
+        let direct_unauth = route_request(
+            Request {
+                method: "GET".to_string(),
+                path: "/api/v1/vm/checkpoints/capabilities".to_string(),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+                keep_alive: false,
+            },
+            &state,
+        )
+        .await;
+        assert_eq!(direct_unauth.status, 401);
+
+        sd_tx.send(true).unwrap();
+        let _ = unix_task.await;
+        let _ = tcp_task.await;
     }
 }

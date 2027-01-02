@@ -272,18 +272,59 @@ Returns a token-efficient structured UI snapshot (`schema: "ui.1"`) built from p
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `since` | _(none)_ | Prior `rev` integer; when matching the current `epoch`, returns an incremental diff (`added`, `updated`, `removed`) instead of the full table. |
+| `since` | _(none)_ | Prior `rev` integer; when matching the current `epoch`, returns an incremental diff (`base_rev`, `upsert`, `remove`) instead of the full table. |
 | `scope` | `active` | `active` (focused/changed regions) or `full` (entire display). |
-| `limit` | `256` | Max elements returned. |
+| `limit` | `256` | Max elements returned in `upsert`. |
 
-Response fields include `schema` (`"ui.1"`), `epoch`, `rev`, `screen_hash` (full visual hash), `state_hash` (interactive UI state hash), `cols` (`["id","role","text","x","y","w","h","flags","known","ocr_conf","vis_conf","track_conf"]`), and compact `rows` / delta arrays.
+Response fields include `schema` (`"ui.1"`), `epoch`, `rev`, `base_rev` (`null` for a full snapshot or the prior `rev` integer for a delta), `frame_seq`, `screen_hash` (full visual hash), `state_hash` (interactive UI state hash), `viewport` (`[width, height]`), `cols` (`["id","role","text","box","flags","known_flags","ocr","vis","track","parent"]`), `upsert` (columnar rows where `box` is `[x, y, w, h]`), `remove` (array of removed element IDs), and `truncated` (boolean).
 
 ```bash
 # Initial full tree
 curl -fsS "${AUTH[@]}" "$BASE/ui-tree?scope=active&limit=256"
+```
 
+```json
+{
+  "schema": "ui.1",
+  "epoch": "e1",
+  "rev": 1,
+  "base_rev": null,
+  "frame_seq": 490,
+  "screen_hash": "9f86d081884c7d65",
+  "state_hash": "4c2a1b9e0d3f7a12",
+  "viewport": [1920, 1080],
+  "cols": ["id", "role", "text", "box", "flags", "known_flags", "ocr", "vis", "track", "parent"],
+  "upsert": [
+    ["el_1", "button", "Continue", [100, 200, 120, 36], 1, 1, 980, 920, 1000, null],
+    ["el_2", "button", "Cancel", [240, 200, 100, 36], 1, 1, 975, 910, 1000, null]
+  ],
+  "remove": [],
+  "truncated": false
+}
+```
+
+```bash
 # Subsequent incremental delta (tiny payload, ~5-15 ms)
 curl -fsS "${AUTH[@]}" "$BASE/ui-tree?since=1&scope=active"
+```
+
+```json
+{
+  "schema": "ui.1",
+  "epoch": "e1",
+  "rev": 2,
+  "base_rev": 1,
+  "frame_seq": 492,
+  "screen_hash": "b37a4f2cc0624f16",
+  "state_hash": "8a1d7c4e2f9b6031",
+  "viewport": [1920, 1080],
+  "cols": ["id", "role", "text", "box", "flags", "known_flags", "ocr", "vis", "track", "parent"],
+  "upsert": [
+    ["el_3", "button", "Confirm", [200, 300, 90, 32], 1, 1, 990, 940, 1000, null]
+  ],
+  "remove": ["el_1"],
+  "truncated": false
+}
 ```
 
 ---
@@ -666,11 +707,11 @@ The shared `TransferManager` engine (`64 KiB` streaming I/O buffers, private `.s
 
 ## Tier 1 Agent Checkpoints ("Time Machine")
 
-Opt-in live VM checkpoints (RAM + CPU + devices + `qcow2` disks) via native QEMU QMP `snapshot-save` / `snapshot-load` / `snapshot-delete`, gated by `CHECKPOINTS_ENABLED=true` and mandatory non-empty `AUTOMATION_TOKEN` (fails closed without token).
+Opt-in live VM checkpoints (RAM + CPU + devices + `qcow2` disks) via native QEMU QMP `snapshot-save` / `snapshot-load` / `snapshot-delete`, gated by `CHECKPOINTS_ENABLED=true` and mandatory non-empty `AUTOMATION_TOKEN` (strict Bearer auth enforced on TCP and `:8080`, while local `0600` UDS trusts peer socket permissions consistently with the rest of `/api/v1/*`).
 
 - **Configuration**: `CHECKPOINTS_ENABLED=false`, `CHECKPOINT_STATE_DIR`, `CHECKPOINT_MAX_UNPINNED=3`, `CHECKPOINT_MAX_PINNED=5`, `CHECKPOINT_MIN_FREE_BYTES=2147483648` (2 GiB), `CHECKPOINT_AUTO_PRUNE=true`.
 - **REST Endpoints** (mirrored at `:9090 /api/v1/vm/checkpoints*` and `:8080 /sq/checkpoints*`, plus standalone UI at `/sq/checkpoints`):
-  - `GET .../checkpoints/capabilities` — live `qcow2` compatibility discovery (`full.available`, actionable `blockers`, `vm_generation`, `free_bytes`, `active_job`)
+  - `GET .../checkpoints/capabilities` — live `qcow2` + QOM device + `query-migrate` compatibility discovery (`full.available`, actionable `blockers` including `writable_raw_disk`, `writable_raw_pflash`, `virtio_sound_attached`, `virtio_gpu_gl_attached`, `hv_passthrough_cpu`, `ivshmem_attached`, `virtiofs_attached`, `vfio_attached`, `migration_blocked`, `vm_generation`, `free_bytes`, `active_job`)
   - `GET .../checkpoints` — list checkpoints, `vm_generation`, `free_bytes`, retention limits
   - `POST .../checkpoints` (`{ label?, pinned? }`) → `202 { job_id, checkpoint_id, status }`
   - `GET .../checkpoints/jobs/{job_id}` → `{ job_id, kind, checkpoint_id, status, error, warning?, clock_sync?, vm_generation }`

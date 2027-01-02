@@ -325,19 +325,96 @@
     }
   });
 
-  // Physical keyboard passthrough when screen stage is focused
+  // Physical keyboard passthrough when screen stage is focused.
+  // Sends real physical key down/up events (serialized in FIFO order) so holding
+  // Backspace, arrows, or character keys triggers native guest OS typematic
+  // auto-repeat and releases cleanly on keyup / blur / visibilitychange.
   const specialKeys = {
-    Enter: "enter",
-    Backspace: "backspace",
-    Tab: "tab",
-    Escape: "escape",
-    ArrowUp: "up",
-    ArrowDown: "down",
-    ArrowLeft: "left",
-    ArrowRight: "right",
-    Delete: "delete",
-    " ": "space",
+    Enter: { key: "enter" },
+    Backspace: { key: "backspace" },
+    Tab: { key: "tab" },
+    Escape: { key: "escape" },
+    ArrowUp: { key: "up" },
+    ArrowDown: { key: "down" },
+    ArrowLeft: { key: "left" },
+    ArrowRight: { key: "right" },
+    Delete: { key: "delete" },
+    Insert: { key: "insert" },
+    Home: { evdev_code: 102 },
+    End: { key: "end" },
+    PageUp: { key: "page_up" },
+    PageDown: { key: "page_down" },
+    " ": { key: "space" },
   };
+
+  const physicalDomCodes = new Set([
+    "Backspace", "Enter", "Tab", "Escape", "Space",
+    "Delete", "Insert", "Home", "End", "PageUp", "PageDown",
+    "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+    "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight",
+    "AltLeft", "AltRight", "CapsLock",
+    "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash",
+    "IntlBackslash", "Semicolon", "Quote", "Backquote",
+    "Comma", "Period", "Slash",
+    "NumLock", "ScrollLock",
+    "NumpadDivide", "NumpadMultiply", "NumpadSubtract", "NumpadAdd",
+    "NumpadEnter", "NumpadDecimal",
+    "Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4",
+    "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9",
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    "Digit0", "Digit1", "Digit2", "Digit3", "Digit4",
+    "Digit5", "Digit6", "Digit7", "Digit8", "Digit9",
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI",
+    "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR",
+    "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ",
+  ]);
+
+  const heldKeys = new Map();
+  let keyQueue = Promise.resolve();
+
+  function enqueueKeyPayload(payload, keepalive = false) {
+    const body = JSON.stringify(payload);
+    keyQueue = keyQueue
+      .then(() =>
+        apiFetch("/key", {
+          method: "POST",
+          body,
+          keepalive,
+        })
+      )
+      .catch(() => {});
+  }
+
+  function enqueueTypeChar(text) {
+    const body = JSON.stringify({ text });
+    keyQueue = keyQueue
+      .then(() =>
+        apiFetch("/type", {
+          method: "POST",
+          body,
+        })
+      )
+      .catch(() => {});
+  }
+
+  function resolvePhysicalKey(ev) {
+    if (ev.code === "Home") {
+      return { evdev_code: 102 };
+    }
+    if (ev.code && physicalDomCodes.has(ev.code)) {
+      return { key: ev.code };
+    }
+    if (specialKeys[ev.key]) {
+      return specialKeys[ev.key];
+    }
+    return null;
+  }
+
+  function releaseAllHeldKeys(keepalive = false) {
+    if (heldKeys.size === 0) return;
+    heldKeys.clear();
+    enqueueKeyPayload({ action: "release_all" }, keepalive);
+  }
 
   window.addEventListener("keydown", (ev) => {
     if (!pasteModal.hidden) {
@@ -345,17 +422,46 @@
       return;
     }
     if (document.activeElement !== stage) return;
-    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (specialKeys[ev.key]) {
+    if (ev.metaKey) return;
+    const isNonAsciiPrintable =
+      !ev.ctrlKey &&
+      !ev.altKey &&
+      ev.key.length === 1 &&
+      ev.key.charCodeAt(0) > 0x7e;
+    if (isNonAsciiPrintable) {
       ev.preventDefault();
-      sendKey(specialKeys[ev.key], "tap");
-    } else if (ev.key.length === 1) {
-      ev.preventDefault();
-      apiFetch("/type", {
-        method: "POST",
-        body: JSON.stringify({ text: ev.key }),
-      }).catch(() => {});
+      enqueueTypeChar(ev.key);
+      return;
     }
+    const spec = resolvePhysicalKey(ev);
+    if (spec) {
+      ev.preventDefault();
+      const trackKey = ev.code || ev.key;
+      if (!heldKeys.has(trackKey)) {
+        heldKeys.set(trackKey, spec);
+        enqueueKeyPayload(Object.assign({}, spec, { action: "down" }));
+      }
+      return;
+    }
+    if (!ev.ctrlKey && !ev.altKey && ev.key.length === 1) {
+      ev.preventDefault();
+      enqueueTypeChar(ev.key);
+    }
+  });
+
+  window.addEventListener("keyup", (ev) => {
+    const trackKey = ev.code || ev.key;
+    const spec = heldKeys.get(trackKey);
+    if (!spec) return;
+    heldKeys.delete(trackKey);
+    ev.preventDefault();
+    enqueueKeyPayload(Object.assign({}, spec, { action: "up" }));
+  });
+
+  window.addEventListener("blur", () => releaseAllHeldKeys(false));
+  stage?.addEventListener("blur", () => releaseAllHeldKeys(false));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) releaseAllHeldKeys(false);
   });
 
   // Built-in media parity (audio playback, microphone, webcam, gamepad)
@@ -719,6 +825,7 @@
     }
   });
   window.addEventListener("beforeunload", () => {
+    releaseAllHeldKeys(true);
     stopAudioPlayback();
     stopMicCapture();
     stopWebcamStream();

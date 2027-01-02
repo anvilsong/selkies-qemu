@@ -2089,4 +2089,50 @@ mod tests {
         assert!(pixels[..band0].iter().all(|&b| b == 0x11));
         assert!(pixels[band0..].iter().all(|&b| b == 0x22));
     }
+
+    #[test]
+    fn held_and_repeated_backspace_emits_presses_and_releases_cleanly() {
+        let mut tracker = XTestTracker::default();
+        // evdev KEY_BACKSPACE (14) -> X11 keycode 22 (14 + 8).
+        for _ in 0..3 {
+            let down = tracker.encode_input_event(
+                132,
+                0x49,
+                &InputEvent::Key {
+                    evdev_code: 14,
+                    pressed: true,
+                },
+            );
+            assert_eq!(down.len(), 1);
+            assert_eq!((down[0][4], down[0][5]), (X11_KEY_PRESS, 22));
+        }
+
+        // Explicit keyup releases Backspace and clears held tracker.
+        let up = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::Key {
+                evdev_code: 14,
+                pressed: false,
+            },
+        );
+        assert_eq!(up.len(), 1);
+        assert_eq!((up[0][4], up[0][5]), (X11_KEY_RELEASE, 22));
+        assert!(!tracker.has_held());
+
+        // Held Backspace released on blur/disconnect via ReleaseAll.
+        let _ = tracker.encode_input_event(
+            132,
+            0x49,
+            &InputEvent::Key {
+                evdev_code: 14,
+                pressed: true,
+            },
+        );
+        assert!(tracker.has_held());
+        let released = tracker.encode_input_event(132, 0x49, &InputEvent::ReleaseAll);
+        assert_eq!(released.len(), 1);
+        assert_eq!((released[0][4], released[0][5]), (X11_KEY_RELEASE, 22));
+        assert!(!tracker.has_held());
+    }
 }

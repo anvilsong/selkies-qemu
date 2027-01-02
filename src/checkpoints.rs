@@ -3,10 +3,11 @@
 //! Uses `selkies-qemu`'s existing live [`QmpClient`] connection — NO arbitrary
 //! QMP passthrough, NO guest agent required:
 //! - Live compatibility discovery (`query-status`, `query-commands`,
-//!   `query-block`, `query-jobs`) surfacing exact
+//!   `query-block`, `qom-list`, `query-migrate`, `query-jobs`) surfacing exact
 //!   actionable blockers (`writable_raw_disk`, `writable_raw_pflash`,
 //!   `no_qcow2_os_disk`, `ivshmem_attached`, `virtiofs_attached`,
-//!   `vfio_attached`, `qmp_unavailable`).
+//!   `vfio_attached`, `virtio_sound_attached`, `virtio_gpu_gl_attached`,
+//!   `hv_passthrough_cpu`, `migration_blocked`, `qmp_unavailable`).
 //! - Async QMP `snapshot-save` / `snapshot-load` / `snapshot-delete` with
 //!   server-generated tags (`sq_<id>`), `150 ms` `query-jobs` polling,
 //!   `job-dismiss`, and durable `checkpoints.json` manifest.
@@ -405,9 +406,14 @@ impl CheckpointManager {
             blockers.push("no_qcow2_os_disk".to_string());
         }
 
-        // 3. Check both `/machine/peripheral` and `/machine/peripheral-anon` QOM trees
-        //    so anonymous devices added without `id=` cannot bypass blocker checks (T2-07).
-        for qom_path in ["/machine/peripheral", "/machine/peripheral-anon"] {
+        // 3. Check `/machine/peripheral`, `/machine/peripheral-anon`, and
+        //    `/machine/unattached` QOM trees so named, anonymous, and
+        //    machine-attached non-migratable devices cannot bypass blocker checks (T2-07).
+        for qom_path in [
+            "/machine/peripheral",
+            "/machine/peripheral-anon",
+            "/machine/unattached",
+        ] {
             let mut qom_args = Map::new();
             qom_args.insert("path".to_string(), Value::String(qom_path.to_string()));
             if let Ok(Value::Array(items)) = qmp.cmd("qom-list", Some(qom_args)).await {
@@ -428,6 +434,30 @@ impl CheckpointManager {
                     if ty.contains("vfio") && !blockers.iter().any(|b| b == "vfio_attached") {
                         blockers.push("vfio_attached".to_string());
                     }
+                    if (ty.contains("virtio-sound") || ty.contains("vhost-user-snd"))
+                        && !blockers
+                            .iter()
+                            .any(|b| b.starts_with("virtio_sound_attached"))
+                    {
+                        blockers.push(
+                            "virtio_sound_attached: non-migratable virtio-sound audio device blocks QEMU snapshots; replace with migratable ich9-intel-hda or usb-audio"
+                                .to_string(),
+                        );
+                    }
+                    if (ty.contains("virtio-gpu-gl")
+                        || ty.contains("virtio-vga-gl")
+                        || ty.contains("virtio-gpu-rutabaga")
+                        || ty.contains("vhost-user-gpu")
+                        || ty.contains("vhost-user-vga"))
+                        && !blockers
+                            .iter()
+                            .any(|b| b.starts_with("virtio_gpu_gl_attached"))
+                    {
+                        blockers.push(
+                            "virtio_gpu_gl_attached: non-migratable 3D/GL GPU device blocks QEMU snapshots; use virtio-gpu-pci or virtio-vga for checkpointable VMs"
+                                .to_string(),
+                        );
+                    }
                 }
             }
         }
@@ -447,6 +477,41 @@ impl CheckpointManager {
             blockers.push(
                 "hv_passthrough_cpu: vCPU has 'hv-passthrough' enabled which blocks QEMU migration/snapshots; replace with explicit Hyper-V flags (e.g. hv_relaxed,hv_vapic,hv_spinlocks=0x1fff)".to_string(),
             );
+        }
+
+        // 5. Best-effort pre-flight probe of QEMU `query-migrate` `blocked-reasons`
+        //    (catches active `migrate_add_blocker()` entries such as `invtsc`,
+        //    `virtio-gpu-gl`, `vfio`, or future non-migratable devices).
+        if let Ok(Value::Object(mig)) = qmp.cmd("query-migrate", None).await
+            && let Some(Value::Array(reasons)) = mig.get("blocked-reasons")
+        {
+            for reason in reasons.iter().filter_map(Value::as_str) {
+                let clean = reason.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                let lower = clean.to_ascii_lowercase();
+                let already_covered = (lower.contains("hv-passthrough")
+                    && blockers.iter().any(|b| b.starts_with("hv_passthrough_cpu")))
+                    || ((lower.contains("virtio-sound") || lower.contains("vhost-user-snd"))
+                        && blockers
+                            .iter()
+                            .any(|b| b.starts_with("virtio_sound_attached")))
+                    || ((lower.contains("virtio-gpu-gl")
+                        || lower.contains("virtio-vga-gl")
+                        || lower.contains("virtio-gpu-rutabaga")
+                        || lower.contains("vhost-user-gpu"))
+                        && blockers
+                            .iter()
+                            .any(|b| b.starts_with("virtio_gpu_gl_attached")));
+                if already_covered {
+                    continue;
+                }
+                let entry = format!("migration_blocked: {clean}");
+                if !blockers.iter().any(|b| b == &entry) {
+                    blockers.push(entry);
+                }
+            }
         }
 
         if let Some(path) = vmstate_file.clone() {
@@ -981,11 +1046,16 @@ impl CheckpointManager {
 }
 
 /// Appends actionable remediation guidance for known QEMU `snapshot-save`
-/// runtime migration blockers discovered empirically (e.g. `hv-passthrough`).
+/// runtime migration blockers discovered empirically (e.g. `hv-passthrough`,
+/// `virtio-sound`).
 fn enrich_snapshot_save_error(err: String) -> String {
     if err.contains("hv-passthrough") || err.contains("hv_passthrough") {
         format!(
             "{err} (hint: replace `hv_passthrough` in QEMU `-cpu` with explicit Hyper-V flags such as `hv_relaxed,hv_vapic,hv_spinlocks=0x1fff`)"
+        )
+    } else if err.contains("virtio-sound") || err.contains("vhost-user-snd") {
+        format!(
+            "{err} (hint: replace non-migratable `virtio-sound-pci`/`virtio-sound-device` with migratable `ich9-intel-hda` or `usb-audio`)"
         )
     } else {
         err
@@ -1889,6 +1959,209 @@ mod tests {
                 .as_deref()
                 .is_some_and(|w| w.contains("post-restore QGA clock sync failed"))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn capabilities_blocks_non_migratable_virtio_sound_gpu_gl_and_migrate_reasons() {
+        async fn spawn_device_qmp(
+            periph: Value,
+            periph_anon: Value,
+            unattached: Value,
+            migrate: Value,
+        ) -> Arc<QmpClient> {
+            let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+            tokio::spawn(async move {
+                let _ = server_sock
+                    .write_all(b"{\"QMP\":{\"version\":{},\"capabilities\":[]}}\n")
+                    .await;
+                let mut reader = BufReader::new(server_sock);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    let id = val.get("id").cloned().unwrap_or(Value::Null);
+                    let exec = val.get("execute").and_then(Value::as_str).unwrap_or("");
+                    let ret = match exec {
+                        "query-commands" => json!([
+                            {"name": "snapshot-save"},
+                            {"name": "snapshot-load"},
+                            {"name": "snapshot-delete"}
+                        ]),
+                        "query-block" => json!([{
+                            "device": "virtio0",
+                            "inserted": {"ro": false, "drv": "qcow2", "node-name": "drive0"}
+                        }]),
+                        "qom-list" => {
+                            let p = val
+                                .get("arguments")
+                                .and_then(|a| a.get("path"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            match p {
+                                "/machine/peripheral" => periph.clone(),
+                                "/machine/peripheral-anon" => periph_anon.clone(),
+                                "/machine/unattached" => unattached.clone(),
+                                _ => json!([]),
+                            }
+                        }
+                        "query-migrate" => migrate.clone(),
+                        _ => json!({}),
+                    };
+                    let mut out = serde_json::to_vec(&json!({"return": ret, "id": id})).unwrap();
+                    out.push(b'\n');
+                    if reader.get_mut().write_all(&out).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Arc::new(QmpClient::from_stream(client_sock).await.unwrap())
+        }
+
+        let dir = temp_state_dir("non-migratable");
+        let mgr = CheckpointManager::new(
+            CheckpointConfig {
+                enabled: true,
+                state_dir: dir.clone(),
+                max_unpinned: 3,
+                max_pinned: 5,
+                min_free_bytes: 0,
+                auto_prune: true,
+            },
+            None,
+            None,
+        );
+
+        // 1. Anonymous virtio-sound-pci must flip full.available -> false with actionable blocker.
+        mgr.set_qmp(Some(
+            spawn_device_qmp(
+                json!([]),
+                json!([{"name": "device[4]", "type": "child<virtio-sound-pci>"}]),
+                json!([]),
+                json!({"status": "none"}),
+            )
+            .await,
+        ))
+        .await;
+        let caps_snd_pci = mgr.discover_capabilities().await;
+        assert!(!caps_snd_pci.full.available);
+        assert!(
+            caps_snd_pci
+                .full
+                .blockers
+                .iter()
+                .any(|b| b.starts_with("virtio_sound_attached")),
+            "expected virtio_sound_attached blocker, got {:?}",
+            caps_snd_pci.full.blockers
+        );
+
+        // 2. Named virtio-sound-device (virtio-mmio) must also be blocked.
+        mgr.set_qmp(Some(
+            spawn_device_qmp(
+                json!([{"name": "snd0", "type": "child<virtio-sound-device>"}]),
+                json!([]),
+                json!([]),
+                json!({"status": "none"}),
+            )
+            .await,
+        ))
+        .await;
+        let caps_snd_dev = mgr.discover_capabilities().await;
+        assert!(!caps_snd_dev.full.available);
+        assert!(
+            caps_snd_dev
+                .full
+                .blockers
+                .iter()
+                .any(|b| b.starts_with("virtio_sound_attached"))
+        );
+
+        // 3. Non-migratable 3D/GL GPU devices (virtio-gpu-gl-pci / virtio-vga-gl) must be blocked.
+        mgr.set_qmp(Some(
+            spawn_device_qmp(
+                json!([]),
+                json!([{"name": "device[2]", "type": "child<virtio-gpu-gl-pci>"}]),
+                json!([]),
+                json!({"status": "none"}),
+            )
+            .await,
+        ))
+        .await;
+        let caps_gl = mgr.discover_capabilities().await;
+        assert!(!caps_gl.full.available);
+        assert!(
+            caps_gl
+                .full
+                .blockers
+                .iter()
+                .any(|b| b.starts_with("virtio_gpu_gl_attached")),
+            "expected virtio_gpu_gl_attached blocker, got {:?}",
+            caps_gl.full.blockers
+        );
+
+        // 4. QEMU query-migrate blocked-reasons must surface unknown runtime blockers too.
+        mgr.set_qmp(Some(
+            spawn_device_qmp(
+                json!([]),
+                json!([]),
+                json!([]),
+                json!({
+                    "status": "none",
+                    "blocked-reasons": ["State blocked by non-migratable device 'custom-dev'"]
+                }),
+            )
+            .await,
+        ))
+        .await;
+        let caps_mig = mgr.discover_capabilities().await;
+        assert!(!caps_mig.full.available);
+        assert!(
+            caps_mig
+                .full
+                .blockers
+                .iter()
+                .any(|b| b.starts_with("migration_blocked:") && b.contains("custom-dev")),
+            "expected migration_blocked entry, got {:?}",
+            caps_mig.full.blockers
+        );
+
+        // 5. Migratable audio & 2D GPU devices (ich9-intel-hda, usb-audio, virtio-gpu-pci, virtio-vga)
+        //    must NOT trigger false positives.
+        mgr.set_qmp(Some(
+            spawn_device_qmp(
+                json!([
+                    {"name": "gpu0", "type": "child<virtio-gpu-pci>"},
+                    {"name": "audio0", "type": "child<usb-audio>"}
+                ]),
+                json!([
+                    {"name": "device[0]", "type": "child<ich9-intel-hda>"},
+                    {"name": "device[1]", "type": "child<virtio-vga>"}
+                ]),
+                json!([{"name": "device[0]", "type": "child<cortex-a57-arm-cpu>"}]),
+                json!({"status": "none"}),
+            )
+            .await,
+        ))
+        .await;
+        let caps_ok = mgr.discover_capabilities().await;
+        assert!(
+            caps_ok.full.available,
+            "migratable devices falsely blocked: {:?}",
+            caps_ok.full.blockers
+        );
+        assert!(caps_ok.full.blockers.is_empty());
+
+        let enriched = enrich_snapshot_save_error(
+            "State blocked by non-migratable device '0000:00:04.0/virtio-sound-device'".to_string(),
+        );
+        assert!(enriched.contains("ich9-intel-hda"));
+        assert!(enriched.contains("usb-audio"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -386,10 +386,14 @@ impl Drop for SubscriberGuard {
     }
 }
 
-/// Maps generic mobile & navigation key names to Linux `evdev` keycodes.
+/// Maps generic mobile & navigation key names (plus W3C DOM `KeyboardEvent.code`
+/// names such as `"Backspace"`, `"KeyA"`, `"ArrowLeft"`, `"F5"`) to Linux `evdev`
+/// keycodes.
 pub fn parse_mobile_key_name(raw: &str) -> Option<u32> {
-    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().replace('-', "_").as_str() {
         "home" | "homepage" => Some(172),
+        "nav_home" | "key_home" => Some(102),
         "back" => Some(158),
         "recents" | "app_switcher" | "switcher" => Some(580),
         "menu" => Some(139),
@@ -402,6 +406,10 @@ pub fn parse_mobile_key_name(raw: &str) -> Option<u32> {
         "enter" | "return" => Some(28),
         "backspace" | "del" => Some(14),
         "delete" => Some(111),
+        "insert" => Some(110),
+        "end" => Some(107),
+        "pageup" | "page_up" => Some(104),
+        "pagedown" | "page_down" => Some(109),
         "tab" => Some(15),
         "escape" | "esc" => Some(1),
         "space" => Some(57),
@@ -409,7 +417,7 @@ pub fn parse_mobile_key_name(raw: &str) -> Option<u32> {
         "down" | "arrowdown" => Some(108),
         "left" | "arrowleft" => Some(105),
         "right" | "arrowright" => Some(106),
-        _ => None,
+        _ => crate::keymap::dom_code_to_evdev(trimmed),
     }
 }
 
@@ -1158,6 +1166,16 @@ async fn handle_key(
             return write_json(stream, 400, json!({"error": format!("invalid JSON: {e}")})).await;
         }
     };
+    let action = req
+        .action
+        .as_deref()
+        .unwrap_or("tap")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(action.as_str(), "release_all" | "release-all") {
+        let _ = tx.send(InputEvent::ReleaseAll).await;
+        return write_json(stream, 200, json!({"ok": true, "released_all": true})).await;
+    }
     let code = match (req.evdev_code, req.key.as_deref()) {
         (Some(c), _) => c,
         (None, Some(name)) => match parse_mobile_key_name(name) {
@@ -1175,8 +1193,7 @@ async fn handle_key(
             return write_json(stream, 400, json!({"error": "key or evdev_code required"})).await;
         }
     };
-    let action = req.action.as_deref().unwrap_or("tap");
-    match action.trim().to_ascii_lowercase().as_str() {
+    match action.as_str() {
         "down" => {
             let _ = tx
                 .send(InputEvent::Key {
@@ -2707,6 +2724,142 @@ mod tests {
         let _ = sd_tx.send(true);
         let _ = task.await;
         let _ = audio_task.await;
+    }
+
+    #[tokio::test]
+    async fn mobile_console_key_hold_repeat_up_and_release_all_for_backspace_and_chars() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let hub = Arc::new(FrameSnapshotHub::new());
+        let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(32);
+        let subs = Arc::new(AtomicUsize::new(0));
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let task = tokio::spawn(run_mobile_console(
+            MobileConsoleConfig {
+                listen_addr: format!("127.0.0.1:{port}"),
+                layout: UiLayout::Desktop,
+                form_factor: DeviceFormFactor::Phone,
+                display_width: 1920,
+                display_height: 1080,
+                fps: 30,
+                jpeg_quality: 80,
+                basic_auth: None,
+                viewonly_password: None,
+                token: None,
+                auth_mode: UiToolsAuthMode::Bearer,
+            },
+            Arc::clone(&hub),
+            input_tx,
+            subs,
+            sd_rx,
+        ));
+
+        for _ in 0..50 {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let post_key = |body: &'static [u8]| async move {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!(
+                "POST /sq/mobile/key HTTP/1.1\r\nHost: localhost\r\nX-Selkies-CSRF: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.write_all(body).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        // 1. Holding Backspace sends pressed=true without a spurious release,
+        //    and repeated "down" forwards cleanly until explicit "up".
+        assert!(
+            post_key(br#"{"key":"Backspace","action":"down"}"#)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            post_key(br#"{"key":"Backspace","action":"down"}"#)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            post_key(br#"{"key":"Backspace","action":"up"}"#)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            InputEvent::Key {
+                evdev_code: 14,
+                pressed: true,
+            }
+        );
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            InputEvent::Key {
+                evdev_code: 14,
+                pressed: true,
+            }
+        );
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            InputEvent::Key {
+                evdev_code: 14,
+                pressed: false,
+            }
+        );
+        assert!(input_rx.try_recv().is_err());
+
+        // 2. W3C DOM KeyboardEvent.code char keys & arrows work with down/up + blur release_all.
+        assert!(
+            post_key(br#"{"key":"KeyA","action":"down"}"#)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            post_key(br#"{"key":"ArrowLeft","action":"down"}"#)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert!(
+            post_key(br#"{"action":"release_all"}"#)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            InputEvent::Key {
+                evdev_code: 30,
+                pressed: true,
+            }
+        );
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            InputEvent::Key {
+                evdev_code: 105,
+                pressed: true,
+            }
+        );
+        assert_eq!(input_rx.try_recv().unwrap(), InputEvent::ReleaseAll);
+
+        // 3. Built-in JS console must hold physical keys via down/up + keyup/blur release_all
+        //    (never one-shot "tap" on physical keydown).
+        assert!(MOBILE_JS.contains("addEventListener(\"keyup\""));
+        assert!(MOBILE_JS.contains("action: \"down\""));
+        assert!(MOBILE_JS.contains("action: \"up\""));
+        assert!(MOBILE_JS.contains("action: \"release_all\""));
+        assert!(MOBILE_JS.contains("addEventListener(\"blur\""));
+
+        let _ = sd_tx.send(true);
+        let _ = task.await;
     }
 
     fn base64_encode(input: &str) -> String {
